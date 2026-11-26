@@ -1,0 +1,30 @@
+[package]
+name = "start-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "start-ui"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+desktop = ["start-platform/desktop", "dep:winit", "dep:gilrs"]
+device = ["start-platform/device"]
+
+[dependencies]
+start-core.workspace = true
+start-gfx.workspace = true
+start-ui.workspace = true
+start-platform = { workspace = true }
+start-launcher.workspace = true
+start-plugins.workspace = true
+log.workspace = true
+env_logger.workspace = true
+winit = { workspace = true, optional = true }
+gilrs = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

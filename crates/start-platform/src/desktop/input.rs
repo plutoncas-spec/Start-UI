@@ -1,0 +1,151 @@
+use gilrs::{Axis, Button as PadButton, EventType, Gilrs};
+use start_core::Button;
+use winit::keyboard::KeyCode;
+
+/// Keyboard mapping. Arrows are the D-pad; face buttons use both common
+/// layouts (`Z/X/A/S` and `J/K/U/I`).
+pub fn map_key(code: KeyCode) -> Option<Button> {
+    use KeyCode::*;
+    match code {
+        ArrowUp => Some(Button::Up),
+        ArrowDown => Some(Button::Down),
+        ArrowLeft => Some(Button::Left),
+        ArrowRight => Some(Button::Right),
+        KeyZ | KeyJ => Some(Button::A),
+        KeyX | KeyK => Some(Button::B),
+        KeyA | KeyU => Some(Button::X),
+        KeyS | KeyI => Some(Button::Y),
+        KeyQ => Some(Button::L1),
+        KeyE => Some(Button::R1),
+        Enter | NumpadEnter => Some(Button::Start),
+        Backspace | ShiftRight => Some(Button::Select),
+        Escape | Tab => Some(Button::Menu),
+        _ => None,
+    }
+}
+
+pub fn map_pad_button(button: PadButton) -> Option<Button> {
+    use PadButton as P;
+    match button {
+        P::DPadUp => Some(Button::Up),
+        P::DPadDown => Some(Button::Down),
+        P::DPadLeft => Some(Button::Left),
+        P::DPadRight => Some(Button::Right),
+        P::South => Some(Button::A),
+        P::East => Some(Button::B),
+        P::North => Some(Button::X),
+        P::West => Some(Button::Y),
+        P::LeftTrigger | P::LeftTrigger2 => Some(Button::L1),
+        P::RightTrigger | P::RightTrigger2 => Some(Button::R1),
+        P::Start => Some(Button::Start),
+        P::Select => Some(Button::Select),
+        P::Mode => Some(Button::Menu),
+        _ => None,
+    }
+}
+
+/// D-pad axis edge detection for controllers that expose it as an axis.
+#[derive(Debug, Default)]
+pub struct GamepadState {
+    dpad_x: i8,
+    dpad_y: i8,
+}
+
+impl GamepadState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.dpad_x = 0;
+        self.dpad_y = 0;
+    }
+}
+
+/// Drain gilrs events into the shared input queue.
+pub fn poll_gamepad(gilrs: &mut Gilrs, state: &mut GamepadState, out: &mut Vec<(Button, bool)>) {
+    while let Some(event) = gilrs.next_event() {
+        match event.event {
+            EventType::ButtonPressed(button, _) => {
+                if let Some(mapped) = map_pad_button(button) {
+                    out.push((mapped, true));
+                }
+            }
+            EventType::ButtonReleased(button, _) => {
+                if let Some(mapped) = map_pad_button(button) {
+                    out.push((mapped, false));
+                }
+            }
+            EventType::AxisChanged(axis, value, _) => match axis {
+                Axis::DPadX => {
+                    let next = axis_edge(value);
+                    emit_axis(&mut state.dpad_x, next, Button::Left, Button::Right, out);
+                }
+                Axis::DPadY => {
+                    let next = axis_edge(value);
+                    emit_axis(&mut state.dpad_y, next, Button::Down, Button::Up, out);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn axis_edge(value: f32) -> i8 {
+    if value > 0.5 {
+        1
+    } else if value < -0.5 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn emit_axis(
+    current: &mut i8,
+    next: i8,
+    negative: Button,
+    positive: Button,
+    out: &mut Vec<(Button, bool)>,
+) {
+    if *current == next {
+        return;
+    }
+    if *current < 0 {
+        out.push((negative, false));
+    } else if *current > 0 {
+        out.push((positive, false));
+    }
+    if next < 0 {
+        out.push((negative, true));
+    } else if next > 0 {
+        out.push((positive, true));
+    }
+    *current = next;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_keyboard_controls() {
+        assert_eq!(map_key(KeyCode::ArrowUp), Some(Button::Up));
+        assert_eq!(map_key(KeyCode::KeyZ), Some(Button::A));
+        assert_eq!(map_key(KeyCode::KeyX), Some(Button::B));
+        assert_eq!(map_key(KeyCode::Escape), Some(Button::Menu));
+        assert_eq!(map_key(KeyCode::KeyP), None);
+    }
+
+    #[test]
+    fn dpad_axis_emits_press_and_release() {
+        let mut state = GamepadState::new();
+        let mut out = Vec::new();
+        emit_axis(&mut state.dpad_x, -1, Button::Left, Button::Right, &mut out);
+        assert_eq!(out, vec![(Button::Left, true)]);
+        out.clear();
+        emit_axis(&mut state.dpad_x, 0, Button::Left, Button::Right, &mut out);
+        assert_eq!(out, vec![(Button::Left, false)]);
+    }
+}

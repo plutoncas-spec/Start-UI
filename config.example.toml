@@ -1,0 +1,55 @@
+# Start-UI example configuration.
+# Copy to .system/h700/bin/config.toml on the device.
+
+[paths]
+# $SDCARD_PATH from launch.sh wins over this value on device.
+sdcard = "/mnt/sdcard"
+roms = "/mnt/sdcard/Roms"
+# Kept for compatibility with NextUI-style paks; unused in mode = "minarch".
+emus = "/mnt/sdcard/Emus/h700"
+cores = "/mnt/sdcard/.system/h700/cores"
+userdata = "/mnt/sdcard/.system/h700/userdata"
+logs = "/mnt/sdcard/logs"
+platform = "h700"
+device = "rg34xx"
+
+[launcher]
+# auto | pak | minarch | mock | command
+mode = "minarch"
+strict_systems = false
+log = true
+minarch = "/mnt/sdcard/.system/h700/bin/minarch.elf"
+
+# Global fallback when a ROM folder tag has no [cores] entry.
+# "gba" resolves to gba_libretro.so; "gba_libretro.so" is used verbatim.
+core = ""
+
+# Used by mode = "mock".
+mock_command = "sleep 1"
+
+# Used by mode = "command". Placeholders:
+# {rom}, {system}, {core}, {sdcard}, {name}
+command = []
+
+# Extra environment for the child process.
+env = []
+
+[ui]
+width = 720
+height = 480
+# Empty uses the embedded Press Start 2P pixel font.
+font = ""
+always_redraw = false
+animate_selection = true
+
+# ROM folder tag -> core filename inside paths.cores.
+# Matching is case-insensitive. Values ending in .so are used verbatim.
+# These are the only seven supported folders and six installed cores.
+[cores]
+GBA = "mgba_libretro.so"
+GBC = "gambatte_libretro.so"
+GB = "gambatte_libretro.so"
+NES = "fceumm_libretro.so"
+SNES = "snes9x_libretro.so"
+PS = "pcsx_rearmed_libretro.so"
+SG = "picodrive_libretro.so"

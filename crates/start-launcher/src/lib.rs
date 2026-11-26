@@ -1,0 +1,14 @@
+//! ROM discovery and emulator process launching.
+//!
+//! The default contract is self-contained: `Roms/<Name (TAG)>/file.ext`,
+//! a `[cores]` tag mapping and `minarch.elf <core>.so <rom>`. Pak launching
+//! remains available for compatible SD cards, but is not required.
+
+pub mod demo;
+pub mod names;
+pub mod plan;
+pub mod process;
+pub mod scan;
+
+pub use plan::{resolve, LaunchError, LaunchPlan};
+pub use scan::{scan, ScanOptions};

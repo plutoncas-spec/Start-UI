@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/start-core",
+    "crates/start-gfx",
+    "crates/start-ui",
+    "crates/start-platform",
+    "crates/start-launcher",
+    "crates/start-plugins",
+    "crates/start-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+start-core = { path = "crates/start-core" }
+start-gfx = { path = "crates/start-gfx" }
+start-ui = { path = "crates/start-ui" }
+start-platform = { path = "crates/start-platform", default-features = false }
+start-launcher = { path = "crates/start-launcher" }
+start-plugins = { path = "crates/start-plugins" }
+
+serde = { version = "1.0", features = ["derive"] }
+toml = { version = "0.8", features = ["preserve_order"] }
+indexmap = { version = "2", features = ["serde"] }
+thiserror = "2.0"
+log = "0.4"
+env_logger = "0.11"
+libc = "0.2"
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
+winit = "0.30"
+softbuffer = "0.4"
+gilrs = "0.11"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.device]
+inherits = "release"
+panic = "abort"

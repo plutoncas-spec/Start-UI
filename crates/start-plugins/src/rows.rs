@@ -1,0 +1,90 @@
+//! Shared allocation-free key/value row helpers for plugin screens.
+
+use std::fmt::{self, Write};
+
+use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
+use start_ui::theme;
+
+/// One 16 px line plus comfortable breathing room.
+pub const ROW_HEIGHT: i32 = 28;
+
+pub struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    pub fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> Default for StackBuf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.len + s.len() > N {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+        self.len += s.len();
+        Ok(())
+    }
+}
+
+/// Vertical origin of a centred block of `count` rows.
+pub fn block_y(area: Rect, count: usize) -> i32 {
+    area.y + (area.h - count as i32 * ROW_HEIGHT).max(0) / 2
+}
+
+/// A crisp 16 px label on the left and its muted value on the right.
+pub fn draw_key_value(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    area: Rect,
+    y: i32,
+    label: &str,
+    value: &str,
+    selected: bool,
+) {
+    let max_label = (area.w / 2 - 16).max(0);
+    text.draw_truncated(
+        fb,
+        TextStyle::Body,
+        area.x,
+        y + 4,
+        max_label,
+        label,
+        if selected {
+            theme::SELECTED
+        } else {
+            theme::MUTED
+        },
+    );
+    let right = area.right() - 8;
+    let max_value = (area.w / 2).max(80);
+    if text.measure(TextStyle::Body, value) <= max_value {
+        text.draw_right(fb, TextStyle::Body, right, y + 4, value, theme::MUTED);
+    } else {
+        text.draw_truncated(
+            fb,
+            TextStyle::Body,
+            right - max_value,
+            y + 4,
+            max_value,
+            value,
+            theme::MUTED,
+        );
+    }
+}

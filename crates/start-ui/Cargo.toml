@@ -1,0 +1,15 @@
+[package]
+name = "start-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+start-core.workspace = true
+start-gfx.workspace = true
+image.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

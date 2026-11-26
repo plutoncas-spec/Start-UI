@@ -1,0 +1,272 @@
+mod args;
+mod common;
+#[cfg(feature = "desktop")]
+mod desktop;
+#[cfg(feature = "device")]
+mod device;
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use args::{Args, Command, Probe};
+use common::Session;
+use start_core::{Catalog, Config, ResolvedPaths};
+use start_gfx::TextRenderer;
+use start_launcher::{demo, scan, ScanOptions};
+use start_platform::{Hal, MockHal};
+
+#[cfg(feature = "device")]
+use start_platform::LinuxHal;
+
+type AppResult = Result<(), Box<dyn Error>>;
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    if let Err(error) = run() {
+        eprintln!("start-ui: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> AppResult {
+    match args::parse_from(std::env::args().skip(1))? {
+        Command::Help => {
+            print!("{}", args::help());
+            Ok(())
+        }
+        Command::Version => {
+            println!("start-ui {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::Run(parsed) => run_with(parsed),
+    }
+}
+
+fn run_with(parsed: Args) -> AppResult {
+    if parsed.device && !cfg!(feature = "device") {
+        return Err("this build has no device backend; rebuild with --features device".into());
+    }
+
+    let config = load_config(&parsed)?;
+    let paths = config.resolved();
+    let text = load_text(&config)?;
+
+    if let Some(probe) = parsed.probe {
+        return run_probe(probe, parsed.device);
+    }
+
+    let catalog = load_catalog(&config, &paths, parsed.demo);
+    log::info!(
+        "catalog: {} systems, {} games (demo={})",
+        catalog.systems.len(),
+        catalog.total_games(),
+        catalog.demo
+    );
+
+    if let Some(path) = &parsed.screenshot {
+        let mut session = Session::new(
+            config,
+            paths,
+            catalog,
+            text,
+            make_hal(parsed.device),
+            backend_label(parsed.device),
+        );
+        let status = session.hal.snapshot();
+        session.state.status = status;
+        session.draw(Instant::now());
+        session.fb.screenshot_ppm(path)?;
+        println!("wrote {}", path.display());
+        return Ok(());
+    }
+
+    let backend = backend_label(parsed.device);
+
+    #[cfg(feature = "device")]
+    if parsed.device {
+        return device::run(config, paths, catalog, text, backend);
+    }
+
+    #[cfg(feature = "desktop")]
+    if !parsed.device {
+        return desktop::run(config, paths, catalog, text, backend);
+    }
+
+    let _ = (config, paths, catalog, text, backend);
+    Err("no graphical backend compiled".into())
+}
+
+fn load_config(parsed: &Args) -> Result<Config, Box<dyn Error>> {
+    let path = match &parsed.config {
+        Some(path) => Some(path.clone()),
+        None => default_config_path(),
+    };
+    match path {
+        Some(path) => {
+            log::info!("configuration: {}", path.display());
+            Ok(Config::load(&path)?)
+        }
+        None => Ok(Config::default()),
+    }
+}
+
+fn default_config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("START_UI_CONFIG") {
+        return Some(PathBuf::from(path));
+    }
+    let local = PathBuf::from("config.toml");
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home)
+            .join(".config")
+            .join("start-ui")
+            .join("config.toml");
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn load_text(config: &Config) -> Result<TextRenderer, Box<dyn Error>> {
+    if config.ui.font.as_os_str().is_empty() {
+        Ok(TextRenderer::embedded()?)
+    } else {
+        let data = std::fs::read(&config.ui.font)?;
+        Ok(TextRenderer::from_bytes(&data)?)
+    }
+}
+
+fn load_catalog(config: &Config, paths: &ResolvedPaths, force_demo: bool) -> Catalog {
+    if force_demo {
+        log::info!("demo catalog forced");
+        return demo::demo();
+    }
+
+    let options = ScanOptions {
+        roms: paths.roms.clone(),
+        emus: paths.emus.clone(),
+        system: paths.system.clone(),
+        platform: paths.platform.clone(),
+        system_order: config.cores.keys().cloned().collect(),
+        strict: config.launcher.strict_systems,
+    };
+
+    match scan(&options) {
+        Ok(catalog) if !catalog.is_empty() => catalog,
+        // A real but empty Roms/ folder must stay empty so the UI can show its
+        // clean "NO GAMES FOUND" message instead of the desktop demo catalog.
+        Ok(empty) if paths.roms.is_dir() => {
+            log::info!(
+                "no games in {}; showing an empty catalog",
+                paths.roms.display()
+            );
+            empty
+        }
+        Ok(_) => {
+            log::warn!(
+                "no ROMs folder in {}; using the demo catalog",
+                paths.roms.display()
+            );
+            demo::demo()
+        }
+        Err(error) => {
+            log::warn!("ROM scan failed: {error}; using the demo catalog");
+            demo::demo()
+        }
+    }
+}
+
+fn make_hal(device: bool) -> Box<dyn Hal> {
+    if device {
+        #[cfg(feature = "device")]
+        {
+            return Box::new(LinuxHal::new());
+        }
+    }
+    Box::new(MockHal::new())
+}
+
+fn backend_label(device: bool) -> &'static str {
+    if device {
+        "device (fbdev + evdev)"
+    } else {
+        "desktop (winit + softbuffer)"
+    }
+}
+
+fn run_probe(probe: Probe, device: bool) -> AppResult {
+    match probe {
+        Probe::Display => probe_display(),
+        Probe::Input => probe_input(),
+        Probe::Hal => {
+            let mut hal = make_hal(device);
+            let status = hal.snapshot();
+            let battery = status
+                .battery_percent
+                .map(|percent| format!("{percent}%"))
+                .unwrap_or_else(|| "unknown".into());
+            let wifi = match status.wifi {
+                Some(true) => "connected",
+                Some(false) => "offline",
+                None => "unknown",
+            };
+            println!("battery: {battery} (charging={})", status.charging);
+            println!("wifi: {wifi}");
+            println!("brightness: {}/10", status.brightness);
+            println!("volume: {}/20", status.volume);
+            if status.time_valid {
+                println!("time: {:02}:{:02}", status.hour, status.minute);
+            } else {
+                println!("time: unknown");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "device")]
+fn probe_display() -> AppResult {
+    println!("{}", start_platform::device::FbdevPresenter::probe()?);
+    Ok(())
+}
+
+#[cfg(not(feature = "device"))]
+fn probe_display() -> AppResult {
+    Err("display probe requires a device build (--features device)".into())
+}
+
+#[cfg(feature = "device")]
+fn probe_input() -> AppResult {
+    use start_platform::device::EvdevInput;
+
+    let mut input = EvdevInput::open()?;
+    let names: Vec<String> = input.names().map(str::to_string).collect();
+    if names.is_empty() {
+        println!("no input devices found");
+        return Ok(());
+    }
+    for name in &names {
+        println!("device: {name}");
+    }
+    println!("listening for 3 seconds...");
+
+    let mut events = Vec::new();
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    while Instant::now() < deadline {
+        input.poll(&mut events);
+        for (button, pressed) in &events {
+            println!("{button:?} {}", if *pressed { "down" } else { "up" });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "device"))]
+fn probe_input() -> AppResult {
+    Err("input probe requires a device build (--features device)".into())
+}

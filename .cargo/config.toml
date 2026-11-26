@@ -1,0 +1,24 @@
+# Cross-compilation settings for the Anbernic H700 (Cortex-A53).
+#
+# GNU target (dynamic glibc):
+#   cargo build --release --target aarch64-unknown-linux-gnu --no-default-features --features device
+#
+# musl target (static, recommended for the device):
+#   cargo build --release --target aarch64-unknown-linux-musl --no-default-features --features device
+#
+# For musl you need a cross linker. If you use a musl cross toolchain, set
+# linker = "aarch64-linux-musl-gcc" below. If you use rust-lld (self-contained
+# Rust musl), pass it through RUSTFLAGS instead.
+
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+rustflags = ["-C", "target-cpu=cortex-a53"]
+
+[target.aarch64-unknown-linux-musl]
+# rust-lld / ld.lld understands the AArch64 erratum fix that `-C
+# target-cpu=cortex-a53` injects; GNU ld on x86_64 does not.
+rustflags = [
+    "-C", "target-cpu=cortex-a53",
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "link-arg=-Wl,-m,aarch64linux",
+]

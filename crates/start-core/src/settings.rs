@@ -1,0 +1,446 @@
+//! User-adjustable settings persisted under the resolved userdata directory.
+//!
+//! Values are intentionally small integers so the UI can edit them with the
+//! D-pad and the device HAL can persist them without a configuration crate.
+
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::status::PlatformSnapshot;
+use crate::timezone::{timezone_by_name, timezone_by_offset, timezone_offset_at, Timezone};
+
+pub const BRIGHTNESS_MAX: u8 = 10;
+pub const VOLUME_MAX: u8 = 20;
+pub const TZ_MIN: i8 = -12;
+pub const TZ_MAX: i8 = 14;
+
+/// Values that must survive a reboot. Time itself is stored in the system RTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserSettings {
+    pub wifi: bool,
+    pub brightness: u8,
+    pub volume: u8,
+    pub tz_offset: i8,
+    /// IANA zone selected in CLOCK. Older files only have `tz_offset`, so the
+    /// field stays optional until `clamped()` resolves a representative zone.
+    #[serde(default)]
+    pub timezone: Option<String>,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            wifi: false,
+            brightness: 7,
+            volume: 12,
+            tz_offset: 0,
+            timezone: None,
+        }
+    }
+}
+
+impl UserSettings {
+    pub const FILE: &'static str = "settings.toml";
+
+    pub fn load(dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(dir.join(Self::FILE)).ok()?;
+        let settings: Self = toml::from_str(&text).ok()?;
+        Some(settings.clamped())
+    }
+
+    /// The IANA zone to restore at boot, falling back to the legacy offset.
+    pub fn timezone(&self) -> &'static Timezone {
+        self.timezone
+            .as_deref()
+            .and_then(timezone_by_name)
+            .unwrap_or_else(|| timezone_by_offset(self.tz_offset))
+    }
+
+    /// One-time migration from the H700 `msettings.bin` / `minuisettings.txt`
+    /// files. Start-UI never depends on them after its own file exists.
+    pub fn from_nextui(dir: &Path) -> Option<Self> {
+        let bytes = std::fs::read(dir.join("msettings.bin")).ok()?;
+        if bytes.len() < 16 * 4 {
+            return None;
+        }
+        let int = |index: usize| -> i32 {
+            let start = index * 4;
+            i32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
+        };
+        if int(0) != 1 {
+            return None;
+        }
+        let jack = int(10);
+        let audiosink = int(11);
+        let volume = if jack != 0 || audiosink != 0 {
+            int(3) // headphones
+        } else {
+            int(4) // speaker
+        };
+        let wifi = std::fs::read_to_string(dir.join("shared/minuisettings.txt"))
+            .ok()
+            .and_then(|text| numeric_setting(&text, "wifi"))
+            .map(|value| value != 0)
+            .unwrap_or(false);
+        Some(
+            Self {
+                wifi,
+                brightness: int(1).clamp(0, BRIGHTNESS_MAX as i32) as u8,
+                volume: volume.clamp(0, VOLUME_MAX as i32) as u8,
+                tz_offset: 0,
+                timezone: None,
+            }
+            .clamped(),
+        )
+    }
+
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let text = toml::to_string(&self.clone().clamped())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        std::fs::write(dir.join(Self::FILE), text)
+    }
+
+    pub fn clamped(mut self) -> Self {
+        self.brightness = self.brightness.min(BRIGHTNESS_MAX);
+        self.volume = self.volume.min(VOLUME_MAX);
+        self.tz_offset = self.tz_offset.clamp(TZ_MIN, TZ_MAX);
+        let zone = self.timezone();
+        self.timezone = Some(zone.id.to_string());
+        self
+    }
+}
+
+/// Complete wall-clock configuration applied by the device HAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockSettings {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    /// Offset actually in force for `zone` at the edited instant.
+    pub tz_offset: i8,
+    pub zone: &'static str,
+}
+
+impl Default for ClockSettings {
+    fn default() -> Self {
+        Self {
+            year: 2026,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            tz_offset: 0,
+            zone: "Etc/UTC",
+        }
+    }
+}
+
+impl ClockSettings {
+    /// Seed the editor from the current platform snapshot.
+    pub fn from_status(status: &PlatformSnapshot) -> Self {
+        let zone = timezone_by_name(status.timezone)
+            .unwrap_or_else(|| timezone_by_offset(status.tz_offset));
+        Self {
+            year: status.year,
+            month: status.month,
+            day: status.day,
+            hour: status.hour,
+            minute: status.minute,
+            tz_offset: status.tz_offset,
+            zone: zone.id,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        (1970..=2100).contains(&self.year)
+            && (1..=12).contains(&self.month)
+            && self.day >= 1
+            && self.day <= days_in_month(self.year, self.month)
+            && self.hour < 24
+            && self.minute < 60
+            && self.tz_offset >= TZ_MIN
+            && self.tz_offset <= TZ_MAX
+            && timezone_by_name(self.zone).is_some()
+    }
+}
+
+pub fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year(year) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+pub fn leap_year(year: u16) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// Minutes since 1970-01-01 00:00 UTC represented by a local wall clock.
+pub fn utc_minutes(year: u16, month: u8, day: u8, hour: u8, minute: u8, offset: i8) -> i64 {
+    days_from_civil(year, month, day) * 1440 + hour as i64 * 60 + minute as i64 - offset as i64 * 60
+}
+
+/// Local wall clock for a UTC instant, clamped to the editor's 1970..2100 range.
+pub fn local_parts(utc_minutes: i64, offset: i8) -> (u16, u8, u8, u8, u8) {
+    let total = utc_minutes + offset as i64 * 60;
+    let days = total
+        .div_euclid(1440)
+        .clamp(days_from_civil(1970, 1, 1), days_from_civil(2100, 12, 31));
+    let minutes = total.rem_euclid(1440);
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, (minutes / 60) as u8, (minutes % 60) as u8)
+}
+
+/// Reinterpret the same UTC instant in another IANA zone.
+///
+/// The local date/time fields move by the difference between the old and new
+/// offsets, so midnight and month/year boundaries are handled for free. This
+/// is what NextUI gets from redrawing `localtime()` after changing the zone.
+pub fn clock_with_timezone(clock: ClockSettings, zone: &'static Timezone) -> ClockSettings {
+    let utc = utc_minutes(
+        clock.year,
+        clock.month,
+        clock.day,
+        clock.hour,
+        clock.minute,
+        clock.tz_offset,
+    );
+    let offset = timezone_offset_at(zone.id, utc).unwrap_or(zone.offset);
+    let (year, month, day, hour, minute) = local_parts(utc, offset);
+    ClockSettings {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        tz_offset: offset,
+        zone: zone.id,
+    }
+}
+
+/// Days since the Unix epoch (Howard Hinnant's civil-date algorithm).
+fn days_from_civil(year: u16, month: u8, day: u8) -> i64 {
+    let year = year as i64 - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = month as i64 + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn civil_from_days(days: i64) -> (u16, u8, u8) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    (year as u16, month as u8, day as u8)
+}
+
+/// POSIX `TZ` string: the sign is the inverse of the UTC offset.
+pub fn posix_tz(offset: i8) -> String {
+    let offset = offset.clamp(TZ_MIN, TZ_MAX);
+    if offset == 0 {
+        "UTC0".to_string()
+    } else if offset > 0 {
+        format!("UTC-{}", offset)
+    } else {
+        format!("UTC+{}", -offset)
+    }
+}
+
+fn numeric_setting(text: &str, key: &str) -> Option<i32> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_and_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = UserSettings {
+            wifi: true,
+            brightness: 9,
+            volume: 3,
+            tz_offset: -5,
+            timezone: None,
+        }
+        .clamped();
+        settings.save(dir.path()).unwrap();
+        assert_eq!(UserSettings::load(dir.path()), Some(settings.clone()));
+        assert_eq!(settings.timezone(), timezone_by_offset(-5));
+
+        let corrupt = UserSettings {
+            brightness: 99,
+            volume: 99,
+            tz_offset: 99,
+            ..settings
+        }
+        .clamped();
+        assert_eq!(corrupt.brightness, BRIGHTNESS_MAX);
+        assert_eq!(corrupt.volume, VOLUME_MAX);
+        assert_eq!(corrupt.tz_offset, TZ_MAX);
+        assert_eq!(UserSettings::load(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn migrates_the_h700_settings_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut words = [0i32; 16];
+        words[0] = 1;
+        words[1] = 4; // brightness
+        words[3] = 4; // headphones
+        words[4] = 8; // speaker
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        std::fs::write(dir.path().join("msettings.bin"), bytes).unwrap();
+        std::fs::create_dir_all(dir.path().join("shared")).unwrap();
+        std::fs::write(
+            dir.path().join("shared/minuisettings.txt"),
+            "wifi=1\ncurrentTimezone=320\n",
+        )
+        .unwrap();
+
+        let migrated = UserSettings::from_nextui(dir.path()).unwrap();
+        assert_eq!(migrated.brightness, 4);
+        assert_eq!(migrated.volume, 8);
+        assert!(migrated.wifi);
+        assert_eq!(migrated.tz_offset, 0);
+        assert_eq!(migrated.timezone(), timezone_by_offset(0));
+    }
+
+    #[test]
+    fn calendar_and_timezone_steps_are_bounded() {
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(2026, 4), 30);
+        let first = crate::timezone::TIMEZONES[0].id;
+        let last = crate::timezone::TIMEZONES.last().unwrap().id;
+        assert_eq!(crate::timezone::step_timezone(first, -1), last);
+        assert_eq!(crate::timezone::step_timezone(last, 1), first);
+        assert_eq!(posix_tz(-5), "UTC+5");
+        assert_eq!(posix_tz(0), "UTC0");
+        assert_eq!(posix_tz(14), "UTC-14");
+    }
+
+    #[test]
+    fn clock_settings_validate_the_whole_date() {
+        let settings = ClockSettings {
+            year: 2026,
+            month: 2,
+            day: 28,
+            hour: 23,
+            minute: 59,
+            tz_offset: -5,
+            zone: "America/Bogota",
+        };
+        assert!(settings.valid());
+        assert!(!ClockSettings {
+            day: 29,
+            ..settings
+        }
+        .valid());
+        assert!(!ClockSettings {
+            hour: 24,
+            ..settings
+        }
+        .valid());
+        assert!(!ClockSettings {
+            tz_offset: -13,
+            ..settings
+        }
+        .valid());
+        assert!(!ClockSettings {
+            zone: "Nowhere/Invalid",
+            ..settings
+        }
+        .valid());
+    }
+
+    #[test]
+    fn changing_timezone_preserves_the_utc_instant_across_midnight() {
+        let bogota = timezone_by_name("America/Bogota").unwrap();
+        let clock = ClockSettings {
+            year: 2026,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 30,
+            tz_offset: 0,
+            zone: "Etc/UTC",
+        };
+        let shifted = clock_with_timezone(clock, bogota);
+        assert_eq!(shifted.tz_offset, -5);
+        assert_eq!(shifted.zone, "America/Bogota");
+        assert_eq!(
+            (
+                shifted.year,
+                shifted.month,
+                shifted.day,
+                shifted.hour,
+                shifted.minute
+            ),
+            (2025, 12, 31, 19, 30)
+        );
+        assert_eq!(
+            utc_minutes(
+                shifted.year,
+                shifted.month,
+                shifted.day,
+                shifted.hour,
+                shifted.minute,
+                shifted.tz_offset,
+            ),
+            utc_minutes(2026, 1, 1, 0, 30, 0)
+        );
+    }
+
+    #[test]
+    fn changing_timezone_forward_rolls_the_year() {
+        let tokyo = timezone_by_name("Asia/Tokyo").unwrap();
+        let clock = ClockSettings {
+            year: 2026,
+            month: 12,
+            day: 31,
+            hour: 23,
+            minute: 30,
+            tz_offset: 0,
+            zone: "Etc/UTC",
+        };
+        let shifted = clock_with_timezone(clock, tokyo);
+        assert_eq!(shifted.tz_offset, 9);
+        assert_eq!(
+            (
+                shifted.year,
+                shifted.month,
+                shifted.day,
+                shifted.hour,
+                shifted.minute
+            ),
+            (2027, 1, 1, 8, 30)
+        );
+    }
+}

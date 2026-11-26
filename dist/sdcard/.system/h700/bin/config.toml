@@ -1,0 +1,24 @@
+# Start-UI configuration for a clean BaseOS 1.4.0 SD card.
+
+[paths]
+sdcard = "/mnt/sdcard"
+roms = "/mnt/sdcard/Roms"
+cores = "/mnt/sdcard/.system/h700/cores"
+userdata = "/mnt/sdcard/.system/h700/userdata"
+logs = "/mnt/sdcard/logs"
+
+[launcher]
+mode = "minarch"
+strict_systems = false
+log = true
+minarch = "/mnt/sdcard/.system/h700/bin/minarch.elf"
+
+# Roms folder tag -> one of the six cores in ../cores/.
+[cores]
+GBA = "mgba_libretro.so"
+GBC = "gambatte_libretro.so"
+GB = "gambatte_libretro.so"
+NES = "fceumm_libretro.so"
+SNES = "snes9x_libretro.so"
+PS = "pcsx_rearmed_libretro.so"
+SG = "picodrive_libretro.so"

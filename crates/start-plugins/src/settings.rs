@@ -1,0 +1,228 @@
+use std::fmt::Write;
+
+use start_core::{Action, Effect, Route};
+use start_gfx::{Framebuffer, Rect, TextRenderer};
+
+use crate::registry::{Module, ModuleCtx};
+use crate::rows::{block_y, draw_key_value, StackBuf, ROW_HEIGHT};
+
+pub const SETTINGS_ITEMS: usize = 5;
+const LABELS: [&str; SETTINGS_ITEMS] = ["Wi-Fi", "Brightness", "Volume", "Clock", "About"];
+
+const WIFI: usize = 0;
+const BRIGHTNESS: usize = 1;
+const VOLUME: usize = 2;
+const CLOCK: usize = 3;
+const ABOUT: usize = 4;
+
+/// Interactive settings only. Diagnostics moved to the full-screen ABOUT view.
+#[derive(Debug, Default)]
+pub struct SettingsModule {
+    sel: usize,
+}
+
+impl SettingsModule {
+    pub fn new() -> Self {
+        Self { sel: 0 }
+    }
+}
+
+impl Module for SettingsModule {
+    fn id(&self) -> &'static str {
+        "settings"
+    }
+
+    fn title(&self) -> &'static str {
+        "Settings"
+    }
+
+    fn handle(&mut self, action: Action, ctx: &ModuleCtx<'_>) -> Effect {
+        match action {
+            Action::Back | Action::Menu => Effect::Route(ctx.back_route),
+            Action::Up => {
+                self.sel = (self.sel + SETTINGS_ITEMS - 1) % SETTINGS_ITEMS;
+                Effect::None
+            }
+            Action::Down => {
+                self.sel = (self.sel + 1) % SETTINGS_ITEMS;
+                Effect::None
+            }
+            Action::Left => match self.sel {
+                WIFI => Effect::Wifi(false),
+                BRIGHTNESS => Effect::Brightness(ctx.state.status.brightness.saturating_sub(1)),
+                VOLUME => Effect::Volume(-1),
+                _ => Effect::None,
+            },
+            Action::Right => match self.sel {
+                WIFI => Effect::Wifi(true),
+                BRIGHTNESS => Effect::Brightness((ctx.state.status.brightness + 1).min(10)),
+                VOLUME => Effect::Volume(1),
+                _ => Effect::None,
+            },
+            Action::Confirm => match self.sel {
+                WIFI => Effect::Wifi(!ctx.state.status.wifi.unwrap_or(false)),
+                CLOCK => Effect::Route(Route::Clock),
+                ABOUT => Effect::Route(Route::About),
+                _ => Effect::None,
+            },
+            _ => Effect::None,
+        }
+    }
+
+    fn draw(&self, ctx: &ModuleCtx<'_>, fb: &mut Framebuffer, text: &TextRenderer, area: Rect) {
+        // The shell owns the SETTINGS header; this is only the clean 16 px list.
+        let mut y = block_y(area, SETTINGS_ITEMS);
+        for (index, label) in LABELS.iter().enumerate() {
+            let mut value = StackBuf::<128>::new();
+            let value: &str = match index {
+                WIFI => match ctx.state.status.wifi {
+                    Some(true) => "online",
+                    _ => "offline",
+                },
+                BRIGHTNESS => {
+                    let _ = write!(value, "{}/10", ctx.state.status.brightness);
+                    value.as_str()
+                }
+                VOLUME => {
+                    let _ = write!(value, "{}/20", ctx.state.status.volume);
+                    value.as_str()
+                }
+                CLOCK => {
+                    if ctx.state.status.time_valid {
+                        let _ = write!(
+                            value,
+                            "{:02}:{:02}",
+                            ctx.state.status.hour, ctx.state.status.minute
+                        );
+                    } else {
+                        let _ = write!(value, "--:--");
+                    }
+                    value.as_str()
+                }
+                _ => "",
+            };
+            draw_key_value(fb, text, area, y, label, value, index == self.sel);
+            y += ROW_HEIGHT;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use start_core::{AppState, Catalog, Config, PlatformSnapshot};
+    use start_gfx::TextStyle;
+    use start_ui::theme;
+
+    fn ctx<'a>(
+        state: &'a AppState,
+        catalog: &'a Catalog,
+        paths: &'a start_core::ResolvedPaths,
+    ) -> ModuleCtx<'a> {
+        ModuleCtx {
+            state,
+            catalog,
+            paths,
+            backend: "test",
+            launch_mode: "auto",
+            font: "embedded",
+            back_route: Route::Systems,
+        }
+    }
+
+    #[test]
+    fn settings_has_only_the_five_interactive_rows() {
+        assert_eq!(LABELS, ["Wi-Fi", "Brightness", "Volume", "Clock", "About"]);
+        let cfg = Config::default();
+        let paths = cfg.resolved();
+        let catalog = Catalog::default();
+        let state = AppState::new(PlatformSnapshot::mock());
+        let area = Rect::new(16, 60, 688, 360);
+        let mut fb = Framebuffer::new(720, 480);
+        let text = TextRenderer::embedded().unwrap();
+        SettingsModule::new().draw(&ctx(&state, &catalog, &paths), &mut fb, &text, area);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+
+        let title_w = text.measure(TextStyle::Title, "SETTINGS");
+        let title_h = text.line_height(TextStyle::Title);
+        assert!(
+            (area.x..area.x + title_w)
+                .flat_map(|x| (area.y..area.y + title_h).map(move |y| (x, y)))
+                .all(|(x, y)| px(x, y) == 0),
+            "the settings body must not draw a second SETTINGS title"
+        );
+
+        let first_y = block_y(area, SETTINGS_ITEMS) + 4;
+        let label_w = text.measure(TextStyle::Body, "Wi-Fi");
+        assert!((area.x..area.x + label_w).any(|x| {
+            (first_y..first_y + text.line_height(TextStyle::Body))
+                .any(|y| px(x, y) == theme::SELECTED.0)
+        }));
+        assert_eq!(text.line_height(TextStyle::Body), 16);
+        assert!(
+            (area.x..area.right()).all(|x| px(x, first_y + ROW_HEIGHT - 5) == 0),
+            "settings rows must not draw separator bars"
+        );
+    }
+
+    #[test]
+    fn dpad_and_confirm_drive_the_interactive_actions() {
+        let cfg = Config::default();
+        let paths = cfg.resolved();
+        let catalog = Catalog::default();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.status.wifi = Some(false);
+        state.status.brightness = 5;
+        state.status.volume = 10;
+        let mut module = SettingsModule::new();
+
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::Wifi(false)
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::Wifi(true)
+        );
+        assert_eq!(
+            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
+            Effect::Wifi(true)
+        );
+
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::Brightness(4)
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::Brightness(6)
+        );
+
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::Volume(-1)
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::Volume(1)
+        );
+
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(
+            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Clock)
+        );
+
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(
+            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::About)
+        );
+        assert_eq!(
+            module.handle(Action::Back, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Systems)
+        );
+    }
+}

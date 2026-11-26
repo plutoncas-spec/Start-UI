@@ -1,0 +1,11 @@
+[package]
+name = "start-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+start-core.workspace = true
+start-gfx.workspace = true
+start-ui.workspace = true

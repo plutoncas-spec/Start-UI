@@ -1,0 +1,281 @@
+use std::error::Error;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gilrs::Gilrs;
+use start_core::{Catalog, Config, ResolvedPaths};
+use start_gfx::TextRenderer;
+use start_platform::desktop::{map_key, poll_gamepad, DesktopPresenter, GamepadState};
+use start_platform::MockHal;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::PhysicalKey;
+use winit::window::{Window, WindowId};
+
+use crate::common::{LaunchRequest, Outcome, Session};
+
+struct LaunchJob {
+    child: std::process::Child,
+    game: String,
+}
+
+struct App {
+    session: Session,
+    window: Option<Rc<Window>>,
+    presenter: Option<DesktopPresenter>,
+    gilrs: Option<Gilrs>,
+    gamepad: GamepadState,
+    launch: Option<LaunchJob>,
+}
+
+pub fn run(
+    config: Config,
+    paths: ResolvedPaths,
+    catalog: Catalog,
+    text: TextRenderer,
+    backend: &'static str,
+) -> Result<(), Box<dyn Error>> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    let session = Session::new(
+        config,
+        paths,
+        catalog,
+        text,
+        Box::new(MockHal::new()),
+        backend,
+    );
+    let mut app = App {
+        session,
+        window: None,
+        presenter: None,
+        gilrs: None,
+        gamepad: GamepadState::new(),
+        launch: None,
+    };
+
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+impl App {
+    fn present(&mut self) {
+        if let Some(presenter) = self.presenter.as_mut() {
+            if let Err(error) = presenter.present(&self.session.fb) {
+                log::error!("present failed: {error}");
+            }
+        }
+    }
+
+    fn start_launch(&mut self, request: LaunchRequest, now: Instant) {
+        self.session.draw(now);
+        self.present();
+        if let Some(presenter) = &self.presenter {
+            presenter.set_visible(false);
+        }
+
+        match start_launcher::process::spawn(&request.plan, &request.env, request.log.as_deref()) {
+            Ok(child) => {
+                log::info!("launched {}", request.plan.describe());
+                self.launch = Some(LaunchJob {
+                    child,
+                    game: request.game,
+                });
+            }
+            Err(error) => {
+                log::error!("cannot launch: {error}");
+                if let Some(presenter) = &self.presenter {
+                    presenter.set_visible(true);
+                    presenter.focus();
+                }
+                self.session.launch_failed(&error.to_string(), now);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn poll_launch(&mut self, now: Instant) {
+        let status = match self.launch.as_mut() {
+            Some(job) => job.child.try_wait(),
+            None => return,
+        };
+
+        match status {
+            Ok(Some(status)) => {
+                let job = self.launch.take().expect("launch job exists");
+                if let Some(presenter) = &self.presenter {
+                    presenter.set_visible(true);
+                    presenter.focus();
+                }
+                self.session.launch_finished(&job.game, Some(status), now);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::error!("waiting for the child failed: {error}");
+                let job = self.launch.take();
+                if let Some(presenter) = &self.presenter {
+                    presenter.set_visible(true);
+                    presenter.focus();
+                }
+                let game = job.map(|job| job.game).unwrap_or_default();
+                self.session.launch_finished(&game, None, now);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        let attributes = Window::default_attributes()
+            .with_title("Start-UI")
+            .with_inner_size(PhysicalSize::new(
+                self.session.config.ui.width,
+                self.session.config.ui.height,
+            ))
+            .with_resizable(false);
+
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Rc::new(window),
+            Err(error) => {
+                log::error!("cannot create window: {error}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        match DesktopPresenter::new(window.clone()) {
+            Ok(presenter) => {
+                self.presenter = Some(presenter);
+                self.window = Some(window.clone());
+                self.session.state.dirty = true;
+                window.request_redraw();
+            }
+            Err(error) => {
+                log::error!("cannot create presenter: {error}");
+                event_loop.exit();
+                return;
+            }
+        }
+
+        match Gilrs::new() {
+            Ok(gilrs) => self.gilrs = Some(gilrs),
+            Err(error) => log::warn!("gamepad support unavailable: {error}"),
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.repeat {
+                    return;
+                }
+                let pressed = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if let Some(button) = map_key(code) {
+                        self.session.input.push((button, pressed));
+                        self.session.state.dirty = true;
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if self.launch.is_none() {
+                    let now = Instant::now();
+                    self.session.draw(now);
+                    self.present();
+                    self.session.state.dirty = false;
+                }
+            }
+            WindowEvent::Focused(true) => {
+                self.session.repeat.clear();
+                self.session.state.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            return;
+        }
+
+        let now = Instant::now();
+        if self.launch.is_some() {
+            self.poll_launch(now);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(120)));
+            return;
+        }
+
+        if let Some(gilrs) = self.gilrs.as_mut() {
+            poll_gamepad(gilrs, &mut self.gamepad, &mut self.session.input);
+        }
+
+        let outcome = self.session.handle_input(now);
+        self.session.tick(now);
+        self.session.refresh_status(now);
+
+        match outcome {
+            Outcome::Quit => {
+                event_loop.exit();
+                return;
+            }
+            Outcome::Reset => {
+                log::warn!("reboot requested; the desktop backend only exits");
+                event_loop.exit();
+                return;
+            }
+            Outcome::PowerOff => {
+                log::warn!("power off requested; the desktop backend only exits");
+                event_loop.exit();
+                return;
+            }
+            Outcome::Launch(request) => self.start_launch(request, now),
+            Outcome::None => {}
+        }
+
+        let redraw = self.session.state.dirty || self.session.config.ui.always_redraw;
+        if redraw {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+
+        let mut next = now + Duration::from_millis(250);
+        if redraw {
+            next = now + Duration::from_millis(16);
+        }
+        if self.session.state.active_toast(now).is_some() {
+            next = next.min(now + Duration::from_millis(100));
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(mut job) = self.launch.take() {
+            let _ = job.child.kill();
+            let _ = job.child.wait();
+        }
+    }
+}

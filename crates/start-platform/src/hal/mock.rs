@@ -1,0 +1,163 @@
+use start_core::{timezone_by_offset, ClockSettings, PlatformSnapshot, Timezone};
+
+use super::clock;
+use super::{Hal, HalError};
+
+/// Deterministic HAL used on the desktop, for screenshots and for tests.
+#[derive(Debug, Clone)]
+pub struct MockHal {
+    pub battery: Option<u8>,
+    pub charging: bool,
+    pub wifi: Option<bool>,
+    pub brightness: u8,
+    pub volume: u8,
+    pub clock: Option<ClockSettings>,
+    pub tz_offset: Option<i8>,
+    pub timezone: Option<Timezone>,
+}
+
+impl Default for MockHal {
+    fn default() -> Self {
+        Self {
+            battery: Some(87),
+            charging: false,
+            wifi: Some(true),
+            brightness: 7,
+            volume: 12,
+            clock: None,
+            tz_offset: None,
+            timezone: None,
+        }
+    }
+}
+
+impl MockHal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Hal for MockHal {
+    fn snapshot(&mut self) -> PlatformSnapshot {
+        let now = clock::local_now();
+        let (year, month, day, hour, minute, tz_offset, time_valid) = match self.clock {
+            Some(clock) => (
+                clock.year,
+                clock.month,
+                clock.day,
+                clock.hour,
+                clock.minute,
+                clock.tz_offset,
+                clock.valid(),
+            ),
+            None => (
+                now.year,
+                now.month,
+                now.day,
+                now.hour,
+                now.minute,
+                self.tz_offset.unwrap_or(now.tz_offset),
+                now.valid,
+            ),
+        };
+        let zone = self
+            .timezone
+            .or_else(|| {
+                self.clock
+                    .and_then(|clock| start_core::timezone_by_name(clock.zone))
+                    .copied()
+            })
+            .unwrap_or_else(|| *timezone_by_offset(tz_offset));
+        PlatformSnapshot {
+            battery_percent: self.battery,
+            charging: self.charging,
+            wifi: self.wifi,
+            brightness: self.brightness,
+            volume: self.volume,
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            tz_offset,
+            timezone: zone.id,
+            time_valid,
+        }
+    }
+
+    fn set_brightness(&mut self, level: u8) -> Result<(), HalError> {
+        self.brightness = level.min(10);
+        Ok(())
+    }
+
+    fn set_volume(&mut self, level: u8) -> Result<(), HalError> {
+        self.volume = level.min(20);
+        Ok(())
+    }
+
+    fn set_wifi(&mut self, on: bool) -> Result<(), HalError> {
+        self.wifi = Some(on);
+        Ok(())
+    }
+
+    fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError> {
+        self.timezone = Some(zone);
+        self.tz_offset = Some(zone.offset);
+        Ok(())
+    }
+
+    fn set_clock(&mut self, clock: ClockSettings) -> Result<(), HalError> {
+        if !clock.valid() {
+            return Err(HalError::Device("invalid clock settings".into()));
+        }
+        self.timezone = start_core::timezone_by_name(clock.zone).copied();
+        self.clock = Some(clock);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_reports_mock_values_and_real_clock() {
+        let mut hal = MockHal::new();
+        let snapshot = hal.snapshot();
+        assert_eq!(snapshot.battery_percent, Some(87));
+        assert!(snapshot.time_valid);
+    }
+
+    #[test]
+    fn setters_are_clamped() {
+        let mut hal = MockHal::new();
+        hal.set_brightness(200).unwrap();
+        hal.set_volume(200).unwrap();
+        assert_eq!(hal.brightness, 10);
+        assert_eq!(hal.volume, 20);
+    }
+
+    #[test]
+    fn wifi_and_clock_are_applied_to_the_snapshot() {
+        let mut hal = MockHal::new();
+        hal.set_wifi(false).unwrap();
+        let clock = ClockSettings {
+            year: 2026,
+            month: 11,
+            day: 26,
+            hour: 6,
+            minute: 30,
+            tz_offset: -5,
+            zone: "America/Bogota",
+        };
+        hal.set_clock(clock).unwrap();
+        let snapshot = hal.snapshot();
+        assert_eq!(snapshot.wifi, Some(false));
+        assert_eq!(
+            (snapshot.year, snapshot.month, snapshot.day),
+            (2026, 11, 26)
+        );
+        assert_eq!((snapshot.hour, snapshot.minute), (6, 30));
+        assert_eq!(snapshot.tz_offset, -5);
+    }
+}

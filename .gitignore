@@ -1,0 +1,5 @@
+/target
+*.ppm
+*.log
+/roms
+/config.toml

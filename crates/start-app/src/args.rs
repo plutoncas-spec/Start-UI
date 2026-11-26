@@ -1,0 +1,133 @@
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    Display,
+    Input,
+    Hal,
+}
+
+#[derive(Debug, Default)]
+pub struct Args {
+    pub config: Option<PathBuf>,
+    pub screenshot: Option<PathBuf>,
+    pub demo: bool,
+    pub probe: Option<Probe>,
+    pub device: bool,
+}
+
+pub enum Command {
+    Run(Args),
+    Help,
+    Version,
+}
+
+pub fn parse_from<I>(args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let mut parsed = Args::default();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--config" | "-c" => {
+                parsed.config = Some(PathBuf::from(iter.next().ok_or("--config needs a path")?));
+            }
+            "--screenshot" => {
+                parsed.screenshot = Some(PathBuf::from(
+                    iter.next().ok_or("--screenshot needs a path")?,
+                ));
+            }
+            "--demo" => parsed.demo = true,
+            "--device" => parsed.device = true,
+            "--probe" => {
+                let value = iter.next().ok_or("--probe needs display|input|hal")?;
+                parsed.probe = Some(match value.as_str() {
+                    "display" => Probe::Display,
+                    "input" => Probe::Input,
+                    "hal" => Probe::Hal,
+                    other => {
+                        return Err(format!(
+                            "unknown probe `{other}` (expected display, input or hal)"
+                        ))
+                    }
+                });
+            }
+            "--help" | "-h" => return Ok(Command::Help),
+            "--version" | "-V" => return Ok(Command::Version),
+            other => return Err(format!("unknown argument `{other}` (try --help)")),
+        }
+    }
+
+    Ok(Command::Run(parsed))
+}
+
+pub fn help() -> &'static str {
+    "\
+Start-UI - minimal launcher for the Anbernic RG34XX
+
+USAGE:
+    start-ui [OPTIONS]
+
+OPTIONS:
+    -c, --config <PATH>      Configuration file (default: ./config.toml)
+        --demo               Use the built-in demo catalog
+        --screenshot <PATH>  Render one frame to a PPM file and exit
+        --probe display      Print framebuffer geometry and exit
+        --probe input        List input devices and print events for 3 s
+        --probe hal          Print a platform snapshot and exit
+        --device             Use the fbdev/evdev backend (device builds)
+    -h, --help               Show this help
+    -V, --version            Show the version
+
+CONTROLS (desktop):
+    Arrows       D-pad          Z / J        A
+    X / K        B              A / U        X
+    S / I        Y              Q / E        L1 / R1
+    Enter        Start          Backspace    Select
+    Esc / Tab    Menu
+"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Command, String> {
+        parse_from(args.iter().map(|arg| (*arg).to_string()))
+    }
+
+    #[test]
+    fn parses_run_options() {
+        match parse(&["--demo", "--device", "--screenshot", "out.ppm"]).unwrap() {
+            Command::Run(args) => {
+                assert!(args.demo);
+                assert!(args.device);
+                assert_eq!(args.screenshot, Some(PathBuf::from("out.ppm")));
+            }
+            _ => panic!("expected run"),
+        }
+    }
+
+    #[test]
+    fn parses_probes() {
+        match parse(&["--probe", "display"]).unwrap() {
+            Command::Run(args) => assert_eq!(args.probe, Some(Probe::Display)),
+            _ => panic!("expected run"),
+        }
+        assert!(parse(&["--probe", "nope"]).is_err());
+        assert!(parse(&["--probe"]).is_err());
+    }
+
+    #[test]
+    fn help_and_version_short_circuit() {
+        assert!(matches!(parse(&["--help"]).unwrap(), Command::Help));
+        assert!(matches!(parse(&["-V"]).unwrap(), Command::Version));
+    }
+
+    #[test]
+    fn rejects_unknown_flags() {
+        assert!(parse(&["--nope"]).is_err());
+    }
+}

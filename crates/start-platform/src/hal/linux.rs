@@ -1,0 +1,487 @@
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use start_core::{
+    posix_tz, set_process_timezone, timezone_by_name, timezone_by_offset, ClockSettings,
+    PlatformSnapshot, Timezone,
+};
+
+use super::clock;
+use super::{Hal, HalError};
+
+const BATTERY_CAPACITY: &str = "/sys/class/power_supply/axp2202-battery/capacity";
+const BATTERY_VOLTAGE: &str = "/sys/class/power_supply/axp2202-battery/voltage_now";
+const USB_ONLINE: &str = "/sys/class/power_supply/axp2202-usb/online";
+const WIFI_STATE: &str = "/sys/class/net/wlan0/operstate";
+const BACKLIGHT_DIR: &str = "/sys/class/backlight";
+const DISP_DEVICE: &str = "/dev/disp";
+const DISP_LCD_SET_BRIGHTNESS: libc::Ioctl = 0x102;
+const WIFI_SOCKET_DIR: &str = "/tmp/wifi/sockets";
+
+/// Real H700 HAL: sysfs where available, `/dev/disp`, ALSA and Wi-Fi tools.
+#[derive(Debug, Clone)]
+pub struct LinuxHal {
+    brightness: u8,
+    volume: u8,
+    wifi: Option<bool>,
+    timezone: Timezone,
+    backlight: Option<PathBuf>,
+    battery_capacity: PathBuf,
+    battery_voltage: PathBuf,
+    usb_online: PathBuf,
+    wifi_state: PathBuf,
+}
+
+impl Default for LinuxHal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxHal {
+    pub fn new() -> Self {
+        let backlight = discover_backlight();
+        let brightness = backlight
+            .as_deref()
+            .and_then(read_backlight_level)
+            .unwrap_or(7);
+
+        // NextUI enables the H700 codec output switches during initialization.
+        // Do the same so volume steps are audible on both speaker and jack.
+        for control in [
+            "OutputL Mixer DACL",
+            "OutputL Mixer DACR",
+            "OutputR Mixer DACR",
+        ] {
+            let _ = try_run("amixer", &["-q", "sset", control, "on"]);
+        }
+
+        Self {
+            brightness,
+            volume: 12,
+            wifi: None,
+            timezone: Self::system_timezone(),
+            backlight,
+            battery_capacity: PathBuf::from(BATTERY_CAPACITY),
+            battery_voltage: PathBuf::from(BATTERY_VOLTAGE),
+            usb_online: PathBuf::from(USB_ONLINE),
+            wifi_state: PathBuf::from(WIFI_STATE),
+        }
+    }
+
+    fn system_timezone() -> Timezone {
+        let current = Command::new("timedatectl")
+            .args(["show", "-p", "Timezone", "--value"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .and_then(|name| timezone_by_name(&name));
+        current
+            .copied()
+            .unwrap_or_else(|| *timezone_by_offset(clock::local_now().tz_offset))
+    }
+
+    fn battery_percent(&self) -> Option<u8> {
+        if let Some(capacity) = read_u32(&self.battery_capacity) {
+            return Some(capacity.min(100) as u8);
+        }
+        let microvolts = read_u32(&self.battery_voltage)?;
+        Some(voltage_to_percent(microvolts / 1000))
+    }
+
+    fn charging(&self) -> bool {
+        read_trim(&self.usb_online)
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    }
+
+    fn wifi(&self) -> Option<bool> {
+        // `operstate` stays `down` until an access point associates, so the
+        // last explicit toggle is authoritative for the Wi-Fi switch.
+        wifi_enabled(self.wifi, read_trim(&self.wifi_state).as_deref())
+    }
+
+    fn set_sysfs_brightness(&self, level: u8) -> Result<(), HalError> {
+        let Some(path) = self.backlight.as_deref() else {
+            return self.set_disp_brightness(level);
+        };
+        let max_path = path
+            .parent()
+            .map(|parent| parent.join("max_brightness"))
+            .unwrap_or_else(|| PathBuf::from("/sys/class/backlight/max_brightness"));
+        let max = read_u32(&max_path).unwrap_or(255).max(1);
+        let raw = sysfs_brightness(level, max);
+        fs::write(path, raw.to_string()).map_err(|source| HalError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// H700 has no sysfs backlight; NextUI writes the raw value through the
+    /// `DISP_LCD_SET_BRIGHTNESS` ioctl instead.
+    fn set_disp_brightness(&self, level: u8) -> Result<(), HalError> {
+        let raw = brightness_table(level);
+        let path = CString::new(DISP_DEVICE).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated string and the fd is closed
+        // before returning.
+        unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_RDWR);
+            if fd < 0 {
+                return Err(HalError::Io {
+                    path: PathBuf::from(DISP_DEVICE),
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            let mut param: [libc::c_ulong; 4] = [0, raw as libc::c_ulong, 0, 0];
+            let result = libc::ioctl(fd, DISP_LCD_SET_BRIGHTNESS, param.as_mut_ptr());
+            libc::close(fd);
+            if result < 0 {
+                return Err(HalError::Device(format!(
+                    "DISP_LCD_SET_BRIGHTNESS failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn wifi_script(&self) -> Option<String> {
+        let root =
+            std::env::var("SYSTEM_PATH").unwrap_or_else(|_| "/mnt/sdcard/.system/h700".to_string());
+        let script = Path::new(&root).join("etc/wifi/wifi_init.sh");
+        if script.is_file() {
+            script.to_str().map(str::to_string)
+        } else {
+            None
+        }
+    }
+
+    fn wifi_config(&self) -> String {
+        let mut candidates = Vec::new();
+        if let Ok(root) = std::env::var("USERDATA_PATH") {
+            candidates.push(format!("{root}/shared/wpa_supplicant.conf"));
+        }
+        candidates.push("/mnt/sdcard/.system/h700/userdata/shared/wpa_supplicant.conf".to_string());
+        candidates.push("/etc/wpa_supplicant.conf".to_string());
+        for candidate in candidates {
+            if Path::new(&candidate).is_file() {
+                return candidate;
+            }
+        }
+        let generated = format!("{WIFI_SOCKET_DIR}/wpa_supplicant.conf");
+        if !Path::new(&generated).is_file() {
+            let _ = fs::create_dir_all(WIFI_SOCKET_DIR);
+            let _ = fs::write(
+                &generated,
+                "ctrl_interface=/tmp/wifi/sockets\nupdate_config=1\n",
+            );
+        }
+        generated
+    }
+}
+
+impl Hal for LinuxHal {
+    fn snapshot(&mut self) -> PlatformSnapshot {
+        let time = clock::local_now();
+        PlatformSnapshot {
+            battery_percent: self.battery_percent(),
+            charging: self.charging(),
+            wifi: self.wifi(),
+            brightness: self.brightness,
+            volume: self.volume,
+            year: time.year,
+            month: time.month,
+            day: time.day,
+            hour: time.hour,
+            minute: time.minute,
+            tz_offset: time.tz_offset,
+            timezone: self.timezone.id,
+            time_valid: time.valid,
+        }
+    }
+
+    fn set_brightness(&mut self, level: u8) -> Result<(), HalError> {
+        let level = level.min(10);
+        self.set_sysfs_brightness(level)?;
+        self.brightness = level;
+        Ok(())
+    }
+
+    fn set_volume(&mut self, level: u8) -> Result<(), HalError> {
+        let level = level.min(20);
+        let (digital, lineout, switch) = volume_controls(level);
+        run(
+            "amixer",
+            &["-q", "sset", "digital volume", &format!("{digital}%")],
+        )?;
+        run(
+            "amixer",
+            &["-q", "sset", "lineout volume", &format!("{lineout}%")],
+        )?;
+        run("amixer", &["-q", "sset", "SPK", switch])?;
+        run("amixer", &["-q", "sset", "LINEOUT", switch])?;
+        self.volume = level;
+        Ok(())
+    }
+
+    fn set_wifi(&mut self, on: bool) -> Result<(), HalError> {
+        if let Some(script) = self.wifi_script() {
+            let action = if on { "start" } else { "stop" };
+            if try_run("/bin/sh", &[&script, action]) {
+                self.wifi = Some(on);
+                return Ok(());
+            }
+        }
+
+        if on {
+            let _ = fs::create_dir_all(WIFI_SOCKET_DIR);
+            let _ = try_run("killall", &["udhcpc"]);
+            let _ = try_run("rfkill", &["unblock", "wlan"]);
+            run("ifconfig", &["wlan0", "up"])?;
+            let config = self.wifi_config();
+            // `-B` daemonizes; starting an already running supplicant is harmless.
+            let _ = try_run(
+                "wpa_supplicant",
+                &["-B", "-i", "wlan0", "-c", &config, "-p", WIFI_SOCKET_DIR],
+            );
+            let _ = Command::new("udhcpc")
+                .args(["-i", "wlan0", "-n", "-q"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else {
+            let _ = try_run(
+                "wpa_cli",
+                &["-p", WIFI_SOCKET_DIR, "-i", "wlan0", "terminate"],
+            );
+            let _ = try_run("killall", &["wpa_supplicant"]);
+            let _ = try_run("killall", &["udhcpc"]);
+            run("ifconfig", &["wlan0", "down"])?;
+            let _ = try_run("rfkill", &["block", "wlan"]);
+        }
+        self.wifi = Some(on);
+        Ok(())
+    }
+
+    fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError> {
+        // Match NextUI: the IANA zone drives libc's localtime and timedatectl.
+        set_process_timezone(&zone);
+        let offset = clock::local_now().tz_offset;
+        let posix = posix_tz(offset);
+        let _ = fs::write("/etc/TZ", format!("{posix}\n"));
+
+        // H700 NextUI delegates /etc/localtime to timedatectl. Keep the
+        // direct symlink as a fallback for the same minimal rootfs.
+        let _ = try_run("timedatectl", &["set-timezone", zone.id]);
+        let target = Path::new("/usr/share/zoneinfo").join(zone.id);
+        if target.is_file() {
+            let _ = link_localtime(&target);
+        }
+        self.timezone = zone;
+        Ok(())
+    }
+
+    fn set_clock(&mut self, clock: ClockSettings) -> Result<(), HalError> {
+        if !clock.valid() {
+            return Err(HalError::Device("invalid clock settings".into()));
+        }
+        // A manually chosen date must not be overwritten by NTP on the next sync.
+        let _ = try_run("timedatectl", &["set-ntp", "false"]);
+        let zone = timezone_by_name(clock.zone)
+            .copied()
+            .unwrap_or(self.timezone);
+        self.set_timezone(zone)?;
+        let stamp = date_stamp(&clock);
+        run("date", &["-s", &stamp])?;
+        if let Err(error) = run("hwclock", &["-u", "-w"]) {
+            log::warn!("RTC write failed: {error}");
+        }
+        Ok(())
+    }
+}
+
+fn date_stamp(clock: &ClockSettings) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:00",
+        clock.year, clock.month, clock.day, clock.hour, clock.minute
+    )
+}
+
+fn link_localtime(target: &Path) -> Result<(), HalError> {
+    let temporary = Path::new("/etc/localtime.start-ui");
+    let _ = fs::remove_file(temporary);
+    symlink(target, temporary).map_err(|source| HalError::Io {
+        path: temporary.to_path_buf(),
+        source,
+    })?;
+    fs::rename(temporary, "/etc/localtime").map_err(|source| HalError::Io {
+        path: PathBuf::from("/etc/localtime"),
+        source,
+    })
+}
+
+/// ALSA controls on H700 mirror NextUI's `SetVolume`: 0..20 -> 0..100%,
+/// with `digital volume` reversed and `lineout volume` direct.
+fn volume_controls(level: u8) -> (u8, u8, &'static str) {
+    let percent = level.min(20) * 5;
+    let switch = if percent == 0 { "off" } else { "on" };
+    (100 - percent, percent, switch)
+}
+
+fn discover_backlight() -> Option<PathBuf> {
+    let entries = fs::read_dir(BACKLIGHT_DIR).ok()?;
+    for entry in entries.flatten() {
+        let brightness = entry.path().join("brightness");
+        if brightness.is_file() && entry.path().join("max_brightness").is_file() {
+            return Some(brightness);
+        }
+    }
+    None
+}
+
+fn read_backlight_level(path: &Path) -> Option<u8> {
+    let max_path = path.parent()?.join("max_brightness");
+    let max = read_u32(&max_path)?;
+    let raw = read_u32(path)?;
+    Some(((raw * 10 + max / 2) / max).min(10) as u8)
+}
+
+fn sysfs_brightness(level: u8, max: u32) -> u32 {
+    ((level.min(10) as u32 * max + 5) / 10).min(max)
+}
+
+/// Same curve as NextUI H700 `scaleBrightness` (0..10 -> raw 3..51).
+fn brightness_table(level: u8) -> u32 {
+    const TABLE: [u32; 11] = [3, 4, 6, 9, 13, 18, 24, 30, 37, 44, 51];
+    TABLE[(level as usize).min(TABLE.len() - 1)]
+}
+
+/// An explicit toggle wins over `operstate`, which remains `down` while no
+/// access point is associated even though `wpa_supplicant` is running.
+fn wifi_enabled(last: Option<bool>, operstate: Option<&str>) -> Option<bool> {
+    last.or_else(|| operstate.map(|state| state == "up"))
+}
+
+fn voltage_to_percent(millivolts: u32) -> u8 {
+    const POINTS: [(u32, u32); 4] = [(3200, 0), (3600, 50), (4000, 85), (4200, 100)];
+    if millivolts <= POINTS[0].0 {
+        return 0;
+    }
+    if millivolts >= POINTS[POINTS.len() - 1].0 {
+        return 100;
+    }
+    for pair in POINTS.windows(2) {
+        let (low_mv, low_pct) = pair[0];
+        let (high_mv, high_pct) = pair[1];
+        if millivolts <= high_mv {
+            let span = high_mv - low_mv;
+            let offset = millivolts - low_mv;
+            return (low_pct + offset * (high_pct - low_pct) / span) as u8;
+        }
+    }
+    100
+}
+
+fn run(program: &str, args: &[&str]) -> Result<(), HalError> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|source| HalError::Device(format!("cannot run {program}: {source}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let detail = detail.trim();
+    Err(HalError::Device(if detail.is_empty() {
+        format!("{program} {} failed", args.join(" "))
+    } else {
+        format!("{program} {} failed: {detail}", args.join(" "))
+    }))
+}
+
+fn try_run(program: &str, args: &[&str]) -> bool {
+    match run(program, args) {
+        Ok(()) => true,
+        Err(error) => {
+            log::debug!("optional command {program} skipped: {error}");
+            false
+        }
+    }
+}
+
+fn read_u32(path: &Path) -> Option<u32> {
+    read_trim(path)?.parse().ok()
+}
+
+fn read_trim(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brightness_curves_match_nextui() {
+        assert_eq!(brightness_table(0), 3);
+        assert_eq!(brightness_table(4), 13);
+        assert_eq!(brightness_table(10), 51);
+        assert_eq!(brightness_table(99), 51);
+        assert_eq!(sysfs_brightness(0, 255), 0);
+        assert_eq!(sysfs_brightness(10, 255), 255);
+        assert_eq!(sysfs_brightness(5, 100), 50);
+    }
+
+    #[test]
+    fn volume_controls_follow_the_h700_mixer() {
+        assert_eq!(volume_controls(0), (100, 0, "off"));
+        assert_eq!(volume_controls(8), (60, 40, "on"));
+        assert_eq!(volume_controls(20), (0, 100, "on"));
+        assert_eq!(volume_controls(99), (0, 100, "on"));
+    }
+
+    #[test]
+    fn timezone_ids_are_iana_and_posix_tz_stays_inverted() {
+        assert_eq!(timezone_by_name("America/Bogota").unwrap().offset, -5);
+        assert_eq!(timezone_by_name("Asia/Tokyo").unwrap().offset, 9);
+        assert_eq!(posix_tz(-5), "UTC+5");
+    }
+
+    #[test]
+    fn date_stamp_is_padded_for_date_dash_s() {
+        let clock = ClockSettings {
+            year: 2026,
+            month: 11,
+            day: 6,
+            hour: 7,
+            minute: 8,
+            tz_offset: -5,
+            zone: "America/Bogota",
+        };
+        assert_eq!(date_stamp(&clock), "2026-11-06 07:08:00");
+    }
+
+    #[test]
+    fn explicit_wifi_toggle_wins_over_operstate() {
+        assert_eq!(wifi_enabled(Some(true), Some("down")), Some(true));
+        assert_eq!(wifi_enabled(Some(false), Some("up")), Some(false));
+        assert_eq!(wifi_enabled(None, Some("up")), Some(true));
+        assert_eq!(wifi_enabled(None, Some("down")), Some(false));
+        assert_eq!(wifi_enabled(None, None), None);
+    }
+
+    #[test]
+    fn voltage_fallback_is_sane() {
+        assert_eq!(voltage_to_percent(3000), 0);
+        assert_eq!(voltage_to_percent(4200), 100);
+        let mid = voltage_to_percent(3800);
+        assert!((60..=80).contains(&mid), "mid = {mid}");
+    }
+}
