@@ -10,4 +10,4 @@ pub mod theme;
 
 pub use backdrop::Backdrops;
 pub use layout::Layout;
-pub use render::{render, render_overlays, render_shell};
+pub use render::{render, render_in_game, render_overlays, render_shell, InGameMenu, IN_GAME_ITEMS};

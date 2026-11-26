@@ -249,6 +249,57 @@ impl FbdevPresenter {
         Ok(())
     }
 
+    /// Escala un frame 0x00RRGGBB directamente al fbdev con NEAREST, evitando
+    /// un framebuffer intermedio 720x480. Usado por start-player en hot path.
+    pub fn present_nearest(&mut self, src: &[u32], sw: u32, sh: u32, aspect: f32) -> Result<(), PlatformError> {
+        if sw == 0 || sh == 0 || src.len() < sw as usize * sh as usize {
+            return Ok(());
+        }
+        let rect = fit_rect(aspect, self.width, self.height);
+        if self.double {
+            self.wait_vsync();
+            let back = 1 - self.page;
+            self.write_nearest_page(src, sw as usize, sh as usize, rect, back);
+            if self.pan(back) { self.page = back; }
+            else { self.double = false; self.write_nearest_page(src, sw as usize, sh as usize, rect, 0); self.page = 0; }
+        } else {
+            self.write_nearest_page(src, sw as usize, sh as usize, rect, 0);
+            self.wait_vsync();
+        }
+        Ok(())
+    }
+
+    fn write_nearest_page(&mut self, src: &[u32], sw: usize, sh: usize, rect: (usize, usize, usize, usize), page: usize) {
+        let (x0, y0, rw, rh) = rect;
+        let page_stride = self.line_length * self.height as usize;
+        let base = page * page_stride;
+        if base + page_stride > self.map_len || self.bpp != 32 || self.line_length % 4 != 0 { return; }
+        let stride_u32 = self.line_length / 4;
+        let dst_map: &mut [u32] = unsafe { std::slice::from_raw_parts_mut((self.map as *mut u32).add(base / 4), page_stride / 4) };
+        let black = 0u32;
+        if x0 > 0 || y0 > 0 || x0 + rw < self.width as usize || y0 + rh < self.height as usize {
+            for d in dst_map[..stride_u32 * self.height as usize].iter_mut() { *d = black; }
+        }
+        thread_local! { static XMAP: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) }; }
+        XMAP.with(|cell| {
+            let mut xmap = cell.borrow_mut();
+            if xmap.len() != rw {
+                xmap.clear();
+                xmap.resize(rw, 0);
+                for dx in 0..rw { xmap[dx] = (dx * sw / rw).min(sw - 1); }
+            }
+            for dy in 0..rh {
+                let sy = (dy * sh / rh).min(sh - 1);
+                let src_row = &src[sy * sw..sy * sw + sw];
+                let dst_off = (y0 + dy) * stride_u32 + x0;
+                let dst_line = &mut dst_map[dst_off..dst_off + rw];
+                for (dx, dp) in dst_line.iter_mut().enumerate() {
+                    *dp = unsafe { *src_row.get_unchecked(*xmap.get_unchecked(dx)) };
+                }
+            }
+        });
+    }
+
     pub fn blank(&self, blank: bool) {
         // SAFETY: fd is valid for the lifetime of the presenter.
         unsafe {
@@ -344,6 +395,19 @@ impl Drop for FbdevPresenter {
 
 /// Which page the bootlogo is currently displayed on. `present` writes the
 /// other page and flips to it, so `open` must leave this untouched.
+fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (usize, usize, usize, usize) {
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 4.0 / 3.0 };
+    let mut w = (f64::from(out_h) * f64::from(aspect)).round().max(1.0);
+    let mut h = f64::from(out_h);
+    if w > f64::from(out_w) {
+        w = f64::from(out_w);
+        h = (w / f64::from(aspect)).round().max(1.0);
+    }
+    let x = ((f64::from(out_w) - w) * 0.5).round() as usize;
+    let y = ((f64::from(out_h) - h) * 0.5).round() as usize;
+    (x, y, w as usize, h as usize)
+}
+
 fn visible_page(yres: u32, yoffset: u32, double: bool) -> usize {
     if double && yoffset >= yres {
         1

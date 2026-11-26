@@ -1768,6 +1768,7 @@ dependencies = [
  "start-gfx",
  "start-launcher",
  "start-platform",
+ "start-player",
  "start-plugins",
  "start-ui",
  "tempfile",
@@ -1816,6 +1817,18 @@ dependencies = [
  "start-gfx",
  "thiserror 2.0.21",
  "winit",
+]
+
+[[package]]
+name = "start-player"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libloading",
+ "start-core",
+ "start-gfx",
+ "start-platform",
+ "start-ui",
 ]
 
 [[package]]

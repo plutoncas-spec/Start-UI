@@ -1,7 +1,7 @@
 use std::fmt::{self, Write};
 use std::time::Instant;
 
-use start_core::{AppState, Catalog, Overlay, Route, MENU_ITEMS};
+use start_core::{AppState, Catalog, Overlay, PlatformSnapshot, Route, MENU_ITEMS};
 use start_gfx::{Color, Framebuffer, Rect, TextRenderer, TextStyle, TEXT_OUTLINE_PX};
 
 use crate::backdrop::Backdrops;
@@ -193,6 +193,110 @@ pub fn render_overlays(
     }
 }
 
+/// Opciones del menú in-game. Comparte tipografía, medallones, reloj y
+/// batería con el menú START-UI para que el relevo visual sea idéntico.
+#[derive(Debug, Clone, Copy)]
+pub struct InGameMenu<'a> {
+    pub title: &'a str,
+    pub selected: usize,
+    pub slot: u8,
+    pub save_exists: bool,
+    pub load_exists: bool,
+    pub status: PlatformSnapshot,
+    pub message: Option<&'a str>,
+    pub controls_mode: bool,
+    pub controls: &'a [(&'a str, &'a str)],
+    pub controls_selected: usize,
+    pub capturing: bool,
+}
+
+/// Elementos del menú in-game, en el mismo orden que el selector de la sesión.
+pub const IN_GAME_ITEMS: [&str; 6] = [
+    "Continue",
+    "Save State",
+    "Load State",
+    "Controls",
+    "Restart",
+    "Quit",
+];
+
+/// Compone el menú sobre una copia del último frame del core: velo Negro al
+/// 69 % (`RGBA(0,0,0,176)`), cabecera compacta, lista centrada a 24 px y los
+/// medallones `B BACK` / `A SELECT` de la barra inferior.
+pub fn render_in_game(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    menu: &InGameMenu<'_>,
+    layout: &Layout,
+) {
+    for pixel in fb.pixels_mut() {
+        *pixel = Color::BLACK.blend(Color(*pixel), 176).0;
+    }
+
+    let x = 16;
+    let y = 8;
+    let available = (status_left_x(text, layout.width) - x - 8).max(0);
+    text.draw_truncated(fb, TextStyle::Body, x, y, available, menu.title, theme::FG);
+    draw_status(fb, text, &menu.status);
+
+    if menu.controls_mode {
+        render_controls(fb, text, menu, layout);
+    } else {
+        let block_y = layout.menu_rows_y(IN_GAME_ITEMS.len());
+        for (index, item) in IN_GAME_ITEMS.iter().enumerate() {
+            let row_y = block_y + index as i32 * theme::MENU_ROW_HEIGHT;
+            let row_h = theme::MENU_ROW_HEIGHT - 2 * theme::ROW_INSET;
+            let color = if index == menu.selected { theme::SELECTED } else { theme::MUTED };
+            text.draw_centered(
+                fb,
+                TextStyle::Title,
+                layout.width / 2,
+                row_y + (row_h - text.line_height(TextStyle::Title)) / 2,
+                item,
+                color,
+            );
+
+            if index == 1 || index == 2 {
+                let exists = if index == 1 { menu.save_exists } else { menu.load_exists };
+                let label = if exists { format!("< {} > SAVED", menu.slot) } else { format!("< {} >", menu.slot) };
+                let item_w = text.measure(TextStyle::Title, item);
+                text.draw(
+                    fb,
+                    TextStyle::Small,
+                    layout.width / 2 + item_w / 2 + 16,
+                    row_y + (row_h - text.line_height(TextStyle::Small)) / 2,
+                    &label,
+                    theme::DIM,
+                );
+            }
+        }
+    }
+
+    draw_hints(fb, text, HINTS_SETTINGS, layout);
+    if let Some(message) = menu.message {
+        draw_toast(fb, text, message, layout);
+    }
+}
+
+fn render_controls(fb: &mut Framebuffer, text: &TextRenderer, menu: &InGameMenu<'_>, layout: &Layout) {
+    let row_h = theme::GAME_ROW_HEIGHT;
+    let visible = menu.controls.len().min((layout.list.h / row_h).max(1) as usize);
+    let start = menu.controls_selected.saturating_sub(visible.saturating_sub(1));
+    let block_h = visible as i32 * row_h;
+    let top = (layout.height - block_h) / 2;
+    for (i, (label, mapped)) in menu.controls.iter().enumerate().skip(start).take(visible) {
+        let y = top + (i - start) as i32 * row_h;
+        let selected = i == menu.controls_selected;
+        let color = if selected { theme::SELECTED } else { theme::MUTED };
+        let left = layout.list.x + 40;
+        let right = layout.list.right() - 40;
+        text.draw(fb, TextStyle::Body, left, y + (row_h - text.line_height(TextStyle::Body)) / 2, label, color);
+        let value = if menu.capturing && selected && *label != "Reset Defaults" { "Press button..." } else { *mapped };
+        let vw = text.measure(TextStyle::Body, value);
+        text.draw(fb, TextStyle::Body, right - vw, y + (row_h - text.line_height(TextStyle::Body)) / 2, value, theme::DIM);
+    }
+}
+
 /// Large title for the current view. The full-screen menu takes precedence.
 fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
     if state.overlay == Overlay::Menu {
@@ -348,13 +452,12 @@ fn draw_header(
         );
     }
 
-    draw_status(fb, text, state);
+    draw_status(fb, text, &state.status);
 }
 
-fn draw_status(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState) {
+fn draw_status(fb: &mut Framebuffer, text: &TextRenderer, status: &PlatformSnapshot) {
     let right = fb.width() as i32 - 16;
     let line_y = 8;
-    let status = &state.status;
 
     let mut time = StackBuf::<8>::new();
     if status.time_valid {
@@ -612,13 +715,18 @@ fn draw_key_letter(fb: &mut Framebuffer, text: &TextRenderer, x: i32, y: i32, ke
 }
 
 fn draw_footer(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, layout: &Layout) {
+    draw_hints(fb, text, footer_hints(state), layout);
+}
+
+/// Right-aligned A/B medallions shared by the launcher shell and the in-game
+/// menu, so the bottom bar never changes style when a core is running.
+fn draw_hints(fb: &mut Framebuffer, text: &TextRenderer, hints: &[Hint], layout: &Layout) {
     let label_style = TextStyle::Body;
     // The 36 px badge is taller than the footer strip, so keep it on screen.
     let badge_y = (layout.footer.y + (layout.footer.h - BADGE_DIAMETER) / 2)
         .min(layout.height - BADGE_DIAMETER);
     let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
 
-    let hints = footer_hints(state);
     // Only active A/B actions, flush with the same right margin as the header.
     let mut x = (layout.width - 16 - footer_width(text, hints)).max(0);
     for (index, hint) in hints.iter().enumerate() {

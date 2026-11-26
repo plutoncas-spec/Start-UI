@@ -18,7 +18,7 @@ compile_error!("enable the `desktop` or `device` feature of start-platform");
 pub use hal::{Hal, HalError, MockHal};
 
 #[cfg(feature = "device")]
-pub use hal::LinuxHal;
+pub use hal::{set_system_volume, LinuxHal};
 
 /// Errors from a window, framebuffer or input backend.
 #[derive(Debug, thiserror::Error)]

@@ -10,7 +10,7 @@ use start_core::{ClockSettings, PlatformSnapshot, Timezone};
 pub use mock::MockHal;
 
 #[cfg(feature = "device")]
-pub use linux::LinuxHal;
+pub use linux::{set_system_volume, LinuxHal};
 
 /// Small, synchronous hardware abstraction. Refreshed at most once per second.
 pub trait Hal {

@@ -22,6 +22,9 @@ pub struct LaunchRequest {
     pub env: Vec<(String, String)>,
     pub log: Option<PathBuf>,
     pub game: String,
+    /// ROM folder tag (GBA, GBC, GB, NES, SNES, PS, SG).
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub system: String,
 }
 
 /// What the input/state machine asks the backend to do.
@@ -271,6 +274,18 @@ impl Session {
         }
     }
 
+    /// Tras volver de un juego: refresca el HAL y persiste cambios de volumen.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub fn resync(&mut self) {
+        self.state.status = self.hal.snapshot();
+        self.settings.volume = self.state.status.volume;
+        self.settings.brightness = self.state.status.brightness;
+        self.settings.tz_offset = self.state.status.tz_offset;
+        self.settings.timezone = Some(self.state.status.timezone.to_string());
+        self.save_settings();
+        self.state.dirty = true;
+    }
+
     pub fn tick(&mut self, now: Instant) {
         self.state.tick(now);
     }
@@ -483,6 +498,7 @@ impl Session {
                     env,
                     log,
                     game: game.name,
+                    system: system.tag,
                 })
             }
             Err(error) => {

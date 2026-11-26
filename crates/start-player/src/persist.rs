@@ -1,0 +1,381 @@
+//! SRAM y save states con escrituras atómicas y miniaturas PNG.
+//!
+//! Las rutas siguen la convención de Start-UI:
+//! `Saves/<Sistema>/<juego>.srm` y `States/<Sistema>/<juego>.state[1..9]`.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::video::thumbnail_rgb;
+
+/// Extensión de la SRAM.
+pub const SAVE_EXT: &str = "srm";
+pub const STATE_EXT: &str = "state";
+pub const MAX_SLOTS: u8 = 9;
+pub const THUMB_W: u32 = 96;
+pub const THUMB_H: u32 = 64;
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// Escribe `data` en `path` con `.tmp` + `rename`, sin dejar archivos rotos.
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "save".to_owned());
+    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Convierte un nombre de sistema/juego en un componente de ruta seguro.
+pub fn safe_name(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "game".to_owned()
+    } else {
+        clean
+    }
+}
+
+/// Almacén de partidas de un juego dentro de la tarjeta SD.
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+    system: String,
+    stem: String,
+}
+
+impl Store {
+    pub fn new(root: impl AsRef<Path>, system: &str, stem: &str) -> Self {
+        Self {
+            root: root.as_ref().to_path_buf(),
+            system: safe_name(system),
+            stem: safe_name(stem),
+        }
+    }
+
+    pub fn controls_path(root: impl AsRef<Path>, system: &str) -> PathBuf {
+        root.as_ref()
+            .join(".system")
+            .join("h700")
+            .join("controls")
+            .join(format!("{}.toml", safe_name(system)))
+    }
+
+    pub fn load_controls(root: impl AsRef<Path>, system: &str) -> [start_core::input::Button; 14] {
+        use start_core::input::Button;
+        let defaults = [
+            Button::A, Button::B, Button::X, Button::Y,
+            Button::L1, Button::R1, Button::L2, Button::R2,
+            Button::Start, Button::Select, Button::Up, Button::Down, Button::Left, Button::Right,
+        ];
+        let path = Self::controls_path(root, system);
+        let Ok(text) = fs::read_to_string(path) else { return defaults; };
+        let mut out = defaults;
+        for line in text.lines() {
+            let Some((k,v)) = line.split_once('=') else { continue; };
+            let k = k.trim();
+            let v = v.trim().trim_matches('"');
+            let logical = match v {
+                "A"=>Button::A,"B"=>Button::B,"X"=>Button::X,"Y"=>Button::Y,
+                "L1"=>Button::L1,"R1"=>Button::R1,"L2"=>Button::L2,"R2"=>Button::R2,
+                "Start"=>Button::Start,"Select"=>Button::Select,
+                "Up"=>Button::Up,"Down"=>Button::Down,"Left"=>Button::Left,"Right"=>Button::Right,
+                _ => continue,
+            };
+            let idx = match k {
+                "A"=>0,"B"=>1,"X"=>2,"Y"=>3,"L1"=>4,"R1"=>5,"L2"=>6,"R2"=>7,
+                "Start"=>8,"Select"=>9,"Up"=>10,"Down"=>11,"Left"=>12,"Right"=>13,
+                _ => continue,
+            };
+            out[idx] = logical;
+        }
+        out
+    }
+
+    pub fn save_controls(root: impl AsRef<Path>, system: &str, mappings: &[start_core::input::Button; 14]) -> io::Result<()> {
+        use start_core::input::Button;
+        let names = ["A","B","X","Y","L1","R1","L2","R2","Start","Select","Up","Down","Left","Right"];
+        let to_name = |b: Button| match b {
+            Button::A=>"A",Button::B=>"B",Button::X=>"X",Button::Y=>"Y",Button::L1=>"L1",Button::R1=>"R1",Button::L2=>"L2",Button::R2=>"R2",
+            Button::Start=>"Start",Button::Select=>"Select",Button::Up=>"Up",Button::Down=>"Down",Button::Left=>"Left",Button::Right=>"Right",
+            _=>"A",
+        };
+        let mut out = String::new();
+        for (i,name) in names.iter().enumerate() {
+            out.push_str(&format!("{name} = \"{}\"\n", to_name(mappings[i])));
+        }
+        atomic_write(&Self::controls_path(root, system), out.as_bytes())
+    }
+
+    pub fn sram_path(&self) -> PathBuf {
+        self.root
+            .join("Saves")
+            .join(&self.system)
+            .join(format!("{}.{}", self.stem, SAVE_EXT))
+    }
+
+    /// Slot 0 es `resume.state`; los numerados van de 1 a 9.
+    pub fn state_path(&self, slot: u8) -> PathBuf {
+        let suffix = if slot == 0 {
+            String::new()
+        } else {
+            slot.to_string()
+        };
+        self.root
+            .join("States")
+            .join(&self.system)
+            .join(format!("{}.{}{}", self.stem, STATE_EXT, suffix))
+    }
+
+    fn thumb_path(&self, slot: u8) -> PathBuf {
+        self.state_path(slot).with_extension("thumb.png")
+    }
+
+    pub fn load_sram(&self) -> Option<Vec<u8>> {
+        read_file(&self.sram_path())
+    }
+
+    pub fn save_sram(&self, data: &[u8]) -> io::Result<()> {
+        atomic_write(&self.sram_path(), data)
+    }
+
+    pub fn load_state(&self, slot: u8) -> Option<Vec<u8>> {
+        read_file(&self.state_path(slot))
+    }
+
+    pub fn save_state(&self, slot: u8, state: &[u8]) -> io::Result<()> {
+        atomic_write(&self.state_path(slot), state)
+    }
+
+    /// Guarda el estado y una miniatura PNG del frame actual.
+    pub fn save_state_with_thumb(
+        &self,
+        slot: u8,
+        state: &[u8],
+        frame: &[u32],
+        width: u32,
+        height: u32,
+    ) -> io::Result<()> {
+        self.save_state(slot, state)?;
+        let rgb = thumbnail_rgb(frame, width, height, THUMB_W, THUMB_H);
+        if !rgb.is_empty() {
+            atomic_write(
+                &self.thumb_path(slot),
+                &png_rgb(THUMB_W, THUMB_H, &rgb),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn load_thumb(&self, slot: u8) -> Option<Vec<u8>> {
+        read_file(&self.thumb_path(slot))
+    }
+
+    pub fn available_slots(&self) -> Vec<u8> {
+        (0..=MAX_SLOTS)
+            .filter(|slot| self.state_path(*slot).is_file())
+            .collect()
+    }
+
+    pub fn delete_slot(&self, slot: u8) -> io::Result<()> {
+        let _ = fs::remove_file(self.thumb_path(slot));
+        match fs::remove_file(self.state_path(slot)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn read_file(path: &Path) -> Option<Vec<u8>> {
+    match fs::read(path) {
+        Ok(data) if !data.is_empty() => Some(data),
+        _ => None,
+    }
+}
+
+/// PNG RGB8 sin dependencias: bloques deflate "stored" y CRC32 propio.
+pub fn png_rgb(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    if width == 0 || height == 0 || rgb.len() < width as usize * height as usize * 3 {
+        return Vec::new();
+    }
+    let stride = width as usize * 3 + 1;
+    let mut raw = Vec::with_capacity(stride * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgb[y * (stride - 1)..(y + 1) * (stride - 1)]);
+    }
+
+    let mut z = vec![0x78, 0x01];
+    let chunks = raw.chunks(65_535).count();
+    for (index, chunk) in raw.chunks(65_535).enumerate() {
+        let len = chunk.len() as u16;
+        z.push(u8::from(index + 1 == chunks));
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(!len).to_le_bytes());
+        z.extend_from_slice(chunk);
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+
+    let mut png = PNG_SIGNATURE.to_vec();
+    append_chunk(&mut png, b"IHDR", &ihdr);
+    append_chunk(&mut png, b"IDAT", &z);
+    append_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn append_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = 0xffff_ffffu32;
+    for byte in kind.iter().copied().chain(data.iter().copied()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(crc ^ 0xffff_ffff).to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root() -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "start-player-persist-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_without_temporary_files() {
+        let root = temp_root();
+        let file = root.join("game.state");
+        atomic_write(&file, b"old").unwrap();
+        atomic_write(&file, b"new").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn store_sanitizes_names_and_keeps_slots_separate() {
+        let root = temp_root();
+        let store = Store::new(&root, "../Bios", "Super Mario Bros.rom");
+        let sram = store.sram_path();
+        assert!(!sram.to_string_lossy().contains(".."));
+        assert_eq!(sram.file_name().unwrap(), "Super_Mario_Bros_rom.srm");
+        assert_eq!(store.state_path(0).file_name().unwrap(), "Super_Mario_Bros_rom.state");
+        assert_eq!(store.state_path(2).file_name().unwrap(), "Super_Mario_Bros_rom.state2");
+        assert_eq!(safe_name(""), "game");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sram_and_state_roundtrip() {
+        let root = temp_root();
+        let store = Store::new(&root, "Game Boy", "Tetris");
+        assert_eq!(store.load_sram(), None);
+        store.save_sram(&[1, 2, 3]).unwrap();
+        assert_eq!(store.load_sram(), Some(vec![1, 2, 3]));
+        store.save_state(0, b"resume").unwrap();
+        store.save_state(3, b"slot3").unwrap();
+        assert_eq!(store.load_state(0), Some(b"resume".to_vec()));
+        assert_eq!(store.load_state(3), Some(b"slot3".to_vec()));
+        assert_eq!(store.available_slots(), vec![0, 3]);
+        store.delete_slot(3).unwrap();
+        assert_eq!(store.available_slots(), vec![0]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn state_thumbnail_is_a_valid_sized_png() {
+        let root = temp_root();
+        let store = Store::new(&root, "SNES", "Game");
+        let frame = vec![0xff00ff00u32; 32 * 32];
+        store.save_state_with_thumb(1, b"state", &frame, 32, 32).unwrap();
+        let png = store.load_thumb(1).unwrap();
+        assert_eq!(&png[..8], &PNG_SIGNATURE);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), THUMB_W);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), THUMB_H);
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn png_encodes_scanlines_and_checksums() {
+        let png = png_rgb(2, 1, &[1, 2, 3, 4, 5, 6]);
+        assert!(!png.is_empty());
+        assert_eq!(&png[..8], &PNG_SIGNATURE);
+        // z: cabecera zlib + bloque stored (BFINAL=1) + líneas con filtro 0.
+        let z = &png[41..png.len() - 16];
+        assert_eq!(&z[..2], &[0x78, 0x01]);
+        assert_eq!(z[2], 1);
+        assert_eq!(u16::from_le_bytes([z[3], z[4]]), 7);
+        assert_eq!(u16::from_le_bytes([z[5], z[6]]), !7u16);
+        assert_eq!(&z[7..14], &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(&z[14..], &adler32(&[0, 1, 2, 3, 4, 5, 6]).to_be_bytes());
+        assert_eq!(png_rgb(0, 1, &[]), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn adler32_matches_wikipedia_example() {
+        assert_eq!(adler32(b"Wikipedia"), 0x11e60398);
+    }
+}

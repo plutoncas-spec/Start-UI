@@ -5,6 +5,7 @@ use crate::color::Color;
 use crate::rect::Rect;
 
 /// CPU framebuffer in `0x00RRGGBB` format.
+#[derive(Clone)]
 pub struct Framebuffer {
     width: u32,
     height: u32,

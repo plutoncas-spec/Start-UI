@@ -218,6 +218,9 @@ pub enum LaunchMode {
     Auto,
     /// Always run `<tag>.pak/launch.sh`.
     Pak,
+    /// Run the in-process `start-player` (native libretro core) on device
+    /// builds. Desktop builds fall back to `minarch.elf`.
+    Player,
     /// Always run `minarch.elf <core> <rom>`.
     Minarch,
     /// Simulated launch, useful on a desktop.
@@ -231,6 +234,7 @@ impl fmt::Display for LaunchMode {
         let name = match self {
             LaunchMode::Auto => "auto",
             LaunchMode::Pak => "pak",
+            LaunchMode::Player => "player",
             LaunchMode::Minarch => "minarch",
             LaunchMode::Mock => "mock",
             LaunchMode::Command => "command",

@@ -60,7 +60,9 @@ pub fn resolve(
                 tag: system.tag.clone(),
             })
             .ok_or_else(|| LaunchError::MissingPak(system.tag.clone())),
-        LaunchMode::Minarch => Ok(minarch_plan(config, paths, system, game)),
+        // The device backend runs this plan through start-player; other
+        // backends hand the same core/ROM pair to minarch.
+        LaunchMode::Player | LaunchMode::Minarch => Ok(minarch_plan(config, paths, system, game)),
         LaunchMode::Mock => mock_plan(config),
         LaunchMode::Command => command_plan(config, paths, system, game),
         LaunchMode::Auto => {
@@ -223,6 +225,21 @@ mod tests {
         let (_temp, config, paths, system, game) = fixture();
         let plan = resolve(&config, &paths, &system, &game).unwrap();
         assert!(matches!(plan, LaunchPlan::Mock { .. }));
+    }
+
+    #[test]
+    fn player_resolves_the_same_core_and_rom() {
+        let (_temp, mut config, paths, system, game) = fixture();
+        config.launcher.mode = LaunchMode::Player;
+        let plan = resolve(&config, &paths, &system, &game).unwrap();
+        assert_eq!(
+            plan,
+            LaunchPlan::Minarch {
+                minarch: PathBuf::from("minarch.elf"),
+                core: paths.cores.join("mgba_libretro.so"),
+                rom: game.path.clone(),
+            }
+        );
     }
 
     #[test]

@@ -79,9 +79,30 @@ pub fn run(
                 present(&mut presenter, &session.fb)?;
                 session.state.dirty = false;
 
-                // The boot script owns the handoff: it evals /tmp/next after
-                // this process exits, so minarch gets a clean display, audio
-                // and input state. No Start-UI process stays resident.
+                // Player nativo por defecto en device; minarch queda como fallback.
+                if let start_launcher::LaunchPlan::Minarch { core, rom, .. } = &request.plan {
+                    let launch = start_player::Launch {
+                        core: core.clone(),
+                        rom: rom.clone(),
+                        system: request.system.clone(),
+                        game: request.game.clone(),
+                    };
+                    match start_player::run(launch, &session.text, &mut presenter, &mut input) {
+                        Ok(()) => {
+                            session.resync();
+                            session.draw(Instant::now());
+                            present(&mut presenter, &session.fb)?;
+                            session.state.dirty = false;
+                            continue;
+                        }
+                        Err(error) => {
+                            log::error!("start-player failed: {error}; falling back to minarch");
+                            let _ = std::fs::write("/tmp/start-player.log", format!("{error}\n"));
+                        }
+                    }
+                }
+
+                // Fallback: el boot script evalúa /tmp/next tras salir.
                 let command = start_launcher::process::command_line(&request.plan);
                 if let Err(error) = start_launcher::process::queue_next(&command) {
                     session.launch_failed(&error.to_string(), now);

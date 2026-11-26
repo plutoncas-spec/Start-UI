@@ -13,9 +13,12 @@ pub enum Button {
     Y,
     L1,
     R1,
+    L2,
+    R2,
     Start,
     Select,
     Menu,
+    Power,
     VolumeUp,
     VolumeDown,
 }
@@ -31,13 +34,14 @@ impl Button {
             Button::B => Action::Back,
             Button::X => Action::Confirm,
             Button::Y => Action::Menu,
-            Button::L1 => Action::L1,
-            Button::R1 => Action::R1,
+            Button::L1 | Button::L2 => Action::L1,
+            Button::R1 | Button::R2 => Action::R1,
             Button::Start => Action::Start,
             Button::Select => Action::Select,
             Button::Menu => Action::Menu,
             Button::VolumeUp => Action::VolumeUp,
             Button::VolumeDown => Action::VolumeDown,
+            Button::Power => Action::Quit,
         }
     }
 

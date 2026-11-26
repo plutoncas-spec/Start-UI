@@ -42,6 +42,13 @@ pub struct EvdevInput {
 }
 
 impl EvdevInput {
+    /// Sin dispositivos: útil cuando el player se ejecuta sin evdev disponible.
+    pub fn empty() -> Self {
+        Self {
+            devices: Vec::new(),
+        }
+    }
+
     pub fn open() -> Result<Self, PlatformError> {
         let mut devices = Vec::new();
 
@@ -87,6 +94,67 @@ impl EvdevInput {
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.devices.iter().map(|device| device.name.as_str())
+    }
+
+    /// Botones ya presionados al abrir (`EVIOCGKEY` más los ejes del pad).
+    ///
+    /// Evita que un botón sostenido durante el arranque quede "pegado" cuando
+    /// el player toma el control del dispositivo.
+    pub fn pressed_keys(&self) -> Vec<Button> {
+        let mut out = Vec::new();
+        for device in &self.devices {
+            let mut bits = [0u8; KEY_MAX.div_ceil(8)];
+            // SAFETY: EVIOCGKEY writes at most bits.len() bytes.
+            let result = unsafe {
+                libc::ioctl(
+                    device.fd,
+                    eviocgkey(bits.len()),
+                    bits.as_mut_ptr().cast::<libc::c_void>(),
+                )
+            };
+            if result >= 0 {
+                for code in 0..KEY_MAX as u16 {
+                    let bit = code as usize;
+                    if bits[bit / 8] & (1u8 << (bit % 8)) != 0 {
+                        if let Some(button) = map_key(device.anbernic, code) {
+                            if !out.contains(&button) {
+                                out.push(button);
+                            }
+                        }
+                    }
+                }
+            }
+            let axes = [
+                (ABS_HAT0X, Button::Left, Button::Right),
+                (ABS_HAT0Y, Button::Up, Button::Down),
+            ];
+            for (axis, negative, positive) in axes {
+                let mut abs = [0u8; 24];
+                // SAFETY: EVIOCGABS writes a 24-byte `input_absinfo`.
+                let result = unsafe {
+                    libc::ioctl(
+                        device.fd,
+                        eviocgabs(axis),
+                        abs.as_mut_ptr().cast::<libc::c_void>(),
+                    )
+                };
+                if result < 0 {
+                    continue;
+                }
+                let value = i32::from_ne_bytes(abs[..4].try_into().unwrap_or([0; 4]));
+                let button = match value {
+                    -1 => Some(negative),
+                    1 => Some(positive),
+                    _ => None,
+                };
+                if let Some(button) = button {
+                    if !out.contains(&button) {
+                        out.push(button);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Drain pending events into `out` (cleared first, capacity is reused).
@@ -181,12 +249,14 @@ fn emit_axis(
     *current = next;
 }
 
-fn map_key(anbernic: bool, code: u16) -> Option<Button> {
+/// Mapeo compartido con el player libretro: códigos ANBERNIC y estándar.
+pub fn map_key(anbernic: bool, code: u16) -> Option<Button> {
     // The hardware volume keys are a system function, so they work on every
     // screen and on both the custom Anbernic keymap and standard keyboards.
     match code {
         KEY_VOLUMEDOWN => return Some(Button::VolumeDown),
         KEY_VOLUMEUP => return Some(Button::VolumeUp),
+        116 => return Some(Button::Power),
         _ => {}
     }
     if anbernic {
@@ -200,6 +270,8 @@ fn map_key(anbernic: bool, code: u16) -> Option<Button> {
             310 => Some(Button::Select),
             311 => Some(Button::Start),
             312 => Some(Button::Menu),
+            314 => Some(Button::L2),
+            315 => Some(Button::R2),
             _ => None,
         }
     } else {
@@ -210,6 +282,8 @@ fn map_key(anbernic: bool, code: u16) -> Option<Button> {
             308 => Some(Button::Y),
             310 => Some(Button::L1),
             311 => Some(Button::R1),
+            312 => Some(Button::L2),
+            313 => Some(Button::R2),
             314 => Some(Button::Select),
             315 => Some(Button::Start),
             316 => Some(Button::Menu),
@@ -297,6 +371,14 @@ fn eviocgbit(event_type: u16, len: usize) -> IoctlRequest {
     ioc(2, b'E' as u32, 0x20 + event_type as u32, len as u32)
 }
 
+fn eviocgkey(len: usize) -> IoctlRequest {
+    ioc(2, b'E' as u32, 0x18, len as u32)
+}
+
+fn eviocgabs(axis: u16) -> IoctlRequest {
+    ioc(2, b'E' as u32, 0x40 + axis as u32, 24)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,7 +393,10 @@ mod tests {
 
     #[test]
     fn maps_anbernic_and_standard_pads() {
+        assert_eq!(map_key(true, 304), Some(Button::A));
+        assert_eq!(map_key(true, 305), Some(Button::B));
         assert_eq!(map_key(true, 306), Some(Button::Y));
+        assert_eq!(map_key(true, 307), Some(Button::X));
         assert_eq!(map_key(true, 308), Some(Button::L1));
         assert_eq!(map_key(true, 310), Some(Button::Select));
         assert_eq!(map_key(false, 308), Some(Button::Y));

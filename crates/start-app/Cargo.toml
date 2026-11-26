@@ -12,7 +12,7 @@ path = "src/main.rs"
 [features]
 default = ["desktop"]
 desktop = ["start-platform/desktop", "dep:winit", "dep:gilrs"]
-device = ["start-platform/device"]
+device = ["start-platform/device", "dep:start-player"]
 
 [dependencies]
 start-core.workspace = true
@@ -21,6 +21,7 @@ start-ui.workspace = true
 start-platform = { workspace = true }
 start-launcher.workspace = true
 start-plugins.workspace = true
+start-player = { path = "../start-player", optional = true }
 log.workspace = true
 env_logger.workspace = true
 winit = { workspace = true, optional = true }

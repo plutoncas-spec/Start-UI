@@ -4,7 +4,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DIST="$ROOT/dist/sdcard"
-TARGET=aarch64-unknown-linux-musl
+TARGET=aarch64-unknown-linux-gnu
 BIN="$ROOT/target/$TARGET/device/start-ui"
 NEXTUI=${NEXTUI:-$(CDPATH= cd -- "$ROOT/../NextUI" 2>/dev/null && pwd || printf '%s' "$ROOT/../NextUI")}
 NEXTUI_SYSTEM="$NEXTUI/build/SYSTEM/h700"
@@ -25,6 +25,9 @@ for required in "$NEXTUI_SYSTEM/bin/minarch.elf" "$NEXTUI_SYSTEM/lib" \
 done
 
 echo "==> building start-ui ($TARGET, device profile)"
+CC_aarch64_unknown_linux_gnu=${CC_aarch64_unknown_linux_gnu:-/tmp/opencode/aarch64-linux-gnu-zigcc} \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-/tmp/opencode/aarch64-linux-gnu-zigcc} \
+RUSTFLAGS="${RUSTFLAGS:-"-C target-cpu=cortex-a53 -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-m,aarch64linux"}" \
 cargo build --manifest-path "$ROOT/Cargo.toml" \
     --profile device --target "$TARGET" \
     -p start-app --no-default-features --features device
@@ -68,6 +71,7 @@ mkdir -p "$DIST/.system/h700/bin" \
     "$DIST/.system/h700/shaders" \
     "$DIST/.system/h700/userdata" \
     "$DIST/.system/h700/paks/MinUI.pak" \
+    "$DIST/.system/h700/bios" \
     "$DIST/.system/res" \
     "$DIST/.media" "$DIST/Wallpapers" \
     "$DIST/Roms" "$DIST/Bios" "$DIST/Saves" "$DIST/logs"
@@ -110,6 +114,16 @@ for pair in \
         cp -rL "$BACKUP/$name/." "$DIST/$dst/"
     fi
 done
+
+# BIOS del repo: copiar siempre sobre dist para que la SD tenga los archivos
+# requeridos por los cores (gba_bios.bin, psxonpsp660.bin, etc.).
+if [ -d "$ROOT/assets/bios" ]; then
+    for bios in "$ROOT"/assets/bios/*; do
+        [ -f "$bios" ] || continue
+        install -m 0644 "$bios" "$DIST/Bios/$(basename "$bios")"
+        install -m 0644 "$bios" "$DIST/.system/h700/bios/$(basename "$bios")"
+    done
+fi
 
 # Per-system art is no longer drawn. Drop any images restored from older
 # packages so only the general .media/bg.png wallpaper remains.
@@ -289,7 +303,7 @@ userdata = "/mnt/sdcard/.system/h700/userdata"
 logs = "/mnt/sdcard/logs"
 
 [launcher]
-mode = "minarch"
+mode = "player"
 strict_systems = false
 log = true
 minarch = "/mnt/sdcard/.system/h700/bin/minarch.elf"

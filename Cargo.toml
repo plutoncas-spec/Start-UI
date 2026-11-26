@@ -8,6 +8,7 @@ members = [
     "crates/start-launcher",
     "crates/start-plugins",
     "crates/start-app",
+    "crates/start-player",
 ]
 
 [workspace.package]
