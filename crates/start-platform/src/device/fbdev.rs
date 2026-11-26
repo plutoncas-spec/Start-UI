@@ -307,6 +307,25 @@ impl FbdevPresenter {
         }
     }
 
+    /// Resincroniza fbdev tras cerrar GPU/EGL: yoffset=0, unblank, activate now.
+    /// Necesario en H700/libmali donde EGL puede dejar fb0 negro o desalineado.
+    pub fn resync(&mut self) {
+        let mut var = self.var;
+        var.yoffset = 0;
+        var.activate = 0; // FB_ACTIVATE_NOW
+        unsafe {
+            libc::ioctl(self.fd, FBIOBLANK, 0); // FB_BLANK_UNBLANK
+            let mut r = libc::ioctl(self.fd, FBIOPUT_VSCREENINFO, &mut var as *mut _);
+            if r < 0 {
+                r = libc::ioctl(self.fd, FBIOPAN_DISPLAY, &mut var as *mut _);
+            }
+            if r >= 0 {
+                self.var.yoffset = 0;
+                self.page = 0;
+            }
+        }
+    }
+
     fn write_page(&mut self, framebuffer: &Framebuffer, width: u32, height: u32, page: usize) {
         let page_stride = self.line_length * self.height as usize;
         let base = page * page_stride;

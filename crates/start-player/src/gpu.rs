@@ -76,6 +76,8 @@ pub struct Gpu {
     a_pos: GLint,
     a_uv: GLint,
     u_tex: GLint,
+    u_bright: GLint,
+    u_phosphor: GLint,
     vbo: GLuint,
     // EGL
     egl_get_display: unsafe extern "C" fn(Ptr) -> Ptr,
@@ -115,6 +117,7 @@ pub struct Gpu {
     gl_enable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
     gl_vertex_attrib_pointer: unsafe extern "C" fn(GLuint, GLint, GLenum, u8, GLsizei, *const c_void),
     gl_uniform1i: unsafe extern "C" fn(GLint, GLint),
+    gl_uniform1f: unsafe extern "C" fn(GLint, GLfloat),
     gl_active_texture: unsafe extern "C" fn(GLenum),
     gl_draw_arrays: unsafe extern "C" fn(GLenum, GLint, GLsizei),
     gl_delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint),
@@ -205,6 +208,7 @@ impl Gpu {
             let gl_enable_vertex_attrib_array: unsafe extern "C" fn(GLuint) = gs!(b"glEnableVertexAttribArray\0");
             let gl_vertex_attrib_pointer: unsafe extern "C" fn(GLuint, GLint, GLenum, u8, GLsizei, *const c_void) = gs!(b"glVertexAttribPointer\0");
             let gl_uniform1i: unsafe extern "C" fn(GLint, GLint) = gs!(b"glUniform1i\0");
+            let gl_uniform1f: unsafe extern "C" fn(GLint, GLfloat) = gs!(b"glUniform1f\0");
             let gl_active_texture: unsafe extern "C" fn(GLenum) = gs!(b"glActiveTexture\0");
             let gl_draw_arrays: unsafe extern "C" fn(GLenum, GLint, GLsizei) = gs!(b"glDrawArrays\0");
             let gl_delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint) = gs!(b"glDeleteTextures\0");
@@ -223,13 +227,15 @@ impl Gpu {
             gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
-            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;void main(){vec4 c=texture2D(uTex,vUv);gl_FragColor=vec4(c.b,c.g,c.r,c.a);}\0";
+            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uBright;uniform float uPhosphor;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=vec3(c.b,c.g,c.r);rgb=mix(rgb,vec3(1.0),clamp(uPhosphor,0.0,1.0))*uBright;gl_FragColor=vec4(clamp(rgb,0.0,1.0),c.a);}\0";
             let prog = make_prog(gl_create_shader, gl_shader_source, gl_compile_shader, gl_get_shaderiv, gl_create_program, gl_attach_shader, gl_link_program, gl_get_programiv, vs_src, fs_src)?;
             gl_use_program(prog);
-            let a_pos_name = b"aPos\0"; let a_uv_name = b"aUv\0"; let u_tex_name = b"uTex\0";
+            let a_pos_name = b"aPos\0"; let a_uv_name = b"aUv\0"; let u_tex_name = b"uTex\0"; let u_bright_name = b"uBright\0"; let u_phosphor_name = b"uPhosphor\0";
             let a_pos = gl_get_attrib_location(prog, a_pos_name.as_ptr().cast());
             let a_uv = gl_get_attrib_location(prog, a_uv_name.as_ptr().cast());
             let u_tex = gl_get_uniform_location(prog, u_tex_name.as_ptr().cast());
+            let u_bright = gl_get_uniform_location(prog, u_bright_name.as_ptr().cast());
+            let u_phosphor = gl_get_uniform_location(prog, u_phosphor_name.as_ptr().cast());
             let mut vbo = 0u32;
             gl_gen_buffers(1, &mut vbo);
             gl_bind_buffer(GL_ARRAY_BUFFER, vbo);
@@ -241,6 +247,8 @@ impl Gpu {
             gl_enable_vertex_attrib_array(a_uv as GLuint);
             gl_vertex_attrib_pointer(a_uv as GLuint, 2, GL_FLOAT, GL_FALSE, 16, 8usize as *const c_void);
             gl_uniform1i(u_tex, 0);
+            gl_uniform1f(u_bright, 1.0);
+            gl_uniform1f(u_phosphor, 0.0);
             gl_active_texture(GL_TEXTURE0);
             gl_bind_texture(GL_TEXTURE_2D, tex);
             gl_pixel_storei(0x0CF5 /*UNPACK_ALIGNMENT*/, 1);
@@ -248,14 +256,35 @@ impl Gpu {
             eprintln!("start-player: GPU EGL OK {}x{}", w, h);
             Ok(Gpu {
                 _egl: egl, _gles: gles, display, surface, context, win, w: w as u32, h: h as u32,
-                tex, tex_w: 0, tex_h: 0, prog, a_pos, a_uv, u_tex, vbo,
+                tex, tex_w: 0, tex_h: 0, prog, a_pos, a_uv, u_tex, u_bright, u_phosphor, vbo,
                 egl_get_display, egl_initialize, egl_bind_api, egl_choose_config, egl_create_window_surface, egl_create_context, egl_make_current, egl_swap_buffers, egl_swap_interval, egl_query_surface, egl_terminate,
-                gl_viewport, gl_clear_color, gl_clear, gl_gen_textures, gl_bind_texture, gl_tex_parameteri, gl_tex_image_2d, gl_tex_sub_image_2d, gl_create_shader, gl_shader_source, gl_compile_shader, gl_get_shaderiv, gl_create_program, gl_attach_shader, gl_link_program, gl_get_programiv, gl_use_program, gl_get_attrib_location, gl_get_uniform_location, gl_gen_buffers, gl_bind_buffer, gl_buffer_data, gl_enable_vertex_attrib_array, gl_vertex_attrib_pointer, gl_uniform1i, gl_active_texture, gl_draw_arrays, gl_delete_textures, gl_delete_buffers, gl_pixel_storei, gl_finish,
+                gl_viewport, gl_clear_color, gl_clear, gl_gen_textures, gl_bind_texture, gl_tex_parameteri, gl_tex_image_2d, gl_tex_sub_image_2d, gl_create_shader, gl_shader_source, gl_compile_shader, gl_get_shaderiv, gl_create_program, gl_attach_shader, gl_link_program, gl_get_programiv, gl_use_program, gl_get_attrib_location, gl_get_uniform_location, gl_gen_buffers, gl_bind_buffer, gl_buffer_data, gl_enable_vertex_attrib_array, gl_vertex_attrib_pointer, gl_uniform1i, gl_uniform1f, gl_active_texture, gl_draw_arrays, gl_delete_textures, gl_delete_buffers, gl_pixel_storei, gl_finish,
             })
         }
     }
 
     pub fn present(&mut self, src: &[u32], sw: u32, sh: u32, aspect: f32) {
+        let (x0, y0, rw, rh) = fit_rect(aspect, self.w, self.h);
+        self.present_scaled(src, sw, sh, x0, y0, rw, rh);
+    }
+
+    /// Presenta textura con rectángulo destino explícito (coords píxel panel).
+    /// Usado por transiciones CRT (ancho fijo, altura animada) en GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_scaled(&mut self, src: &[u32], sw: u32, sh: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32) {
+        self.present_scaled_bright(src, sw, sh, dst_x, dst_y, dst_w, dst_h, 1.0);
+    }
+
+    /// Presenta con rectángulo destino y brillo uniforme (shader uBright).
+    /// `brightness=1.0` normal; >1.0 realce sutil para transición CRT.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_scaled_bright(&mut self, src: &[u32], sw: u32, sh: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32, brightness: f32) {
+        self.present_scaled_bright_phosphor(src, sw, sh, dst_x, dst_y, dst_w, dst_h, brightness, 0.0);
+    }
+
+    /// Presenta con brillo y fósforo CRT (uPhosphor 0..1 mezcla a blanco).
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_scaled_bright_phosphor(&mut self, src: &[u32], sw: u32, sh: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32, brightness: f32, phosphor: f32) {
         if sw == 0 || sh == 0 || src.len() < sw as usize * sh as usize { return; }
         unsafe {
             (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
@@ -267,18 +296,22 @@ impl Gpu {
             } else {
                 (self.gl_tex_sub_image_2d)(GL_TEXTURE_2D, 0, 0, 0, sw as GLsizei, sh as GLsizei, GL_RGBA, GL_UNSIGNED_BYTE, src.as_ptr().cast());
             }
-            let (x0,y0,rw,rh) = fit_rect(aspect, self.w, self.h);
-            let fw = self.w as f32; let fh = self.h as f32;
-            let l = (x0 / fw) * 2.0 - 1.0;
-            let r = ((x0+rw) / fw) * 2.0 - 1.0;
-            let t = 1.0 - (y0 / fh) * 2.0;
-            let b = 1.0 - ((y0+rh) / fh) * 2.0;
+            (self.gl_uniform1f)(self.u_bright, brightness);
+            (self.gl_uniform1f)(self.u_phosphor, phosphor);
+            let fw = self.w as f32;
+            let fh = self.h as f32;
+            let l = (dst_x / fw) * 2.0 - 1.0;
+            let r = ((dst_x + dst_w) / fw) * 2.0 - 1.0;
+            let t = 1.0 - (dst_y / fh) * 2.0;
+            let b = 1.0 - ((dst_y + dst_h) / fh) * 2.0;
             let verts: [f32; 16] = [l,b,0.,1., r,b,1.,1., l,t,0.,0., r,t,1.,0.];
             (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
             (self.gl_buffer_data)(GL_ARRAY_BUFFER, (verts.len()*4) as isize, verts.as_ptr().cast(), GL_STATIC_DRAW);
             (self.gl_vertex_attrib_pointer)(self.a_pos as GLuint, 2, GL_FLOAT, GL_FALSE, 16, ptr::null());
             (self.gl_vertex_attrib_pointer)(self.a_uv as GLuint, 2, GL_FLOAT, GL_FALSE, 16, 8usize as *const c_void);
             (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (self.gl_uniform1f)(self.u_bright, 1.0);
+            (self.gl_uniform1f)(self.u_phosphor, 0.0);
             if let Some(gl_finish) = self.gl_finish {
                 gl_finish();
             }

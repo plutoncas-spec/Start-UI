@@ -7,7 +7,7 @@ use start_platform::device::{EvdevInput, FbdevPresenter};
 use start_platform::system::{self, PowerAction};
 use start_platform::LinuxHal;
 
-use crate::common::{Outcome, Session};
+use crate::common::{LaunchRequest, Outcome, Session};
 
 pub fn run(
     config: Config,
@@ -45,6 +45,9 @@ pub fn run(
         log::warn!("no evdev gamepad found; only the launcher will be visible");
     }
 
+    // Auto-resume estilo slot.: si existe marcador, lanzar automáticamente tras mostrar UI.
+    let mut pending_auto_resume: Option<LaunchRequest> = resolve_auto_resume(&session);
+
     let mut samples = Vec::with_capacity(32);
     let mut next_status = first + Duration::from_secs(1);
 
@@ -57,7 +60,11 @@ pub fn run(
         }
 
         let now = Instant::now();
-        let outcome = session.handle_input(now);
+        let outcome = if let Some(req) = pending_auto_resume.take() {
+            Outcome::Launch(req)
+        } else {
+            session.handle_input(now)
+        };
         session.tick(now);
         if now >= next_status {
             session.refresh_status(now);
@@ -87,8 +94,10 @@ pub fn run(
                         system: request.system.clone(),
                         game: request.game.clone(),
                     };
-                    match start_player::run(launch, &session.text, &mut presenter, &mut input) {
+                    let ui_frame = session.fb.clone();
+                    match start_player::run(launch, &session.text, &mut presenter, &mut input, Some(ui_frame)) {
                         Ok(()) => {
+                            if let Some(p) = presenter.as_mut() { p.resync(); }
                             session.resync();
                             session.draw(Instant::now());
                             present(&mut presenter, &session.fb)?;
@@ -96,8 +105,14 @@ pub fn run(
                             continue;
                         }
                         Err(error) => {
-                            log::error!("start-player failed: {error}; falling back to minarch");
+                            if let Some(p) = presenter.as_mut() { p.resync(); }
+                            log::error!("start-player failed: {error}");
                             let _ = std::fs::write("/tmp/start-player.log", format!("{error}\n"));
+                            session.resync();
+                            session.draw(Instant::now());
+                            present(&mut presenter, &session.fb)?;
+                            session.state.dirty = false;
+                            continue;
                         }
                     }
                 }
@@ -128,6 +143,25 @@ pub fn run(
     Ok(())
 }
 
+
+fn resolve_auto_resume(session: &Session) -> Option<LaunchRequest> {
+    let sd = session.paths.sdcard.clone();
+    let (system_tag, rom_path) = start_player::read_auto_resume(&sd)?;
+    if !rom_path.is_file() {
+        start_player::clear_auto_resume(&sd);
+        return None;
+    }
+    let system = session.catalog.systems.iter().find(|s| s.tag.eq_ignore_ascii_case(&system_tag))?;
+    let game = system.games.iter().find(|g| g.path == rom_path)?;
+    let plan = start_launcher::resolve(&session.config, &session.paths, system, game).ok()?;
+    Some(LaunchRequest {
+        plan,
+        env: Vec::new(),
+        log: None,
+        game: game.name.clone(),
+        system: system.tag.clone(),
+    })
+}
 fn present(
     presenter: &mut Option<FbdevPresenter>,
     framebuffer: &Framebuffer,

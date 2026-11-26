@@ -277,6 +277,8 @@ impl Session {
     /// Tras volver de un juego: refresca el HAL y persiste cambios de volumen.
     #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub fn resync(&mut self) {
+        self.repeat.clear();
+        self.input.clear();
         self.state.status = self.hal.snapshot();
         self.settings.volume = self.state.status.volume;
         self.settings.brightness = self.state.status.brightness;

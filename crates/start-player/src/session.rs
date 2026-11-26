@@ -6,7 +6,51 @@
 
 use std::path::PathBuf;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_term(_sig: libc::c_int) {
+    TERM_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+fn install_term_handlers() {
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as *const () as usize);
+        libc::signal(libc::SIGINT, on_term as *const () as usize);
+    }
+}
+
+fn auto_resume_path(sdcard: &std::path::Path) -> PathBuf {
+    sdcard.join(".system/h700/auto_resume.txt")
+}
+
+pub fn write_auto_resume(sdcard: &std::path::Path, system: &str, rom: &std::path::Path) {
+    let path = auto_resume_path(sdcard);
+    let body = format!("{}
+{}
+", system, rom.to_string_lossy());
+    if let Err(e) = crate::persist::atomic_write(&path, body.as_bytes()) {
+        eprintln!("start-player: auto_resume write failed: {e}");
+    } else {
+        unsafe { libc::sync(); }
+    }
+}
+
+pub fn clear_auto_resume(sdcard: &std::path::Path) {
+    let path = auto_resume_path(sdcard);
+    let _ = std::fs::remove_file(path);
+}
+
+pub fn read_auto_resume(sdcard: &std::path::Path) -> Option<(String, PathBuf)> {
+    let text = std::fs::read_to_string(auto_resume_path(sdcard)).ok()?;
+    let mut lines = text.lines();
+    let system = lines.next()?.trim().to_string();
+    let rom = lines.next()?.trim().to_string();
+    if system.is_empty() || rom.is_empty() { return None; }
+    Some((system, PathBuf::from(rom)))
+}
 
 use start_core::Button;
 use start_gfx::TextRenderer;
@@ -150,7 +194,11 @@ pub fn run(
     text: &TextRenderer,
     presenter: &mut Option<FbdevPresenter>,
     input: &mut Option<EvdevInput>,
+    ui_frame: Option<start_gfx::Framebuffer>,
 ) -> PlayerResult<()> {
+    let t_boot = Instant::now();
+    TERM_REQUESTED.store(false, Ordering::Relaxed);
+    install_term_handlers();
     let _cpu = CpuGovernor::performance();
     let sdcard = std::env::var_os("START_SD").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/mnt/sdcard"));
     let (system_dir, save_dir) = default_dirs(&sdcard);
@@ -161,19 +209,29 @@ pub fn run(
         .unwrap_or_else(|| launch.game.clone());
     let store = Store::new(&sdcard, &launch.system, &stem);
 
+    let t0 = Instant::now();
     let mut core = unsafe { LibretroCore::open(&launch.core, &system_dir, &save_dir)? };
+    let t_core = t0.elapsed();
+    let t0 = Instant::now();
     RetroCore::load(&mut core, &launch.rom)?;
+    let t_rom = t0.elapsed();
+    let t0 = Instant::now();
     if let Some(sram) = store.load_sram() {
         let _ = RetroCore::load_save_ram(&mut core, &sram);
     }
     let resumed = load_slot(&mut core, &store, 0);
+    let t_state = t0.elapsed();
+    let t0 = Instant::now();
     let _ = core.start_audio();
+    let t_audio = t0.elapsed();
 
     let width = presenter.as_ref().map(FbdevPresenter::width).unwrap_or(720);
     let height = presenter.as_ref().map(FbdevPresenter::height).unwrap_or(480);
     let layout = Layout::new(width, height);
     let mut game_frame = start_gfx::Framebuffer::new(width, height);
+    let t0 = Instant::now();
     let mut gpu = crate::gpu::Gpu::open().ok();
+    let t_gpu = t0.elapsed();
     if let Some(g) = &gpu { eprintln!("start-player: gpu {}x{}", g.w, g.h); } else { eprintln!("start-player: gpu unavailable, using fbdev cpu"); }
 
     let (pixels, frame_w, frame_h) = RetroCore::video(&core);
@@ -203,7 +261,6 @@ pub fn run(
     // En H700 fbdev+Mali, eglSwapInterval(1) puede ser no-op/triple-buffer.
     // Usamos Pacer adaptativo estilo slot: aprende periodo real 12..22ms (EMA 95/5).
     let mut pacer = crate::pacer::Pacer::new();
-    let mut last_present = Instant::now();
     eprintln!(
         "start-player: timing fps={:.4} nominal={:.3}ms pacer=adaptive",
         av.fps,
@@ -214,8 +271,52 @@ pub fn run(
     let mut repeat: Option<Repeat> = None;
     let system_tag = launch.system.clone();
     let sdcard_root = sdcard.clone();
+    let autosave = crate::autosave::SaveWorker::spawn();
+    let mut next_autosave = Instant::now() + Duration::from_secs(15);
+    let mut power_held_since: Option<Instant> = None;
+    write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
+    eprintln!(
+        "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
+        t_core.as_millis(), t_rom.as_millis(), t_state.as_millis(), t_audio.as_millis(), t_gpu.as_millis(), t_boot.elapsed().as_millis()
+    );
+
+    // Transición de entrada instantánea (estilo slot): 1 frame + CRT inmediato.
+    {
+        core.run_frame(ButtonMask::default());
+        let (pixels, fw, fh) = RetroCore::video(&core);
+        let aspect = RetroCore::geometry(&core).aspect_ratio;
+        crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+        let to_game = game_frame.clone();
+        match crate::transition::ACTIVE_TRANSITION {
+            crate::transition::TransitionKind::StartCrt => {
+                if let Some(g) = &mut gpu {
+                    crate::transition::run_start_crt_gpu(g, &to_game, true);
+                } else {
+                    crate::transition::run_start_crt_cpu(&to_game, true, |f| {
+                        if let Some(device) = presenter.as_mut() { let _ = device.present(f); }
+                    });
+                }
+            }
+            kind => {
+                if let Some(from_ui) = ui_frame.as_ref() {
+                    crate::transition::run_transition(from_ui, &to_game, kind, |f| {
+                        if let Some(g) = &mut gpu {
+                            g.present(f.pixels(), f.width(), f.height(), f.width() as f32 / f.height().max(1) as f32);
+                        } else if let Some(device) = presenter.as_mut() {
+                            let _ = device.present(f);
+                        }
+                    });
+                }
+            }
+        }
+    }
+    let mut last_present = Instant::now();
+    let mut voluntary_quit = false;
 
     'main: loop {
+        if TERM_REQUESTED.load(Ordering::Relaxed) {
+            break 'main;
+        }
         samples.clear();
         if let Some(device) = input.as_mut() {
             device.poll(&mut samples);
@@ -227,9 +328,17 @@ pub fn run(
         let mut menu_toggle = false;
         for (button, down) in &samples {
             let was_menu = pad.hotkeys().menu;
+            let was_power = pad.hotkeys().power;
             pad.apply_event(*button, *down);
             if *button == Button::Menu && *down && !was_menu {
                 menu_toggle = true;
+            }
+            if *button == Button::Power {
+                if *down && !was_power {
+                    power_held_since = Some(now);
+                } else if !*down {
+                    power_held_since = None;
+                }
             }
             if *down && is_repeatable(*button) {
                 repeat = Some(Repeat { button: *button, next: now + REPEAT_FIRST });
@@ -270,6 +379,7 @@ pub fn run(
                         ui.capturing = false;
                     }
                 } else if handle_menu_action(*button, &mut ui, &mut core, &store, &mut pad, now, &sdcard_root, &system_tag)? {
+                    voluntary_quit = true;
                     break 'main;
                 }
             }
@@ -280,6 +390,7 @@ pub fn run(
                 if now >= active.next {
                     active.next = now + REPEAT_NEXT;
                     if handle_menu_action(active.button, &mut ui, &mut core, &store, &mut pad, now, &sdcard_root, &system_tag)? {
+                        voluntary_quit = true;
                         break 'main;
                     }
                 }
@@ -292,6 +403,15 @@ pub fn run(
                 let (pixels, fw, fh) = RetroCore::video(&core);
                 let aspect = RetroCore::geometry(&core).aspect_ratio;
                 crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                // Guardar resume al abrir menú (protege ante corte de energía), en background.
+                if let Ok(state) = core.serialize() {
+                    autosave.submit(crate::autosave::SaveJob {
+                        state_path: store.state_path(0),
+                        state,
+                        sram_path: store.sram_path(),
+                        sram: core.save_ram(),
+                    });
+                }
                 if let Some(g) = &mut gpu { g.close(); gpu = None; }
             }
             ui.menu = !ui.menu;
@@ -302,6 +422,7 @@ pub fn run(
             if !ui.menu {
                 // Reabrir GPU al volver al juego.
                 gpu = crate::gpu::Gpu::open().ok();
+                next_autosave = now + Duration::from_secs(15);
             }
         }
 
@@ -309,6 +430,28 @@ pub fn run(
         let pv = pad.volume();
         if pv != ui.status.volume { ui.status.volume = pv; }
         if pad.volume() != ui.status.volume { pad.set_volume(ui.status.volume); }
+
+        if let Some(since) = power_held_since {
+            if now.duration_since(since) >= Duration::from_millis(1500) {
+                let _ = save_resume(&mut core, &store);
+                unsafe { libc::sync(); }
+                let _ = start_platform::system::perform(start_platform::system::PowerAction::PowerOff);
+                std::process::exit(0);
+            }
+        }
+
+        if !ui.menu && now >= next_autosave {
+            // Autosave periódico (~15s): serializa en hilo principal, escribe en worker.
+            if let Ok(state) = core.serialize() {
+                autosave.submit(crate::autosave::SaveJob {
+                    state_path: store.state_path(0),
+                    state,
+                    sram_path: store.sram_path(),
+                    sram: core.save_ram(),
+                });
+            }
+            next_autosave = now + Duration::from_secs(15);
+        }
 
         if ui.menu {
             if gpu.is_some() {
@@ -412,8 +555,62 @@ pub fn run(
         }
     }
 
+    // Capturar último frame de juego para transición de salida.
+    let (pixels, fw, fh) = RetroCore::video(&core);
+    let aspect = RetroCore::geometry(&core).aspect_ratio;
+    crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+    let from_game = game_frame.clone();
+
+    // Transición de salida antes de cerrar GPU (StartCrt usa GPU).
+    // Si venimos de menú in-game, la GPU ya está cerrada; reabrir para CRT power-off.
+    if matches!(crate::transition::ACTIVE_TRANSITION, crate::transition::TransitionKind::StartCrt) && gpu.is_none() {
+        gpu = crate::gpu::Gpu::open().ok();
+    }
+    match crate::transition::ACTIVE_TRANSITION {
+        crate::transition::TransitionKind::StartCrt => {
+            if let Some(g) = &mut gpu {
+                crate::transition::run_start_crt_gpu(g, &from_game, false);
+            } else {
+                // Fallback software: colapso CRT vertical, nunca fade plano.
+                crate::transition::run_start_crt_cpu(&from_game, false, |f| {
+                    if let Some(device) = presenter.as_mut() { let _ = device.present(f); }
+                });
+            }
+        }
+        kind => {
+            if let Some(to_ui) = ui_frame.as_ref() {
+                if let Some(g) = &mut gpu { g.close(); gpu = None; }
+                crate::transition::run_transition(&from_game, to_ui, kind, |f| {
+                    if let Some(device) = presenter.as_mut() { let _ = device.present(f); }
+                });
+            }
+        }
+    }
+
     if let Some(mut g) = gpu { g.close(); }
-    save_resume(&mut core, &store)?;
+    // Tras cerrar GPU/EGL, fbdev puede quedar negro/desalineado en H700/libmali.
+    if let Some(device) = presenter.as_mut() {
+        device.resync();
+    }
+    // Flush autosave worker antes del guardado final para evitar carreras.
+    autosave.flush();
+    if let Err(e) = save_resume(&mut core, &store) {
+        eprintln!("start-player: final save_resume failed: {e}");
+    }
+    if voluntary_quit {
+        clear_auto_resume(&sdcard_root);
+    } else {
+        // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
+        write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
+        unsafe { libc::sync(); }
+    }
+
+    // Devolver control a UI con frame limpio.
+    if let Some(to_ui) = ui_frame.as_ref() {
+        if let Some(device) = presenter.as_mut() {
+            let _ = device.present(to_ui);
+        }
+    }
     Ok(())
 }
 
@@ -462,7 +659,7 @@ fn handle_menu_action(
                 ui.menu = false;
                 ui.set_message("Reiniciado", now);
             }
-            5 => { return Ok(true); }
+            5 => { return Ok(true); } // Quit voluntario
             _ => {}
         },
         Button::VolumeUp | Button::VolumeDown => {
