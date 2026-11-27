@@ -9,15 +9,15 @@ use crate::PlatformError;
 
 /// `winit` window plus a `softbuffer` surface.
 ///
-/// The surface is scaled with nearest-neighbour blitting if the compositor
-/// gives us a different pixel size (HiDPI), so the UI keeps its 720x480
-/// logical layout.
+/// The surface is scaled with nearest-neighbour blitting so the UI keeps its
+/// native pixel layout (720x480) without blur.
 pub struct DesktopPresenter {
     // Declaration order matters: the surface must drop before the context.
     surface: Surface<Rc<Window>, Rc<Window>>,
     #[allow(dead_code)]
     context: Context<Rc<Window>>,
     window: Rc<Window>,
+    scale: u32,
 }
 
 impl DesktopPresenter {
@@ -26,11 +26,15 @@ impl DesktopPresenter {
             .map_err(|error| PlatformError::Presenter(error.to_string()))?;
         let surface = Surface::new(&context, window.clone())
             .map_err(|error| PlatformError::Presenter(error.to_string()))?;
-        Ok(Self {
-            surface,
-            context,
-            window,
-        })
+        Ok(Self { surface, context, window, scale: 1 })
+    }
+
+    pub fn set_scale(&mut self, scale: u32) {
+        self.scale = scale.clamp(1, 4);
+    }
+
+    pub fn scale(&self) -> u32 {
+        self.scale
     }
 
     pub fn present(&mut self, framebuffer: &Framebuffer) -> Result<(), PlatformError> {
@@ -49,7 +53,26 @@ impl DesktopPresenter {
             .surface
             .buffer_mut()
             .map_err(|error| PlatformError::Presenter(error.to_string()))?;
-        framebuffer.blit_scaled_to(&mut buffer, width, height);
+        // Nearest-neighbor integer scaling into window surface.
+        let src_w = framebuffer.width();
+        let src_h = framebuffer.height();
+        let scale = self.scale.max(1);
+        let dst_w = (src_w.saturating_mul(scale)).min(width);
+        let dst_h = (src_h.saturating_mul(scale)).min(height);
+        let off_x = ((width - dst_w) / 2) as i32;
+        let off_y = ((height - dst_h) / 2) as i32;
+        buffer.fill(0);
+        for y in 0..dst_h {
+            let sy = (y / scale).min(src_h.saturating_sub(1));
+            let dst_row = (off_y + y as i32) as usize * width as usize;
+            let src_row = sy as usize * src_w as usize;
+            for x in 0..dst_w {
+                let sx = (x / scale).min(src_w.saturating_sub(1));
+                let dx = off_x + x as i32;
+                if dx < 0 || dx >= width as i32 { continue; }
+                buffer[dst_row + dx as usize] = framebuffer.pixels()[src_row + sx as usize];
+            }
+        }
         buffer
             .present()
             .map_err(|error| PlatformError::Presenter(error.to_string()))?;

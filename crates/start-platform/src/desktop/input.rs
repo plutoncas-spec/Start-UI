@@ -2,8 +2,7 @@ use gilrs::{Axis, Button as PadButton, EventType, Gilrs};
 use start_core::Button;
 use winit::keyboard::KeyCode;
 
-/// Keyboard mapping. Arrows are the D-pad; face buttons use both common
-/// layouts (`Z/X/A/S` and `J/K/U/I`).
+/// Keyboard mapping for desktop preview.
 pub fn map_key(code: KeyCode) -> Option<Button> {
     use KeyCode::*;
     match code {
@@ -11,15 +10,15 @@ pub fn map_key(code: KeyCode) -> Option<Button> {
         ArrowDown => Some(Button::Down),
         ArrowLeft => Some(Button::Left),
         ArrowRight => Some(Button::Right),
-        KeyZ | KeyJ => Some(Button::A),
-        KeyX | KeyK => Some(Button::B),
-        KeyA | KeyU => Some(Button::X),
-        KeyS | KeyI => Some(Button::Y),
+        KeyZ | Enter | NumpadEnter => Some(Button::A),
+        KeyX | Backspace => Some(Button::B),
+        KeyA => Some(Button::X),
+        KeyS => Some(Button::Y),
         KeyQ => Some(Button::L1),
-        KeyE => Some(Button::R1),
-        Enter | NumpadEnter => Some(Button::Start),
-        Backspace | ShiftRight => Some(Button::Select),
-        Escape | Tab => Some(Button::Menu),
+        KeyW => Some(Button::R1),
+        KeyM | Tab => Some(Button::Menu),
+        Space | ShiftRight => Some(Button::Select),
+        // Escape is handled by the desktop window as close-preview.
         _ => None,
     }
 }
@@ -133,8 +132,16 @@ mod tests {
     fn maps_keyboard_controls() {
         assert_eq!(map_key(KeyCode::ArrowUp), Some(Button::Up));
         assert_eq!(map_key(KeyCode::KeyZ), Some(Button::A));
+        assert_eq!(map_key(KeyCode::Enter), Some(Button::A));
         assert_eq!(map_key(KeyCode::KeyX), Some(Button::B));
-        assert_eq!(map_key(KeyCode::Escape), Some(Button::Menu));
+        assert_eq!(map_key(KeyCode::Backspace), Some(Button::B));
+        assert_eq!(map_key(KeyCode::KeyA), Some(Button::X));
+        assert_eq!(map_key(KeyCode::KeyS), Some(Button::Y));
+        assert_eq!(map_key(KeyCode::Space), Some(Button::Select));
+        assert_eq!(map_key(KeyCode::ShiftRight), Some(Button::Select));
+        assert_eq!(map_key(KeyCode::KeyM), Some(Button::Menu));
+        assert_eq!(map_key(KeyCode::Tab), Some(Button::Menu));
+        assert_eq!(map_key(KeyCode::Escape), None);
         assert_eq!(map_key(KeyCode::KeyP), None);
     }
 

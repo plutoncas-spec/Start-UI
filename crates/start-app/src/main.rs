@@ -90,7 +90,7 @@ fn run_with(parsed: Args) -> AppResult {
 
     #[cfg(feature = "desktop")]
     if !parsed.device {
-        return desktop::run(config, paths, catalog, text, backend);
+        return desktop::run(config, paths, catalog, text, backend, parsed.scale, parsed.sim_state);
     }
 
     let _ = (config, paths, catalog, text, backend);

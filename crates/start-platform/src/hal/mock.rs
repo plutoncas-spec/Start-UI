@@ -19,7 +19,7 @@ pub struct MockHal {
 impl Default for MockHal {
     fn default() -> Self {
         Self {
-            battery: Some(87),
+            battery: Some(85),
             charging: false,
             wifi: Some(true),
             brightness: 7,
@@ -124,7 +124,7 @@ mod tests {
     fn snapshot_reports_mock_values_and_real_clock() {
         let mut hal = MockHal::new();
         let snapshot = hal.snapshot();
-        assert_eq!(snapshot.battery_percent, Some(87));
+        assert_eq!(snapshot.battery_percent, Some(85));
         assert!(snapshot.time_valid);
     }
 

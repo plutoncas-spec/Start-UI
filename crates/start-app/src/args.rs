@@ -7,13 +7,31 @@ pub enum Probe {
     Hal,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Args {
     pub config: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub demo: bool,
     pub probe: Option<Probe>,
     pub device: bool,
+    /// Desktop preview integer scale (1 or 2).
+    pub scale: u32,
+    /// Restore/save preview navigation state from this directory.
+    pub sim_state: Option<PathBuf>,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            config: None,
+            screenshot: None,
+            demo: false,
+            probe: None,
+            device: false,
+            scale: 1,
+            sim_state: None,
+        }
+    }
 }
 
 pub enum Command {
@@ -41,6 +59,19 @@ where
             }
             "--demo" => parsed.demo = true,
             "--device" => parsed.device = true,
+            "--scale" => {
+                let value = iter.next().ok_or("--scale needs 1 or 2")?;
+                parsed.scale = match value.as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    other => return Err(format!("unknown scale `{other}` (expected 1 or 2)")),
+                };
+            }
+            "--sim-state" => {
+                parsed.sim_state = Some(PathBuf::from(
+                    iter.next().ok_or("--sim-state needs a path")?,
+                ));
+            }
             "--probe" => {
                 let value = iter.next().ok_or("--probe needs display|input|hal")?;
                 parsed.probe = Some(match value.as_str() {
@@ -73,6 +104,7 @@ USAGE:
 OPTIONS:
     -c, --config <PATH>      Configuration file (default: ./config.toml)
         --demo               Use the built-in demo catalog
+        --scale <1|2>        Desktop preview scale (1=720x480, 2=1440x960)
         --screenshot <PATH>  Render one frame to a PPM file and exit
         --probe display      Print framebuffer geometry and exit
         --probe input        List input devices and print events for 3 s
@@ -81,12 +113,12 @@ OPTIONS:
     -h, --help               Show this help
     -V, --version            Show the version
 
-CONTROLS (desktop):
-    Arrows       D-pad          Z / J        A
-    X / K        B              A / U        X
-    S / I        Y              Q / E        L1 / R1
-    Enter        Start          Backspace    Select
-    Esc / Tab    Menu
+CONTROLS (desktop preview):
+    Arrows       D-pad          Z / Enter    A
+    X / Backspace B             A            X
+    S            Y              Q / W        L1 / R1
+    M / Tab      Menu           Space / RShift Select
+    F2           Toggle 1x/2x   Esc          Close preview
 "
 }
 

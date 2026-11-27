@@ -28,6 +28,8 @@ struct App {
     gilrs: Option<Gilrs>,
     gamepad: GamepadState,
     launch: Option<LaunchJob>,
+    scale: u32,
+    sim_state: Option<std::path::PathBuf>,
 }
 
 pub fn run(
@@ -36,6 +38,8 @@ pub fn run(
     catalog: Catalog,
     text: TextRenderer,
     backend: &'static str,
+    scale: u32,
+    sim_state: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -48,6 +52,12 @@ pub fn run(
         Box::new(MockHal::new()),
         backend,
     );
+    let mut session = session;
+    if let Some(path) = &sim_state {
+        if let Some(nav) = load_sim_state(path) {
+            session.state.restore(nav, &session.catalog);
+        }
+    }
     let mut app = App {
         session,
         window: None,
@@ -55,6 +65,8 @@ pub fn run(
         gilrs: None,
         gamepad: GamepadState::new(),
         launch: None,
+        scale: scale.clamp(1, 2),
+        sim_state,
     };
 
     event_loop.run_app(&mut app)?;
@@ -67,6 +79,17 @@ impl App {
             if let Err(error) = presenter.present(&self.session.fb) {
                 log::error!("present failed: {error}");
             }
+        }
+    }
+
+    fn save_sim_state(&self) {
+        let Some(path) = &self.sim_state else { return; };
+        let nav = self.session.state.navigation();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = toml::to_string(&nav) {
+            let _ = std::fs::write(path, text);
         }
     }
 
@@ -141,11 +164,12 @@ impl ApplicationHandler for App {
             return;
         }
 
+        let scale = self.scale.clamp(1, 2);
         let attributes = Window::default_attributes()
-            .with_title("Start-UI")
+            .with_title("Start-UI Preview (720×480)")
             .with_inner_size(PhysicalSize::new(
-                self.session.config.ui.width,
-                self.session.config.ui.height,
+                self.session.config.ui.width * scale,
+                self.session.config.ui.height * scale,
             ))
             .with_resizable(false);
 
@@ -159,7 +183,8 @@ impl ApplicationHandler for App {
         };
 
         match DesktopPresenter::new(window.clone()) {
-            Ok(presenter) => {
+            Ok(mut presenter) => {
+                presenter.set_scale(scale);
                 self.presenter = Some(presenter);
                 self.window = Some(window.clone());
                 self.session.state.dirty = true;
@@ -185,13 +210,35 @@ impl ApplicationHandler for App {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.save_sim_state();
+                event_loop.exit();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.repeat {
                     return;
                 }
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    if pressed && code == winit::keyboard::KeyCode::F2 {
+                        self.scale = if self.scale == 1 { 2 } else { 1 };
+                        let w = self.session.config.ui.width * self.scale;
+                        let h = self.session.config.ui.height * self.scale;
+                        if let Some(window) = &self.window {
+                            let _ = window.request_inner_size(PhysicalSize::new(w, h));
+                            window.request_redraw();
+                        }
+                        if let Some(presenter) = self.presenter.as_mut() {
+                            presenter.set_scale(self.scale);
+                        }
+                        self.session.state.dirty = true;
+                        return;
+                    }
+                    if pressed && code == winit::keyboard::KeyCode::Escape {
+                        self.save_sim_state();
+                        event_loop.exit();
+                        return;
+                    }
                     if let Some(button) = map_key(code) {
                         self.session.input.push((button, pressed));
                         self.session.state.dirty = true;
@@ -236,15 +283,18 @@ impl ApplicationHandler for App {
 
         match outcome {
             Outcome::Quit => {
+                self.save_sim_state();
                 event_loop.exit();
                 return;
             }
             Outcome::Reset => {
+                self.save_sim_state();
                 log::warn!("reboot requested; the desktop backend only exits");
                 event_loop.exit();
                 return;
             }
             Outcome::PowerOff => {
+                self.save_sim_state();
                 log::warn!("power off requested; the desktop backend only exits");
                 event_loop.exit();
                 return;
@@ -273,9 +323,15 @@ impl ApplicationHandler for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.save_sim_state();
         if let Some(mut job) = self.launch.take() {
             let _ = job.child.kill();
             let _ = job.child.wait();
         }
     }
+}
+
+fn load_sim_state(path: &std::path::Path) -> Option<start_core::Navigation> {
+    let text = std::fs::read_to_string(path).ok()?;
+    toml::from_str(&text).ok()
 }

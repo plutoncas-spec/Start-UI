@@ -3,3 +3,5 @@
 *.log
 /roms
 /config.toml
+/dev-sd
+/window

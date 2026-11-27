@@ -1772,6 +1772,7 @@ dependencies = [
  "start-plugins",
  "start-ui",
  "tempfile",
+ "toml",
  "winit",
 ]
 
