@@ -67,6 +67,8 @@ fn systems_games_and_back_use_full_width_rows() {
         &catalog,
         &layout,
         &Backdrops::none(),
+        None,
+        false,
         now,
     );
     assert_only_text_selection(
@@ -92,6 +94,8 @@ fn systems_games_and_back_use_full_width_rows() {
         &catalog,
         &layout,
         &Backdrops::none(),
+        None,
+        false,
         now,
     );
     assert_only_text_selection(
@@ -103,17 +107,14 @@ fn systems_games_and_back_use_full_width_rows() {
 
     assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
     assert_eq!(state.game_sel, 1);
-    assert_eq!(
-        state.handle(Action::Back, &catalog, now),
-        Effect::Route(Route::Systems)
-    );
+    assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
     assert_eq!(state.route, Route::Systems);
     assert_eq!(state.system_sel, 0);
 
-    // Reopening the system restores the game that was highlighted.
+    // Reopening the system: navegación por pila restaura el frame al entrar.
     assert_eq!(
         state.handle(Action::Confirm, &catalog, now),
         Effect::Route(Route::Games)
     );
-    assert_eq!(state.game_sel, 1);
+    assert_eq!(state.game_sel, 0);
 }

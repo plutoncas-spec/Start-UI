@@ -8,6 +8,6 @@ pub mod layout;
 pub mod render;
 pub mod theme;
 
-pub use backdrop::Backdrops;
+pub use backdrop::{Backdrops, CoverCache, CoverImage, find_cover};
 pub use layout::Layout;
 pub use render::{render, render_in_game, render_overlays, render_shell, InGameMenu, IN_GAME_ITEMS};

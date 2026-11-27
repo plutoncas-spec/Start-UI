@@ -82,8 +82,6 @@ pub fn run(
                 Err(error) => log::error!("power off failed: {error}; keeping the UI alive"),
             },
             Outcome::Launch(request) => {
-                session.draw(now);
-                present(&mut presenter, &session.fb)?;
                 session.state.dirty = false;
 
                 // Player nativo por defecto en device; minarch queda como fallback.
@@ -95,6 +93,9 @@ pub fn run(
                         game: request.game.clone(),
                     };
                     let ui_frame = session.fb.clone();
+                    if let Some(p) = presenter.as_mut() {
+                        p.clear_all_black();
+                    }
                     match start_player::run(launch, &session.text, &mut presenter, &mut input, Some(ui_frame)) {
                         Ok(()) => {
                             if let Some(p) = presenter.as_mut() { p.resync(); }

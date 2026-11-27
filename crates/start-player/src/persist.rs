@@ -18,16 +18,79 @@ pub const THUMB_H: u32 = 64;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
-/// Escribe `data` en `path` con `.tmp` + `rename`, sin dejar archivos rotos.
-pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn remount_rw(path: &Path) {
+    // En RG34XX la SD puede caer a RO por errores FAT; intento best-effort.
+    let target = if path.starts_with("/mnt/sdcard") {
+        "/mnt/sdcard"
+    } else {
+        return;
+    };
+    let _ = std::process::Command::new("mount")
+        .args(["-o", "remount,rw", "/dev/mmcblk0p7", target])
+        .status();
+}
+
+fn remount_sdcard_rw() {
+    let _ = std::process::Command::new("mount")
+        .args(["-o", "remount,rw", "/dev/mmcblk0p7", "/mnt/sdcard"])
+        .status();
+}
+
+fn is_ro_fs(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(30))
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
     }
+}
+
+fn should_retry_write(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5) | Some(30) | Some(22)) // EIO, EROFS, EINVAL
+}
+
+/// Escribe `data` en `path` con `.tmp` + `fsync` + `rename`, sin dejar archivos rotos.
+/// Crea directorio padre si falta. Reintenta una vez ante EROFS/EIO/EINVAL (FAT corrupto/RO).
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    match atomic_write_once(path, data) {
+        Err(e) if should_retry_write(&e) => {
+            eprintln!(
+                "start-player: persist write failed path={} err={} os={:?}; retrying after cleanup/remount",
+                path.display(), e, e.raw_os_error()
+            );
+            if e.raw_os_error() == Some(30) {
+                remount_rw(path);
+            }
+            // Si el destino tiene cluster/cadena FAT dañada, rename puede fallar con EIO/EINVAL.
+            if let Err(rm) = fs::remove_file(path) {
+                if rm.kind() != io::ErrorKind::NotFound {
+                    eprintln!("start-player: persist remove corrupted dest {}: {}", path.display(), rm);
+                }
+            }
+            let _ = fs::remove_file(tmp_path_for(path));
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            atomic_write_once(path, data)
+        }
+        other => other,
+    }
+}
+
+fn tmp_path_for(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "save".to_owned());
-    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    path.with_file_name(format!("{name}.{}.tmp", std::process::id()))
+}
+
+fn atomic_write_once(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = tmp_path_for(path);
     {
         let mut file = File::create(&tmp)?;
         file.write_all(data)?;
@@ -36,6 +99,11 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Err(error) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(error);
+    }
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
     Ok(())
 }
@@ -128,6 +196,55 @@ impl Store {
             out.push_str(&format!("{name} = \"{}\"\n", to_name(mappings[i])));
         }
         atomic_write(&Self::controls_path(root, system), out.as_bytes())
+    }
+
+    /// Ruta canónica de `resume.state` (slot 0) para un sistema/ROM.
+    pub fn resume_state_path(root: impl AsRef<Path>, system: &str, rom: &Path) -> PathBuf {
+        start_core::resume_state_path(root, system, rom)
+    }
+
+    /// Indica si existe `resume.state` válido (>0 bytes) para ese sistema/ROM.
+    pub fn has_resume(root: impl AsRef<Path>, system: &str, rom: &Path) -> bool {
+        let path = Self::resume_state_path(root, system, rom);
+        fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+    }
+
+    /// Borra solo el `resume.state` (slot 0) y su thumbnail. Conserva `.srm` y slots 1..=9.
+    pub fn clear_resume(&self) -> io::Result<()> {
+        for path in [self.state_path(0), self.thumb_path(0)] {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    if let Some(dir) = path.parent() {
+                        sync_dir(dir);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    if is_ro_fs(&e) {
+                        remount_sdcard_rw();
+                        match fs::remove_file(&path) {
+                            Ok(()) => {
+                                if let Some(dir) = path.parent() { sync_dir(dir); }
+                            }
+                            Err(e2) if e2.kind() == io::ErrorKind::NotFound => {}
+                            Err(e2) => return Err(e2),
+                        }
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Versión estática: borra solo slot 0 state+thumb usando la ruta canónica.
+    pub fn clear_resume_for(root: impl AsRef<Path>, system: &str, rom: &Path) -> io::Result<()> {
+        let stem = rom
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "game".to_owned());
+        Self::new(root, system, &stem).clear_resume()
     }
 
     pub fn sram_path(&self) -> PathBuf {

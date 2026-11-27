@@ -72,10 +72,11 @@ pub fn draw_key_value(
             theme::MUTED
         },
     );
+    let value_color = if selected { theme::SELECTED } else { theme::MUTED };
     let right = area.right() - 8;
     let max_value = (area.w / 2).max(80);
     if text.measure(TextStyle::Body, value) <= max_value {
-        text.draw_right(fb, TextStyle::Body, right, y + 4, value, theme::MUTED);
+        text.draw_right(fb, TextStyle::Body, right, y + 4, value, value_color);
     } else {
         text.draw_truncated(
             fb,
@@ -84,7 +85,7 @@ pub fn draw_key_value(
             y + 4,
             max_value,
             value,
-            theme::MUTED,
+            value_color,
         );
     }
 }

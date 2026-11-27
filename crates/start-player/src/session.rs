@@ -217,9 +217,17 @@ pub fn run(
     let t_rom = t0.elapsed();
     let t0 = Instant::now();
     if let Some(sram) = store.load_sram() {
-        let _ = RetroCore::load_save_ram(&mut core, &sram);
+        match RetroCore::load_save_ram(&mut core, &sram) {
+            Ok(()) => eprintln!("start-player: auto-resume sram loaded ({} bytes)", sram.len()),
+            Err(e) => eprintln!("start-player: auto-resume sram load failed: {e}"),
+        }
     }
+    // Algunos cores necesitan un retro_run inicial para inicializar RAM/VRAM antes de unserialize.
+    core.run_frame(ButtonMask::default());
     let resumed = load_slot(&mut core, &store, 0);
+    // Tras unserialize el buffer de video puede seguir con el frame previo (ej. boot blanco mGBA).
+    // Ejecutar siempre un frame para presentar estado real restaurado/arranque real.
+    core.run_frame(ButtonMask::default());
     let t_state = t0.elapsed();
     let t0 = Instant::now();
     let _ = core.start_audio();
@@ -233,14 +241,6 @@ pub fn run(
     let mut gpu = crate::gpu::Gpu::open().ok();
     let t_gpu = t0.elapsed();
     if let Some(g) = &gpu { eprintln!("start-player: gpu {}x{}", g.w, g.h); } else { eprintln!("start-player: gpu unavailable, using fbdev cpu"); }
-
-    let (pixels, frame_w, frame_h) = RetroCore::video(&core);
-    let aspect = RetroCore::geometry(&core).aspect_ratio;
-    if let Some(g) = &mut gpu {
-        g.present(pixels, frame_w, frame_h, aspect);
-    } else {
-        crate::video::blit_nearest(pixels, frame_w, frame_h, aspect, &mut game_frame);
-    }
 
     let mut pad = Pad::empty();
     pad.sync_volume();
@@ -280,35 +280,32 @@ pub fn run(
         t_core.as_millis(), t_rom.as_millis(), t_state.as_millis(), t_audio.as_millis(), t_gpu.as_millis(), t_boot.elapsed().as_millis()
     );
 
-    // Transición de entrada instantánea (estilo slot): 1 frame + CRT inmediato.
-    {
+    // Entrada directa: presentar primer frame real del juego (nunca blanco).
+    // run_frame ya se ejecutó tras cargar resume.state; si el core no entregó
+    // frame aún, ejecutar uno más antes de presentar.
+    let (mut pixels, mut fw, mut fh) = RetroCore::video(&core);
+    if pixels.is_empty() || fw == 0 || fh == 0 {
         core.run_frame(ButtonMask::default());
-        let (pixels, fw, fh) = RetroCore::video(&core);
-        let aspect = RetroCore::geometry(&core).aspect_ratio;
-        crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
-        let to_game = game_frame.clone();
-        match crate::transition::ACTIVE_TRANSITION {
-            crate::transition::TransitionKind::StartCrt => {
-                if let Some(g) = &mut gpu {
-                    crate::transition::run_start_crt_gpu(g, &to_game, true);
-                } else {
-                    crate::transition::run_start_crt_cpu(&to_game, true, |f| {
-                        if let Some(device) = presenter.as_mut() { let _ = device.present(f); }
-                    });
-                }
-            }
-            kind => {
-                if let Some(from_ui) = ui_frame.as_ref() {
-                    crate::transition::run_transition(from_ui, &to_game, kind, |f| {
-                        if let Some(g) = &mut gpu {
-                            g.present(f.pixels(), f.width(), f.height(), f.width() as f32 / f.height().max(1) as f32);
-                        } else if let Some(device) = presenter.as_mut() {
-                            let _ = device.present(f);
-                        }
-                    });
-                }
+        let (p, w, h) = RetroCore::video(&core);
+        pixels = p; fw = w; fh = h;
+    }
+    let aspect = RetroCore::geometry(&core).aspect_ratio;
+    if !pixels.is_empty() && fw > 0 && fh > 0 {
+        if let Some(g) = &mut gpu {
+            g.present(pixels, fw, fh, aspect);
+        } else {
+            crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+            if let Some(device) = presenter.as_mut() {
+                device.present_nearest(pixels, fw, fh, aspect)?;
             }
         }
+    } else if let Some(g) = &mut gpu {
+        // Sin frame de core: mantener negro (GPU ya limpió buffers en open).
+        let black = [0u32; 4];
+        g.present(&black, 2, 2, 3.0 / 2.0);
+    } else if let Some(device) = presenter.as_mut() {
+        game_frame.clear(start_gfx::Color::BLACK);
+        device.present(&game_frame)?;
     }
     let mut last_present = Instant::now();
     let mut voluntary_quit = false;
@@ -555,47 +552,22 @@ pub fn run(
         }
     }
 
-    // Capturar último frame de juego para transición de salida.
-    let (pixels, fw, fh) = RetroCore::video(&core);
-    let aspect = RetroCore::geometry(&core).aspect_ratio;
-    crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
-    let from_game = game_frame.clone();
-
-    // Transición de salida antes de cerrar GPU (StartCrt usa GPU).
-    // Si venimos de menú in-game, la GPU ya está cerrada; reabrir para CRT power-off.
-    if matches!(crate::transition::ACTIVE_TRANSITION, crate::transition::TransitionKind::StartCrt) && gpu.is_none() {
-        gpu = crate::gpu::Gpu::open().ok();
-    }
-    match crate::transition::ACTIVE_TRANSITION {
-        crate::transition::TransitionKind::StartCrt => {
-            if let Some(g) = &mut gpu {
-                crate::transition::run_start_crt_gpu(g, &from_game, false);
-            } else {
-                // Fallback software: colapso CRT vertical, nunca fade plano.
-                crate::transition::run_start_crt_cpu(&from_game, false, |f| {
-                    if let Some(device) = presenter.as_mut() { let _ = device.present(f); }
-                });
-            }
-        }
-        kind => {
-            if let Some(to_ui) = ui_frame.as_ref() {
-                if let Some(g) = &mut gpu { g.close(); gpu = None; }
-                crate::transition::run_transition(&from_game, to_ui, kind, |f| {
-                    if let Some(device) = presenter.as_mut() { let _ = device.present(f); }
-                });
-            }
-        }
-    }
-
+    // Salida directa: cerrar GPU y devolver fbdev a UI sin transiciones.
     if let Some(mut g) = gpu { g.close(); }
-    // Tras cerrar GPU/EGL, fbdev puede quedar negro/desalineado en H700/libmali.
     if let Some(device) = presenter.as_mut() {
         device.resync();
+        if let Some(to_ui) = ui_frame.as_ref() {
+            let _ = device.present(to_ui);
+        }
     }
+
     // Flush autosave worker antes del guardado final para evitar carreras.
     autosave.flush();
     if let Err(e) = save_resume(&mut core, &store) {
-        eprintln!("start-player: final save_resume failed: {e}");
+        eprintln!(
+            "start-player: final save_resume failed path={}: {e}",
+            store.state_path(0).display()
+        );
     }
     if voluntary_quit {
         clear_auto_resume(&sdcard_root);
@@ -639,6 +611,7 @@ fn handle_menu_action(
         Button::Left if ui.selected == 1 || ui.selected == 2 => { ui.slot = if ui.slot == 0 { 9 } else { ui.slot - 1 }; }
         Button::Right if ui.selected == 1 || ui.selected == 2 => { ui.slot = if ui.slot >= 9 { 0 } else { ui.slot + 1 }; }
         Button::B | Button::Menu => { ui.menu = false; }
+        Button::Y => { return Ok(true); } // Quit desde botón físico Y (menú principal)
         Button::A => match ui.selected {
             0 => { ui.menu = false; }
             1 => {
@@ -655,11 +628,15 @@ fn handle_menu_action(
             4 => {
                 core.reset();
                 core.audio_sink().ring().clear();
-                let _ = store.delete_slot(0);
+                if let Err(e) = store.delete_slot(0) {
+                    eprintln!("start-player: restart delete resume failed: {e}");
+                } else {
+                    eprintln!("start-player: restart cleared auto-resume path={}", store.state_path(0).display());
+                }
+                let _ = std::fs::remove_file(store.sram_path());
                 ui.menu = false;
                 ui.set_message("Reiniciado", now);
             }
-            5 => { return Ok(true); } // Quit voluntario
             _ => {}
         },
         Button::VolumeUp | Button::VolumeDown => {

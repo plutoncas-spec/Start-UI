@@ -32,8 +32,8 @@ impl Button {
             Button::Right => Action::Right,
             Button::A => Action::Confirm,
             Button::B => Action::Back,
-            Button::X => Action::Confirm,
-            Button::Y => Action::Menu,
+            Button::X => Action::X,
+            Button::Y => Action::Y,
             Button::L1 | Button::L2 => Action::L1,
             Button::R1 | Button::R2 => Action::R1,
             Button::Start => Action::Start,
@@ -70,6 +70,8 @@ pub enum Action {
     Quit,
     VolumeUp,
     VolumeDown,
+    X,
+    Y,
 }
 
 /// Key/button auto-repeat with an initial delay.

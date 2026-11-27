@@ -307,6 +307,17 @@ impl FbdevPresenter {
         }
     }
 
+    /// Limpia a negro toda la memoria fbdev mapeada (ambos buffers si existen).
+    /// Debe llamarse antes de abrir EGL/GLES sobre /dev/fb0 en H700/libmali:
+    /// EGL puede hacer flip al segundo buffer, y si tiene basura/blanco se ve 1 frame.
+    pub fn clear_all_black(&mut self) {
+        unsafe {
+            std::ptr::write_bytes(self.map, 0, self.map_len);
+        }
+        self.var.yoffset = 0;
+        self.page = 0;
+    }
+
     /// Resincroniza fbdev tras cerrar GPU/EGL: yoffset=0, unblank, activate now.
     /// Necesario en H700/libmali donde EGL puede dejar fb0 negro o desalineado.
     pub fn resync(&mut self) {

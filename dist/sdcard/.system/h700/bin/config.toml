@@ -8,7 +8,7 @@ userdata = "/mnt/sdcard/.system/h700/userdata"
 logs = "/mnt/sdcard/logs"
 
 [launcher]
-mode = "minarch"
+mode = "player"
 strict_systems = false
 log = true
 minarch = "/mnt/sdcard/.system/h700/bin/minarch.elf"

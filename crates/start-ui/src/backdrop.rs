@@ -110,6 +110,80 @@ struct Decoded {
     height: usize,
 }
 
+/// Carátula RGBA decodificada 1:1 (sin escalado), cacheada por ruta.
+#[derive(Clone)]
+pub struct CoverImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Caché de 1 slot para la carátula del juego seleccionado en Games.
+/// La actualización (decode) debe hacerse fuera del render para no asignar en frame.
+pub struct CoverCache {
+    path: Option<PathBuf>,
+    image: Option<CoverImage>,
+}
+
+impl CoverCache {
+    pub fn none() -> Self {
+        Self { path: None, image: None }
+    }
+
+    pub fn image(&self) -> Option<&CoverImage> {
+        self.image.as_ref()
+    }
+
+    pub fn clear(&mut self) {
+        self.path = None;
+        self.image = None;
+    }
+
+    /// Actualiza el slot si la ruta cambió. Decodifica RGBA 1:1; no escala.
+    pub fn ensure(&mut self, path: Option<PathBuf>) {
+        if self.path == path {
+            return;
+        }
+        self.path = path.clone();
+        self.image = path.and_then(|p| decode_rgba(&p));
+    }
+}
+
+/// Busca carátula en `<rom_dir>/.media/<rom_stem>.png`, con fallback case-insensitive.
+pub fn find_cover(rom: &Path) -> Option<PathBuf> {
+    let dir = rom.parent()?;
+    let media = dir.join(".media");
+    let stem = rom.file_stem()?.to_string_lossy().to_string();
+    let exact = media.join(format!("{stem}.png"));
+    if exact.is_file() {
+        return Some(exact);
+    }
+    // Fallback: cualquier .png en .media cuyo stem case-insensitive coincida con rom_stem
+    let entries = fs::read_dir(&media).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(&stem))
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+fn decode_rgba(path: &Path) -> Option<CoverImage> {
+    let file = fs::File::open(path).ok()?;
+    let image = image::load(BufReader::new(file), ImageFormat::Png).ok()?;
+    let rgba = image.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(CoverImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
+}
+
 /// Integer nearest-neighbour: each destination pixel samples exactly one
 /// source pixel, so pixel art stays sharp and no filtering costs frame time.
 fn scale_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
@@ -117,18 +191,18 @@ fn scale_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<
         return Vec::new();
     }
     let xs: Vec<usize> = (0..dw).map(|x| x * sw / dw).collect();
-    let ys: Vec<usize> = (0..dh).map(|y| y * sh / dh).collect();
-    let mut dst = vec![0u8; dw * dh * 4];
-    for (y, sy) in ys.iter().enumerate() {
-        let src_row = *sy * sw * 4;
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy = y * sh / dh;
+        let src_row = sy * sw * 4;
         let dst_row = y * dw * 4;
         for (x, sx) in xs.iter().enumerate() {
-            let from = src_row + *sx * 4;
-            let to = dst_row + x * 4;
-            dst[to..to + 4].copy_from_slice(&src[from..from + 4]);
+            let si = src_row + sx * 4;
+            let di = dst_row + x * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
         }
     }
-    dst
+    out
 }
 
 fn to_frame(pixels: &[u8], width: usize, height: usize) -> Vec<u32> {
@@ -182,6 +256,8 @@ mod tests {
             catalog,
             &layout,
             backdrops,
+            None,
+            false,
             Instant::now(),
         );
         fb
@@ -242,8 +318,7 @@ mod tests {
             assert_eq!(fb.pixels()[0], Color::rgb(9, 8, 12).0, "{route:?}");
         }
 
-        state.route = Route::Games;
-        state.overlay = start_core::Overlay::Menu;
+        state.route = start_core::Route::Menu;
         let fb = frame(&catalog, &state, &backdrops);
         assert_eq!(
             fb.pixels()[0],

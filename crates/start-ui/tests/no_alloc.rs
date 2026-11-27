@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use start_core::{AppState, Catalog, Game, Overlay, PlatformSnapshot, Route, System as CoreSystem};
+use start_core::{AppState, Catalog, Game, PlatformSnapshot, Route, System as CoreSystem};
 use start_gfx::{Framebuffer, TextRenderer};
 use start_ui::{render, Backdrops, Layout as UiLayout};
 
@@ -85,21 +85,21 @@ fn drawing_a_frame_does_not_allocate() {
     state.system_sel = 2;
     state.route = Route::Games;
     state.game_sel = 5;
-    state.overlay = Overlay::Menu;
+    state.route = start_core::Route::Menu;
     state.ensure_visible(layout.rows, layout.game_rows, &catalog);
 
     let now = Instant::now();
     let backdrops = Backdrops::none();
 
     // Warm up caches and the toast path before measuring.
-    render(&mut fb, &text, &state, &catalog, &layout, &backdrops, now);
-    state.overlay = Overlay::None;
-    render(&mut fb, &text, &state, &catalog, &layout, &backdrops, now);
-    state.overlay = Overlay::Menu;
+    render(&mut fb, &text, &state, &catalog, &layout, &backdrops, None, false, now);
+    state.route = Route::Games;
+    render(&mut fb, &text, &state, &catalog, &layout, &backdrops, None, false, now);
+    state.route = start_core::Route::Menu;
 
     ALLOCATIONS.store(0, Ordering::SeqCst);
     MEASURING.store(true, Ordering::SeqCst);
-    render(&mut fb, &text, &state, &catalog, &layout, &backdrops, now);
+    render(&mut fb, &text, &state, &catalog, &layout, &backdrops, None, false, now);
     MEASURING.store(false, Ordering::SeqCst);
     let allocations = ALLOCATIONS.load(Ordering::SeqCst);
 

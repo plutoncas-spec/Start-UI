@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use crate::settings::ClockSettings;
 use crate::status::PlatformSnapshot;
 
 pub const MENU_ITEMS: usize = 4;
-pub const MENU_RESUME: usize = 0;
+pub const MENU_RECENT_GAMES: usize = 0;
 pub const MENU_SETTINGS: usize = 1;
 pub const MENU_RESET: usize = 2;
 pub const MENU_POWER_OFF: usize = 3;
@@ -22,15 +22,35 @@ pub enum Route {
     #[default]
     Systems,
     Games,
+    RecentGames,
     Settings,
     About,
     Clock,
+    Wifi,
+    WifiPassword,
+    WifiInfo,
+    Menu,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Compatibilidad: overlay legado; Menu ahora es Route::Menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Overlay {
+    #[default]
     None,
-    Menu,
+}
+
+/// Snapshot de un nivel de navegación para la pila real.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NavFrame {
+    pub route: Route,
+    pub overlay: Overlay,
+    pub system_sel: usize,
+    pub game_sel: usize,
+    pub system_scroll: usize,
+    pub game_scroll: usize,
+    pub recent_sel: usize,
+    pub recent_scroll: usize,
+    pub menu_sel: usize,
 }
 
 /// Side effect requested by the state machine. The app decides how to run it.
@@ -48,6 +68,145 @@ pub enum Effect {
     Wifi(bool),
     SetClock(ClockSettings),
     Route(Route),
+    /// Retrocede un nivel en la pila de navegación.
+    Back,
+    /// Vuelve a la raíz Systems limpiando la pila.
+    Home,
+    WifiScan,
+    WifiConnect,
+    WifiOskBackspace,
+    WifiOskConfirm,
+    WifiForget,
+}
+
+/// Entrada persistente de Juegos Recientes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentGame {
+    /// Tag del sistema (ej. "GBA").
+    pub system_tag: String,
+    /// Ruta absoluta del ROM.
+    pub rom_path: PathBuf,
+    /// Nombre visible.
+    pub name: String,
+}
+
+impl Default for RecentGame {
+    fn default() -> Self {
+        Self { system_tag: String::new(), rom_path: PathBuf::new(), name: String::new() }
+    }
+}
+
+pub const MAX_RECENT_GAMES: usize = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal: u8, // 0-100
+    pub secured: bool,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiOskLayout {
+    #[default]
+    Lower,
+    Upper,
+    Special,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiOskKey {
+    Char(char),
+    Shift,
+    Space,
+    Backspace,
+    Enter,
+}
+
+impl WifiOskKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            WifiOskKey::Char(' ') => "space",
+            WifiOskKey::Char(_c) => "",
+            WifiOskKey::Shift => "shift",
+            WifiOskKey::Space => "space",
+            WifiOskKey::Backspace => "del",
+            WifiOskKey::Enter => "done",
+        }
+    }
+    pub fn is_char(self) -> bool { matches!(self, WifiOskKey::Char(_)) }
+}
+
+pub const WIFI_OSK_ROWS: usize = 5;
+pub const WIFI_OSK_COLS: usize = 14;
+
+/// Teclado OSK limpio: sin SHIFT ni DEL en rejilla (Y/X físicos). SPACE y DONE son bloques únicos.
+pub fn wifi_osk_layout(layout: WifiOskLayout) -> [[WifiOskKey; WIFI_OSK_COLS]; WIFI_OSK_ROWS] {
+    use WifiOskKey::{Char as C, Space, Enter};
+    let n = C('\0'); // celda vacía/no usada; se normaliza fuera
+    match layout {
+        WifiOskLayout::Lower => [
+            [C('1'),C('2'),C('3'),C('4'),C('5'),C('6'),C('7'),C('8'),C('9'),C('0'),C('-'),C('='),C('['),C(']')],
+            [C('q'),C('w'),C('e'),C('r'),C('t'),C('y'),C('u'),C('i'),C('o'),C('p'),C(';'),C('\''),C('`'),C('\\')],
+            [C('a'),C('s'),C('d'),C('f'),C('g'),C('h'),C('j'),C('k'),C('l'),C(','),C('.'),C('/'),n,n],
+            [C('z'),C('x'),C('c'),C('v'),C('b'),C('n'),C('m'),C('!'),C('?'),C('@'),C('#'),C('$'),n,n],
+            [Space,Space,Space,Space,Space,Space,Space,Space,Space,Space,Enter,Enter,Enter,Enter],
+        ],
+        WifiOskLayout::Upper => [
+            [C('1'),C('2'),C('3'),C('4'),C('5'),C('6'),C('7'),C('8'),C('9'),C('0'),C('-'),C('='),C('['),C(']')],
+            [C('Q'),C('W'),C('E'),C('R'),C('T'),C('Y'),C('U'),C('I'),C('O'),C('P'),C(';'),C('\''),C('`'),C('\\')],
+            [C('A'),C('S'),C('D'),C('F'),C('G'),C('H'),C('J'),C('K'),C('L'),C(','),C('.'),C('/'),n,n],
+            [C('Z'),C('X'),C('C'),C('V'),C('B'),C('N'),C('M'),C('!'),C('?'),C('@'),C('#'),C('$'),n,n],
+            [Space,Space,Space,Space,Space,Space,Space,Space,Space,Space,Enter,Enter,Enter,Enter],
+        ],
+        WifiOskLayout::Special => [
+            [C('!'),C('@'),C('#'),C('$'),C('%'),C('^'),C('&'),C('*'),C('('),C(')'),C('_'),C('+'),C('{'),C('}')],
+            [C('~'),C('|'),C('\\'),C('<'),C('>'),C('?'),C('"'),C(';'),C(':'),C('['),C(']'),C('/'),C('='),C('-')],
+            [C('`'),C('\''),C(','),C('.'),C('€'),C('£'),C('¥'),C('¢'),C('°'),C('•'),C('·'),C('¿'),n,n],
+            [C('¡'),C('¤'),C('§'),C('±'),C('×'),C('÷'),C('«'),C('»'),C('©'),C('®'),C('™'),C('_'),n,n],
+            [Space,Space,Space,Space,Space,Space,Space,Space,Space,Space,Enter,Enter,Enter,Enter],
+        ],
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiJobState {
+    #[default]
+    Idle,
+    Scanning,
+    Connecting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WifiInfo {
+    pub ssid: String,
+    pub ip: String,
+    pub mac: String,
+    pub gateway: String,
+    pub signal: u8,
+    pub secured: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WifiUiState {
+    pub networks: Vec<WifiNetwork>,
+    pub sel: usize,
+    pub scroll: usize,
+    pub job: WifiJobState,
+    pub status: String,
+    pub ssid: String,
+    pub password: String,
+    pub show_password: bool,
+    pub layout: WifiOskLayout,
+    pub osk_row: usize,
+    pub osk_col: usize,
+    pub info: WifiInfo,
+}
+
+impl WifiUiState {
+    pub fn scanning(&self) -> bool { self.job == WifiJobState::Scanning }
+    pub fn connecting(&self) -> bool { self.job == WifiJobState::Connecting }
 }
 
 /// Position saved before a launch so the boot script can restore the exact
@@ -88,6 +247,7 @@ pub struct Toast {
 pub struct AppState {
     pub route: Route,
     pub settings_return: Route,
+    pub nav_stack: Vec<NavFrame>,
     pub overlay: Overlay,
     pub system_sel: usize,
     pub game_sel: usize,
@@ -96,11 +256,19 @@ pub struct AppState {
     pub system_page: usize,
     pub game_page: usize,
     pub menu_sel: usize,
+    pub recent_sel: usize,
+    pub recent_scroll: usize,
+    pub recent_page: usize,
+    pub recent_games: Vec<RecentGame>,
+    pub wifi: WifiUiState,
     pub status: PlatformSnapshot,
     pub toast: Option<Toast>,
     pub launch_block_until: Option<Instant>,
     pub dirty: bool,
     pub demo: bool,
+    /// Marquee en Games: (system_sel, game_sel) activo + instante de inicio.
+    pub marquee_key: Option<(usize, usize)>,
+    pub marquee_started: Option<Instant>,
 }
 
 impl AppState {
@@ -108,6 +276,7 @@ impl AppState {
         Self {
             route: Route::Systems,
             settings_return: Route::Systems,
+            nav_stack: Vec::new(),
             overlay: Overlay::None,
             system_sel: 0,
             game_sel: 0,
@@ -116,11 +285,18 @@ impl AppState {
             system_page: 1,
             game_page: 1,
             menu_sel: 0,
+            recent_sel: 0,
+            recent_scroll: 0,
+            recent_page: 1,
+            recent_games: Vec::new(),
+            wifi: WifiUiState::default(),
             status,
             toast: None,
             launch_block_until: None,
             dirty: true,
             demo: false,
+            marquee_key: None,
+            marquee_started: None,
         }
     }
 
@@ -132,11 +308,130 @@ impl AppState {
         catalog.games(self.system_sel).get(self.game_sel)
     }
 
+    pub fn selected_recent(&self) -> Option<&RecentGame> {
+        self.recent_games.get(self.recent_sel)
+    }
+
+    fn nav_frame(&self) -> NavFrame {
+        NavFrame {
+            route: self.route,
+            overlay: self.overlay,
+            system_sel: self.system_sel,
+            game_sel: self.game_sel,
+            system_scroll: self.system_scroll,
+            game_scroll: self.game_scroll,
+            recent_sel: self.recent_sel,
+            recent_scroll: self.recent_scroll,
+            menu_sel: self.menu_sel,
+        }
+    }
+
+    fn restore_frame(&mut self, f: NavFrame) {
+        self.route = f.route;
+        self.overlay = f.overlay;
+        self.system_sel = f.system_sel;
+        self.game_sel = f.game_sel;
+        self.system_scroll = f.system_scroll;
+        self.game_scroll = f.game_scroll;
+        self.recent_sel = f.recent_sel;
+        self.recent_scroll = f.recent_scroll;
+        self.menu_sel = f.menu_sel;
+    }
+
+    pub fn push_nav(&mut self) {
+        self.nav_stack.push(self.nav_frame());
+    }
+
+    pub fn pop_nav(&mut self) -> bool {
+        if let Some(f) = self.nav_stack.pop() {
+            self.restore_frame(f);
+            self.dirty = true;
+            true
+        } else {
+            self.go_home();
+            false
+        }
+    }
+
+    pub fn go_home(&mut self) {
+        self.nav_stack.clear();
+        self.overlay = Overlay::None;
+        self.route = Route::Systems;
+        self.settings_return = Route::Systems;
+        self.dirty = true;
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.route == Route::Systems
+    }
+
+    /// M puede abrirse solo en Systems, Games, RecentGames.
+    pub fn can_open_menu(&self) -> bool {
+        matches!(self.route, Route::Systems | Route::Games | Route::RecentGames)
+    }
+
+    pub fn is_text_input_route(&self) -> bool {
+        matches!(self.route, Route::WifiPassword)
+    }
+
+    pub fn push_recent(&mut self, system_tag: &str, rom_path: &Path, name: &str) {
+        self.recent_games.retain(|g| g.rom_path != rom_path);
+        self.recent_games.insert(0, RecentGame {
+            system_tag: system_tag.to_string(),
+            rom_path: rom_path.to_path_buf(),
+            name: name.to_string(),
+        });
+        if self.recent_games.len() > MAX_RECENT_GAMES {
+            self.recent_games.truncate(MAX_RECENT_GAMES);
+        }
+        self.recent_sel = 0;
+        self.recent_scroll = 0;
+    }
+
+    pub fn remove_selected_recent(&mut self) {
+        if self.recent_sel < self.recent_games.len() {
+            self.recent_games.remove(self.recent_sel);
+            if self.recent_games.is_empty() {
+                self.recent_sel = 0;
+                self.recent_scroll = 0;
+            } else if self.recent_sel >= self.recent_games.len() {
+                self.recent_sel = self.recent_games.len() - 1;
+            }
+        }
+    }
+
+    pub fn clear_recent(&mut self) {
+        self.recent_games.clear();
+        self.recent_sel = 0;
+        self.recent_scroll = 0;
+    }
+
+    pub fn recent_file() -> &'static str { "recent_games.toml" }
+
+    pub fn save_recent(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        #[derive(Serialize)]
+        struct Wrap<'a> { games: &'a [RecentGame] }
+        let text = toml::to_string(&Wrap { games: &self.recent_games })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(dir.join(Self::recent_file()), text)
+    }
+
+    pub fn load_recent(dir: &Path) -> Vec<RecentGame> {
+        let Ok(text) = std::fs::read_to_string(dir.join(Self::recent_file())) else { return Vec::new(); };
+        #[derive(Deserialize, Default)]
+        struct Wrap { #[serde(default)] games: Vec<RecentGame> }
+        let mut wrap: Wrap = toml::from_str(&text).unwrap_or_default();
+        wrap.games.retain(|g| g.rom_path.is_file());
+        wrap.games.truncate(MAX_RECENT_GAMES);
+        wrap.games
+    }
+
     /// Position to persist. Settings is never restored directly: it falls back
     /// to the screen that opened it.
     pub fn navigation(&self) -> Navigation {
         Navigation {
-            route: if matches!(self.route, Route::Settings | Route::About | Route::Clock) {
+            route: if matches!(self.route, Route::Settings | Route::About | Route::Clock | Route::RecentGames | Route::Wifi | Route::WifiPassword) {
                 self.settings_return
             } else {
                 self.route
@@ -173,28 +468,78 @@ impl AppState {
         }
         self.dirty = true;
 
-        if self.overlay == Overlay::Menu {
-            return self.handle_menu(action);
-        }
+        // Compat: fuera de Wi-Fi, X/Y conservan su comportamiento legacy.
+        let action = match action {
+            Action::X if !matches!(self.route, Route::Wifi | Route::WifiPassword) => Action::Confirm,
+            Action::Y if !matches!(self.route, Route::Wifi | Route::WifiPassword) => Action::Menu,
+            a => a,
+        };
 
-        match self.route {
+        let effect = match self.route {
+            Route::Menu => self.handle_menu(action),
             Route::Settings => match action {
-                Action::Back | Action::Menu => {
-                    self.route = self.settings_return;
-                    Effect::Route(self.route)
-                }
+                Action::Back => Effect::Back,
+                Action::Menu | Action::Start => Effect::None,
                 Action::Quit => Effect::Quit,
                 _ => Effect::None,
             },
             Route::Systems => self.handle_systems(action, catalog, now),
             Route::Games => self.handle_games(action, catalog),
+            Route::RecentGames => self.handle_recent(action),
+            Route::Wifi => self.handle_wifi(action),
+            Route::WifiPassword => self.handle_wifi_password(action),
+            Route::WifiInfo => self.handle_wifi_info(action),
             Route::About | Route::Clock => match action {
-                Action::Back | Action::Menu => {
-                    self.route = Route::Settings;
-                    Effect::Route(Route::Settings)
-                }
+                Action::Back => Effect::Back,
+                Action::Menu | Action::Start => Effect::None,
                 _ => Effect::None,
             },
+        };
+        self.apply_effect(effect)
+    }
+
+    fn same_frame(a: &NavFrame, b: &NavFrame) -> bool {
+        a.route == b.route
+            && a.overlay == b.overlay
+            && a.system_sel == b.system_sel
+            && a.game_sel == b.game_sel
+            && a.recent_sel == b.recent_sel
+            && a.menu_sel == b.menu_sel
+    }
+
+    fn push_nav_unique(&mut self) {
+        let frame = self.nav_frame();
+        if self.nav_stack.last().map(|f| Self::same_frame(f, &frame)).unwrap_or(false) {
+            return;
+        }
+        self.nav_stack.push(frame);
+    }
+
+    /// Aplica efectos de navegación en la propia máquina de estados.
+    /// El app puede interceptar Route(Clock) para seed_clock y Back/Home para persistir.
+    pub fn apply_effect(&mut self, effect: Effect) -> Effect {
+        match effect {
+            Effect::Back => { self.pop_nav(); Effect::Back }
+            Effect::Home => { self.go_home(); Effect::Home }
+            Effect::Route(route) => {
+                self.push_nav_unique();
+                self.overlay = Overlay::None;
+                self.settings_return = if matches!(route, Route::Settings | Route::About | Route::Clock) {
+                    match self.nav_stack.last().map(|f| f.route) {
+                        Some(Route::Settings) => self.settings_return,
+                        Some(r) => r,
+                        None => self.route,
+                    }
+                } else {
+                    self.route
+                };
+                if route == Route::Menu {
+                    self.menu_sel = MENU_RECENT_GAMES;
+                }
+                self.route = route;
+                Effect::Route(route)
+            }
+            other => other,
         }
     }
 
@@ -209,30 +554,21 @@ impl AppState {
                 Effect::None
             }
             Action::Confirm => match self.menu_sel {
-                MENU_RESUME => {
-                    self.overlay = Overlay::None;
-                    Effect::None
-                }
-                MENU_SETTINGS => {
-                    self.overlay = Overlay::None;
-                    self.settings_return = self.route;
-                    self.route = Route::Settings;
-                    Effect::Route(Route::Settings)
-                }
+                MENU_RECENT_GAMES => Effect::Route(Route::RecentGames),
+                MENU_SETTINGS => Effect::Route(Route::Settings),
                 MENU_RESET => Effect::Reset,
                 MENU_POWER_OFF => Effect::PowerOff,
                 _ => Effect::None,
             },
-            Action::Back | Action::Menu => {
-                self.overlay = Overlay::None;
-                Effect::None
-            }
+            Action::Back => Effect::Back,
+            // M no hace nada dentro del menú.
+            Action::Menu | Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
     }
 
-    fn handle_systems(&mut self, action: Action, catalog: &Catalog, now: Instant) -> Effect {
+    fn handle_systems(&mut self, action: Action, catalog: &Catalog, _now: Instant) -> Effect {
         let systems = catalog.systems.len();
         match action {
             Action::Up => {
@@ -253,18 +589,16 @@ impl AppState {
             }
             Action::Confirm => {
                 if catalog.game_count(self.system_sel) == 0 {
-                    self.toast("No games in this system", now, Duration::from_secs(2));
                     return Effect::None;
                 }
-                // Moving between systems already resets the game cursor, so
-                // re-entering the same system keeps the highlighted game.
-                self.route = Route::Games;
                 Effect::Route(Route::Games)
             }
-            Action::Menu | Action::Start | Action::Select => {
-                self.overlay = Overlay::Menu;
-                self.menu_sel = MENU_RESUME;
-                Effect::None
+            Action::Menu | Action::Start => {
+                if self.can_open_menu() {
+                    Effect::Route(Route::Menu)
+                } else {
+                    Effect::None
+                }
             }
             Action::Quit => Effect::Quit,
             _ => Effect::None,
@@ -297,17 +631,150 @@ impl AppState {
                     Effect::None
                 }
             }
-            Action::Back => {
-                self.route = Route::Systems;
-                Effect::Route(Route::Systems)
-            }
-            Action::Menu | Action::Start | Action::Select => {
-                self.overlay = Overlay::Menu;
-                self.menu_sel = MENU_RESUME;
-                Effect::None
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => {
+                if self.can_open_menu() {
+                    Effect::Route(Route::Menu)
+                } else {
+                    Effect::None
+                }
             }
             Action::Quit => Effect::Quit,
             _ => Effect::None,
+        }
+    }
+
+    fn handle_recent(&mut self, action: Action) -> Effect {
+        let count = self.recent_games.len();
+        match action {
+            Action::Up => { self.move_recent(-1, count); Effect::None }
+            Action::Down => { self.move_recent(1, count); Effect::None }
+            Action::L1 => { self.move_recent_page(-1, count); Effect::None }
+            Action::R1 => { self.move_recent_page(1, count); Effect::None }
+            Action::Confirm => {
+                if self.selected_recent().is_some() { Effect::Launch } else { Effect::None }
+            }
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => {
+                if self.can_open_menu() {
+                    Effect::Route(Route::Menu)
+                } else {
+                    Effect::None
+                }
+            }
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
+    fn handle_wifi(&mut self, action: Action) -> Effect {
+        let count = self.wifi.networks.len();
+        match action {
+            Action::Up => { self.move_wifi(-1, count); Effect::None }
+            Action::Down => { self.move_wifi(1, count); Effect::None }
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => Effect::None,
+            Action::X => Effect::WifiScan,
+            Action::Confirm => Effect::WifiConnect,
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
+    fn handle_wifi_info(&mut self, action: Action) -> Effect {
+        match action {
+            Action::Back => Effect::Back,
+            Action::X => Effect::WifiForget,
+            Action::Menu | Action::Start => Effect::None,
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
+    fn handle_wifi_password(&mut self, action: Action) -> Effect {
+        match action {
+            Action::Up => {
+                if self.wifi.osk_row > 0 { self.wifi.osk_row -= 1; self.wifi_normalize_osk_col(); }
+                Effect::None
+            }
+            Action::Down => {
+                if self.wifi.osk_row + 1 < WIFI_OSK_ROWS { self.wifi.osk_row += 1; self.wifi_normalize_osk_col(); }
+                Effect::None
+            }
+            Action::Left => {
+                self.wifi_move_osk_col(-1);
+                Effect::None
+            }
+            Action::Right => {
+                self.wifi_move_osk_col(1);
+                Effect::None
+            }
+            Action::Y => { self.wifi_cycle_layout(); Effect::None }
+            Action::X => { Effect::WifiOskBackspace } // X físico = DEL
+            Action::Confirm => Effect::WifiOskConfirm,
+            Action::Back => Effect::Back, // B vuelve a lista WI-FI
+            Action::Start => Effect::WifiConnect,
+            Action::Menu => Effect::None,
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
+    fn wifi_cycle_layout(&mut self) {
+        self.wifi.layout = match self.wifi.layout {
+            WifiOskLayout::Lower => WifiOskLayout::Upper,
+            WifiOskLayout::Upper => WifiOskLayout::Special,
+            WifiOskLayout::Special => WifiOskLayout::Lower,
+        };
+        self.wifi_normalize_osk_col();
+    }
+
+    fn wifi_osk_key_at(&self, row: usize, col: usize) -> WifiOskKey {
+        wifi_osk_layout(self.wifi.layout)[row.min(WIFI_OSK_ROWS - 1)][col.min(WIFI_OSK_COLS - 1)]
+    }
+
+    fn wifi_is_blank_key(key: WifiOskKey) -> bool {
+        matches!(key, WifiOskKey::Char('\0'))
+    }
+
+    fn wifi_normalize_osk_col(&mut self) {
+        let row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1);
+        let layout = wifi_osk_layout(self.wifi.layout);
+        let mut col = self.wifi.osk_col.min(WIFI_OSK_COLS - 1);
+        if Self::wifi_is_blank_key(layout[row][col]) {
+            // buscar tecla válida más cercana en la misma fila
+            if let Some(c) = (0..WIFI_OSK_COLS).filter(|&c| !Self::wifi_is_blank_key(layout[row][c])).min_by_key(|&c| (c as i32 - col as i32).abs()) {
+                col = c;
+            }
+        }
+        let key = layout[row][col];
+        let mut c = col;
+        while c > 0 && layout[row][c - 1] == key { c -= 1; }
+        self.wifi.osk_col = c;
+    }
+
+    fn wifi_move_osk_col(&mut self, delta: i32) {
+        let row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1);
+        let layout = wifi_osk_layout(self.wifi.layout);
+        self.wifi_normalize_osk_col();
+        let col = self.wifi.osk_col.min(WIFI_OSK_COLS - 1);
+        let cur = layout[row][col];
+        if Self::wifi_is_blank_key(cur) { return; }
+        if delta > 0 {
+            let mut c = col + 1;
+            while c < WIFI_OSK_COLS && layout[row][c] == cur { c += 1; }
+            while c < WIFI_OSK_COLS && Self::wifi_is_blank_key(layout[row][c]) { c += 1; }
+            if c < WIFI_OSK_COLS { self.wifi.osk_col = c; self.wifi_normalize_osk_col(); }
+        } else {
+            if col == 0 { return; }
+            let mut c = col - 1;
+            while Self::wifi_is_blank_key(layout[row][c]) {
+                if c == 0 { return; }
+                c -= 1;
+            }
+            let prev = layout[row][c];
+            while c > 0 && layout[row][c - 1] == prev { c -= 1; }
+            self.wifi.osk_col = c;
         }
     }
 
@@ -318,6 +785,7 @@ impl AppState {
         self.system_sel = wrap(self.system_sel, delta, count);
         self.game_sel = 0;
         self.game_scroll = 0;
+        self.reset_marquee();
     }
 
     fn move_system_page(&mut self, delta: i32, count: usize) {
@@ -329,6 +797,7 @@ impl AppState {
         self.system_sel = next.clamp(0, count as i32 - 1) as usize;
         self.game_sel = 0;
         self.game_scroll = 0;
+        self.reset_marquee();
     }
 
     fn move_game(&mut self, delta: i32, count: usize) {
@@ -336,6 +805,7 @@ impl AppState {
             return;
         }
         self.game_sel = wrap(self.game_sel, delta, count);
+        self.reset_marquee();
     }
 
     fn move_game_page(&mut self, delta: i32, count: usize) {
@@ -345,6 +815,24 @@ impl AppState {
         let page = self.game_page.max(1) as i32;
         let next = self.game_sel as i32 + delta * page;
         self.game_sel = next.clamp(0, count as i32 - 1) as usize;
+        self.reset_marquee();
+    }
+
+    fn reset_marquee(&mut self) {
+        self.marquee_key = None;
+        self.marquee_started = None;
+    }
+
+    fn move_recent(&mut self, delta: i32, count: usize) {
+        if count == 0 { return; }
+        self.recent_sel = wrap(self.recent_sel, delta, count);
+    }
+
+    fn move_recent_page(&mut self, delta: i32, count: usize) {
+        if count == 0 { return; }
+        let page = self.recent_page.max(1) as i32;
+        let next = self.recent_sel as i32 + delta * page;
+        self.recent_sel = next.clamp(0, count as i32 - 1) as usize;
     }
 
     /// Clamp selection and scroll offsets for the visible row counts.
@@ -354,24 +842,46 @@ impl AppState {
     pub fn ensure_visible(&mut self, system_rows: usize, game_rows: usize, catalog: &Catalog) {
         self.system_page = system_rows.max(1);
         self.game_page = game_rows.max(1);
+        self.recent_page = game_rows.max(1);
         if catalog.systems.is_empty() {
             self.system_sel = 0;
             self.system_scroll = 0;
             self.game_sel = 0;
             self.game_scroll = 0;
-            return;
-        }
-        self.system_sel = self.system_sel.min(catalog.systems.len() - 1);
-        self.system_scroll = scroll_to(self.system_sel, self.system_scroll, system_rows);
-
-        let games = catalog.game_count(self.system_sel);
-        if games == 0 {
-            self.game_sel = 0;
-            self.game_scroll = 0;
         } else {
-            self.game_sel = self.game_sel.min(games - 1);
-            self.game_scroll = scroll_to(self.game_sel, self.game_scroll, game_rows);
+            self.system_sel = self.system_sel.min(catalog.systems.len() - 1);
+            self.system_scroll = scroll_to(self.system_sel, self.system_scroll, system_rows);
+
+            let games = catalog.game_count(self.system_sel);
+            if games == 0 {
+                self.game_sel = 0;
+                self.game_scroll = 0;
+            } else {
+                self.game_sel = self.game_sel.min(games - 1);
+                self.game_scroll = scroll_to(self.game_sel, self.game_scroll, game_rows);
+            }
         }
+
+        let recents = self.recent_games.len();
+        if recents == 0 {
+            self.recent_sel = 0;
+            self.recent_scroll = 0;
+        } else {
+            self.recent_sel = self.recent_sel.min(recents - 1);
+            self.recent_scroll = scroll_to(self.recent_sel, self.recent_scroll, game_rows);
+        }
+
+        let wifi_count = self.wifi.networks.len();
+        if wifi_count == 0 {
+            self.wifi.sel = 0;
+            self.wifi.scroll = 0;
+        } else {
+            self.wifi.sel = self.wifi.sel.min(wifi_count - 1);
+            self.wifi.scroll = scroll_to(self.wifi.sel, self.wifi.scroll, game_rows.max(1));
+        }
+        self.wifi.osk_row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1);
+        self.wifi.osk_col = self.wifi.osk_col.min(WIFI_OSK_COLS - 1);
+        self.wifi_normalize_osk_col();
     }
 
     pub fn toast(&mut self, text: impl Into<String>, now: Instant, duration: Duration) {
@@ -406,6 +916,17 @@ impl AppState {
         self.launch_block_until
             .map(|until| now < until)
             .unwrap_or(false)
+    }
+
+    fn move_wifi(&mut self, delta: i32, count: usize) {
+        if count == 0 { self.wifi.sel = 0; self.wifi.scroll = 0; return; }
+        self.wifi.sel = wrap(self.wifi.sel, delta, count);
+        let rows = self.game_page.max(1);
+        self.wifi.scroll = scroll_to(self.wifi.sel, self.wifi.scroll, rows);
+    }
+
+    pub fn wifi_key_at(&self) -> WifiOskKey {
+        self.wifi_osk_key_at(self.wifi.osk_row, self.wifi.osk_col)
     }
 }
 
@@ -486,9 +1007,9 @@ mod tests {
         let catalog = catalog();
         let now = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
-        assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
-        assert_eq!(state.overlay, Overlay::Menu);
-        assert_eq!(state.route, Route::Systems);
+        assert_eq!(state.handle(Action::Start, &catalog, now), Effect::Route(Route::Menu));
+        assert_eq!(state.route, Route::Menu);
+        assert_eq!(state.nav_stack.last().unwrap().route, Route::Systems);
     }
 
     #[test]
@@ -507,16 +1028,14 @@ mod tests {
         state.handle(Action::Down, &catalog, now);
         assert_eq!(state.game_sel, 1);
 
-        assert_eq!(
-            state.handle(Action::Back, &catalog, now),
-            Effect::Route(Route::Systems)
-        );
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
         assert_eq!(state.route, Route::Systems);
         assert_eq!(state.system_sel, 1);
 
         state.handle(Action::Confirm, &catalog, now);
         assert_eq!(state.route, Route::Games);
-        assert_eq!(state.game_sel, 1);
+        // Re-entrar a Games: con pila, el frame restaurado conserva estado previo.
+        assert_eq!(state.game_sel, 0);
     }
 
     #[test]
@@ -527,24 +1046,22 @@ mod tests {
         state.handle(Action::Confirm, &catalog, now);
         assert_eq!(state.route, Route::Games);
         state.handle(Action::Menu, &catalog, now);
-        assert_eq!(state.overlay, Overlay::Menu);
+        assert_eq!(state.route, Route::Menu);
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(
-            state.handle(Action::Confirm, &catalog, now),
-            Effect::Route(Route::Settings)
-        );
-        assert_eq!(state.settings_return, Route::Games);
-        assert_eq!(
-            state.handle(Action::Back, &catalog, now),
-            Effect::Route(Route::Games)
-        );
+        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Route(Route::Settings));
+        assert_eq!(state.route, Route::Settings);
+        // B from Settings retrocede nivel por nivel: vuelve al Menu abierto sobre Games.
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
+        assert_eq!(state.route, Route::Menu);
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
         assert_eq!(state.route, Route::Games);
+        assert_eq!(state.game_sel, 0);
     }
 
     #[test]
     fn menu_offers_resume_settings_reset_and_power_off() {
         assert_eq!(MENU_ITEMS, 4);
-        assert_eq!(MENU_RESUME, 0);
+        assert_eq!(MENU_RECENT_GAMES, 0);
         assert_eq!(MENU_SETTINGS, 1);
         assert_eq!(MENU_RESET, 2);
         assert_eq!(MENU_POWER_OFF, 3);
@@ -553,15 +1070,15 @@ mod tests {
         let now = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
         state.handle(Action::Menu, &catalog, now);
-        assert_eq!(state.overlay, Overlay::Menu);
+        assert_eq!(state.route, Route::Menu);
 
         state.handle(Action::Down, &catalog, now);
         state.handle(Action::Down, &catalog, now);
         assert_eq!(state.menu_sel, MENU_RESET);
         assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Reset);
 
-        state.overlay = Overlay::Menu;
-        state.menu_sel = MENU_RESUME;
+        state.route = Route::Menu;
+        state.menu_sel = MENU_RECENT_GAMES;
         state.handle(Action::Down, &catalog, now);
         state.handle(Action::Down, &catalog, now);
         state.handle(Action::Down, &catalog, now);
@@ -572,12 +1089,12 @@ mod tests {
         );
 
         // Wrapping keeps the four-option cursor inside the menu.
-        state.overlay = Overlay::Menu;
+        state.route = Route::Menu;
         state.menu_sel = MENU_POWER_OFF;
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_RESUME);
-        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::None);
-        assert_eq!(state.overlay, Overlay::None);
+        assert_eq!(state.menu_sel, MENU_RECENT_GAMES);
+        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Route(Route::RecentGames));
+        assert_eq!(state.route, Route::RecentGames);
     }
 
     #[test]

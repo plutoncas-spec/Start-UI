@@ -30,6 +30,22 @@ pub use host::{default_dirs, LibretroCore};
 pub use input::{retro_mask, Hotkeys, Pad, PadButton};
 pub use persist::{atomic_write, png_rgb, safe_name, Store, SAVE_EXT, THUMB_H, THUMB_W};
 pub use session::{run, Launch};
+
+/// Comprueba `resume.state` (slot 0) usando la misma ruta canónica que el player.
+/// `system` y `rom` deben ser los mismos valores usados por `Outcome::Launch`/`Launch`.
+pub fn has_resume(system: &str, rom: &std::path::Path) -> bool {
+    start_core::has_resume(system, rom)
+}
+
+/// Borra solo `resume.state` (slot 0) y su thumbnail. Conserva `.srm` y slots 1..=9.
+/// `system` y `rom` deben ser los mismos valores usados por `Outcome::Launch`.
+pub fn clear_resume(system: &str, rom: &std::path::Path) -> std::io::Result<()> {
+    let root = std::env::var_os("START_SD")
+        .or_else(|| std::env::var_os("SDCARD_PATH"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/mnt/sdcard"));
+    Store::clear_resume_for(root, system, rom)
+}
 // El menú in-game se compondrá sobre el frame del core con este renderizador.
 pub use start_ui::{render_in_game, render_overlays, InGameMenu, IN_GAME_ITEMS};
 pub use video::{blit_nearest, fit_rect, thumbnail_rgb, OUT_H, OUT_W};

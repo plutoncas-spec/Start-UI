@@ -218,6 +218,10 @@ impl Gpu {
 
             gl_viewport(0, 0, w, h);
             gl_clear_color(0.0, 0.0, 0.0, 1.0);
+            gl_clear(GL_COLOR_BUFFER_BIT);
+            egl_swap_buffers(display, surface);
+            gl_clear(GL_COLOR_BUFFER_BIT);
+            egl_swap_buffers(display, surface);
             let mut tex = 0u32;
             gl_gen_textures(1, &mut tex);
             gl_bind_texture(GL_TEXTURE_2D, tex);
@@ -225,6 +229,9 @@ impl Gpu {
             gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl_pixel_storei(0x0CF5 /*UNPACK_ALIGNMENT*/, 1);
+            let zero_tex = [0u32; 4];
+            gl_tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA as GLint, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero_tex.as_ptr().cast());
 
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
             let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uBright;uniform float uPhosphor;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=vec3(c.b,c.g,c.r);rgb=mix(rgb,vec3(1.0),clamp(uPhosphor,0.0,1.0))*uBright;gl_FragColor=vec4(clamp(rgb,0.0,1.0),c.a);}\0";

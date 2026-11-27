@@ -13,7 +13,8 @@ use start_gfx::{Color, Framebuffer};
 use crate::gpu::Gpu;
 
 /// Transición activa (solo constante interna, sin opción en Settings).
-pub const ACTIVE_TRANSITION: TransitionKind = TransitionKind::StartCrt;
+/// Alternar aquí para pruebas: Fade | Zoom | Cartridge | StartCrt.
+pub const ACTIVE_TRANSITION: TransitionKind = TransitionKind::Fade;
 
 /// Duración fija de transición (~0.28s a 60 FPS).
 pub const TRANSITION_DURATION: Duration = Duration::from_millis(280);

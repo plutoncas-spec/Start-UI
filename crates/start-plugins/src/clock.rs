@@ -112,9 +112,10 @@ impl Module for ClockModule {
         );
     }
 
-    fn handle(&mut self, action: Action, ctx: &ModuleCtx<'_>) -> Effect {
+    fn handle(&mut self, action: Action, _ctx: &ModuleCtx<'_>) -> Effect {
         match action {
-            Action::Back | Action::Menu => Effect::Route(ctx.back_route),
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => Effect::None,
             Action::Up => {
                 self.sel = (self.sel + CLOCK_ITEMS - 1) % CLOCK_ITEMS;
                 Effect::None
@@ -332,7 +333,7 @@ mod tests {
         }));
         assert_eq!(
             module.handle(Action::Back, &ctx(&state, &catalog, &paths)),
-            Effect::Route(Route::Settings)
+            Effect::Back
         );
         const { assert!(TZ_MAX == 14 && TZ_MIN == -12) };
     }

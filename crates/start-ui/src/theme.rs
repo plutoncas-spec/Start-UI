@@ -6,6 +6,14 @@ pub const FG: Color = Color::FG;
 pub const SELECTED: Color = Color::rgb(255, 255, 255);
 pub const MUTED: Color = Color::MUTED;
 pub const DIM: Color = Color::DIM;
+/// Cabecera: mitad entre gris actual (172,172,172) y blanco (255,255,255).
+/// ((255+172)/2, (255+172)/2, (255+172)/2) = (213,213,213)
+pub const HEADER: Color = Color::rgb(213, 213, 213);
+/// Gris intermedio anterior de cabeceras/etiquetas: 50/50 entre blanco (255,255,255) y gris original de etiquetas (DIM 90,90,90).
+/// ((255+90)/2, (255+90)/2, (255+90)/2) = (172,172,172)
+pub const BADGE_LABEL: Color = Color::rgb(172, 172, 172);
+/// "UI" en cabecera START-UI.
+pub const HEADER_UI: Color = Color::rgb(0x87, 0x4B, 0xFF);
 pub const FAINT: Color = Color::FAINT;
 pub const ACCENT: Color = Color::ACCENT;
 pub const ACCENT_DIM: Color = Color::ACCENT_DIM;

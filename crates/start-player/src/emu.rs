@@ -94,22 +94,67 @@ pub fn save_slot(core: &mut impl RetroCore, store: &Store, slot: u8) -> PlayerRe
 
 /// Guarda `resume.state` y la SRAM antes de soltar el core.
 pub fn save_resume(core: &mut impl RetroCore, store: &Store) -> PlayerResult<()> {
-    save_slot(core, store, 0)?;
+    let state = core.serialize()?;
+    let (pixels, width, height) = {
+        let (pixels, width, height) = core.video();
+        (pixels.to_vec(), width, height)
+    };
+    let resume_path = store.state_path(0);
+    store.save_state_with_thumb(0, &state, &pixels, width, height)?;
+    match std::fs::metadata(&resume_path) {
+        Ok(m) => eprintln!(
+            "start-player: auto-resume saved ({} bytes) path={} disk_bytes={}",
+            state.len(),
+            resume_path.display(),
+            m.len()
+        ),
+        Err(e) => eprintln!(
+            "start-player: auto-resume saved but metadata failed path={}: {e}",
+            resume_path.display()
+        ),
+    }
     if let Some(sram) = core.save_ram() {
+        let sram_path = store.sram_path();
         store.save_sram(&sram)?;
+        match std::fs::metadata(&sram_path) {
+            Ok(m) => eprintln!(
+                "start-player: auto-resume sram saved ({} bytes) path={} disk_bytes={}",
+                sram.len(),
+                sram_path.display(),
+                m.len()
+            ),
+            Err(e) => eprintln!("start-player: auto-resume sram metadata failed: {e}"),
+        }
     }
     Ok(())
 }
 
 /// Carga un slot; devuelve `false` si no existe o el core lo rechaza.
 pub fn load_slot(core: &mut impl RetroCore, store: &Store, slot: u8) -> bool {
+    let path = store.state_path(slot);
     let Some(state) = store.load_state(slot) else {
+        if slot == 0 {
+            eprintln!("start-player: auto-resume not found path={}", path.display());
+        }
         return false;
     };
     match core.unserialize(&state) {
-        Ok(()) => true,
+        Ok(()) => {
+            if slot == 0 {
+                eprintln!(
+                    "start-player: auto-resume loaded ({} bytes) path={}",
+                    state.len(),
+                    path.display()
+                );
+            }
+            true
+        }
         Err(error) => {
-            eprintln!("start-player: slot {slot} incompatible: {error}");
+            eprintln!(
+                "start-player: slot {slot} load failed ({} bytes) path={}: {error}",
+                state.len(),
+                path.display()
+            );
             false
         }
     }

@@ -38,7 +38,8 @@ impl Module for SettingsModule {
 
     fn handle(&mut self, action: Action, ctx: &ModuleCtx<'_>) -> Effect {
         match action {
-            Action::Back | Action::Menu => Effect::Route(ctx.back_route),
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => Effect::None,
             Action::Up => {
                 self.sel = (self.sel + SETTINGS_ITEMS - 1) % SETTINGS_ITEMS;
                 Effect::None
@@ -60,7 +61,7 @@ impl Module for SettingsModule {
                 _ => Effect::None,
             },
             Action::Confirm => match self.sel {
-                WIFI => Effect::Wifi(!ctx.state.status.wifi.unwrap_or(false)),
+                WIFI => Effect::Route(Route::Wifi),
                 CLOCK => Effect::Route(Route::Clock),
                 ABOUT => Effect::Route(Route::About),
                 _ => Effect::None,
@@ -186,7 +187,7 @@ mod tests {
         );
         assert_eq!(
             module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
-            Effect::Wifi(true)
+            Effect::Route(Route::Wifi)
         );
 
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
@@ -222,7 +223,7 @@ mod tests {
         );
         assert_eq!(
             module.handle(Action::Back, &ctx(&state, &catalog, &paths)),
-            Effect::Route(Route::Systems)
+            Effect::Back
         );
     }
 }

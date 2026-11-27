@@ -1,22 +1,16 @@
 use std::fmt::Write;
 
 use start_core::{Action, Effect};
-use start_gfx::{Framebuffer, Rect, TextRenderer};
+use start_gfx::{Color, Framebuffer, Rect, TextRenderer, TextStyle};
+use start_ui::theme;
 
 use crate::registry::{Module, ModuleCtx};
-use crate::rows::{block_y, draw_key_value, StackBuf, ROW_HEIGHT};
+use crate::rows::{draw_key_value, StackBuf, ROW_HEIGHT};
 
-pub const ABOUT_ITEMS: usize = 6;
-const LABELS: [&str; ABOUT_ITEMS] = [
-    "Backend",
-    "Platform",
-    "Launch mode",
-    "Battery",
-    "Catalog",
-    "ROMs",
-];
+pub const ABOUT_ITEMS: usize = 5;
+const LABELS: [&str; ABOUT_ITEMS] = ["Version", "Platform", "Battery", "Systems", "ROMs"];
 
-/// Full-screen technical summary; read-only, dismissed with B.
+/// Pantalla About: logo START-UI + info de solo lectura.
 #[derive(Debug, Default)]
 pub struct AboutModule;
 
@@ -35,45 +29,57 @@ impl Module for AboutModule {
         "About"
     }
 
-    fn handle(&mut self, action: Action, ctx: &ModuleCtx<'_>) -> Effect {
+    fn handle(&mut self, action: Action, _ctx: &ModuleCtx<'_>) -> Effect {
         match action {
-            Action::Back | Action::Menu => Effect::Route(ctx.back_route),
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => Effect::None,
             _ => Effect::None,
         }
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, fb: &mut Framebuffer, text: &TextRenderer, area: Rect) {
-        let mut y = block_y(area, ABOUT_ITEMS);
+        // Logo tricolor START-UI, mismo tamaño grande que nombres de lista Systems.
+        let logo_style = TextStyle::Display;
+        let logo_y = area.y + 8;
+        let start_w = text.measure(logo_style, "START");
+        let dash_w = text.measure(logo_style, "-");
+        let ui_w = text.measure(logo_style, "UI");
+        let total_w = start_w + dash_w + ui_w;
+        let mut x = area.x + (area.w - total_w) / 2;
+        x = text.draw(fb, logo_style, x, logo_y, "START", Color::WHITE);
+        x = text.draw(fb, logo_style, x, logo_y, "-", theme::HEADER);
+        let _ = text.draw(fb, logo_style, x, logo_y, "UI", theme::HEADER_UI);
+
+        // Lista solo lectura, 5 filas, fuente de lista de juegos (Body via draw_key_value), sin cursor.
+        let list_top = logo_y + text.line_height(logo_style) + 24;
+        let block_h = ABOUT_ITEMS as i32 * ROW_HEIGHT;
+        let mut y = list_top.max(area.y + (area.h - block_h).max(0) / 2);
+
         for (index, label) in LABELS.iter().enumerate() {
             let mut value = StackBuf::<128>::new();
             let value: &str = match index {
-                0 => ctx.backend,
-                1 => {
-                    let _ = write!(value, "{} / {}", ctx.paths.platform, ctx.paths.device);
-                    value.as_str()
-                }
-                2 => ctx.launch_mode,
-                3 => match ctx.state.status.battery_percent {
+                0 => "v1.0.0",
+                1 => "H700 / RG34XX",
+                2 => match ctx.state.status.battery_percent {
                     Some(percent) if ctx.state.status.charging => {
-                        let _ = write!(value, "{percent}% charging");
+                        let _ = write!(value, "{percent}% · Charging");
                         value.as_str()
                     }
                     Some(percent) => {
-                        let _ = write!(value, "{percent}%");
+                        let _ = write!(value, "{percent}% · Discharging");
                         value.as_str()
                     }
-                    None => "unknown",
+                    None => "Unknown",
                 },
-                4 => {
-                    let _ = write!(
-                        value,
-                        "{} systems / {} games",
-                        ctx.catalog.systems.len(),
-                        ctx.catalog.total_games()
-                    );
+                3 => {
+                    let _ = write!(value, "{}", ctx.catalog.systems.len());
                     value.as_str()
                 }
-                _ => ctx.paths.roms.to_str().unwrap_or("?"),
+                4 => {
+                    let _ = write!(value, "{}", ctx.catalog.total_games());
+                    value.as_str()
+                }
+                _ => "",
             };
             draw_key_value(fb, text, area, y, label, value, false);
             y += ROW_HEIGHT;
@@ -86,21 +92,11 @@ mod tests {
     use super::*;
     use start_core::{AppState, Catalog, Config, PlatformSnapshot, Route};
     use start_gfx::TextStyle;
-    use start_ui::theme;
+
 
     #[test]
-    fn about_shows_the_diagnostics_that_left_settings() {
-        assert_eq!(
-            LABELS,
-            [
-                "Backend",
-                "Platform",
-                "Launch mode",
-                "Battery",
-                "Catalog",
-                "ROMs"
-            ]
-        );
+    fn about_shows_readonly_info() {
+        assert_eq!(LABELS, ["Version", "Platform", "Battery", "Systems", "ROMs"]);
         let cfg = Config::default();
         let paths = cfg.resolved();
         let catalog = Catalog::default();
@@ -122,15 +118,16 @@ mod tests {
         AboutModule::new().draw(&ctx, &mut fb, &text, area);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
-        let first_y = block_y(area, ABOUT_ITEMS) + 4;
-        let label_w = text.measure(TextStyle::Body, "Backend");
-        assert!((area.x..area.x + label_w).any(|x| {
-            (first_y..first_y + text.line_height(TextStyle::Body))
-                .any(|y| px(x, y) == theme::MUTED.0)
-        }));
+        // Logo START-UI presente
+        let logo_y = area.y + 8;
+        let has_white = (area.x..area.right()).any(|x| {
+            (logo_y..logo_y + text.line_height(TextStyle::Display)).any(|y| px(x, y) == Color::WHITE.0)
+        });
+        assert!(has_white, "START-UI logo should be drawn");
+
         assert_eq!(
             AboutModule::new().handle(Action::Back, &ctx),
-            Effect::Route(Route::Settings)
+            Effect::Back
         );
     }
 }

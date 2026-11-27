@@ -1,17 +1,18 @@
 use std::path::PathBuf;
 #[cfg(feature = "desktop")]
 use std::process::ExitStatus;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use start_core::{
-    Action, AppState, Button, Catalog, Config, Effect, Navigation, Overlay, Repeat, ResolvedPaths,
+    Action, AppState, Button, Catalog, Config, Effect, Navigation, Repeat, ResolvedPaths,
     Route, UserSettings, BRIGHTNESS_MAX, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer};
 use start_launcher::{resolve, LaunchPlan};
 use start_platform::Hal;
 use start_plugins::{AboutModule, ClockModule, ModuleCtx, Registry, SettingsModule};
-use start_ui::{theme, Backdrops, Layout};
+use start_ui::{theme, Backdrops, CoverCache, Layout};
 
 /// A launch ready to be spawned by the backend.
 /// The desktop backend spawns the child itself; the device backend only needs
@@ -45,6 +46,7 @@ pub struct Session {
     pub fb: Framebuffer,
     pub layout: Layout,
     pub backdrops: Backdrops,
+    pub cover_cache: CoverCache,
     pub state: AppState,
     pub modules: Registry,
     pub hal: Box<dyn Hal>,
@@ -54,9 +56,31 @@ pub struct Session {
     pub repeat: Repeat,
     pub input: Vec<(Button, bool)>,
     pub settings: UserSettings,
+    pub select_held: bool,
     next_status: Instant,
     wifi_retry_at: Option<Instant>,
     wifi_retries: u8,
+    wifi_job: Option<WifiJob>,
+}
+
+enum WifiJob {
+    Scan(mpsc::Receiver<WifiJobMsg>),
+    Connect(mpsc::Receiver<WifiJobMsg>),
+}
+
+enum WifiJobMsg {
+    ScanDone { networks: Vec<start_core::WifiNetwork> },
+    ConnectDone { ok: bool, ssid: String, message: String },
+}
+
+fn wpa_cli_cmd(args: &[&str]) -> std::process::Output {
+    let mut cmd = std::process::Command::new("wpa_cli");
+    cmd.args(["-p", "/tmp/wifi/sockets", "-i", "wlan0"]).args(args);
+    cmd.output().unwrap_or_else(|_| std::process::Output {
+        status: std::process::ExitStatus::default(),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    })
 }
 
 /// Module that owns the full-screen body of a route, if any.
@@ -65,7 +89,7 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         Route::Settings => Some("settings"),
         Route::About => Some("about"),
         Route::Clock => Some("clock"),
-        Route::Systems | Route::Games => None,
+        Route::Systems | Route::Games | Route::RecentGames | Route::Wifi | Route::WifiPassword | Route::WifiInfo | Route::Menu => None,
     }
 }
 
@@ -108,6 +132,7 @@ impl Session {
             }
         };
         state.demo = catalog.demo;
+        state.recent_games = AppState::load_recent(&paths.userdata);
         if let Some(nav) = Navigation::load(&paths.userdata) {
             log::info!(
                 "restoring navigation: {:?} system={} game={}",
@@ -120,6 +145,7 @@ impl Session {
         let fb = Framebuffer::new(config.ui.width, config.ui.height);
         let layout = Layout::new(fb.width(), fb.height());
         let backdrops = Backdrops::load(&paths.sdcard, fb.width(), fb.height());
+        let cover_cache = CoverCache::none();
         let mut modules = Registry::new();
         modules.register(Box::new(SettingsModule::new()));
         modules.register(Box::new(AboutModule::new()));
@@ -140,6 +166,7 @@ impl Session {
             fb,
             layout,
             backdrops,
+            cover_cache,
             state,
             modules,
             hal,
@@ -148,9 +175,11 @@ impl Session {
             repeat: Repeat::new(),
             input: Vec::with_capacity(32),
             settings,
+            select_held: false,
             next_status: Instant::now() + Duration::from_secs(1),
             wifi_retry_at: None,
             wifi_retries: 0,
+            wifi_job: None,
         }
     }
 
@@ -174,15 +203,25 @@ impl Session {
         )
     }
 
+    fn update_cover_cache(&mut self) {
+        if self.state.route == Route::Menu {
+            self.cover_cache.clear();
+            return;
+        }
+        let path = match self.state.route {
+            Route::Games => self.state.selected_game(&self.catalog).and_then(|g| start_ui::find_cover(&g.path)),
+            Route::RecentGames => self.state.selected_recent().and_then(|g| start_ui::find_cover(&g.rom_path)),
+            _ => { self.cover_cache.clear(); return; }
+        };
+        self.cover_cache.ensure(path);
+    }
+
     pub fn draw(&mut self, now: Instant) {
         self.state
             .ensure_visible(self.layout.rows, self.layout.game_rows, &self.catalog);
+        self.update_cover_cache();
 
-        let module = if self.state.overlay == Overlay::Menu {
-            None
-        } else {
-            plugin_id(self.state.route)
-        };
+        let module = plugin_id(self.state.route);
         let Some(module) = module else {
             start_ui::render(
                 &mut self.fb,
@@ -191,6 +230,8 @@ impl Session {
                 &self.catalog,
                 &self.layout,
                 &self.backdrops,
+                self.cover_cache.image(),
+                self.select_held,
                 now,
             );
             return;
@@ -203,6 +244,7 @@ impl Session {
             &self.catalog,
             &self.layout,
             &self.backdrops,
+            self.select_held,
         );
         if let Some(module) = self.modules.get(module) {
             let area = self.content_area();
@@ -224,6 +266,7 @@ impl Session {
     pub fn handle_input(&mut self, now: Instant) -> Outcome {
         if self.state.input_blocked(now) {
             self.input.clear();
+            self.select_held = false;
             return Outcome::None;
         }
 
@@ -231,9 +274,13 @@ impl Session {
         let len = self.input.len();
         for index in 0..len {
             let (button, pressed) = self.input[index];
+            if button == Button::Select && self.select_held != pressed {
+                self.select_held = pressed;
+                self.state.dirty = true;
+            }
             if pressed {
                 if self.repeat.press(button, now) {
-                    outcome = self.dispatch(button.action(), now);
+                    outcome = self.dispatch_press(button, now);
                     if !matches!(outcome, Outcome::None) {
                         break;
                     }
@@ -252,22 +299,62 @@ impl Session {
         outcome
     }
 
+    fn dispatch_press(&mut self, button: Button, now: Instant) -> Outcome {
+        // Select+B = HOME en todas las pantallas excepto Systems raíz.
+        if button == Button::B && self.select_held && !self.state.is_root() {
+            self.state.go_home();
+            let _ = self.state.navigation().save(&self.paths.userdata);
+            return Outcome::None;
+        }
+        // Select+A en Games/RecentGames: borra solo resume.state (slot 0)+thumb y lanza desde cero.
+        if button == Button::A && self.select_held
+            && matches!(self.state.route, Route::Games | Route::RecentGames)
+        {
+            return self.launch_request(now, true);
+        }
+        // X en RecentGames: Remove / Select+X Remove All.
+        if button == Button::X && self.state.route == Route::RecentGames {
+            if !self.state.recent_games.is_empty() {
+                if self.select_held {
+                    self.state.clear_recent();
+                } else {
+                    self.state.remove_selected_recent();
+                }
+                let _ = self.state.save_recent(&self.paths.userdata);
+                self.state.dirty = true;
+            }
+            return Outcome::None;
+        }
+        // Select es modificador global (no abre Menu/Settings).
+        if button == Button::Select {
+            return Outcome::None;
+        }
+        self.dispatch(button.action(), now)
+    }
+
     pub fn refresh_status(&mut self, now: Instant) {
         if now >= self.next_status {
-            self.state.status = self.hal.snapshot();
-            self.state.dirty = true;
+            let snap = self.hal.snapshot();
+            if snap != self.state.status {
+                self.state.status = snap;
+                self.state.dirty = true;
+            }
             self.next_status = now + Duration::from_secs(1);
 
-            // The H700 brings wlan0 up slightly after the launcher starts, so
-            // a saved "on" setting is retried a few times instead of being
-            // lost on every boot.
-            if self.settings.wifi && !matches!(self.state.status.wifi, Some(true)) {
-                if self.wifi_retries < 15 && self.wifi_retry_at.is_none_or(|at| now >= at) {
+            // El H700 tarda en levantar wlan0; reintentar con backoff sin bloquear UI.
+            let wifi_busy =
+                self.wifi_job.is_some() || self.state.wifi.scanning() || self.state.wifi.connecting();
+            let wifi_up = matches!(self.state.status.wifi, Some(true));
+            if self.settings.wifi && !wifi_up {
+                if !wifi_busy
+                    && self.wifi_retries < 8
+                    && self.wifi_retry_at.is_none_or(|at| now >= at)
+                {
                     self.wifi_retries += 1;
-                    self.wifi_retry_at = Some(now + Duration::from_secs(2));
+                    self.wifi_retry_at = Some(now + Duration::from_secs(5));
                     self.apply_wifi(true);
                 }
-            } else {
+            } else if wifi_up || !self.settings.wifi {
                 self.wifi_retries = 0;
                 self.wifi_retry_at = None;
             }
@@ -290,6 +377,107 @@ impl Session {
 
     pub fn tick(&mut self, now: Instant) {
         self.state.tick(now);
+        self.poll_wifi_job();
+        self.update_marquee(now);
+    }
+
+    fn update_marquee(&mut self, now: Instant) {
+        if self.state.route != Route::Games {
+            if self.state.marquee_key.take().is_some() {
+                self.state.marquee_started = None;
+            }
+            return;
+        }
+        let Some(game) = self.state.selected_game(&self.catalog) else {
+            self.state.marquee_key = None;
+            self.state.marquee_started = None;
+            return;
+        };
+        let key = (self.state.system_sel, self.state.game_sel);
+        let text_w = self.text.measure(start_gfx::TextStyle::List, &game.name);
+        let max_w = self.games_text_max_w();
+        if text_w <= max_w {
+            if self.state.marquee_key.take().is_some() {
+                self.state.marquee_started = None;
+            }
+            return;
+        }
+        if self.state.marquee_key != Some(key) {
+            self.state.marquee_key = Some(key);
+            self.state.marquee_started = Some(now);
+            self.state.dirty = true;
+            return;
+        }
+        // marquee activo: mantener repintado; start-ui usa frame pacing externo, dirty es suficiente por frame.
+        self.state.dirty = true;
+    }
+
+    fn games_text_max_w(&self) -> i32 {
+        let list_x = self.layout.list.x;
+        let list_w = if let Some(img) = self.cover_cache.image() {
+            let w = img.width as i32;
+            // Misma geometría que draw_games_screen: cover alineada al borde derecho del contador.
+            let mut count = String::new();
+            use std::fmt::Write as _;
+            let _ = write!(count, "{} GAMES", self.catalog.games(self.state.system_sel).len());
+            let counter_right = self.layout.width - start_ui::theme::PAD;
+            let _raw_w = self.text.measure(start_gfx::TextStyle::Counter, &count) + 2 * 10; // GAMES_BADGE_PAD_X
+            let cover_x = counter_right - w;
+            let right_margin = (self.layout.width - (cover_x + w)).max(0);
+            let max_list_right = cover_x - right_margin;
+            (max_list_right - list_x).max(1)
+        } else {
+            self.layout.list.w
+        };
+        (list_w - start_ui::theme::ROW_TEXT_PAD * 2).max(0)
+    }
+
+    fn poll_wifi_job(&mut self) {
+        let Some(job) = self.wifi_job.take() else { return; };
+        match job {
+            WifiJob::Scan(rx) => match rx.try_recv() {
+                Ok(WifiJobMsg::ScanDone { mut networks }) => {
+                    let cur_ssid = self.state.wifi.networks.iter().find(|n| n.connected).map(|n| n.ssid.clone());
+                    if let Some(cur) = cur_ssid {
+                        for n in &mut networks { if n.ssid == cur { n.connected = true; } }
+                    }
+                    self.state.wifi.networks = networks;
+                    self.state.wifi.job = start_core::WifiJobState::Idle;
+                    self.state.wifi.status = if self.state.wifi.networks.is_empty() { "No networks found".into() } else { String::new() };
+                    if self.state.wifi.sel >= self.state.wifi.networks.len() { self.state.wifi.sel = 0; self.state.wifi.scroll = 0; }
+                    self.state.dirty = true;
+                }
+                Ok(_) => { self.wifi_job = Some(WifiJob::Scan(rx)); }
+                Err(mpsc::TryRecvError::Empty) => { self.wifi_job = Some(WifiJob::Scan(rx)); }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.state.wifi.job = start_core::WifiJobState::Idle;
+                    self.state.wifi.status = "Scan failed".into();
+                    self.state.dirty = true;
+                }
+            },
+            WifiJob::Connect(rx) => match rx.try_recv() {
+                Ok(WifiJobMsg::ConnectDone { ok, ssid, message }) => {
+                    self.state.wifi.job = start_core::WifiJobState::Idle;
+                    self.state.wifi.status = message;
+                    if ok {
+                        if self.state.route == Route::WifiPassword {
+                            let _ = self.state.pop_nav();
+                        }
+                        for n in &mut self.state.wifi.networks { n.connected = n.ssid == ssid; }
+                    }
+                    self.state.dirty = true;
+                    // refresh scan in background to update connected flags/signal
+                    if ok { self.wifi_scan(); }
+                }
+                Ok(_) => { self.wifi_job = Some(WifiJob::Connect(rx)); }
+                Err(mpsc::TryRecvError::Empty) => { self.wifi_job = Some(WifiJob::Connect(rx)); }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.state.wifi.job = start_core::WifiJobState::Idle;
+                    self.state.wifi.status = "Connection failed".into();
+                    self.state.dirty = true;
+                }
+            },
+        }
     }
 
     #[cfg(feature = "desktop")]
@@ -301,32 +489,24 @@ impl Session {
             Some(status) => format!("{game} exited with {:?}", status.code()),
             None => format!("Returned from {game}"),
         };
-        self.state.toast(message, now, Duration::from_secs(3));
+        let _ = message;
         self.state.dirty = true;
     }
 
-    pub fn launch_failed(&mut self, error: &str, now: Instant) {
+    pub fn launch_failed(&mut self, error: &str, _now: Instant) {
         self.repeat.clear();
-        self.state.toast(
-            format!("Cannot launch: {error}"),
-            now,
-            Duration::from_secs(4),
-        );
+        log::error!("cannot launch: {error}");
         self.state.dirty = true;
     }
 
     fn dispatch(&mut self, action: Action, now: Instant) -> Outcome {
         // Physical volume keys are a system function: they work over every
         // route and every module before its own key handling runs.
-        let effect = match action {
-            Action::VolumeUp => Effect::Volume(1),
-            Action::VolumeDown => Effect::Volume(-1),
+        let (effect, from_module) = match action {
+            Action::VolumeUp => (Effect::Volume(1), false),
+            Action::VolumeDown => (Effect::Volume(-1), false),
             _ => {
-                let module = if self.state.overlay == Overlay::Menu {
-                    None
-                } else {
-                    plugin_id(self.state.route)
-                };
+                let module = plugin_id(self.state.route);
                 if let Some(module) = module {
                     if let Some(handler) = self.modules.get_mut(module) {
                         let ctx = ModuleCtx {
@@ -338,17 +518,26 @@ impl Session {
                             font: &self.font_name,
                             back_route: self.state.settings_return,
                         };
-                        handler.handle(action, &ctx)
+                        (handler.handle(action, &ctx), true)
                     } else {
-                        self.state.handle(action, &self.catalog, now)
+                        (self.state.handle(action, &self.catalog, now), false)
                     }
                 } else {
-                    self.state.handle(action, &self.catalog, now)
+                    (self.state.handle(action, &self.catalog, now), false)
                 }
             }
         };
 
-        if matches!(effect, Effect::Launch | Effect::Route(_)) {
+        // Módulos no pasan por AppState::handle/apply_effect; hay que aplicar
+        // navegación aquí y marcar dirty para que Up/Down respondan al instante.
+        let effect = if from_module {
+            self.state.dirty = true;
+            self.state.apply_effect(effect)
+        } else {
+            effect
+        };
+
+        if matches!(effect, Effect::Launch) {
             let _ = self.state.navigation().save(&self.paths.userdata);
         }
 
@@ -357,18 +546,25 @@ impl Session {
             Effect::Quit => Outcome::Quit,
             Effect::Reset => Outcome::Reset,
             Effect::PowerOff => Outcome::PowerOff,
-            Effect::Route(Route::Clock) => {
-                self.seed_clock();
-                self.state.route = Route::Clock;
+            Effect::Back | Effect::Home | Effect::Route(_) => {
+                if matches!(effect, Effect::Route(Route::Clock)) {
+                    self.seed_clock();
+                }
+                if matches!(effect, Effect::Route(Route::Wifi)) {
+                    if !self.settings.wifi {
+                        self.apply_wifi(true);
+                    }
+                    // Muestra la pantalla inmediatamente; el scan corre en worker.
+                    if self.state.wifi.networks.is_empty() && self.wifi_job.is_none() {
+                        self.state.wifi.status = "Scanning...".into();
+                    }
+                    self.wifi_scan();
+                }
+                let _ = self.state.navigation().save(&self.paths.userdata);
                 self.state.dirty = true;
                 Outcome::None
             }
-            Effect::Route(route) => {
-                self.state.route = route;
-                self.state.dirty = true;
-                Outcome::None
-            }
-            Effect::Launch => self.launch_request(now),
+            Effect::Launch => self.launch_request(now, false),
             Effect::Brightness(level) => {
                 self.apply_brightness(level);
                 Outcome::None
@@ -383,6 +579,26 @@ impl Session {
             }
             Effect::SetClock(clock) => {
                 self.apply_clock(clock);
+                Outcome::None
+            }
+            Effect::WifiScan => {
+                self.wifi_scan();
+                Outcome::None
+            }
+            Effect::WifiConnect => {
+                self.wifi_connect_flow();
+                Outcome::None
+            }
+            Effect::WifiOskBackspace => {
+                self.wifi_osk_backspace();
+                Outcome::None
+            }
+            Effect::WifiOskConfirm => {
+                self.wifi_osk_confirm();
+                Outcome::None
+            }
+            Effect::WifiForget => {
+                self.wifi_forget();
                 Outcome::None
             }
         }
@@ -465,19 +681,237 @@ impl Session {
         self.state.dirty = true;
     }
 
+    fn wifi_config_path(&self) -> std::path::PathBuf {
+        let p = self.paths.userdata.join("shared/wpa_supplicant.conf");
+        if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
+        if !p.exists() {
+            let _ = std::fs::write(&p, "ctrl_interface=/tmp/wifi/sockets\nupdate_config=1\n");
+        }
+        p
+    }
+
+    fn wifi_scan(&mut self) {
+        if !self.settings.wifi {
+            self.apply_wifi(true);
+        }
+        if self.wifi_job.is_some() { return; }
+        self.state.wifi.job = start_core::WifiJobState::Scanning;
+        if self.state.wifi.networks.is_empty() {
+            self.state.wifi.status = "Scanning...".into();
+        }
+        self.state.dirty = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.wifi_job = Some(WifiJob::Scan(rx));
+        std::thread::spawn(move || {
+            let _ = wpa_cli_cmd(&["scan"]);
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let out = wpa_cli_cmd(&["scan_results"]);
+            let mut nets: Vec<start_core::WifiNetwork> = Vec::new();
+            let s = String::from_utf8_lossy(&out.stdout);
+            for line in s.lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() < 5 { continue; }
+                let signal = cols[2].parse::<i32>().unwrap_or(-90);
+                let signal = ((signal + 100).clamp(0, 70) * 100 / 70) as u8;
+                let flags = cols[3];
+                let ssid = cols[4].trim().to_string();
+                if ssid.is_empty() { continue; }
+                let secured = flags.contains("WPA") || flags.contains("WEP") || flags.contains("SAE");
+                if let Some(n) = nets.iter_mut().find(|n| n.ssid == ssid) {
+                    if signal > n.signal { n.signal = signal; n.secured = secured; }
+                } else {
+                    nets.push(start_core::WifiNetwork { ssid, signal, secured, connected: false });
+                }
+            }
+            let status = wpa_cli_cmd(&["status"]);
+            let status = String::from_utf8_lossy(&status.stdout);
+            let cur_ssid = status.lines().find_map(|l| l.strip_prefix("ssid=")).unwrap_or("").to_string();
+            for n in &mut nets { n.connected = !cur_ssid.is_empty() && n.ssid == cur_ssid; }
+            nets.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal.cmp(&a.signal)).then(a.ssid.cmp(&b.ssid)));
+            let _ = tx.send(WifiJobMsg::ScanDone { networks: nets });
+        });
+    }
+
+    fn wifi_connect_flow(&mut self) {
+        if self.state.route == start_core::Route::WifiPassword {
+            self.wifi_connect_with_password();
+            return;
+        }
+        let Some(net) = self.state.wifi.networks.get(self.state.wifi.sel).cloned() else { return; };
+        self.state.wifi.ssid = net.ssid.clone();
+        if net.connected {
+            self.open_wifi_info(&net);
+            return;
+        }
+        if net.secured {
+            self.state.wifi.password.clear();
+            self.state.wifi.osk_row = 0;
+            self.state.wifi.osk_col = 0;
+            self.state.wifi.layout = start_core::WifiOskLayout::Lower;
+            self.state.wifi.show_password = false;
+            self.state.wifi.status.clear();
+            self.state.push_nav();
+            self.state.overlay = start_core::Overlay::None;
+            self.state.route = start_core::Route::WifiPassword;
+            self.state.dirty = true;
+        } else {
+            self.wifi_connect_open(&net.ssid);
+        }
+    }
+
+    fn open_wifi_info(&mut self, net: &start_core::WifiNetwork) {
+        let st = wpa_cli_cmd(&["status"]);
+        let st = String::from_utf8_lossy(&st.stdout);
+        let ip = st.lines().find_map(|l| l.strip_prefix("ip_address=")).unwrap_or("").to_string();
+        let mac = st.lines().find_map(|l| l.strip_prefix("address=")).unwrap_or("").to_string();
+        let gw = std::process::Command::new("sh")
+            .args(["-lc", "ip route show default dev wlan0 | awk '/default/{print $3; exit}'"])
+            .output().ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        self.state.wifi.info = start_core::state::WifiInfo {
+            ssid: net.ssid.clone(),
+            ip,
+            mac,
+            gateway: gw,
+            signal: net.signal,
+            secured: net.secured,
+        };
+        self.state.push_nav();
+        self.state.overlay = start_core::Overlay::None;
+        self.state.route = start_core::Route::WifiInfo;
+        self.state.dirty = true;
+    }
+
+    fn wifi_forget(&mut self) {
+        let ssid = self.state.wifi.info.ssid.clone();
+        if ssid.is_empty() { return; }
+        let st = wpa_cli_cmd(&["list_networks"]);
+        let st = String::from_utf8_lossy(&st.stdout);
+        for line in st.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 2 && cols[1] == ssid {
+                let _ = wpa_cli_cmd(&["remove_network", cols[0]]);
+            }
+        }
+        let _ = wpa_cli_cmd(&["save_config"]);
+        let _ = wpa_cli_cmd(&["disconnect"]);
+        for n in &mut self.state.wifi.networks { if n.ssid == ssid { n.connected = false; } }
+        self.state.wifi.status = "Network forgotten".into();
+        let _ = self.state.pop_nav(); // back to wifi list
+        self.state.dirty = true;
+        self.wifi_scan();
+    }
+
+
+    fn wifi_connect_open(&mut self, ssid: &str) {
+        self.wifi_connect_async(ssid.to_string(), None);
+    }
+
+    fn wifi_connect_with_password(&mut self) {
+        let ssid = self.state.wifi.ssid.clone();
+        let pass = self.state.wifi.password.clone();
+        self.wifi_connect_async(ssid, Some(pass));
+    }
+
+    fn wifi_connect_async(&mut self, ssid: String, password: Option<String>) {
+        if self.wifi_job.is_some() { return; }
+        self.state.wifi.job = start_core::WifiJobState::Connecting;
+        self.state.wifi.status = "Connecting...".into();
+        self.state.dirty = true;
+        let conf = self.wifi_config_path();
+        let (tx, rx) = mpsc::channel();
+        self.wifi_job = Some(WifiJob::Connect(rx));
+        std::thread::spawn(move || {
+            let _ = conf;
+            let ssid_q = format!("\"{}\"", ssid.replace('\\', "\\\\").replace('"', "\\\""));
+            let _ = wpa_cli_cmd(&["remove_network", "all"]);
+            let add = wpa_cli_cmd(&["add_network"]);
+            let id = String::from_utf8_lossy(&add.stdout).lines().last().unwrap_or("0").trim().to_string();
+            let id = if id.is_empty() { "0".to_string() } else { id };
+            let _ = wpa_cli_cmd(&["set_network", &id, "ssid", &ssid_q]);
+            if let Some(pass) = password {
+                let pass_q = format!("\"{}\"", pass.replace('\\', "\\\\").replace('"', "\\\""));
+                let _ = wpa_cli_cmd(&["set_network", &id, "psk", &pass_q]);
+            } else {
+                let _ = wpa_cli_cmd(&["set_network", &id, "key_mgmt", "NONE"]);
+            }
+            let _ = wpa_cli_cmd(&["enable_network", &id]);
+            let _ = wpa_cli_cmd(&["select_network", &id]);
+            let _ = wpa_cli_cmd(&["save_config"]);
+            let _ = std::process::Command::new("udhcpc").args(["-i", "wlan0", "-n", "-q"]).status();
+            std::thread::sleep(std::time::Duration::from_millis(2200));
+            let st = wpa_cli_cmd(&["status"]);
+            let st = String::from_utf8_lossy(&st.stdout);
+            let ok = st.lines().any(|l| l == "wpa_state=COMPLETED") && st.lines().any(|l| l.strip_prefix("ssid=") == Some(ssid.as_str()));
+            let message = if ok { "Connected".into() } else { "Connection failed".into() };
+            let _ = tx.send(WifiJobMsg::ConnectDone { ok, ssid, message });
+        });
+    }
+
+    fn wifi_osk_backspace(&mut self) {
+        if self.state.wifi.password.is_empty() {
+            let _ = self.state.pop_nav();
+            self.state.dirty = true;
+            return;
+        }
+        self.state.wifi.password.pop();
+        self.state.dirty = true;
+    }
+
+    fn wifi_osk_confirm(&mut self) {
+        let key = self.state.wifi_key_at();
+        match key {
+            start_core::WifiOskKey::Char(c) => self.state.wifi.password.push(c),
+            start_core::WifiOskKey::Space => self.state.wifi.password.push(' '),
+            start_core::WifiOskKey::Backspace => { self.state.wifi.password.pop(); }
+            start_core::WifiOskKey::Shift => {
+                self.state.wifi.layout = match self.state.wifi.layout {
+                    start_core::WifiOskLayout::Lower => start_core::WifiOskLayout::Upper,
+                    start_core::WifiOskLayout::Upper => start_core::WifiOskLayout::Special,
+                    start_core::WifiOskLayout::Special => start_core::WifiOskLayout::Lower,
+                };
+            }
+            start_core::WifiOskKey::Enter => { self.wifi_connect_with_password(); return; }
+        }
+        self.state.dirty = true;
+    }
+
     fn save_settings(&self) {
         if let Err(error) = self.settings.save(&self.paths.userdata) {
             log::warn!("cannot persist settings: {error}");
         }
     }
 
-    fn launch_request(&mut self, now: Instant) -> Outcome {
-        let Some(system) = self.state.selected_system(&self.catalog).cloned() else {
-            return Outcome::None;
+    fn launch_request(&mut self, now: Instant, clear_resume: bool) -> Outcome {
+        let (system, game) = if self.state.route == Route::RecentGames {
+            let Some(recent) = self.state.selected_recent().cloned() else { return Outcome::None; };
+            let Some(system) = self.catalog.systems.iter().find(|s| s.tag == recent.system_tag).cloned() else {
+                self.launch_failed("system not found for recent game", now);
+                return Outcome::None;
+            };
+            let game = start_core::Game { name: recent.name.clone(), path: recent.rom_path.clone() };
+            (system, game)
+        } else {
+            let Some(system) = self.state.selected_system(&self.catalog).cloned() else { return Outcome::None; };
+            let Some(game) = self.state.selected_game(&self.catalog).cloned() else { return Outcome::None; };
+            (system, game)
         };
-        let Some(game) = self.state.selected_game(&self.catalog).cloned() else {
-            return Outcome::None;
-        };
+
+        if clear_resume {
+            #[cfg(feature = "device")]
+            if let Err(e) = start_player::clear_resume(&system.tag, &game.path) {
+                log::warn!("cannot clear resume for {}: {e}", game.name);
+            }
+            #[cfg(not(feature = "device"))]
+            if let Err(e) = start_core::clear_resume(&system.tag, &game.path) {
+                log::warn!("cannot clear resume for {}: {e}", game.name);
+            }
+        }
+
+        // Actualiza historial de recientes: primero, sin duplicados, max 10.
+        self.state.push_recent(&system.tag, &game.path, &game.name);
+        let _ = self.state.save_recent(&self.paths.userdata);
 
         match resolve(&self.config, &self.paths, &system, &game) {
             Ok(plan) => {
@@ -490,11 +924,6 @@ impl Session {
                 } else {
                     None
                 };
-                self.state.toast(
-                    format!("Launching {}", game.name),
-                    now,
-                    Duration::from_secs(5),
-                );
                 Outcome::Launch(LaunchRequest {
                     plan,
                     env,

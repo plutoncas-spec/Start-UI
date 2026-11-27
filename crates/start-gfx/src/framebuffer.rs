@@ -56,6 +56,85 @@ impl Framebuffer {
         }
     }
 
+    /// Rellena un rectángulo con color y alpha constante (0..=255), mezclado sobre el framebuffer.
+    pub fn fill_rect_alpha(&mut self, rect: Rect, color: Color, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        if alpha == 255 {
+            self.fill_rect(rect, color);
+            return;
+        }
+        let area = Rect::new(0, 0, self.width as i32, self.height as i32);
+        let r = rect.intersect(area);
+        if r.is_empty() {
+            return;
+        }
+        let a = alpha as u32;
+        let inv = 255 - a;
+        let cr = color.r() as u32;
+        let cg = color.g() as u32;
+        let cb = color.b() as u32;
+        let row_len = self.width as usize;
+        for y in r.y..r.bottom() {
+            let start = y as usize * row_len + r.x as usize;
+            for px in &mut self.pixels[start..start + r.w as usize] {
+                let dst = *px;
+                let r = (cr * a + ((dst >> 16) & 0xFF) * inv + 127) / 255;
+                let g = (cg * a + ((dst >> 8) & 0xFF) * inv + 127) / 255;
+                let b = (cb * a + (dst & 0xFF) * inv + 127) / 255;
+                *px = (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    /// Dibuja una imagen RGBA 1:1 en (x,y) con alpha blending. Sin escalado.
+    pub fn blit_rgba(&mut self, x: i32, y: i32, w: u32, h: u32, rgba: &[u8]) {
+        let sw = w as i32;
+        let sh = h as i32;
+        if sw <= 0 || sh <= 0 || rgba.len() < (w as usize * h as usize * 4) {
+            return;
+        }
+        let fb_w = self.width as i32;
+        let fb_h = self.height as i32;
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + sw).min(fb_w);
+        let y1 = (y + sh).min(fb_h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let src_stride = w as usize * 4;
+        let dst_stride = self.width as usize;
+        for dy in y0..y1 {
+            let sy = (dy - y) as usize;
+            let dst_row = dy as usize * dst_stride;
+            let src_row = sy * src_stride;
+            for dx in x0..x1 {
+                let sx = (dx - x) as usize;
+                let si = src_row + sx * 4;
+                let sa = rgba[si + 3] as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let di = dst_row + dx as usize;
+                let sr = rgba[si] as u32;
+                let sg = rgba[si + 1] as u32;
+                let sb = rgba[si + 2] as u32;
+                if sa == 255 {
+                    self.pixels[di] = (sr << 16) | (sg << 8) | sb;
+                } else {
+                    let dst = self.pixels[di];
+                    let inv = 255 - sa;
+                    let r = (sr * sa + ((dst >> 16) & 0xFF) * inv + 127) / 255;
+                    let g = (sg * sa + ((dst >> 8) & 0xFF) * inv + 127) / 255;
+                    let b = (sb * sa + (dst & 0xFF) * inv + 127) / 255;
+                    self.pixels[di] = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+
     /// Draw an 8-bit coverage mask with the given color.
     ///
     /// The mask is indexed with `mask_stride`; the destination is clipped.
@@ -70,13 +149,49 @@ impl Framebuffer {
         mask_stride: usize,
         color: Color,
     ) {
-        if w <= 0 || h <= 0 {
+        self.draw_mask_alpha(dest_x, dest_y, w, h, mask, mask_stride, color, 255);
+    }
+
+    /// Like [`draw_mask`], but multiplies the mask by a constant alpha (0..=255).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_mask_alpha(
+        &mut self,
+        dest_x: i32,
+        dest_y: i32,
+        w: i32,
+        h: i32,
+        mask: &[u8],
+        mask_stride: usize,
+        color: Color,
+        alpha: u8,
+    ) {
+        self.draw_mask_alpha_clipped(dest_x, dest_y, w, h, mask, mask_stride, color, alpha, 0, 0, self.width as i32, self.height as i32);
+    }
+
+    /// Like [`draw_mask_alpha`], but clipped to an explicit destination rect.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_mask_alpha_clipped(
+        &mut self,
+        dest_x: i32,
+        dest_y: i32,
+        w: i32,
+        h: i32,
+        mask: &[u8],
+        mask_stride: usize,
+        color: Color,
+        alpha: u8,
+        clip_x: i32,
+        clip_y: i32,
+        clip_w: i32,
+        clip_h: i32,
+    ) {
+        if w <= 0 || h <= 0 || alpha == 0 || clip_w <= 0 || clip_h <= 0 {
             return;
         }
-        let x0 = dest_x.max(0);
-        let y0 = dest_y.max(0);
-        let x1 = (dest_x + w).min(self.width as i32);
-        let y1 = (dest_y + h).min(self.height as i32);
+        let x0 = dest_x.max(0).max(clip_x);
+        let y0 = dest_y.max(0).max(clip_y);
+        let x1 = (dest_x + w).min(self.width as i32).min(clip_x + clip_w);
+        let y1 = (dest_y + h).min(self.height as i32).min(clip_y + clip_h);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -85,13 +200,18 @@ impl Framebuffer {
         let cr = color.r() as u32;
         let cg = color.g() as u32;
         let cb = color.b() as u32;
+        let alpha = alpha as u32;
 
         for y in y0..y1 {
             let src_start = (y - dest_y) as usize * mask_stride + (x0 - dest_x) as usize;
             let dst_start = y as usize * width + x0 as usize;
             let count = (x1 - x0) as usize;
             for i in 0..count {
-                let a = mask[src_start + i];
+                let m = mask[src_start + i] as u32;
+                if m == 0 {
+                    continue;
+                }
+                let a = (m * alpha + 127) / 255;
                 if a == 0 {
                     continue;
                 }
@@ -101,8 +221,7 @@ impl Framebuffer {
                     continue;
                 }
                 let dst = self.pixels[idx];
-                let inv = 255 - a as u32;
-                let a = a as u32;
+                let inv = 255 - a;
                 let r = (cr * a + ((dst >> 16) & 0xFF) * inv + 127) / 255;
                 let g = (cg * a + ((dst >> 8) & 0xFF) * inv + 127) / 255;
                 let b = (cb * a + (dst & 0xFF) * inv + 127) / 255;

@@ -220,39 +220,45 @@ impl Hal for LinuxHal {
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError> {
         if let Some(script) = self.wifi_script() {
             let action = if on { "start" } else { "stop" };
-            if try_run("/bin/sh", &[&script, action]) {
-                self.wifi = Some(on);
-                return Ok(());
-            }
-        }
-
-        if on {
-            let _ = fs::create_dir_all(WIFI_SOCKET_DIR);
-            let _ = try_run("killall", &["udhcpc"]);
-            let _ = try_run("rfkill", &["unblock", "wlan"]);
-            run("ifconfig", &["wlan0", "up"])?;
-            let config = self.wifi_config();
-            // `-B` daemonizes; starting an already running supplicant is harmless.
-            let _ = try_run(
-                "wpa_supplicant",
-                &["-B", "-i", "wlan0", "-c", &config, "-p", WIFI_SOCKET_DIR],
-            );
-            let _ = Command::new("udhcpc")
-                .args(["-i", "wlan0", "-n", "-q"])
+            let _ = Command::new("/bin/sh")
+                .args([&script, action])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
-        } else {
-            let _ = try_run(
-                "wpa_cli",
-                &["-p", WIFI_SOCKET_DIR, "-i", "wlan0", "terminate"],
-            );
-            let _ = try_run("killall", &["wpa_supplicant"]);
-            let _ = try_run("killall", &["udhcpc"]);
-            run("ifconfig", &["wlan0", "down"])?;
-            let _ = try_run("rfkill", &["block", "wlan"]);
+            self.wifi = Some(on);
+            return Ok(());
         }
+
+        let config = self.wifi_config();
+        // Fire-and-forget: evitar bloquear el loop UI en dispositivos sin wifi_init.sh.
+        std::thread::spawn(move || {
+            if on {
+                let _ = fs::create_dir_all(WIFI_SOCKET_DIR);
+                let _ = try_run("killall", &["udhcpc"]);
+                let _ = try_run("rfkill", &["unblock", "wlan"]);
+                let _ = try_run("ifconfig", &["wlan0", "up"]);
+                let _ = try_run(
+                    "wpa_supplicant",
+                    &["-B", "-i", "wlan0", "-c", &config, "-p", WIFI_SOCKET_DIR],
+                );
+                let _ = Command::new("udhcpc")
+                    .args(["-i", "wlan0", "-n", "-q"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            } else {
+                let _ = try_run(
+                    "wpa_cli",
+                    &["-p", WIFI_SOCKET_DIR, "-i", "wlan0", "terminate"],
+                );
+                let _ = try_run("killall", &["wpa_supplicant"]);
+                let _ = try_run("killall", &["udhcpc"]);
+                let _ = try_run("ifconfig", &["wlan0", "down"]);
+                let _ = try_run("rfkill", &["block", "wlan"]);
+            }
+        });
         self.wifi = Some(on);
         Ok(())
     }
