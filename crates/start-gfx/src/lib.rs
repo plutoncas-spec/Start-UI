@@ -8,7 +8,9 @@ pub mod framebuffer;
 pub mod rect;
 pub mod text;
 
-pub use color::Color;
+pub use color::{Color, INNER_SHADOW};
 pub use framebuffer::Framebuffer;
 pub use rect::Rect;
-pub use text::{GlyphInk, TextError, TextRenderer, TextStyle, TEXT_OUTLINE_PX};
+pub use text::{
+    GlyphInk, TextError, TextRenderer, TextStyle, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
+};

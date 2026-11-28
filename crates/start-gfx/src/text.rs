@@ -2,6 +2,11 @@ use fontdue::{Font, FontSettings};
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
+use crate::rect::Rect;
+
+/// Sombra interior opaca del texto con foco: equivalente a
+/// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
+const INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
 
 const ATLAS_WIDTH: usize = 512;
 const FIRST_CHAR: usize = 0x20;
@@ -283,6 +288,33 @@ pub struct TextRenderer {
 }
 
 impl TextRenderer {
+    /// Comprueba si un píxel pertenece al relleno de cualquiera de los glifos
+    /// del texto, usando exactamente las mismas posiciones que `draw`.
+    fn text_fg(atlas: &Atlas, text: &str, origin_x: i32, baseline: i32, px: i32, py: i32) -> bool {
+        let mut pen = origin_x;
+        for ch in text.chars() {
+            let glyph = atlas.glyph(ch);
+            if glyph.w > 0 && glyph.h > 0 {
+                let local_x = px - (pen + glyph.left as i32);
+                let local_y = py - (baseline + glyph.top as i32);
+                if local_x >= 0
+                    && local_y >= 0
+                    && local_x < glyph.w as i32
+                    && local_y < glyph.h as i32
+                {
+                    let idx = (glyph.y as usize + local_y as usize) * ATLAS_WIDTH
+                        + glyph.x as usize
+                        + local_x as usize;
+                    if atlas.pixels[idx] != 0 {
+                        return true;
+                    }
+                }
+            }
+            pen += glyph.advance as i32;
+        }
+        false
+    }
+
     pub fn from_bytes(data: &[u8]) -> Result<Self, TextError> {
         let font = Font::from_bytes(data, FontSettings::default()).map_err(TextError::Font)?;
         let atlases = [
@@ -678,6 +710,140 @@ impl TextRenderer {
         pen
     }
 
+    /// Igual que `draw`, pero con la sombra interior de 1 px del texto con foco.
+    pub fn draw_selected(
+        &self,
+        fb: &mut Framebuffer,
+        style: TextStyle,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: Color,
+    ) -> i32 {
+        self.draw_selected_impl(fb, style, x, y, 0, fb.width() as i32, text, color)
+    }
+
+    /// Igual que `draw_centered`, pero con sombra interior (fila seleccionada).
+    pub fn draw_centered_selected(
+        &self,
+        fb: &mut Framebuffer,
+        style: TextStyle,
+        center_x: i32,
+        y: i32,
+        text: &str,
+        color: Color,
+    ) {
+        let x = center_x - self.measure(style, text) / 2;
+        self.draw_selected(fb, style, x, y, text, color);
+    }
+
+    /// Igual que `draw_clipped`, pero con sombra interior para el marquee activo.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_clipped_selected(
+        &self,
+        fb: &mut Framebuffer,
+        style: TextStyle,
+        x: i32,
+        y: i32,
+        clip_x: i32,
+        clip_w: i32,
+        text: &str,
+        color: Color,
+    ) -> i32 {
+        self.draw_selected_impl(fb, style, x, y, clip_x, clip_w, text, color)
+    }
+
+    /// Contorno exterior, relleno y sombra interior, en ese orden. La sombra es
+    /// un subconjunto del relleno, así que nunca toca el contorno exterior.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_selected_impl(
+        &self,
+        fb: &mut Framebuffer,
+        style: TextStyle,
+        x: i32,
+        y: i32,
+        clip_x: i32,
+        clip_w: i32,
+        text: &str,
+        color: Color,
+    ) -> i32 {
+        let atlas = &self.atlases[style.index()];
+        let baseline = y + atlas.ascent;
+        let clip_h = fb.height() as i32;
+
+        // 1. Silueta negra al 50 %, igual que en `draw`/`draw_clipped`.
+        let mut pen = x;
+        for ch in text.chars() {
+            let glyph = atlas.glyph(ch);
+            if glyph.w > 0 {
+                let start = glyph.outline_y as usize * ATLAS_WIDTH + glyph.outline_x as usize;
+                fb.draw_mask_alpha_clipped(
+                    pen + glyph.left as i32 - TEXT_OUTLINE_PX,
+                    baseline + glyph.top as i32 - TEXT_OUTLINE_PX,
+                    glyph.w as i32 + 2 * TEXT_OUTLINE_PX,
+                    glyph.h as i32 + 2 * TEXT_OUTLINE_PX,
+                    &atlas.outline_pixels[start..],
+                    ATLAS_WIDTH,
+                    TEXT_OUTLINE_COLOR,
+                    TEXT_OUTLINE_ALPHA,
+                    clip_x, 0, clip_w, clip_h,
+                );
+            }
+            pen += glyph.advance as i32;
+        }
+
+        // 2. Relleno del glifo en el color solicitado (blanco puro con el foco).
+        let mut pen = x;
+        for ch in text.chars() {
+            let glyph = atlas.glyph(ch);
+            if glyph.w > 0 {
+                let start = glyph.y as usize * ATLAS_WIDTH + glyph.x as usize;
+                fb.draw_mask_alpha_clipped(
+                    pen + glyph.left as i32,
+                    baseline + glyph.top as i32,
+                    glyph.w as i32,
+                    glyph.h as i32,
+                    &atlas.pixels[start..],
+                    ATLAS_WIDTH,
+                    color,
+                    255,
+                    clip_x, 0, clip_w, clip_h,
+                );
+            }
+            pen += glyph.advance as i32;
+        }
+
+        // 3. Sombra interior opaca, estrictamente dentro del relleno y calculada
+        // sobre la silueta completa del texto, no sobre cada glifo por separado.
+        let clip_right = clip_x + clip_w;
+        let mut pen = x;
+        for ch in text.chars() {
+            let glyph = atlas.glyph(ch);
+            if glyph.w > 0 && glyph.h > 0 {
+                let start = glyph.y as usize * ATLAS_WIDTH + glyph.x as usize;
+                for row in 0..glyph.h as usize {
+                    for col in 0..glyph.w as usize {
+                        if atlas.pixels[start + row * ATLAS_WIDTH + col] == 0 {
+                            continue;
+                        }
+                        let px = pen + glyph.left as i32 + col as i32;
+                        let py = baseline + glyph.top as i32 + row as i32;
+                        if px < clip_x || px >= clip_right || py < 0 || py >= clip_h {
+                            continue;
+                        }
+                        let has_left = Self::text_fg(atlas, text, x, baseline, px - 1, py);
+                        let has_down = Self::text_fg(atlas, text, x, baseline, px, py + 1);
+                        if !has_left || !has_down {
+                            fb.fill_rect(Rect::new(px, py, 1, 1), INNER_SHADOW);
+                        }
+                    }
+                }
+            }
+            pen += glyph.advance as i32;
+        }
+        pen
+    }
+
     /// Draw text clipped to `max_width`, appending `...` when it does not fit.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_truncated(
@@ -690,11 +856,47 @@ impl TextRenderer {
         text: &str,
         color: Color,
     ) -> i32 {
-        let full = self.measure(style, text);
-        if full <= max_width {
-            return self.draw(fb, style, x, y, text, color);
+        let prefix = self.truncated_prefix(style, max_width, text);
+        if prefix.is_empty() {
+            return x;
         }
+        let pen = self.draw(fb, style, x, y, prefix, color);
+        if prefix.len() == text.len() {
+            pen
+        } else {
+            self.draw(fb, style, pen, y, "...", color)
+        }
+    }
 
+    /// Igual que `draw_truncated`, pero con sombra interior para la fila con foco.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_truncated_selected(
+        &self,
+        fb: &mut Framebuffer,
+        style: TextStyle,
+        x: i32,
+        y: i32,
+        max_width: i32,
+        text: &str,
+        color: Color,
+    ) -> i32 {
+        let prefix = self.truncated_prefix(style, max_width, text);
+        if prefix.is_empty() {
+            return x;
+        }
+        let pen = self.draw_selected(fb, style, x, y, prefix, color);
+        if prefix.len() == text.len() {
+            pen
+        } else {
+            self.draw_selected(fb, style, pen, y, "...", color)
+        }
+    }
+
+    /// Prefijo que cabe en `max_width` reservando sitio para los tres puntos.
+    fn truncated_prefix<'a>(&self, style: TextStyle, max_width: i32, text: &'a str) -> &'a str {
+        if self.measure(style, text) <= max_width {
+            return text;
+        }
         let atlas = &self.atlases[style.index()];
         let ellipsis: i32 = "...".chars().map(|ch| atlas.glyph(ch).advance as i32).sum();
         let budget = (max_width - ellipsis).max(0);
@@ -709,12 +911,7 @@ impl TextRenderer {
             width += advance;
             cut = index + ch.len_utf8();
         }
-
-        if cut == 0 {
-            return x;
-        }
-        let pen = self.draw(fb, style, x, y, &text[..cut], color);
-        self.draw(fb, style, pen, y, "...", color)
+        &text[..cut]
     }
 }
 
@@ -850,6 +1047,49 @@ mod tests {
                 .all(|px| *px == Color::BLACK.0 || *px == Color::WHITE.0),
             "no partially blended pixels are allowed"
         );
+    }
+
+    #[test]
+    fn selected_text_adds_only_a_one_pixel_inner_shadow() {
+        let text = TextRenderer::embedded().unwrap();
+        let background = Color::rgb(40, 40, 40);
+        let mut plain = Framebuffer::new(160, 48);
+        plain.clear(background);
+        text.draw(&mut plain, TextStyle::Body, 20, 8, "A", Color::WHITE);
+        let mut focused = Framebuffer::new(160, 48);
+        focused.clear(background);
+        text.draw_selected(&mut focused, TextStyle::Body, 20, 8, "A", Color::WHITE);
+
+        let ink = text.glyph_ink(TextStyle::Body, 'A');
+        let left = 20 + ink.offset_x;
+        let top = 8 + ink.offset_y;
+        let px = |fb: &Framebuffer, x: i32, y: i32| fb.pixels()[(y * 160 + x) as usize];
+
+        assert!(
+            plain.pixels().iter().all(|p| *p != INNER_SHADOW.0),
+            "unselected text never gets the inner shadow"
+        );
+
+        let mut shadowed = 0;
+        for y in (top - 3)..(top + ink.height + 3) {
+            for x in (left - 3)..(left + ink.width + 3) {
+                let base = px(&plain, x, y);
+                let got = px(&focused, x, y);
+                if base == Color::WHITE.0 {
+                    let left_inside = px(&plain, x - 1, y) == Color::WHITE.0;
+                    let down_inside = px(&plain, x, y + 1) == Color::WHITE.0;
+                    if !left_inside || !down_inside {
+                        assert_eq!(got, INNER_SHADOW.0, "inner shadow at ({x},{y})");
+                        shadowed += 1;
+                    } else {
+                        assert_eq!(got, Color::WHITE.0, "interior stays pure white");
+                    }
+                } else {
+                    assert_eq!(got, base, "the outer outline must stay intact");
+                }
+            }
+        }
+        assert!(shadowed > 0, "the selected glyph must have an inner shadow");
     }
 
     #[test]

@@ -271,8 +271,8 @@ pub struct AppState {
     pub launch_block_until: Option<Instant>,
     pub dirty: bool,
     pub demo: bool,
-    /// Marquee en Games: (system_sel, game_sel) activo + instante de inicio.
-    pub marquee_key: Option<(usize, usize)>,
+    /// Marquee genérico de listas: (ruta, selección, subselección) + inicio.
+    pub marquee_key: Option<(Route, usize, usize)>,
     pub marquee_started: Option<Instant>,
     /// Pantalla de apagado: `Some(selected)` while the modal is visible.
     /// Navigation is deliberately untouched so Back returns exactly where it was.

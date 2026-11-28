@@ -8,7 +8,7 @@ use start_core::{
     Action, AppState, Button, Catalog, Config, Effect, Navigation, OsdKind, Repeat,
     ResolvedPaths, Route, UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, VOLUME_MAX,
 };
-use start_gfx::{Framebuffer, Rect, TextRenderer};
+use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
 use start_platform::Hal;
 use start_plugins::{AboutModule, ClockModule, ModuleCtx, Registry, SettingsModule};
@@ -30,6 +30,9 @@ pub struct LaunchRequest {
 
 /// Hold duration that opens the Power screen from any Start-UI route.
 const POWER_HOLD: Duration = Duration::from_millis(1500);
+
+/// Fila con foco candidata a marquee: clave de estado, texto, estilo y ancho útil.
+type MarqueeCandidate<'a> = ((Route, usize, usize), &'a str, TextStyle, i32);
 
 /// What the input/state machine asks the backend to do.
 pub enum Outcome {
@@ -577,21 +580,13 @@ impl Session {
     }
 
     fn update_marquee(&mut self, now: Instant) {
-        if self.state.route != Route::Games {
+        let Some((key, label, style, max_w)) = self.marquee_candidate() else {
             if self.state.marquee_key.take().is_some() {
                 self.state.marquee_started = None;
             }
             return;
-        }
-        let Some(game) = self.state.selected_game(&self.catalog) else {
-            self.state.marquee_key = None;
-            self.state.marquee_started = None;
-            return;
         };
-        let key = (self.state.system_sel, self.state.game_sel);
-        let text_w = self.text.measure(start_gfx::TextStyle::List, &game.name);
-        let max_w = self.games_text_max_w();
-        if text_w <= max_w {
+        if self.text.measure(style, label) <= max_w {
             if self.state.marquee_key.take().is_some() {
                 self.state.marquee_started = None;
             }
@@ -603,8 +598,71 @@ impl Session {
             self.state.dirty = true;
             return;
         }
-        // marquee activo: mantener repintado; start-ui usa frame pacing externo, dirty es suficiente por frame.
+        // Marquee activo en cualquier lista: mantener repintado suave.
         self.state.dirty = true;
+    }
+
+    /// (ruta, selección, subselección), texto y ancho útil de la fila con foco.
+    fn marquee_candidate(&self) -> Option<MarqueeCandidate<'_>> {
+        let pad = start_ui::theme::ROW_TEXT_PAD;
+        match self.state.route {
+            Route::Systems => {
+                let system = self.catalog.system(self.state.system_sel)?;
+                Some((
+                    (Route::Systems, self.state.system_sel, 0),
+                    &system.name,
+                    TextStyle::Display,
+                    (self.layout.list.w - 2 * pad).max(0),
+                ))
+            }
+            Route::Games => {
+                let game = self.state.selected_game(&self.catalog)?;
+                Some((
+                    (Route::Games, self.state.system_sel, self.state.game_sel),
+                    &game.name,
+                    TextStyle::Body,
+                    self.games_text_max_w(),
+                ))
+            }
+            Route::RecentGames => {
+                let game = self.state.selected_recent()?;
+                Some((
+                    (Route::RecentGames, self.state.recent_sel, 0),
+                    &game.name,
+                    TextStyle::Body,
+                    self.recent_text_max_w(),
+                ))
+            }
+            Route::Menu => {
+                let item = start_ui::render::MENU_ITEM_LABELS.get(self.state.menu_sel)?;
+                Some((
+                    (Route::Menu, self.state.menu_sel, 0),
+                    *item,
+                    TextStyle::List,
+                    (self.layout.list.w - 2 * pad).max(0),
+                ))
+            }
+            Route::Wifi => {
+                let net = self.state.wifi.networks.get(self.state.wifi.sel)?;
+                let left_x = self.layout.list.x + pad;
+                let right_x = self.layout.list.right() - pad;
+                let status = if net.connected {
+                    "CONNECTED".to_owned()
+                } else if net.secured {
+                    format!("LOCK {:>3}%", net.signal)
+                } else {
+                    format!("{:>3}%", net.signal)
+                };
+                let right_draw_x = (right_x - self.text.measure(TextStyle::Body, &status)).max(left_x);
+                Some((
+                    (Route::Wifi, self.state.wifi.sel, 0),
+                    &net.ssid,
+                    TextStyle::Body,
+                    (right_draw_x - left_x - 12).max(40),
+                ))
+            }
+            _ => None,
+        }
     }
 
     fn games_text_max_w(&self) -> i32 {
@@ -625,6 +683,21 @@ impl Session {
             self.layout.list.w
         };
         (list_w - start_ui::theme::ROW_TEXT_PAD * 2).max(0)
+    }
+
+    /// Misma geometría que `draw_recent_screen`: contador, carátula y márgenes.
+    fn recent_text_max_w(&self) -> i32 {
+        let list_x = self.layout.list.x;
+        let pad = start_ui::theme::ROW_TEXT_PAD;
+        let counter_right = self.layout.width - start_ui::theme::PAD;
+        let list_w = if let Some(img) = self.cover_cache.image() {
+            let w = img.width as i32;
+            let cover_x = counter_right - w;
+            (cover_x - 16 - list_x).max(80)
+        } else {
+            self.layout.list.w
+        };
+        (list_w - pad * 2).max(0)
     }
 
     fn poll_wifi_job(&mut self) {

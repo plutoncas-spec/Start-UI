@@ -38,6 +38,11 @@ const HINTS_IN_GAME: &[Hint] = &[
 /// 12x12 cells at 3x3 px each: a crisp 36x36 pixel-art medallion.
 const BADGE_SCALE: i32 = 3;
 const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
+/// Sombra interior opaca del círculo: equivalente a
+/// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
+const BADGE_INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
+/// La sombra del medallón ocupa 2 px hacia dentro; el texto conserva 1 px.
+const BADGE_INNER_SHADOW_PX: i32 = 2;
 /// Clean gap between the badge and its 16 px label.
 const HINT_KEY_ACTION_GAP: i32 = 8;
 /// Standard left/right margin of the interface on a 720 px screen.
@@ -52,6 +57,18 @@ const IN_GAME_BAR_BG_ALPHA: u8 = 204;
 const GAMES_BADGE_PAD_X: i32 = 10;
 const GAMES_BADGE_PAD_Y: i32 = 6;
 const GAMES_BADGE_BLOCK: i32 = 2;
+
+/// El cursor triangular se eliminó por completo. Este símbolo permanece como
+/// no-op para que los módulos que aún lo importan sigan compilando; no dibuja
+/// nada y no reserva ningún espacio a la izquierda del texto.
+pub fn draw_list_cursor(
+    _fb: &mut Framebuffer,
+    _text: &TextRenderer,
+    _text_x: i32,
+    _text_y: i32,
+    _style: TextStyle,
+) {
+}
 
 fn selected_game_has_resume(state: &AppState, catalog: &Catalog) -> bool {
     let Some(system) = state.selected_system(catalog) else { return false; };
@@ -195,11 +212,11 @@ pub fn render(
 ) {
     render_shell(fb, text, state, catalog, layout, backdrops, select_held);
     match state.route {
-            Route::Menu => draw_menu_screen(fb, text, state, layout),
-            Route::Systems => draw_systems_screen(fb, text, state, catalog, layout),
+            Route::Menu => draw_menu_screen(fb, text, state, layout, now),
+            Route::Systems => draw_systems_screen(fb, text, state, catalog, layout, now),
             Route::Games => draw_games_screen(fb, text, state, catalog, layout, cover, now),
-            Route::RecentGames => draw_recent_screen(fb, text, state, layout, cover),
-            Route::Wifi => draw_wifi_screen(fb, text, state, layout),
+            Route::RecentGames => draw_recent_screen(fb, text, state, layout, cover, now),
+            Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
             Route::WifiPassword => draw_wifi_password_screen(fb, text, state, layout),
             Route::WifiInfo => draw_wifi_info_screen(fb, text, state, layout),
             // The app draws plugin modules between the shell and the overlays.
@@ -239,6 +256,8 @@ pub fn render_overlays(
     }
 }
 
+/// Etiquetas del menú principal, compartidas con el cálculo del marquee.
+pub const MENU_ITEM_LABELS: [&str; MENU_ITEMS] = ["Recent Games", "Settings", "Wi-Fi", "Bluetooth"];
 /// Opciones de la Pantalla de Apagado, compartida por Start-UI y start-player.
 pub const POWER_ITEMS: [&str; 2] = ["Power Off", "Reset"];
 /// Espacio libre entre el final de una fila y el inicio de la siguiente.
@@ -265,19 +284,29 @@ pub fn render_power_screen(
     let block_h = rows * line_h + (rows - 1) * POWER_ROW_GAP;
     let block_y = (layout.height - block_h) / 2;
     let selected = selected.min(POWER_ITEMS.len() - 1);
+    let now = Instant::now();
+    let max_w = (layout.width - 2 * theme::ROW_TEXT_PAD).max(0);
     for (index, item) in POWER_ITEMS.iter().enumerate() {
         let color = if index == selected {
             theme::SELECTED
         } else {
             theme::MUTED
         };
-        text.draw_centered(
+        let text_y = block_y + index as i32 * row_pitch;
+        let text_x = layout.width / 2 - text.measure(TextStyle::Power, item) / 2;
+        draw_list_text(
             fb,
+            text,
             TextStyle::Power,
-            layout.width / 2,
-            block_y + index as i32 * row_pitch,
+            text_x,
+            text_y,
+            max_w,
             item,
             color,
+            index == selected,
+            now,
+            None,
+            layout.width / 2 - max_w / 2,
         );
     }
 
@@ -350,34 +379,43 @@ pub fn render_in_game(
         let bottom_area = (layout.height - bar_h).max(top_area);
         let block_h = IN_GAME_ITEMS.len() as i32 * theme::MENU_ROW_HEIGHT;
         let block_y = top_area + ((bottom_area - top_area - block_h) / 2).max(0);
+        let now = Instant::now();
+        let max_w = (layout.list.w - 2 * theme::ROW_TEXT_PAD).max(0);
         for (index, item) in IN_GAME_ITEMS.iter().enumerate() {
             let row_y = block_y + index as i32 * theme::MENU_ROW_HEIGHT;
             let row_h = theme::MENU_ROW_HEIGHT - 2 * theme::ROW_INSET;
             let color = if index == menu.selected { theme::SELECTED } else { theme::MUTED };
             // Misma escala 3x (24 px) que la pantalla Menu principal.
-            text.draw_centered(
+            let text_y = row_y + (row_h - text.line_height(TextStyle::List)) / 2;
+            let item_w = text.measure(TextStyle::List, item);
+            let text_x = layout.width / 2 - item_w / 2;
+            draw_list_text(
                 fb,
+                text,
                 TextStyle::List,
-                layout.width / 2,
-                row_y + (row_h - text.line_height(TextStyle::List)) / 2,
+                text_x,
+                text_y,
+                max_w,
                 item,
                 color,
+                index == menu.selected,
+                now,
+                None,
+                layout.width / 2 - max_w / 2,
             );
 
             if index == 1 || index == 2 {
                 let exists = if index == 1 { menu.save_exists } else { menu.load_exists };
                 let label = if exists { format!("< {} > SAVED", menu.slot) } else { format!("< {} >", menu.slot) };
-                let item_w = text.measure(TextStyle::List, item);
                 let label_style = TextStyle::Body;
                 let value_color = if index == menu.selected { theme::SELECTED } else { theme::DIM };
-                text.draw(
-                    fb,
-                    label_style,
-                    layout.width / 2 + item_w / 2 + 16,
-                    row_y + (row_h - text.line_height(label_style)) / 2,
-                    &label,
-                    value_color,
-                );
+                let value_x = layout.width / 2 + item_w / 2 + 16;
+                let value_y = row_y + (row_h - text.line_height(label_style)) / 2;
+                if index == menu.selected {
+                    text.draw_selected(fb, label_style, value_x, value_y, &label, value_color);
+                } else {
+                    text.draw(fb, label_style, value_x, value_y, &label, value_color);
+                }
             }
         }
     }
@@ -405,11 +443,21 @@ fn render_controls(fb: &mut Framebuffer, text: &TextRenderer, menu: &InGameMenu<
         let color = if selected { theme::SELECTED } else { theme::MUTED };
         let left = layout.list.x + 40;
         let right = layout.list.right() - 40;
-        text.draw(fb, TextStyle::Body, left, y + (row_h - text.line_height(TextStyle::Body)) / 2, label, color);
+        let text_y = y + (row_h - text.line_height(TextStyle::Body)) / 2;
+        if selected {
+            text.draw_selected(fb, TextStyle::Body, left, text_y, label, color);
+        } else {
+            text.draw(fb, TextStyle::Body, left, text_y, label, color);
+        }
         let value = if menu.capturing && selected && *label != "Reset Defaults" { "Press button..." } else { *mapped };
         let vw = text.measure(TextStyle::Body, value);
         let value_color = if selected { theme::SELECTED } else { theme::DIM };
-        text.draw(fb, TextStyle::Body, right - vw, y + (row_h - text.line_height(TextStyle::Body)) / 2, value, value_color);
+        let value_y = y + (row_h - text.line_height(TextStyle::Body)) / 2;
+        if selected {
+            text.draw_selected(fb, TextStyle::Body, right - vw, value_y, value, value_color);
+        } else {
+            text.draw(fb, TextStyle::Body, right - vw, value_y, value, value_color);
+        }
     }
 }
 
@@ -848,6 +896,28 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
             }
         }
     }
+
+    // Sombra interior de 2 px sobre la silueta circular, calculada píxel a
+    // píxel. Sólo se pinta dentro del relleno blanco; el contorno exterior y
+    // el recorte de la letra, que se dibuja después, quedan intactos.
+    let white_at = |px: i32, py: i32| -> bool {
+        if !(0..BADGE_DIAMETER).contains(&px) || !(0..BADGE_DIAMETER).contains(&py) {
+            return false;
+        }
+        KEY_BADGE[(py / BADGE_SCALE) as usize].as_bytes()[(px / BADGE_SCALE) as usize] == b'#'
+    };
+    for py in 0..BADGE_DIAMETER {
+        for px in 0..BADGE_DIAMETER {
+            if !white_at(px, py) {
+                continue;
+            }
+            let near_edge = (1..=BADGE_INNER_SHADOW_PX)
+                .any(|d| !white_at(px - d, py) || !white_at(px, py + d));
+            if near_edge {
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_INNER_SHADOW);
+            }
+        }
+    }
 }
 
 fn badge_subpixel_q(text: &TextRenderer, ch: char) -> i32 {
@@ -959,6 +1029,7 @@ fn draw_systems_screen(
     state: &AppState,
     catalog: &Catalog,
     layout: &Layout,
+    now: Instant,
 ) {
     // The header already shows both the view name and its item count.
     if catalog.systems.is_empty() {
@@ -989,19 +1060,28 @@ fn draw_systems_screen(
         );
         let selected = index == state.system_sel;
 
-        // 32 px names centred on the full screen; colour is the only
-        // selection cue. Games keep their own compact left-aligned rows.
-        text.draw_centered(
+        // 32 px names centred on the full screen; the focus keeps the text at
+        // this exact X and only adds the triangle to its left.
+        let text_y = row.y + (row.h - text.line_height(TextStyle::Display)) / 2;
+        let text_x = layout.width / 2 - text.measure(TextStyle::Display, &system.name) / 2;
+        let max_w = (row.w - 2 * theme::ROW_TEXT_PAD).max(0);
+        draw_list_text(
             fb,
+            text,
             TextStyle::Display,
-            layout.width / 2,
-            row.y + (row.h - text.line_height(TextStyle::Display)) / 2,
+            text_x,
+            text_y,
+            max_w,
             &system.name,
             if selected {
                 theme::SELECTED
             } else {
                 theme::MUTED
             },
+            selected,
+            now,
+            state.marquee_started,
+            layout.width / 2 - max_w / 2,
         );
     }
 }
@@ -1263,6 +1343,7 @@ fn draw_recent_screen(
     state: &AppState,
     layout: &Layout,
     cover: Option<&crate::backdrop::CoverImage>,
+    now: Instant,
 ) {
     let recents = &state.recent_games;
     if recents.is_empty() {
@@ -1319,18 +1400,31 @@ fn draw_recent_screen(
             theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET,
         );
         let selected = index == state.recent_sel;
-        text.draw_truncated(
+        let text_x = row.x + theme::ROW_TEXT_PAD;
+        let max_w = (row.w - theme::ROW_TEXT_PAD * 2).max(0);
+        draw_list_text(
             fb,
+            text,
             TextStyle::Body,
-            row.x + theme::ROW_TEXT_PAD,
+            text_x,
             row.y + (row.h - text.line_height(TextStyle::Body)) / 2,
-            (row.w - theme::ROW_TEXT_PAD * 2).max(0),
+            max_w,
             &game.name,
             if selected { theme::SELECTED } else { theme::MUTED },
+            selected,
+            now,
+            state.marquee_started,
+            text_x,
         );
     }
 }
-fn draw_wifi_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, layout: &Layout) {
+fn draw_wifi_screen(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    layout: &Layout,
+    now: Instant,
+) {
     let wifi = &state.wifi;
     let list = layout.list;
 
@@ -1392,14 +1486,19 @@ fn draw_wifi_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState,
         );
 
         let name_w = (right_draw_x - left_x - 12).max(40);
-        text.draw_truncated(
+        draw_list_text(
             fb,
+            text,
             TextStyle::Body,
             left_x,
             text_y,
             name_w,
             &net.ssid,
             fg,
+            selected,
+            now,
+            state.marquee_started,
+            left_x,
         );
     }
 
@@ -1523,6 +1622,7 @@ fn draw_marquee_clipped(
     style: TextStyle,
     x: i32,
     y: i32,
+    clip_x: i32,
     max_w: i32,
     label: &str,
     sep: &str,
@@ -1536,11 +1636,53 @@ fn draw_marquee_clipped(
     let mut draw_x = x - (offset % cycle);
     // dibuja dos ciclos para cubrir el área visible durante el loop
     for _ in 0..2 {
-        text.draw_clipped(fb, style, draw_x, y, x, max_w, label, color);
+        text.draw_clipped_selected(fb, style, draw_x, y, clip_x, max_w, label, color);
         draw_x += full_w;
-        text.draw_clipped(fb, style, draw_x, y, x, max_w, sep, color);
+        text.draw_clipped_selected(fb, style, draw_x, y, clip_x, max_w, sep, color);
         draw_x += sep_w;
-        if draw_x >= x + max_w { break; }
+        if draw_x >= clip_x + max_w { break; }
+    }
+}
+
+/// Regla general para una fila de lista: marquee continuo cuando el texto
+/// seleccionado no cabe. `text_x` y `max_w` son los originales de la lista, sin
+/// ningún espacio reservado a la izquierda.
+#[allow(clippy::too_many_arguments)]
+fn draw_list_text(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    style: TextStyle,
+    text_x: i32,
+    text_y: i32,
+    max_w: i32,
+    label: &str,
+    color: Color,
+    selected: bool,
+    now: Instant,
+    marquee_started: Option<Instant>,
+    clip_x: i32,
+) {
+    let full_w = text.measure(style, label);
+    if selected && full_w > max_w {
+        let start = marquee_started.unwrap_or(now);
+        let elapsed = now.saturating_duration_since(start).as_millis() as i32;
+        let sep = "   ";
+        let sep_w = text.measure(style, sep);
+        let cycle = (full_w + sep_w).max(1);
+        let pause_ms = 800i32;
+        let speed_px_per_s = 40i32;
+        let offset = if elapsed <= pause_ms {
+            0
+        } else {
+            ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle
+        };
+        draw_marquee_clipped(
+            fb, text, style, text_x, text_y, clip_x, max_w, label, sep, offset, color,
+        );
+    } else if selected {
+        text.draw_truncated_selected(fb, style, text_x, text_y, max_w, label, color);
+    } else {
+        text.draw_truncated(fb, style, text_x, text_y, max_w, label, color);
     }
 }
 fn draw_games_screen(
@@ -1621,21 +1763,22 @@ fn draw_games_screen(
         let row = Rect::new(layout.list.x, y, list_w, theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET);
         let selected = index == state.game_sel;
         let color = if selected { theme::SELECTED } else { theme::MUTED };
+        let text_x = row.x + theme::ROW_TEXT_PAD;
         let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
-        let full_w = text.measure(TextStyle::Body, &game.name);
-        if !selected || full_w <= text_max_w {
-            text.draw_truncated(fb, TextStyle::Body, row.x + theme::ROW_TEXT_PAD, text_y, text_max_w, &game.name, color);
-        } else {
-            let sep = "   ";
-            let sep_w = text.measure(TextStyle::Body, sep);
-            let cycle = full_w + sep_w;
-            let start = state.marquee_started.unwrap_or(now);
-            let elapsed = now.saturating_duration_since(start).as_millis() as i32;
-            let pause_ms = 800i32;
-            let speed_px_per_s = 40i32;
-            let offset = if elapsed <= pause_ms { 0 } else { ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle.max(1) };
-            draw_marquee_clipped(fb, text, TextStyle::Body, row.x + theme::ROW_TEXT_PAD, text_y, text_max_w, &game.name, sep, offset, color);
-        }
+        draw_list_text(
+            fb,
+            text,
+            TextStyle::Body,
+            text_x,
+            text_y,
+            text_max_w,
+            &game.name,
+            color,
+            selected,
+            now,
+            state.marquee_started,
+            text_x,
+        );
     }
 }
 
@@ -1643,11 +1786,15 @@ fn draw_games_screen(
 /// whole size below the 32 px `SYSTEMS` list. No panel, fill, accent bar or
 /// duplicated hint text inside it. The shell draws the background, the
 /// `START-UI` title, the status cluster and the A/B badges.
-fn draw_menu_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, layout: &Layout) {
-    const ITEMS: [&str; MENU_ITEMS] = ["Recent Games", "Settings", "Wi-Fi", "Bluetooth"];
-
+fn draw_menu_screen(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    layout: &Layout,
+    now: Instant,
+) {
     let block_y = layout.menu_rows_y(MENU_ITEMS);
-    for (index, item) in ITEMS.iter().enumerate() {
+    for (index, item) in MENU_ITEM_LABELS.iter().enumerate() {
         let y = block_y + index as i32 * theme::MENU_ROW_HEIGHT;
         let row = Rect::new(
             layout.list.x,
@@ -1665,13 +1812,22 @@ fn draw_menu_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState,
         // derecha. El foco manda: blanco puro; sin foco, violeta si está ON y
         // gris estándar si está OFF.
         let color = theme::focus_color(selected, on);
-        text.draw_centered(
+        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
+        let text_x = layout.width / 2 - text.measure(TextStyle::List, item) / 2;
+        let max_w = (row.w - 2 * theme::ROW_TEXT_PAD).max(0);
+        draw_list_text(
             fb,
+            text,
             TextStyle::List,
-            layout.width / 2,
-            row.y + (row.h - text.line_height(TextStyle::List)) / 2,
+            text_x,
+            text_y,
+            max_w,
             item,
             color,
+            selected,
+            now,
+            state.marquee_started,
+            layout.width / 2 - max_w / 2,
         );
     }
 }
@@ -1696,6 +1852,7 @@ fn stroke_rect(fb: &mut Framebuffer, rect: Rect, color: Color) {
 mod tests {
     use super::*;
     use start_core::MENU_RECENT_GAMES;
+    use std::time::Duration;
 
     fn catalog_with_system(name: &str) -> Catalog {
         let mut catalog = Catalog::default();
@@ -2132,6 +2289,9 @@ mod tests {
             has_white,
             "game names keep the original left-aligned 16 px rows"
         );
+        let clean_margin = (y..y + text.line_height(TextStyle::Body))
+            .all(|py| (layout.list.x..x).all(|px| fb.pixels()[(py * 720 + px) as usize] != white));
+        assert!(clean_margin, "left margin must stay clean: no triangle cursor");
         assert_eq!(text.measure(TextStyle::Body, "M"), 16);
     }
 
@@ -2351,22 +2511,34 @@ mod tests {
         fb.clear(Color::BLACK);
         draw_key_badge(&mut fb, 100, 100);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        let white_at = |px: i32, py: i32| -> bool {
+            if !(0..BADGE_DIAMETER).contains(&px) || !(0..BADGE_DIAMETER).contains(&py) {
+                return false;
+            }
+            KEY_BADGE[(py / BADGE_SCALE) as usize].as_bytes()[(px / BADGE_SCALE) as usize] == b'#'
+        };
+        let expected_at = |px: i32, py: i32| -> u32 {
+            if !white_at(px, py) {
+                Color::BLACK.0
+            } else if (1..=BADGE_INNER_SHADOW_PX)
+                .any(|d| !white_at(px - d, py) || !white_at(px, py + d))
+            {
+                BADGE_INNER_SHADOW.0
+            } else {
+                Color::rgb(255, 255, 255).0
+            }
+        };
         for (row, line) in KEY_BADGE.iter().enumerate() {
             for (col, ch) in line.bytes().enumerate() {
-                let expected = if ch == b'#' {
-                    Color::rgb(255, 255, 255).0
-                } else {
-                    Color::BLACK.0
-                };
+                let _ = ch;
                 for dy in 0..BADGE_SCALE {
                     for dx in 0..BADGE_SCALE {
+                        let bx = col as i32 * BADGE_SCALE + dx;
+                        let by = row as i32 * BADGE_SCALE + dy;
                         assert_eq!(
-                            px(
-                                100 + col as i32 * BADGE_SCALE + dx,
-                                100 + row as i32 * BADGE_SCALE + dy
-                            ),
-                            expected,
-                            "badge cell {col},{row}"
+                            px(100 + bx, 100 + by),
+                            expected_at(bx, by),
+                            "badge pixel {bx},{by}"
                         );
                     }
                 }
@@ -2381,16 +2553,86 @@ mod tests {
         let opx = |x: i32, y: i32| outlined.pixels()[(y * 720 + x) as usize];
         let outline = Color::rgb(0, 0, 0).blend(background, 128).0;
         let fill = Color::rgb(255, 255, 255).0;
-        assert_eq!(opx(112, 100), fill, "top cell is pure white");
+        assert_eq!(opx(114, 100), fill, "top cell interior stays pure white");
+        assert_eq!(opx(113, 100), BADGE_INNER_SHADOW.0, "inner shaded pixel");
+        assert_eq!(opx(112, 100), BADGE_INNER_SHADOW.0, "left edge is shaded inside");
         assert_eq!(opx(109, 100), outline, "3 px stepped outline");
         assert_eq!(
             opx(100, 100),
             background.0,
             "outline stops outside the circle"
         );
-        assert_eq!(opx(100, 112), fill, "middle cell is pure white");
+        assert_eq!(opx(102, 112), fill, "middle cell interior stays pure white");
+        assert_eq!(opx(101, 112), BADGE_INNER_SHADOW.0, "inner shaded pixel");
+        assert_eq!(opx(100, 112), BADGE_INNER_SHADOW.0, "bottom-left edge is shaded");
         assert_eq!(opx(97, 112), outline);
         assert_eq!(opx(96, 112), background.0);
+    }
+
+    #[test]
+    fn hint_labels_and_osd_ignore_the_inner_shadow() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_hints(
+            &mut fb,
+            &text,
+            &[Hint { key: "A", action: "LAUNCH" }],
+            &layout,
+        );
+        draw_osd(&mut fb, &layout, OsdKind::Volume, 100);
+
+        let badge_y = layout.height - BADGE_DIAMETER - 8;
+        let label_x = hint_cell_x(HINT_CELLS - 1, &layout) + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
+        let label_y = badge_y + (BADGE_DIAMETER - text.line_height(TextStyle::Body)) / 2;
+        let label_w = (hint_cell_width(&layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP).max(0);
+        let label_h = text.line_height(TextStyle::Body);
+        for py in label_y..label_y + label_h {
+            for px in label_x..label_x + label_w {
+                assert_ne!(
+                    fb.pixels()[(py * 720 + px) as usize],
+                    BADGE_INNER_SHADOW.0,
+                    "hint label pixel {px},{py} must stay plain"
+                );
+            }
+        }
+
+        let rect_w = OSD_PAD + OSD_ICON_SLOT + OSD_GAP + OSD_BAR_WIDTH + OSD_PAD;
+        let rect_h = OSD_PAD + OSD_ICON_SLOT + OSD_PAD;
+        let osd_x = (layout.width - rect_w) / 2;
+        let osd_y = (layout.height - rect_h) / 2;
+        for py in osd_y..osd_y + rect_h {
+            for px in osd_x..osd_x + rect_w {
+                assert_ne!(
+                    fb.pixels()[(py * 720 + px) as usize],
+                    BADGE_INNER_SHADOW.0,
+                    "OSD pixel {px},{py} must stay plain"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn badge_inner_shadow_leaves_the_key_cutout_intact() {
+        let text = TextRenderer::embedded().unwrap();
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_key_badge(&mut fb, 100, 100);
+        let before = fb.clone();
+        draw_key_letter(&mut fb, &text, 100, 100, "A");
+
+        let mut cutout = 0;
+        for py in 0..BADGE_DIAMETER {
+            for px in 0..BADGE_DIAMETER {
+                let idx = ((100 + py) * 720 + 100 + px) as usize;
+                if before.pixels()[idx] != fb.pixels()[idx] {
+                    assert_eq!(fb.pixels()[idx], Color::BLACK.0, "letter cutout stays black");
+                    cutout += 1;
+                }
+            }
+        }
+        assert!(cutout > 0, "the key glyph must still be cut out of the badge");
     }
 
     #[test]
@@ -2743,7 +2985,7 @@ mod tests {
         assert_eq!(theme::focus_color(true, true), Color::WHITE);
         assert_eq!(theme::focus_color(false, true), theme::ACTIVE);
         assert_eq!(theme::focus_color(false, false), theme::MUTED);
-        assert_eq!(theme::MUTED, Color::MUTED);
+        assert_eq!(theme::MUTED, Color::rgb(0x72, 0x72, 0x72));
     }
 
     #[test]
@@ -2986,5 +3228,50 @@ mod tests {
         assert!(!has_badge(1), "no badge in the second cell");
         assert!(!has_badge(2), "no badge in the third cell");
         assert!(has_badge(3), "only [B] BACK sits at the rightmost cell");
+    }
+
+    #[test]
+    fn recent_games_selected_row_marquees_over_time() {
+        use start_core::state::RecentGame;
+
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::RecentGames;
+        state.recent_games.push(RecentGame {
+            system_tag: "GBA".into(),
+            rom_path: std::path::PathBuf::from("long.gba"),
+            name: "A very long recent game title that cannot fit in one row".into(),
+        });
+        let start = Instant::now() - Duration::from_millis(2_000);
+        state.marquee_started = Some(start);
+
+        let mut first = Framebuffer::new(720, 480);
+        first.clear(Color::BLACK);
+        render(
+            &mut first,
+            &text,
+            &state,
+            &Catalog::default(),
+            &layout,
+            &Backdrops::none(),
+            None,
+            false,
+            start + Duration::from_millis(1_000),
+        );
+        let mut second = Framebuffer::new(720, 480);
+        second.clear(Color::BLACK);
+        render(
+            &mut second,
+            &text,
+            &state,
+            &Catalog::default(),
+            &layout,
+            &Backdrops::none(),
+            None,
+            false,
+            start + Duration::from_millis(2_000),
+        );
+        assert_ne!(first.pixels(), second.pixels(), "marquee must advance smoothly");
     }
 }

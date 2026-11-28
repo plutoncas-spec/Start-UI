@@ -2,6 +2,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Color(pub u32);
 
+/// Sombra interior opaca de 1 px sobre figuras blancas: gris frío `#B4B4BE`.
+/// Se usa en el texto con foco y en el círculo de los medallones.
+pub const INNER_SHADOW: Color = Color(0xB4B4BE);
+
 impl Color {
     pub const BLACK: Color = Color(0x000000);
     pub const WHITE: Color = Color(0xF2F2F2);

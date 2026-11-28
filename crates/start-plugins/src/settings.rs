@@ -108,7 +108,7 @@ impl Module for SettingsModule {
             // Misma regla que el Menu: foco blanco; sin foco, Wi-Fi ON violeta
             // y el resto gris estándar.
             draw_label(fb, text, area, y, label, selected, active);
-            draw_value(fb, text, area, y, value, theme::focus_color(selected, active));
+            draw_value(fb, text, area, y, value, theme::focus_color(selected, active), selected);
             y += ROW_HEIGHT;
         }
     }

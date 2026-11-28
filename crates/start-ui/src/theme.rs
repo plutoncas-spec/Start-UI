@@ -5,7 +5,10 @@ pub const FG: Color = Color::FG;
 /// Pure white: the only selection cue in lists and modals.
 /// Equivalent to `Color::WHITE`; the focus always wins over ON purple.
 pub const SELECTED: Color = Color::WHITE;
-pub const MUTED: Color = Color::MUTED;
+/// Gris del texto no seleccionado en listas y filas: 0x72 opaco, un paso más
+/// oscuro que el gris histórico para que el blanco puro del foco destaque.
+/// El renderizador mantiene su silueta negra al 50 % (`alpha = 128`).
+pub const MUTED: Color = Color::rgb(0x72, 0x72, 0x72);
 pub const DIM: Color = Color::DIM;
 /// Cabecera: mitad entre gris actual (172,172,172) y blanco (255,255,255).
 /// ((255+172)/2, (255+172)/2, (255+172)/2) = (213,213,213)

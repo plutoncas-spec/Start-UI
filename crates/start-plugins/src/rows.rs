@@ -59,15 +59,28 @@ pub fn draw_label(
     active: bool,
 ) {
     let max_label = (area.w / 2 - 16).max(0);
-    text.draw_truncated(
-        fb,
-        TextStyle::Body,
-        area.x,
-        y + 4,
-        max_label,
-        label,
-        theme::focus_color(selected, active),
-    );
+    let color = theme::focus_color(selected, active);
+    if selected {
+        text.draw_truncated_selected(
+            fb,
+            TextStyle::Body,
+            area.x,
+            y + 4,
+            max_label,
+            label,
+            color,
+        );
+    } else {
+        text.draw_truncated(
+            fb,
+            TextStyle::Body,
+            area.x,
+            y + 4,
+            max_label,
+            label,
+            color,
+        );
+    }
 }
 
 /// Right-aligned 16 px value, right-aligned inside the row's half.
@@ -78,11 +91,27 @@ pub fn draw_value(
     y: i32,
     value: &str,
     color: Color,
+    selected: bool,
 ) {
     let right = area.right() - 8;
     let max_value = (area.w / 2).max(80);
     if text.measure(TextStyle::Body, value) <= max_value {
-        text.draw_right(fb, TextStyle::Body, right, y + 4, value, color);
+        let x = right - text.measure(TextStyle::Body, value);
+        if selected {
+            text.draw_selected(fb, TextStyle::Body, x, y + 4, value, color);
+        } else {
+            text.draw(fb, TextStyle::Body, x, y + 4, value, color);
+        }
+    } else if selected {
+        text.draw_truncated_selected(
+            fb,
+            TextStyle::Body,
+            right - max_value,
+            y + 4,
+            max_value,
+            value,
+            color,
+        );
     } else {
         text.draw_truncated(
             fb,
@@ -107,5 +136,5 @@ pub fn draw_key_value(
     selected: bool,
 ) {
     draw_label(fb, text, area, y, label, selected, false);
-    draw_value(fb, text, area, y, value, theme::focus_color(selected, false));
+    draw_value(fb, text, area, y, value, theme::focus_color(selected, false), selected);
 }
