@@ -14,6 +14,8 @@ const BTN_SOUTH: u16 = 0x130;
 /// Physical RG34XX volume keys, reported by the ANBERNIC-keys input device.
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
+/// Linux `KEY_POWER`. Lo exponen nodos como `axp2202-pek` o `gpio-keys`.
+const KEY_POWER: u16 = 116;
 const KEY_MAX: usize = 0x2FF;
 
 #[repr(C)]
@@ -256,7 +258,7 @@ pub fn map_key(anbernic: bool, code: u16) -> Option<Button> {
     match code {
         KEY_VOLUMEDOWN => return Some(Button::VolumeDown),
         KEY_VOLUMEUP => return Some(Button::VolumeUp),
-        116 => return Some(Button::Power),
+        KEY_POWER => return Some(Button::Power),
         _ => {}
     }
     if anbernic {
@@ -329,7 +331,17 @@ fn is_interesting(fd: RawFd, name: &str) -> bool {
     {
         return true;
     }
-    has_gamepad_buttons(fd) || has_volume_keys(fd)
+    is_interesting_caps(
+        has_gamepad_buttons(fd),
+        has_volume_keys(fd),
+        has_key(fd, KEY_POWER),
+    )
+}
+
+/// Un dispositivo sin nombre reconocido se conserva si expone cualquiera de
+/// las capacidades que el UI necesita: gamepad, volumen o botón de encendido.
+fn is_interesting_caps(gamepad: bool, volume: bool, power: bool) -> bool {
+    gamepad || volume || power
 }
 
 fn has_gamepad_buttons(fd: RawFd) -> bool {
@@ -412,6 +424,16 @@ mod tests {
         assert_eq!(map_key(false, KEY_VOLUMEUP), Some(Button::VolumeUp));
         assert_eq!(map_key(false, KEY_VOLUMEDOWN), Some(Button::VolumeDown));
         assert_eq!(Button::VolumeUp.action(), Action::VolumeUp);
+    }
+
+    #[test]
+    fn power_key_is_mapped_and_makes_a_device_interesting() {
+        assert_eq!(KEY_POWER, 116);
+        assert_eq!(map_key(true, KEY_POWER), Some(Button::Power));
+        assert_eq!(map_key(false, KEY_POWER), Some(Button::Power));
+        // Un nodo tipo `axp2202-pek` / `gpio-keys` con solo KEY_POWER se abre.
+        assert!(!is_interesting_caps(false, false, false));
+        assert!(is_interesting_caps(false, false, true));
     }
 
     #[test]

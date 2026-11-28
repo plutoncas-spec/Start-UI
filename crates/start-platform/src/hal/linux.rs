@@ -27,6 +27,7 @@ pub struct LinuxHal {
     brightness: u8,
     volume: u8,
     wifi: Option<bool>,
+    bluetooth: Option<bool>,
     timezone: Timezone,
     backlight: Option<PathBuf>,
     battery_capacity: PathBuf,
@@ -63,6 +64,7 @@ impl LinuxHal {
             brightness,
             volume: 12,
             wifi: None,
+            bluetooth: None,
             timezone: Self::system_timezone(),
             backlight,
             battery_capacity: PathBuf::from(BATTERY_CAPACITY),
@@ -103,6 +105,20 @@ impl LinuxHal {
         // `operstate` stays `down` until an access point associates, so the
         // last explicit toggle is authoritative for the Wi-Fi switch.
         wifi_enabled(self.wifi, read_trim(&self.wifi_state).as_deref())
+    }
+
+    fn bluetooth(&self) -> Option<bool> {
+        if let Some(on) = self.bluetooth {
+            return Some(on);
+        }
+        let output = Command::new("rfkill")
+            .args(["list", "bluetooth"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        bluetooth_enabled(&String::from_utf8_lossy(&output.stdout))
     }
 
     fn set_sysfs_brightness(&self, level: u8) -> Result<(), HalError> {
@@ -191,8 +207,10 @@ impl Hal for LinuxHal {
             battery_percent: self.battery_percent(),
             charging: self.charging(),
             wifi: self.wifi(),
+            bluetooth: self.bluetooth(),
             brightness: self.brightness,
             volume: self.volume,
+            color_temperature: start_core::settings::COLOR_TEMPERATURE_NEUTRAL,
             year: time.year,
             month: time.month,
             day: time.day,
@@ -260,6 +278,18 @@ impl Hal for LinuxHal {
             }
         });
         self.wifi = Some(on);
+        Ok(())
+    }
+
+    fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError> {
+        // Igual que Wi-Fi: nunca bloqueamos el loop UI esperando a bluetoothctl.
+        std::thread::spawn(move || {
+            let rfkill_action = if on { "unblock" } else { "block" };
+            let power = if on { "on" } else { "off" };
+            let _ = try_run("rfkill", &[rfkill_action, "bluetooth"]);
+            let _ = try_run("bluetoothctl", &["power", power]);
+        });
+        self.bluetooth = Some(on);
         Ok(())
     }
 
@@ -381,6 +411,25 @@ fn wifi_enabled(last: Option<bool>, operstate: Option<&str>) -> Option<bool> {
     last.or_else(|| operstate.map(|state| state == "up"))
 }
 
+/// Parse `rfkill list bluetooth`: any soft/hard block means off; a listed but
+/// unblocked radio means on. No radio (or an unavailable tool) means unknown.
+fn bluetooth_enabled(output: &str) -> Option<bool> {
+    let mut listed = false;
+    for line in output.lines() {
+        let line = line.trim();
+        let blocked = line
+            .strip_prefix("Soft blocked:")
+            .or_else(|| line.strip_prefix("Hard blocked:"));
+        if let Some(value) = blocked {
+            listed = true;
+            if value.trim() == "yes" {
+                return Some(false);
+            }
+        }
+    }
+    listed.then_some(true)
+}
+
 fn voltage_to_percent(millivolts: u32) -> u8 {
     const POINTS: [(u32, u32); 4] = [(3200, 0), (3600, 50), (4000, 85), (4200, 100)];
     if millivolts <= POINTS[0].0 {
@@ -492,6 +541,15 @@ mod tests {
         assert_eq!(wifi_enabled(None, Some("up")), Some(true));
         assert_eq!(wifi_enabled(None, Some("down")), Some(false));
         assert_eq!(wifi_enabled(None, None), None);
+    }
+
+    #[test]
+    fn rfkill_reports_bluetooth_switch_state() {
+        let unblocked = "0: hci0: Bluetooth\n\tSoft blocked: no\n\tHard blocked: no\n";
+        let soft_blocked = "0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert_eq!(bluetooth_enabled(unblocked), Some(true));
+        assert_eq!(bluetooth_enabled(soft_blocked), Some(false));
+        assert_eq!(bluetooth_enabled(""), None);
     }
 
     #[test]

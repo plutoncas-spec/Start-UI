@@ -260,6 +260,15 @@ impl Pad {
         self.apply(button, down);
     }
 
+    /// Quita las direcciones de la máscara cuando `M` pasa a ser modificador.
+    /// Así el core no sigue moviéndose si el D-pad ya estaba pulsado.
+    pub fn clear_directionals(&mut self) {
+        for button in [Button::Up, Button::Down, Button::Left, Button::Right] {
+            let bit = retro_mask_for(button, self.logical_for(button));
+            self.mask = ButtonMask(self.mask.0 & !bit.0);
+        }
+    }
+
     /// Máscara actual de `RETRO_DEVICE_JOYPAD` para el puerto 0.
     pub fn mask(&self) -> ButtonMask {
         self.mask

@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod config;
 pub mod input;
+pub mod osd;
 pub mod resume;
 pub mod settings;
 pub mod state;
@@ -18,12 +19,14 @@ pub use config::{Config, ConfigError, LaunchMode, ResolvedPaths};
 pub use input::{Action, Button, Repeat};
 pub use settings::{
     clock_with_timezone, days_in_month, leap_year, local_parts, posix_tz, utc_minutes,
-    ClockSettings, UserSettings, BRIGHTNESS_MAX, TZ_MAX, TZ_MIN, VOLUME_MAX,
+    ClockSettings, UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX,
+    COLOR_TEMPERATURE_NEUTRAL, TZ_MAX, TZ_MIN, VOLUME_MAX,
 };
+pub use osd::{Osd, OsdKind, OSD_DURATION};
 pub use state::{
     wifi_osk_layout, AppState, Effect, Navigation, Overlay, Route, Toast, WifiJobState,
     WifiNetwork, WifiOskKey, WifiOskLayout, WifiUiState, MAX_RECENT_GAMES, MENU_ITEMS,
-    MENU_POWER_OFF, MENU_RECENT_GAMES, MENU_RESET, MENU_SETTINGS, WIFI_OSK_COLS, WIFI_OSK_ROWS,
+    MENU_BLUETOOTH, MENU_RECENT_GAMES, MENU_SETTINGS, MENU_WIFI, WIFI_OSK_COLS, WIFI_OSK_ROWS,
 };
 pub use status::PlatformSnapshot;
 pub use resume::{clear_resume, has_resume, resume_state_path};
@@ -31,3 +34,16 @@ pub use timezone::{
     set_process_timezone, step_timezone, timezone_by_index, timezone_by_name, timezone_by_offset,
     timezone_label, timezone_offset_at, with_timezone_lock, Timezone, TIMEZONES,
 };
+
+/// Extensión canónica de la memoria interna del cartucho (SRAM).
+pub const SRAM_EXT: &str = "srm";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sram_extension_is_always_srm() {
+        assert_eq!(SRAM_EXT, "srm");
+    }
+}

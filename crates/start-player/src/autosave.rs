@@ -44,7 +44,9 @@ impl SaveWorker {
         }
     }
 
-    pub fn flush(mut self) {
+    /// Espera a que terminen las escrituras en vuelo sin consumir el worker,
+    /// para poder reutilizarlo si la acción se cancela.
+    pub fn flush(&mut self) {
         self.tx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();

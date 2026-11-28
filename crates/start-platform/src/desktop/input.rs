@@ -18,6 +18,9 @@ pub fn map_key(code: KeyCode) -> Option<Button> {
         KeyW => Some(Button::R1),
         KeyM | Tab => Some(Button::Menu),
         Space | ShiftRight => Some(Button::Select),
+        PageUp | Equal => Some(Button::VolumeUp),
+        PageDown | Minus => Some(Button::VolumeDown),
+        KeyP | Power => Some(Button::Power),
         // Escape is handled by the desktop window as close-preview.
         _ => None,
     }
@@ -141,8 +144,13 @@ mod tests {
         assert_eq!(map_key(KeyCode::ShiftRight), Some(Button::Select));
         assert_eq!(map_key(KeyCode::KeyM), Some(Button::Menu));
         assert_eq!(map_key(KeyCode::Tab), Some(Button::Menu));
+        assert_eq!(map_key(KeyCode::PageUp), Some(Button::VolumeUp));
+        assert_eq!(map_key(KeyCode::PageDown), Some(Button::VolumeDown));
+        assert_eq!(map_key(KeyCode::Equal), Some(Button::VolumeUp));
+        assert_eq!(map_key(KeyCode::Minus), Some(Button::VolumeDown));
         assert_eq!(map_key(KeyCode::Escape), None);
-        assert_eq!(map_key(KeyCode::KeyP), None);
+        assert_eq!(map_key(KeyCode::KeyP), Some(Button::Power));
+        assert_eq!(map_key(KeyCode::Power), Some(Button::Power));
     }
 
     #[test]

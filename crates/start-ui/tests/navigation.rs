@@ -22,7 +22,7 @@ fn assert_only_text_selection(fb: &Framebuffer, layout: &Layout, row_y: i32, row
         Color::BLACK.0,
         "selection must not draw a row background"
     );
-    let white = Color::rgb(255, 255, 255).0;
+    let white = Color::WHITE.0;
     let has_white = (row_y..row_y + row_h).any(|py| {
         (layout.list.x..layout.list.right())
             .any(|px| pixels[py as usize * 720 + px as usize] == white)

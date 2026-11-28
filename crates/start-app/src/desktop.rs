@@ -289,13 +289,13 @@ impl ApplicationHandler for App {
             }
             Outcome::Reset => {
                 self.save_sim_state();
-                log::warn!("reboot requested; the desktop backend only exits");
+                log::info!("power screen: Reset selected (desktop preview exits only)");
                 event_loop.exit();
                 return;
             }
             Outcome::PowerOff => {
                 self.save_sim_state();
-                log::warn!("power off requested; the desktop backend only exits");
+                log::info!("power screen: Power Off selected (desktop preview exits only)");
                 event_loop.exit();
                 return;
             }
@@ -303,7 +303,8 @@ impl ApplicationHandler for App {
             Outcome::None => {}
         }
 
-        let redraw = self.session.state.dirty || self.session.config.ui.always_redraw;
+        let osd_active = self.session.state.osd.visible(now).is_some();
+        let redraw = self.session.state.dirty || self.session.config.ui.always_redraw || osd_active;
         if redraw {
             if let Some(window) = &self.window {
                 window.request_redraw();

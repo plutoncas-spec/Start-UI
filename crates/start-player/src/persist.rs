@@ -7,10 +7,14 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use start_core::SRAM_EXT;
+
 use crate::video::thumbnail_rgb;
 
-/// Extensión de la SRAM.
-pub const SAVE_EXT: &str = "srm";
+/// Extensión de la SRAM: única definición en `start-core`.
+pub const SAVE_EXT: &str = SRAM_EXT;
+/// Extensión histórica que se migra automáticamente a `.srm`.
+pub const LEGACY_SAVE_EXT: &str = "sav";
 pub const STATE_EXT: &str = "state";
 pub const MAX_SLOTS: u8 = 9;
 pub const THUMB_W: u32 = 96;
@@ -127,12 +131,38 @@ pub fn safe_name(name: &str) -> String {
     }
 }
 
+/// Componente de ruta para `Saves/`: conserva espacios y puntos del nombre sin
+/// extensión, pero elimina separadores y caracteres inválidos en FAT.
+/// `safe_name()` sigue usándose para `States/` y no cambia `resume.state`.
+pub fn save_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => out.push('_'),
+            ch if ch.is_control() => out.push('_'),
+            ch => out.push(ch),
+        }
+    }
+    let trimmed = out.trim().trim_end_matches('.');
+    let leading_dots = trimmed.chars().take_while(|&c| c == '.').count();
+    let core = &trimmed[leading_dots..];
+    if core.is_empty() {
+        "game".to_owned()
+    } else {
+        format!("{}{}", "_".repeat(leading_dots), core)
+    }
+}
+
 /// Almacén de partidas de un juego dentro de la tarjeta SD.
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
+    /// Nombre seguro histórico para `States/` (no tocar: `resume.state`).
     system: String,
     stem: String,
+    /// Nombre canónico para `Saves/`: conserva espacios del nombre del juego.
+    sram_system: String,
+    sram_stem: String,
 }
 
 impl Store {
@@ -141,6 +171,8 @@ impl Store {
             root: root.as_ref().to_path_buf(),
             system: safe_name(system),
             stem: safe_name(stem),
+            sram_system: save_name(system),
+            sram_stem: save_name(stem),
         }
     }
 
@@ -247,11 +279,85 @@ impl Store {
         Self::new(root, system, &stem).clear_resume()
     }
 
+    /// Ruta canónica: `Saves/<SISTEMA>/<NombreSinExtension>.srm`.
     pub fn sram_path(&self) -> PathBuf {
-        self.root
-            .join("Saves")
+        self.save_dir()
+            .join(format!("{}.{}", self.sram_stem, SAVE_EXT))
+    }
+
+    fn saves_root(&self) -> PathBuf {
+        self.root.join("Saves")
+    }
+
+    fn save_dir(&self) -> PathBuf {
+        self.saves_root().join(&self.sram_system)
+    }
+
+    /// `.srm` con el sanitizado antiguo (guiones bajos), para no perder partidas
+    /// creadas antes de conservar los espacios en el nombre.
+    fn legacy_sram_path(&self) -> PathBuf {
+        self.saves_root()
             .join(&self.system)
             .join(format!("{}.{}", self.stem, SAVE_EXT))
+    }
+
+    /// Si no hay `.srm` válido, copia el primer `.sav` (o `.srm` histórico)
+    /// disponible a la ruta canónica, antes de iniciar el núcleo.
+    pub fn migrate_legacy_sram(&self, rom: &Path) -> io::Result<Option<PathBuf>> {
+        let target = self.sram_path();
+        if fs::metadata(&target)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+
+        let file_name = rom
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{}.rom", self.sram_stem));
+        let file_stem = rom
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.sram_stem.clone());
+        let extension = rom
+            .extension()
+            .map(|s| s.to_string_lossy().into_owned());
+
+        let system_dir = self.save_dir();
+        let root_dir = self.saves_root();
+        let mut candidates: Vec<PathBuf> = vec![self.legacy_sram_path()];
+        let mut add = |dir: &Path, name: String| {
+            let path = dir.join(name);
+            if !candidates.iter().any(|p| p == &path) {
+                candidates.push(path);
+            }
+        };
+
+        add(&system_dir, format!("{}.{}", self.sram_stem, LEGACY_SAVE_EXT));
+        add(&system_dir, format!("{}.{}", save_name(&file_stem), LEGACY_SAVE_EXT));
+        add(&system_dir, format!("{}.{}", save_name(&file_name), LEGACY_SAVE_EXT));
+        add(&system_dir, format!("{}.{}", self.stem, LEGACY_SAVE_EXT));
+        add(&system_dir, format!("{}.{}", safe_name(&file_name), LEGACY_SAVE_EXT));
+        add(&root_dir, format!("{}.{}", self.sram_stem, LEGACY_SAVE_EXT));
+        add(&root_dir, format!("{}.{}", save_name(&file_stem), LEGACY_SAVE_EXT));
+        add(&root_dir, format!("{}.{}", save_name(&file_name), LEGACY_SAVE_EXT));
+        add(&root_dir, format!("{}.{}", self.stem, LEGACY_SAVE_EXT));
+        add(&root_dir, format!("{}.{}", safe_name(&file_name), LEGACY_SAVE_EXT));
+        if let Some(ext) = extension {
+            add(&system_dir, format!("{}.{}.{}", self.stem, save_name(&ext), LEGACY_SAVE_EXT));
+            add(&root_dir, format!("{}.{}.{}", self.stem, save_name(&ext), LEGACY_SAVE_EXT));
+        }
+
+        for source in candidates {
+            let Some(data) = read_file(&source) else { continue; };
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_write(&target, &data)?;
+            return Ok(Some(source));
+        }
+        Ok(None)
     }
 
     /// Slot 0 es `resume.state`; los numerados van de 1 a 9.
@@ -436,11 +542,86 @@ mod tests {
         let store = Store::new(&root, "../Bios", "Super Mario Bros.rom");
         let sram = store.sram_path();
         assert!(!sram.to_string_lossy().contains(".."));
-        assert_eq!(sram.file_name().unwrap(), "Super_Mario_Bros_rom.srm");
+        // `Saves/` conserva el nombre del juego; `States/` mantiene el
+        // sanitizado histórico para no romper `resume.state`.
+        assert!(sram.ends_with("Saves/___Bios/Super Mario Bros.rom.srm"));
         assert_eq!(store.state_path(0).file_name().unwrap(), "Super_Mario_Bros_rom.state");
         assert_eq!(store.state_path(2).file_name().unwrap(), "Super_Mario_Bros_rom.state2");
         assert_eq!(safe_name(""), "game");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sram_path_is_always_canonical_srm() {
+        let root = temp_root();
+        let store = Store::new(&root, "GBA", "Pokemon Super Rojo Fuego");
+        let sram = store.sram_path();
+        assert_eq!(SAVE_EXT, "srm");
+        assert_eq!(sram.extension().unwrap(), "srm");
+        assert_eq!(
+            sram,
+            root.join("Saves")
+                .join("GBA")
+                .join("Pokemon Super Rojo Fuego.srm")
+        );
+        store.save_sram(&[9, 8, 7]).unwrap();
+        assert_eq!(store.load_sram(), Some(vec![9, 8, 7]));
+        assert!(sram.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_stem_sav_to_canonical_srm() {
+        let root = temp_root();
+        let dir = root.join("Saves").join("GBA");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Pokemon Super Rojo Fuego.sav"), b"saved data").unwrap();
+        let store = Store::new(&root, "GBA", "Pokemon Super Rojo Fuego");
+        let rom = Path::new("/mnt/sdcard/ROMs/GBA/Pokemon Super Rojo Fuego.gba");
+
+        assert_eq!(
+            store.migrate_legacy_sram(rom).unwrap(),
+            Some(dir.join("Pokemon Super Rojo Fuego.sav"))
+        );
+        assert_eq!(store.load_sram(), Some(b"saved data".to_vec()));
+        assert_eq!(store.sram_path().extension().unwrap(), "srm");
+
+        // Un `.srm` ya válido no se sobrescribe con el `.sav` antiguo.
+        fs::write(dir.join("Pokemon Super Rojo Fuego.sav"), b"other").unwrap();
+        assert_eq!(store.migrate_legacy_sram(rom).unwrap(), None);
+        assert_eq!(store.load_sram(), Some(b"saved data".to_vec()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_full_filename_sav_and_old_srm() {
+        let root = temp_root();
+        let dir = root.join("Saves").join("GBA");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Pokemon Super Rojo Fuego.gba.sav"), b"full name").unwrap();
+        let store = Store::new(&root, "GBA", "Pokemon Super Rojo Fuego");
+        assert!(store
+            .migrate_legacy_sram(Path::new("Pokemon Super Rojo Fuego.gba"))
+            .unwrap()
+            .is_some());
+        assert_eq!(store.load_sram(), Some(b"full name".to_vec()));
+
+        let old_root = temp_root();
+        let old_dir = old_root.join("Saves").join("GBA");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("Pokemon_Super_Rojo_Fuego.srm"), b"old srm").unwrap();
+        let old_store = Store::new(&old_root, "GBA", "Pokemon Super Rojo Fuego");
+        assert_eq!(
+            old_store
+                .migrate_legacy_sram(Path::new("Pokemon Super Rojo Fuego.gba"))
+                .unwrap(),
+            Some(old_dir.join("Pokemon_Super_Rojo_Fuego.srm"))
+        );
+        assert_eq!(old_store.load_sram(), Some(b"old srm".to_vec()));
+        assert_eq!(old_store.sram_path().extension().unwrap(), "srm");
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(old_root).unwrap();
     }
 
     #[test]

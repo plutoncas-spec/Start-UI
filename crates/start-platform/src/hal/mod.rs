@@ -18,6 +18,7 @@ pub trait Hal {
     fn set_brightness(&mut self, level: u8) -> Result<(), HalError>;
     fn set_volume(&mut self, level: u8) -> Result<(), HalError>;
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError>;
+    fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError>;
     /// Apply an IANA zone without changing the wall clock (used at startup).
     fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError>;
     fn set_clock(&mut self, clock: ClockSettings) -> Result<(), HalError>;

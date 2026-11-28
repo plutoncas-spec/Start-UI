@@ -25,9 +25,11 @@ for required in "$NEXTUI_SYSTEM/bin/minarch.elf" "$NEXTUI_SYSTEM/lib" \
 done
 
 echo "==> building start-ui ($TARGET, device profile)"
+# lld prints non-actionable linker_messages for rustc's default -O1/-m args;
+# silence only that lint so a clean cross build stays warning-free.
 CC_aarch64_unknown_linux_gnu=${CC_aarch64_unknown_linux_gnu:-/tmp/opencode/aarch64-linux-gnu-zigcc} \
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-/tmp/opencode/aarch64-linux-gnu-zigcc} \
-RUSTFLAGS="${RUSTFLAGS:-"-C target-cpu=cortex-a53 -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-m,aarch64linux"}" \
+RUSTFLAGS="${RUSTFLAGS:-"-C target-cpu=cortex-a53 -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-m,aarch64linux -A linker_messages"}" \
 cargo build --manifest-path "$ROOT/Cargo.toml" \
     --profile device --target "$TARGET" \
     -p start-app --no-default-features --features device
@@ -250,6 +252,14 @@ LOG=$SD/logs/launch.log
 log() {
     printf 'launch: %s %s\n' "$1" "$(date)" >> "$LOG"
 }
+
+# BaseOS may keep a boot animation painting /dev/fb0 until the first key.
+# Stop only well-known animation process names; never touch system services.
+for logo in bootlogo boot-logo bootanim bootanimation; do
+    if killall "$logo" 2>/dev/null; then
+        log "stopped boot animation: $logo"
+    fi
+done
 
 log "starting Start-UI (DEVICE=$DEVICE RGXX_MODEL=$RGXX_MODEL)"
 while :; do

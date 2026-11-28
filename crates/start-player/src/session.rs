@@ -4,7 +4,7 @@
 //! como `start-app` antes del lanzamiento. Así, al salir del juego se devuelve
 //! el control al frontend sin conflictos de lectura ni un frame negro forzado.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -52,12 +52,14 @@ pub fn read_auto_resume(sdcard: &std::path::Path) -> Option<(String, PathBuf)> {
     Some((system, PathBuf::from(rom)))
 }
 
-use start_core::Button;
+use start_core::{Button, Osd, OsdKind, PlatformSnapshot, UserSettings, BRIGHTNESS_MAX};
 use start_gfx::TextRenderer;
 use start_platform::device::{EvdevInput, FbdevPresenter};
+use start_platform::system::{self, PowerAction};
 use start_platform::{set_system_volume, Hal, LinuxHal};
-use start_core::PlatformSnapshot;
-use start_ui::{render_in_game, InGameMenu, Layout, IN_GAME_ITEMS};
+use start_ui::{
+    draw_osd, render_in_game, render_power_screen, InGameMenu, Layout, IN_GAME_ITEMS, POWER_ITEMS,
+};
 
 use crate::core::ButtonMask;
 use crate::emu::{load_slot, save_resume};
@@ -97,6 +99,8 @@ const REPEAT_FIRST: Duration = Duration::from_millis(300);
 const REPEAT_NEXT: Duration = Duration::from_millis(140);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_TTL: Duration = Duration::from_secs(2);
+/// Misma pulsación sostenida que en Start-UI: 3 s abren la pantalla de apagado.
+const POWER_HOLD: Duration = Duration::from_millis(1500);
 
 struct CpuGovernor {
     prev: Option<String>,
@@ -126,6 +130,10 @@ pub struct Launch {
     pub rom: PathBuf,
     pub system: String,
     pub game: String,
+    /// Renderer colour grade inherited from the launcher (0..=100, 50 neutral).
+    pub color_temperature: u8,
+    /// Userdata directory used to persist M+D-pad colour-temperature changes.
+    pub userdata: PathBuf,
 }
 
 struct Repeat {
@@ -138,6 +146,7 @@ struct Ui {
     selected: usize,
     slot: u8,
     status: PlatformSnapshot,
+    osd: Osd,
     hal: LinuxHal,
     next_status: Instant,
     message: Option<String>,
@@ -146,16 +155,19 @@ struct Ui {
     controls_selected: usize,
     capturing: bool,
     controls: [(&'static str, String); 15],
+    /// Pantalla de apagado: `Some(selected)` while it is visible.
+    power_modal: Option<usize>,
 }
 
 impl Ui {
-    fn new(volume: u8) -> Self {
+    fn new(volume: u8, color_temperature: u8) -> Self {
         let mut hal = LinuxHal::new();
         let mut ui = Self {
             menu: false,
             selected: 0,
             slot: 1,
             status: hal.snapshot(),
+            osd: Osd::default(),
             hal,
             next_status: Instant::now() + STATUS_INTERVAL,
             message: None,
@@ -164,14 +176,19 @@ impl Ui {
             controls_selected: 0,
             capturing: false,
             controls: controls_rows(&crate::input::DEFAULT_MAPPINGS.map(|m| m.logical)),
+            power_modal: None,
         };
         ui.status.volume = volume.min(MAX_VOLUME);
+        ui.status.color_temperature = color_temperature.min(100);
         ui
     }
 
     fn refresh(&mut self, now: Instant) {
         if now >= self.next_status {
+            let temperature = self.status.color_temperature;
             self.status = self.hal.snapshot();
+            // Temperature is a renderer grade, never read back from the HAL.
+            self.status.color_temperature = temperature;
             self.next_status = now + STATUS_INTERVAL;
         }
         if self.message.is_some() && now >= self.message_until {
@@ -208,6 +225,17 @@ pub fn run(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| launch.game.clone());
     let store = Store::new(&sdcard, &launch.system, &stem);
+    // Preserva partidas antiguas en `.sav` (o `.srm` con el sanitizado viejo)
+    // copiándolas a la ruta canónica antes de que el core toque la SRAM.
+    match store.migrate_legacy_sram(&launch.rom) {
+        Ok(Some(from)) => eprintln!(
+            "start-player: migrated legacy SRAM {} -> {}",
+            from.display(),
+            store.sram_path().display()
+        ),
+        Ok(None) => {}
+        Err(e) => eprintln!("start-player: legacy SRAM migration failed: {e}"),
+    }
 
     let t0 = Instant::now();
     let mut core = unsafe { LibretroCore::open(&launch.core, &system_dir, &save_dir)? };
@@ -239,13 +267,14 @@ pub fn run(
     let mut game_frame = start_gfx::Framebuffer::new(width, height);
     let t0 = Instant::now();
     let mut gpu = crate::gpu::Gpu::open().ok();
+    if let Some(g) = &mut gpu { g.set_color_temperature(launch.color_temperature); }
     let t_gpu = t0.elapsed();
     if let Some(g) = &gpu { eprintln!("start-player: gpu {}x{}", g.w, g.h); } else { eprintln!("start-player: gpu unavailable, using fbdev cpu"); }
 
     let mut pad = Pad::empty();
     pad.sync_volume();
     pad.set_mappings(Store::load_controls(&sdcard, &launch.system));
-    let mut ui = Ui::new(pad.volume());
+    let mut ui = Ui::new(pad.volume(), launch.color_temperature);
     refresh_controls(&mut ui, &pad);
     if resumed {
         ui.set_message("Reanudado", Instant::now());
@@ -271,9 +300,15 @@ pub fn run(
     let mut repeat: Option<Repeat> = None;
     let system_tag = launch.system.clone();
     let sdcard_root = sdcard.clone();
-    let autosave = crate::autosave::SaveWorker::spawn();
+    let mut autosave = crate::autosave::SaveWorker::spawn();
     let mut next_autosave = Instant::now() + Duration::from_secs(15);
     let mut power_held_since: Option<Instant> = None;
+    let mut power_modal_triggered = false;
+    let mut power_return_menu = false;
+    // M is a modifier held across frames: short press opens Menu, M+D-pad
+    // adjusts an OSD level and consumes the press.
+    let mut menu_held = pad.hotkeys().menu;
+    let mut menu_combo_used = false;
     write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
     eprintln!(
         "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
@@ -295,8 +330,9 @@ pub fn run(
             g.present(pixels, fw, fh, aspect);
         } else {
             crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+            game_frame.apply_color_temperature(ui.status.color_temperature);
             if let Some(device) = presenter.as_mut() {
-                device.present_nearest(pixels, fw, fh, aspect)?;
+                device.present(&game_frame)?;
             }
         }
     } else if let Some(g) = &mut gpu {
@@ -323,18 +359,100 @@ pub fn run(
 
         let now = Instant::now();
         let mut menu_toggle = false;
+        let mut power_confirm: Option<usize> = None;
         for (button, down) in &samples {
             let was_menu = pad.hotkeys().menu;
             let was_power = pad.hotkeys().power;
-            pad.apply_event(*button, *down);
-            if *button == Button::Menu && *down && !was_menu {
-                menu_toggle = true;
+
+            // Pantalla de apagado: el juego queda pausado y sólo navegan
+            // Up/Down, A y B. Power se absorbe para no reabrir ni cancelar.
+            if ui.power_modal.is_some() {
+                pad.apply_event(*button, *down);
+                if *button == Button::Power {
+                    if !*down {
+                        power_modal_triggered = false;
+                    }
+                    continue;
+                }
+                if *down {
+                    match *button {
+                        Button::Up | Button::Down => {
+                            if let Some(selected) = ui.power_modal.as_mut() {
+                                let delta = if *button == Button::Up {
+                                    POWER_ITEMS.len() - 1
+                                } else {
+                                    1
+                                };
+                                *selected = (*selected + delta) % POWER_ITEMS.len();
+                            }
+                        }
+                        Button::A => {
+                            power_confirm = ui.power_modal.take();
+                            power_modal_triggered = false;
+                        }
+                        Button::B => {
+                            ui.power_modal = None;
+                            power_modal_triggered = false;
+                            pad.clear();
+                            repeat = None;
+                            core.set_input(0, ButtonMask::default());
+                            if !power_return_menu {
+                                gpu = crate::gpu::Gpu::open().ok();
+                                next_autosave = now + Duration::from_secs(15);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
             }
+
+            // M down only arms the modifier; Menu opens on M up if no combo ran.
+            if *button == Button::Menu {
+                pad.apply_event(*button, *down);
+                if *down && !was_menu {
+                    menu_held = true;
+                    menu_combo_used = false;
+                    if ui.controls_mode && ui.capturing {
+                        ui.capturing = false;
+                    }
+                    pad.clear_directionals();
+                    repeat = None;
+                } else if !*down && was_menu {
+                    let combo = menu_combo_used;
+                    menu_held = false;
+                    menu_combo_used = false;
+                    pad.clear_directionals();
+                    repeat = None;
+                    if !combo {
+                        menu_toggle = true;
+                    }
+                }
+                continue;
+            }
+
+            // M + D-pad: brillo con Arriba/Abajo, temperatura con Izq/Der.
+            // El D-pad no llega al core mientras M está sostenido.
+            if menu_held && button.is_directional() {
+                if *down {
+                    menu_combo_used = true;
+                    apply_menu_combo(&mut ui, *button, now, &launch.userdata);
+                    repeat = Some(Repeat { button: *button, next: now + REPEAT_FIRST });
+                } else if matches!(repeat, Some(Repeat { button: active, .. }) if active == *button) {
+                    repeat = None;
+                }
+                continue;
+            }
+
+            pad.apply_event(*button, *down);
             if *button == Button::Power {
                 if *down && !was_power {
                     power_held_since = Some(now);
                 } else if !*down {
-                    power_held_since = None;
+                    if !power_modal_triggered {
+                        power_held_since = None;
+                    }
+                    power_modal_triggered = false;
                 }
             }
             if *down && is_repeatable(*button) {
@@ -345,9 +463,14 @@ pub fn run(
 
             if *down && matches!(*button, Button::VolumeUp | Button::VolumeDown) {
                 ui.status.volume = pad.volume();
+                ui.osd.show(
+                    OsdKind::Volume,
+                    (ui.status.volume as u16 * 100 / MAX_VOLUME as u16) as u8,
+                    now,
+                );
             }
 
-            if ui.menu && *down {
+            if ui.menu && !menu_held && *down {
                 if ui.controls_mode && ui.capturing {
                     if !matches!(button, Button::Menu | Button::Power | Button::VolumeUp | Button::VolumeDown) {
                         let mut map = *pad.mappings();
@@ -382,19 +505,52 @@ pub fn run(
             }
         }
 
-        if ui.menu && !ui.capturing {
-            if let Some(active) = repeat.as_mut() {
-                if now >= active.next {
-                    active.next = now + REPEAT_NEXT;
-                    if handle_menu_action(active.button, &mut ui, &mut core, &store, &mut pad, now, &sdcard_root, &system_tag)? {
-                        voluntary_quit = true;
-                        break 'main;
+        if let Some(selected) = power_confirm.take() {
+            // Guardado sincronizado antes de cortar la alimentación: el worker
+            // de autosave puede tener una escritura en vuelo, así que se vacía.
+            autosave.flush();
+            match save_resume(&mut core, &store) {
+                Ok(()) => {
+                    write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
+                    unsafe { libc::sync(); }
+                    let action = if selected == 0 {
+                        PowerAction::PowerOff
+                    } else {
+                        PowerAction::Reset
+                    };
+                    eprintln!(
+                        "start-player: power screen: {} selected; saved resume.state and .srm",
+                        action.as_str()
+                    );
+                    match system::perform(action) {
+                        Ok(()) => eprintln!("start-player: {} accepted; waiting for init", action.as_str()),
+                        Err(error) => eprintln!("start-player: {} failed: {error}", action.as_str()),
                     }
+                    break 'main;
+                }
+                Err(error) => {
+                    eprintln!("start-player: power screen save failed, keeping the game alive: {error}");
+                    autosave = crate::autosave::SaveWorker::spawn();
+                    ui.set_message("Save failed", now);
                 }
             }
         }
 
-        if menu_toggle {
+        if let Some(active) = repeat.as_mut() {
+            if now >= active.next {
+                active.next = now + REPEAT_NEXT;
+                if menu_held {
+                    apply_menu_combo(&mut ui, active.button, now, &launch.userdata);
+                } else if ui.menu && !ui.capturing
+                    && handle_menu_action(active.button, &mut ui, &mut core, &store, &mut pad, now, &sdcard_root, &system_tag)?
+                {
+                    voluntary_quit = true;
+                    break 'main;
+                }
+            }
+        }
+
+        if menu_toggle && ui.power_modal.is_none() {
             if !ui.menu {
                 // Capturar frame del juego antes de que el menú UI tome fbdev.
                 let (pixels, fw, fh) = RetroCore::video(&core);
@@ -429,15 +585,28 @@ pub fn run(
         if pad.volume() != ui.status.volume { pad.set_volume(ui.status.volume); }
 
         if let Some(since) = power_held_since {
-            if now.duration_since(since) >= Duration::from_millis(1500) {
-                let _ = save_resume(&mut core, &store);
-                unsafe { libc::sync(); }
-                let _ = start_platform::system::perform(start_platform::system::PowerAction::PowerOff);
-                std::process::exit(0);
+            if now.duration_since(since) >= POWER_HOLD {
+                power_held_since = None;
+                power_modal_triggered = true;
+                power_return_menu = ui.menu;
+                if !ui.menu {
+                    // Congelar el frame actual para dibujar el modal encima.
+                    let (pixels, fw, fh) = RetroCore::video(&core);
+                    let aspect = RetroCore::geometry(&core).aspect_ratio;
+                    crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                    if let Some(mut g) = gpu.take() {
+                        g.close();
+                    }
+                }
+                ui.power_modal = Some(0);
+                pad.clear();
+                repeat = None;
+                core.set_input(0, ButtonMask::default());
+                eprintln!("start-player: power held for 1.5s; opening power screen");
             }
         }
 
-        if !ui.menu && now >= next_autosave {
+        if !ui.menu && ui.power_modal.is_none() && now >= next_autosave {
             // Autosave periódico (~15s): serializa en hilo principal, escribe en worker.
             if let Ok(state) = core.serialize() {
                 autosave.submit(crate::autosave::SaveJob {
@@ -450,12 +619,19 @@ pub fn run(
             next_autosave = now + Duration::from_secs(15);
         }
 
-        if ui.menu {
-            if gpu.is_some() {
-                let (pixels, fw, fh) = RetroCore::video(&core);
-                let aspect = RetroCore::geometry(&core).aspect_ratio;
-                crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+        if ui.power_modal.is_some() {
+            let selected = ui.power_modal.unwrap_or(0);
+            let mut frame = game_frame.clone();
+            render_power_screen(&mut frame, text, selected, &layout);
+            frame.apply_color_temperature(ui.status.color_temperature);
+            if let Some(device) = presenter.as_mut() {
+                device.present(&frame)?;
             }
+            std::thread::sleep(Duration::from_millis(16));
+        } else if ui.menu {
+            let (pixels, fw, fh) = RetroCore::video(&core);
+            let aspect = RetroCore::geometry(&core).aspect_ratio;
+            crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
             let mut frame = game_frame.clone();
             let message = ui.message.as_deref();
             let controls_view: Vec<(&str, &str)> = ui.controls.iter().map(|(l,v)| (*l, v.as_str())).collect();
@@ -473,6 +649,10 @@ pub fn run(
                 capturing: ui.capturing,
             };
             render_in_game(&mut frame, text, &menu, &layout);
+            if let Some((kind, value)) = ui.osd.visible(now) {
+                draw_osd(&mut frame, &layout, kind, value);
+            }
+            frame.apply_color_temperature(ui.status.color_temperature);
             if let Some(device) = presenter.as_mut() { device.present(&frame)?; }
             std::thread::sleep(Duration::from_millis(16));
         } else {
@@ -490,12 +670,33 @@ pub fn run(
             let aspect = RetroCore::geometry(&core).aspect_ratio;
             let t3 = Instant::now();
             let swap_start = Instant::now();
+            let osd = ui.osd.visible(now);
             if let Some(g) = &mut gpu {
-                g.present(pixels, fw, fh, aspect);
-            } else if let Some(device) = presenter.as_mut() {
-                device.present_nearest(pixels, fw, fh, aspect)?;
+                g.set_color_temperature(ui.status.color_temperature);
+                if let Some((kind, value)) = osd {
+                    // Mientras el OSD está visible se compone en CPU sobre el
+                    // frame ya escalado; el shader GPU aplica después el tinte.
+                    crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                    draw_osd(&mut game_frame, &layout, kind, value);
+                    let screen_aspect = game_frame.width() as f32 / game_frame.height() as f32;
+                    g.present(
+                        game_frame.pixels(),
+                        game_frame.width(),
+                        game_frame.height(),
+                        screen_aspect,
+                    );
+                } else {
+                    g.present(pixels, fw, fh, aspect);
+                }
             } else {
                 crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                if let Some((kind, value)) = osd {
+                    draw_osd(&mut game_frame, &layout, kind, value);
+                }
+                game_frame.apply_color_temperature(ui.status.color_temperature);
+                if let Some(device) = presenter.as_mut() {
+                    device.present(&game_frame)?;
+                }
             }
             let t4 = Instant::now();
             let swap_took = t4.saturating_duration_since(swap_start);
@@ -588,6 +789,50 @@ pub fn run(
 
 fn is_repeatable(button: Button) -> bool {
     matches!(button, Button::Up | Button::Down | Button::Left | Button::Right)
+}
+
+/// M + D-pad: Arriba/Abajo = brillo, Izquierda/Derecha = temperatura de color.
+/// El valor se muestra en el OSD y se persiste en `settings.toml` del launcher.
+fn apply_menu_combo(ui: &mut Ui, button: Button, now: Instant, userdata: &Path) {
+    let (kind, value) = match button {
+        Button::Up | Button::Down => {
+            let next = if button == Button::Up {
+                ui.status.brightness.saturating_add(1)
+            } else {
+                ui.status.brightness.saturating_sub(1)
+            };
+            let level = next.min(BRIGHTNESS_MAX);
+            if ui.hal.set_brightness(level).is_ok() {
+                ui.status.brightness = level;
+            }
+            let mut settings = UserSettings::load(userdata)
+                .or_else(|| UserSettings::from_nextui(userdata))
+                .unwrap_or_default();
+            settings.brightness = ui.status.brightness;
+            let _ = settings.save(userdata);
+            (
+                OsdKind::Brightness,
+                (ui.status.brightness as u16 * 100 / BRIGHTNESS_MAX as u16) as u8,
+            )
+        }
+        Button::Left | Button::Right => {
+            let current = ui.status.color_temperature;
+            let value = if button == Button::Left {
+                current.saturating_sub(5)
+            } else {
+                (current + 5).min(100)
+            };
+            ui.status.color_temperature = value;
+            let mut settings = UserSettings::load(userdata)
+                .or_else(|| UserSettings::from_nextui(userdata))
+                .unwrap_or_default();
+            settings.color_temperature = value;
+            let _ = settings.save(userdata);
+            (OsdKind::ColorTemperature, value)
+        }
+        _ => return,
+    };
+    ui.osd.show(kind, value, now);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -684,4 +929,15 @@ fn handle_controls_action(
         _ => {}
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_hold_is_one_and_a_half_seconds() {
+        assert_eq!(POWER_HOLD, Duration::from_millis(1500));
+        assert!(POWER_HOLD < Duration::from_secs(2));
+    }
 }

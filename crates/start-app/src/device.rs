@@ -35,8 +35,11 @@ pub fn run(
     // complete first frame is ready. Present it immediately, before probing
     // evdev, to hand off straight from the bootlogo with no black frame.
     let first = Instant::now();
+    let boot_settled_until = first + Duration::from_millis(1200);
     session.draw(first);
-    present(&mut presenter, &session.fb)?;
+    if let Some(p) = presenter.as_mut() {
+        p.present_boot_handoff(&session.fb)?;
+    }
     session.state.dirty = false;
     log::info!("first frame presented directly over the bootlogo");
 
@@ -73,14 +76,20 @@ pub fn run(
 
         match outcome {
             Outcome::Quit => break,
-            Outcome::Reset => match system::perform(PowerAction::Reset) {
-                Ok(()) => std::process::exit(0),
-                Err(error) => log::error!("reboot failed: {error}; keeping the UI alive"),
-            },
-            Outcome::PowerOff => match system::perform(PowerAction::PowerOff) {
-                Ok(()) => std::process::exit(0),
-                Err(error) => log::error!("power off failed: {error}; keeping the UI alive"),
-            },
+            Outcome::Reset => {
+                log::info!("power screen: Reset selected; syncing and rebooting");
+                match system::perform(PowerAction::Reset) {
+                    Ok(()) => std::process::exit(0),
+                    Err(error) => log::error!("reboot failed: {error}; keeping the UI alive"),
+                }
+            }
+            Outcome::PowerOff => {
+                log::info!("power screen: Power Off selected; syncing and powering off");
+                match system::perform(PowerAction::PowerOff) {
+                    Ok(()) => std::process::exit(0),
+                    Err(error) => log::error!("power off failed: {error}; keeping the UI alive"),
+                }
+            }
             Outcome::Launch(request) => {
                 session.state.dirty = false;
 
@@ -91,6 +100,8 @@ pub fn run(
                         rom: rom.clone(),
                         system: request.system.clone(),
                         game: request.game.clone(),
+                        color_temperature: session.settings.color_temperature,
+                        userdata: session.paths.userdata.clone(),
                     };
                     let ui_frame = session.fb.clone();
                     if let Some(p) = presenter.as_mut() {
@@ -132,7 +143,13 @@ pub fn run(
             Outcome::None => {}
         }
 
-        if session.state.dirty || session.config.ui.always_redraw {
+        // El BaseOS puede repintar el bootlogo tarde durante el arranque.
+        // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
+        if session.state.dirty
+            || session.config.ui.always_redraw
+            || now < boot_settled_until
+            || session.state.osd.visible(now).is_some()
+        {
             session.draw(now);
             present(&mut presenter, &session.fb)?;
             session.state.dirty = false;

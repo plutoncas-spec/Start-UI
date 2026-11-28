@@ -2,9 +2,10 @@ use std::fmt::Write;
 
 use start_core::{Action, Effect, Route};
 use start_gfx::{Framebuffer, Rect, TextRenderer};
+use start_ui::theme;
 
 use crate::registry::{Module, ModuleCtx};
-use crate::rows::{block_y, draw_key_value, StackBuf, ROW_HEIGHT};
+use crate::rows::{block_y, draw_label, draw_value, StackBuf, ROW_HEIGHT};
 
 pub const SETTINGS_ITEMS: usize = 5;
 const LABELS: [&str; SETTINGS_ITEMS] = ["Wi-Fi", "Brightness", "Volume", "Clock", "About"];
@@ -102,7 +103,12 @@ impl Module for SettingsModule {
                 }
                 _ => "",
             };
-            draw_key_value(fb, text, area, y, label, value, index == self.sel);
+            let selected = index == self.sel;
+            let active = index == WIFI && matches!(ctx.state.status.wifi, Some(true));
+            // Misma regla que el Menu: foco blanco; sin foco, Wi-Fi ON violeta
+            // y el resto gris estándar.
+            draw_label(fb, text, area, y, label, selected, active);
+            draw_value(fb, text, area, y, value, theme::focus_color(selected, active));
             y += ROW_HEIGHT;
         }
     }
@@ -112,7 +118,7 @@ impl Module for SettingsModule {
 mod tests {
     use super::*;
     use start_core::{AppState, Catalog, Config, PlatformSnapshot};
-    use start_gfx::TextStyle;
+    use start_gfx::{Color, TextStyle};
     use start_ui::theme;
 
     fn ctx<'a>(
@@ -159,6 +165,28 @@ mod tests {
             (first_y..first_y + text.line_height(TextStyle::Body))
                 .any(|y| px(x, y) == theme::SELECTED.0)
         }));
+        let online_w = text.measure(TextStyle::Body, "online");
+        let value_right = area.right() - 8;
+        let has_value_color = |fb: &Framebuffer, color: Color| {
+            (value_right - online_w..value_right).any(|x| {
+                (first_y..first_y + text.line_height(TextStyle::Body))
+                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0)
+            })
+        };
+        assert!(
+            has_value_color(&fb, Color::WHITE),
+            "the focused Wi-Fi row is pure white even when ON"
+        );
+
+        let mut module = SettingsModule::new();
+        module.sel = 1;
+        let mut idle_fb = Framebuffer::new(720, 480);
+        idle_fb.clear(Color::BLACK);
+        module.draw(&ctx(&state, &catalog, &paths), &mut idle_fb, &text, area);
+        assert!(
+            has_value_color(&idle_fb, theme::ACTIVE),
+            "unfocused Wi-Fi ON uses the global active colour"
+        );
         assert_eq!(text.line_height(TextStyle::Body), 16);
         assert!(
             (area.x..area.right()).all(|x| px(x, first_y + ROW_HEIGHT - 5) == 0),

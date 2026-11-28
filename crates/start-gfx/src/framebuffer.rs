@@ -43,6 +43,34 @@ impl Framebuffer {
         self.pixels.fill(color.0);
     }
 
+    /// Aplica un tinte cálido/frío suave a todo el frame, en sitio y sin
+    /// asignaciones. 50 es neutro; 0 calcienta y 100 enfría. Se llama al final
+    /// del composido para que no altere tipografías, métricas ni geometría.
+    pub fn apply_color_temperature(&mut self, percent: u8) {
+        let delta = (percent.min(100) as i32) - 50;
+        if delta == 0 {
+            return;
+        }
+        // Negative delta (warm) boosts red and cuts blue; positive does the reverse.
+        let warm_or_cool = -delta * 46 / 50;
+        let green = delta.unsigned_abs() * 8 / 50;
+        let r_factor = 256 + warm_or_cool;
+        let g_factor = 256 - green as i32;
+        let b_factor = 256 - warm_or_cool;
+        for pixel in &mut self.pixels {
+            let color = Color(*pixel);
+            let scale = |channel: u8, factor: i32| -> u8 {
+                ((channel as i32 * factor + 128) / 256).clamp(0, 255) as u8
+            };
+            *pixel = Color::rgb(
+                scale(color.r(), r_factor),
+                scale(color.g(), g_factor),
+                scale(color.b(), b_factor),
+            )
+            .0;
+        }
+    }
+
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
         let area = Rect::new(0, 0, self.width as i32, self.height as i32);
         let r = rect.intersect(area);
@@ -301,6 +329,26 @@ mod tests {
         fb.draw_mask(-1, 0, 2, 2, &mask, 2, Color::WHITE);
         assert_eq!(fb.pixels()[0], Color::WHITE.0);
         assert_eq!(fb.pixels()[1], Color::BLACK.0);
+    }
+
+    #[test]
+    fn color_temperature_is_neutral_at_fifty_and_tints_in_both_directions() {
+        let base = Color::rgb(128, 128, 128);
+        let mut fb = Framebuffer::new(1, 1);
+        fb.clear(base);
+        fb.apply_color_temperature(50);
+        assert_eq!(fb.pixels()[0], base.0);
+
+        fb.clear(base);
+        fb.apply_color_temperature(0);
+        let warm = Color(fb.pixels()[0]);
+        assert!(warm.r() > warm.b(), "warm grade must favour red");
+
+        fb.clear(base);
+        fb.apply_color_temperature(100);
+        let cool = Color(fb.pixels()[0]);
+        assert!(cool.b() > cool.r(), "cool grade must favour blue");
+        assert_eq!(cool.r(), warm.b());
     }
 
     #[test]

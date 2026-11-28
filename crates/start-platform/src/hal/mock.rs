@@ -9,6 +9,7 @@ pub struct MockHal {
     pub battery: Option<u8>,
     pub charging: bool,
     pub wifi: Option<bool>,
+    pub bluetooth: Option<bool>,
     pub brightness: u8,
     pub volume: u8,
     pub clock: Option<ClockSettings>,
@@ -22,6 +23,7 @@ impl Default for MockHal {
             battery: Some(85),
             charging: false,
             wifi: Some(true),
+            bluetooth: Some(false),
             brightness: 7,
             volume: 12,
             clock: None,
@@ -72,8 +74,10 @@ impl Hal for MockHal {
             battery_percent: self.battery,
             charging: self.charging,
             wifi: self.wifi,
+            bluetooth: self.bluetooth,
             brightness: self.brightness,
             volume: self.volume,
+            color_temperature: start_core::settings::COLOR_TEMPERATURE_NEUTRAL,
             year,
             month,
             day,
@@ -97,6 +101,11 @@ impl Hal for MockHal {
 
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError> {
         self.wifi = Some(on);
+        Ok(())
+    }
+
+    fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError> {
+        self.bluetooth = Some(on);
         Ok(())
     }
 
@@ -141,6 +150,7 @@ mod tests {
     fn wifi_and_clock_are_applied_to_the_snapshot() {
         let mut hal = MockHal::new();
         hal.set_wifi(false).unwrap();
+        hal.set_bluetooth(true).unwrap();
         let clock = ClockSettings {
             year: 2026,
             month: 11,
@@ -153,6 +163,7 @@ mod tests {
         hal.set_clock(clock).unwrap();
         let snapshot = hal.snapshot();
         assert_eq!(snapshot.wifi, Some(false));
+        assert_eq!(snapshot.bluetooth, Some(true));
         assert_eq!(
             (snapshot.year, snapshot.month, snapshot.day),
             (2026, 11, 26)

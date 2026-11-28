@@ -3,7 +3,8 @@ use start_gfx::Color;
 pub const BG: Color = Color::BLACK;
 pub const FG: Color = Color::FG;
 /// Pure white: the only selection cue in lists and modals.
-pub const SELECTED: Color = Color::rgb(255, 255, 255);
+/// Equivalent to `Color::WHITE`; the focus always wins over ON purple.
+pub const SELECTED: Color = Color::WHITE;
 pub const MUTED: Color = Color::MUTED;
 pub const DIM: Color = Color::DIM;
 /// Cabecera: mitad entre gris actual (172,172,172) y blanco (255,255,255).
@@ -14,6 +15,23 @@ pub const HEADER: Color = Color::rgb(213, 213, 213);
 pub const BADGE_LABEL: Color = Color::rgb(172, 172, 172);
 /// "UI" en cabecera START-UI.
 pub const HEADER_UI: Color = Color::rgb(0x87, 0x4B, 0xFF);
+/// Color activo de switches ON: #874BFFFF (alfa 0xFF, opaco).
+pub const ACTIVE: Color = Color::rgb(0x87, 0x4B, 0xFF);
+/// Contorno negro al 50% alrededor del switch activo.
+pub const ACTIVE_OUTLINE_ALPHA: u8 = 128;
+
+/// Regla global de color: con foco, blanco puro; sin foco, violeta si está
+/// activo/encendido y gris estándar si está apagado. El renderizador de texto
+/// añade siempre su silueta negra al 50% (`TEXT_OUTLINE_ALPHA`).
+pub const fn focus_color(selected: bool, active: bool) -> Color {
+    if selected {
+        Color::WHITE
+    } else if active {
+        ACTIVE
+    } else {
+        MUTED
+    }
+}
 pub const FAINT: Color = Color::FAINT;
 pub const ACCENT: Color = Color::ACCENT;
 pub const ACCENT_DIM: Color = Color::ACCENT_DIM;

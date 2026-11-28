@@ -5,14 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Catalog, Game, System};
 use crate::input::Action;
+use crate::osd::Osd;
 use crate::settings::ClockSettings;
 use crate::status::PlatformSnapshot;
 
 pub const MENU_ITEMS: usize = 4;
 pub const MENU_RECENT_GAMES: usize = 0;
 pub const MENU_SETTINGS: usize = 1;
-pub const MENU_RESET: usize = 2;
-pub const MENU_POWER_OFF: usize = 3;
+pub const MENU_WIFI: usize = 2;
+pub const MENU_BLUETOOTH: usize = 3;
 
 /// Full-screen destinations. Systems and Games are independent, single-column
 /// screens; Settings is a plugin module drawn over the same shell.
@@ -65,7 +66,10 @@ pub enum Effect {
     Brightness(u8),
     /// Relative volume step in the 0..20 range.
     Volume(i8),
+    /// Absolute soft colour grade, 0..=100 (50 = neutral).
+    ColorTemperature(u8),
     Wifi(bool),
+    Bluetooth(bool),
     SetClock(ClockSettings),
     Route(Route),
     /// Retrocede un nivel en la pila de navegación.
@@ -262,6 +266,7 @@ pub struct AppState {
     pub recent_games: Vec<RecentGame>,
     pub wifi: WifiUiState,
     pub status: PlatformSnapshot,
+    pub osd: Osd,
     pub toast: Option<Toast>,
     pub launch_block_until: Option<Instant>,
     pub dirty: bool,
@@ -269,6 +274,9 @@ pub struct AppState {
     /// Marquee en Games: (system_sel, game_sel) activo + instante de inicio.
     pub marquee_key: Option<(usize, usize)>,
     pub marquee_started: Option<Instant>,
+    /// Pantalla de apagado: `Some(selected)` while the modal is visible.
+    /// Navigation is deliberately untouched so Back returns exactly where it was.
+    pub power_modal: Option<usize>,
 }
 
 impl AppState {
@@ -291,12 +299,14 @@ impl AppState {
             recent_games: Vec::new(),
             wifi: WifiUiState::default(),
             status,
+            osd: Osd::default(),
             toast: None,
             launch_block_until: None,
             dirty: true,
             demo: false,
             marquee_key: None,
             marquee_started: None,
+            power_modal: None,
         }
     }
 
@@ -356,6 +366,7 @@ impl AppState {
     pub fn go_home(&mut self) {
         self.nav_stack.clear();
         self.overlay = Overlay::None;
+        self.power_modal = None;
         self.route = Route::Systems;
         self.settings_return = Route::Systems;
         self.dirty = true;
@@ -459,6 +470,7 @@ impl AppState {
         };
         self.settings_return = self.route;
         self.overlay = Overlay::None;
+        self.power_modal = None;
         self.dirty = true;
     }
 
@@ -556,8 +568,19 @@ impl AppState {
             Action::Confirm => match self.menu_sel {
                 MENU_RECENT_GAMES => Effect::Route(Route::RecentGames),
                 MENU_SETTINGS => Effect::Route(Route::Settings),
-                MENU_RESET => Effect::Reset,
-                MENU_POWER_OFF => Effect::PowerOff,
+                MENU_WIFI => Effect::Wifi(self.status.wifi != Some(true)),
+                MENU_BLUETOOTH => Effect::Bluetooth(self.status.bluetooth != Some(true)),
+                _ => Effect::None,
+            },
+            // Los switches cambian con A, Izquierda o Derecha sin abrir subpantallas.
+            Action::Left => match self.menu_sel {
+                MENU_WIFI => Effect::Wifi(false),
+                MENU_BLUETOOTH => Effect::Bluetooth(false),
+                _ => Effect::None,
+            },
+            Action::Right => match self.menu_sel {
+                MENU_WIFI => Effect::Wifi(true),
+                MENU_BLUETOOTH => Effect::Bluetooth(true),
                 _ => Effect::None,
             },
             Action::Back => Effect::Back,
@@ -906,6 +929,12 @@ impl AppState {
                 self.dirty = true;
             }
         }
+        // Al cumplirse los 3 s del OSD hay un último repintado para retirarlo
+        // sin esperar a que el usuario pulse nada.
+        if self.osd.expired(now) {
+            self.osd.clear();
+            self.dirty = true;
+        }
     }
 
     pub fn block_input_for(&mut self, now: Instant, duration: Duration) {
@@ -1059,12 +1088,12 @@ mod tests {
     }
 
     #[test]
-    fn menu_offers_resume_settings_reset_and_power_off() {
+    fn menu_offers_recent_settings_and_two_switches() {
         assert_eq!(MENU_ITEMS, 4);
         assert_eq!(MENU_RECENT_GAMES, 0);
         assert_eq!(MENU_SETTINGS, 1);
-        assert_eq!(MENU_RESET, 2);
-        assert_eq!(MENU_POWER_OFF, 3);
+        assert_eq!(MENU_WIFI, 2);
+        assert_eq!(MENU_BLUETOOTH, 3);
 
         let catalog = catalog();
         let now = Instant::now();
@@ -1072,25 +1101,31 @@ mod tests {
         state.handle(Action::Menu, &catalog, now);
         assert_eq!(state.route, Route::Menu);
 
-        state.handle(Action::Down, &catalog, now);
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_RESET);
-        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Reset);
+        state.menu_sel = MENU_WIFI;
+        state.status.wifi = Some(true);
+        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Wifi(false));
+        assert_eq!(state.handle(Action::Left, &catalog, now), Effect::Wifi(false));
+        assert_eq!(state.handle(Action::Right, &catalog, now), Effect::Wifi(true));
+        assert_eq!(state.route, Route::Menu);
 
-        state.route = Route::Menu;
-        state.menu_sel = MENU_RECENT_GAMES;
-        state.handle(Action::Down, &catalog, now);
-        state.handle(Action::Down, &catalog, now);
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_POWER_OFF);
+        state.menu_sel = MENU_BLUETOOTH;
+        state.status.bluetooth = Some(false);
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
-            Effect::PowerOff
+            Effect::Bluetooth(true)
         );
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::Bluetooth(false)
+        );
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Bluetooth(true)
+        );
+        assert_eq!(state.route, Route::Menu);
 
         // Wrapping keeps the four-option cursor inside the menu.
-        state.route = Route::Menu;
-        state.menu_sel = MENU_POWER_OFF;
+        state.menu_sel = MENU_BLUETOOTH;
         state.handle(Action::Down, &catalog, now);
         assert_eq!(state.menu_sel, MENU_RECENT_GAMES);
         assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Route(Route::RecentGames));
@@ -1194,5 +1229,18 @@ mod tests {
         assert_eq!(state.active_toast(now), Some("hello"));
         state.tick(now + Duration::from_millis(11));
         assert_eq!(state.active_toast(now + Duration::from_millis(11)), None);
+    }
+
+    #[test]
+    fn osd_expiry_forces_one_final_repaint() {
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.dirty = false;
+        state.osd.show(crate::osd::OsdKind::Volume, 40, now);
+        state.tick(now + Duration::from_secs(2));
+        assert!(!state.dirty, "the OSD must stay put while it is visible");
+        state.tick(now + crate::osd::OSD_DURATION);
+        assert!(state.dirty, "the final repaint removes the OSD by itself");
+        assert_eq!(state.osd.visible(now + crate::osd::OSD_DURATION), None);
     }
 }

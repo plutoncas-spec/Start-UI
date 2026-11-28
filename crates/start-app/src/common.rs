@@ -5,14 +5,14 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use start_core::{
-    Action, AppState, Button, Catalog, Config, Effect, Navigation, Repeat, ResolvedPaths,
-    Route, UserSettings, BRIGHTNESS_MAX, VOLUME_MAX,
+    Action, AppState, Button, Catalog, Config, Effect, Navigation, OsdKind, Repeat,
+    ResolvedPaths, Route, UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer};
 use start_launcher::{resolve, LaunchPlan};
 use start_platform::Hal;
 use start_plugins::{AboutModule, ClockModule, ModuleCtx, Registry, SettingsModule};
-use start_ui::{theme, Backdrops, CoverCache, Layout};
+use start_ui::{theme, Backdrops, CoverCache, Layout, POWER_ITEMS};
 
 /// A launch ready to be spawned by the backend.
 /// The desktop backend spawns the child itself; the device backend only needs
@@ -27,6 +27,9 @@ pub struct LaunchRequest {
     #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub system: String,
 }
+
+/// Hold duration that opens the Power screen from any Start-UI route.
+const POWER_HOLD: Duration = Duration::from_millis(1500);
 
 /// What the input/state machine asks the backend to do.
 pub enum Outcome {
@@ -57,6 +60,13 @@ pub struct Session {
     pub input: Vec<(Button, bool)>,
     pub settings: UserSettings,
     pub select_held: bool,
+    /// Power hold-to-open state. A short release keeps the legacy Quit action;
+    /// after 3 s the modal opens and the release is ignored.
+    pub power_pressed_at: Option<Instant>,
+    pub power_modal_triggered: bool,
+    /// M is a modifier: a short press opens Menu, M+D-pad adjusts OSD levels.
+    pub menu_held: bool,
+    pub menu_combo_used: bool,
     next_status: Instant,
     wifi_retry_at: Option<Instant>,
     wifi_retries: u8,
@@ -120,13 +130,19 @@ impl Session {
             if let Err(error) = hal.set_wifi(settings.wifi) {
                 log::warn!("cannot restore Wi-Fi: {error}");
             }
+            if let Err(error) = hal.set_bluetooth(settings.bluetooth) {
+                log::warn!("cannot restore Bluetooth: {error}");
+            }
             state.status = hal.snapshot();
+            state.status.color_temperature = settings.color_temperature;
             settings
         } else {
             UserSettings {
                 wifi: state.status.wifi.unwrap_or(false),
+                bluetooth: state.status.bluetooth.unwrap_or(false),
                 brightness: state.status.brightness,
                 volume: state.status.volume,
+                color_temperature: state.status.color_temperature,
                 tz_offset: state.status.tz_offset,
                 timezone: Some(state.status.timezone.to_string()),
             }
@@ -176,6 +192,10 @@ impl Session {
             input: Vec::with_capacity(32),
             settings,
             select_held: false,
+            power_pressed_at: None,
+            power_modal_triggered: false,
+            menu_held: false,
+            menu_combo_used: false,
             next_status: Instant::now() + Duration::from_secs(1),
             wifi_retry_at: None,
             wifi_retries: 0,
@@ -221,8 +241,37 @@ impl Session {
             .ensure_visible(self.layout.rows, self.layout.game_rows, &self.catalog);
         self.update_cover_cache();
 
-        let module = plugin_id(self.state.route);
-        let Some(module) = module else {
+        if let Some(selected) = self.state.power_modal {
+            self.backdrops.draw(&mut self.fb);
+            start_ui::render_power_screen(&mut self.fb, &self.text, selected, &self.layout);
+            self.apply_color_grade();
+            return;
+        }
+
+        if let Some(module) = plugin_id(self.state.route) {
+            start_ui::render_shell(
+                &mut self.fb,
+                &self.text,
+                &self.state,
+                &self.catalog,
+                &self.layout,
+                &self.backdrops,
+                self.select_held,
+            );
+            if let Some(module) = self.modules.get(module) {
+                let area = self.content_area();
+                let ctx = ModuleCtx {
+                    state: &self.state,
+                    catalog: &self.catalog,
+                    paths: &self.paths,
+                    backend: self.backend,
+                    launch_mode: &self.launch_mode,
+                    font: &self.font_name,
+                    back_route: self.state.settings_return,
+                };
+                module.draw(&ctx, &mut self.fb, &self.text, area);
+            }
+        } else {
             start_ui::render(
                 &mut self.fb,
                 &self.text,
@@ -234,39 +283,66 @@ impl Session {
                 self.select_held,
                 now,
             );
-            return;
-        };
-
-        start_ui::render_shell(
-            &mut self.fb,
-            &self.text,
-            &self.state,
-            &self.catalog,
-            &self.layout,
-            &self.backdrops,
-            self.select_held,
-        );
-        if let Some(module) = self.modules.get(module) {
-            let area = self.content_area();
-            let ctx = ModuleCtx {
-                state: &self.state,
-                catalog: &self.catalog,
-                paths: &self.paths,
-                backend: self.backend,
-                launch_mode: &self.launch_mode,
-                font: &self.font_name,
-                back_route: self.state.settings_return,
-            };
-            module.draw(&ctx, &mut self.fb, &self.text, area);
         }
+
+        // El OSD se compone una sola vez, al final, sobre fondo, lista,
+        // carátula o módulo; así nunca queda tapado por el cuerpo de la vista.
         start_ui::render_overlays(&mut self.fb, &self.text, &self.state, &self.layout, now);
+        self.apply_color_grade();
+    }
+
+    /// Soft grade goes last so it never changes text metrics or geometry.
+    fn apply_color_grade(&mut self) {
+        self.fb
+            .apply_color_temperature(self.state.status.color_temperature);
     }
 
     /// Drain queued samples, apply auto-repeat and return at most one effect.
     pub fn handle_input(&mut self, now: Instant) -> Outcome {
+        // Power keeps its short-press Quit behaviour, but a 3 s hold opens the
+        // modal without depending on a key repeat or on a button release.
+        if self.state.power_modal.is_none() {
+            for (button, pressed) in &self.input {
+                if *button != Button::Power {
+                    continue;
+                }
+                if *pressed {
+                    if self.power_pressed_at.is_none() {
+                        self.power_pressed_at = Some(now);
+                    }
+                } else {
+                    let short_press = self.power_pressed_at.take().is_some()
+                        && !self.power_modal_triggered;
+                    self.power_modal_triggered = false;
+                    if short_press {
+                        self.input.clear();
+                        return self.dispatch(Action::Quit, now);
+                    }
+                }
+            }
+            if let Some(since) = self.power_pressed_at {
+                if now.duration_since(since) >= POWER_HOLD {
+                    self.power_pressed_at = None;
+                    self.power_modal_triggered = true;
+                    self.state.power_modal = Some(0);
+                    self.state.dirty = true;
+                    self.input.clear();
+                    log::info!("power held for 1.5s; opening the power screen");
+                    return self.handle_power_modal();
+                }
+            }
+        }
+
+        if self.state.power_modal.is_some() {
+            return self.handle_power_modal();
+        }
+
         if self.state.input_blocked(now) {
             self.input.clear();
             self.select_held = false;
+            self.menu_held = false;
+            self.menu_combo_used = false;
+            self.repeat.clear();
             return Outcome::None;
         }
 
@@ -274,9 +350,44 @@ impl Session {
         let len = self.input.len();
         for index in 0..len {
             let (button, pressed) = self.input[index];
+            if button == Button::Power {
+                continue;
+            }
             if button == Button::Select && self.select_held != pressed {
                 self.select_held = pressed;
                 self.state.dirty = true;
+            }
+            if button == Button::Menu {
+                if pressed {
+                    if !self.menu_held {
+                        self.menu_held = true;
+                        self.menu_combo_used = false;
+                        self.repeat.clear();
+                    }
+                    continue;
+                }
+                let combo = self.menu_combo_used;
+                self.menu_held = false;
+                self.menu_combo_used = false;
+                self.repeat.clear();
+                if !combo {
+                    outcome = self.dispatch(Action::Menu, now);
+                    if !matches!(outcome, Outcome::None) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if self.menu_held && button.is_directional() {
+                if pressed {
+                    self.menu_combo_used = true;
+                    if self.repeat.press(button, now) {
+                        outcome = self.dispatch_menu_combo(button.action(), now);
+                    }
+                } else {
+                    self.repeat.release(button);
+                }
+                continue;
             }
             if pressed {
                 if self.repeat.press(button, now) {
@@ -293,10 +404,81 @@ impl Session {
 
         if matches!(outcome, Outcome::None) {
             if let Some(action) = self.repeat.tick(now) {
-                outcome = self.dispatch(action, now);
+                outcome = if self.menu_held {
+                    self.dispatch_menu_combo(action, now)
+                } else {
+                    self.dispatch(action, now)
+                };
             }
         }
         outcome
+    }
+
+    /// Modales de la Pantalla de Apagado: Up/Down eligen, A ejecuta, B vuelve
+    /// sin tocar la navegación previa ni el estado del juego en curso.
+    fn handle_power_modal(&mut self) -> Outcome {
+        self.repeat.clear();
+        let events = std::mem::take(&mut self.input);
+        let mut outcome = Outcome::None;
+        for (button, pressed) in events {
+            match button {
+                Button::Power => {
+                    if !pressed {
+                        // El soltar posterior a los 3 s no debe cancelar ni repetir.
+                        self.power_modal_triggered = false;
+                    }
+                }
+                Button::Up | Button::Down if pressed => {
+                    if let Some(selected) = self.state.power_modal.as_mut() {
+                        let delta = if button == Button::Up {
+                            POWER_ITEMS.len() - 1
+                        } else {
+                            1
+                        };
+                        *selected = (*selected + delta) % POWER_ITEMS.len();
+                    }
+                    self.state.dirty = true;
+                }
+                Button::A if pressed => {
+                    let selected = self
+                        .state
+                        .power_modal
+                        .unwrap_or(0)
+                        .min(POWER_ITEMS.len() - 1);
+                    self.state.power_modal = None;
+                    self.power_modal_triggered = false;
+                    self.state.dirty = true;
+                    outcome = if selected == 0 {
+                        Outcome::PowerOff
+                    } else {
+                        Outcome::Reset
+                    };
+                    break;
+                }
+                Button::B if pressed => {
+                    self.state.power_modal = None;
+                    self.power_modal_triggered = false;
+                    self.state.dirty = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        outcome
+    }
+
+    /// M + D-pad: Up/Down = brightness, Left/Right = colour temperature.
+    fn dispatch_menu_combo(&mut self, action: Action, now: Instant) -> Outcome {
+        let level = self.state.status.brightness;
+        let value = self.state.status.color_temperature;
+        let effect = match action {
+            Action::Up => Effect::Brightness((level + 1).min(BRIGHTNESS_MAX)),
+            Action::Down => Effect::Brightness(level.saturating_sub(1)),
+            Action::Left => Effect::ColorTemperature(value.saturating_sub(5)),
+            Action::Right => Effect::ColorTemperature((value + 5).min(COLOR_TEMPERATURE_MAX)),
+            _ => return Outcome::None,
+        };
+        self.apply_effect(effect, now)
     }
 
     fn dispatch_press(&mut self, button: Button, now: Instant) -> Outcome {
@@ -334,7 +516,9 @@ impl Session {
 
     pub fn refresh_status(&mut self, now: Instant) {
         if now >= self.next_status {
-            let snap = self.hal.snapshot();
+            let mut snap = self.hal.snapshot();
+            // Colour grade is a renderer setting, not a HAL reading.
+            snap.color_temperature = self.settings.color_temperature;
             if snap != self.state.status {
                 self.state.status = snap;
                 self.state.dirty = true;
@@ -366,9 +550,20 @@ impl Session {
     pub fn resync(&mut self) {
         self.repeat.clear();
         self.input.clear();
+        // The player may have persisted brightness/temperature while the UI
+        // was suspended; reload before saving anything back.
+        if let Some(saved) = UserSettings::load(&self.paths.userdata) {
+            self.settings = saved;
+        }
         self.state.status = self.hal.snapshot();
+        // Neither value comes from the HAL: temperature is a renderer grade,
+        // and brightness is owned by the persisted settings after a game.
+        self.state.status.brightness = self.settings.brightness;
+        self.state.status.color_temperature = self.settings.color_temperature;
         self.settings.volume = self.state.status.volume;
-        self.settings.brightness = self.state.status.brightness;
+        if let Some(on) = self.state.status.bluetooth {
+            self.settings.bluetooth = on;
+        }
         self.settings.tz_offset = self.state.status.tz_offset;
         self.settings.timezone = Some(self.state.status.timezone.to_string());
         self.save_settings();
@@ -537,6 +732,12 @@ impl Session {
             effect
         };
 
+        self.apply_effect(effect, now)
+    }
+
+    /// Apply one already-resolved effect. Also used by M+D-pad combos, which
+    /// bypass modules and the navigation state machine entirely.
+    fn apply_effect(&mut self, effect: Effect, now: Instant) -> Outcome {
         if matches!(effect, Effect::Launch) {
             let _ = self.state.navigation().save(&self.paths.userdata);
         }
@@ -573,8 +774,16 @@ impl Session {
                 self.apply_volume(delta);
                 Outcome::None
             }
+            Effect::ColorTemperature(value) => {
+                self.apply_color_temperature(value);
+                Outcome::None
+            }
             Effect::Wifi(on) => {
                 self.apply_wifi(on);
+                Outcome::None
+            }
+            Effect::Bluetooth(on) => {
+                self.apply_bluetooth(on);
                 Outcome::None
             }
             Effect::SetClock(clock) => {
@@ -627,6 +836,11 @@ impl Session {
                 self.state.status.brightness = level;
                 self.settings.brightness = level;
                 self.save_settings();
+                self.state.osd.show(
+                    OsdKind::Brightness,
+                    (level as u16 * 100 / BRIGHTNESS_MAX as u16) as u8,
+                    Instant::now(),
+                );
             }
             Err(error) => log::error!("cannot set brightness: {error}"),
         }
@@ -641,9 +855,25 @@ impl Session {
                 self.state.status.volume = level;
                 self.settings.volume = level;
                 self.save_settings();
+                self.state.osd.show(
+                    OsdKind::Volume,
+                    (level as u16 * 100 / VOLUME_MAX as u16) as u8,
+                    Instant::now(),
+                );
             }
             Err(error) => log::error!("cannot set volume: {error}"),
         }
+        self.state.dirty = true;
+    }
+
+    fn apply_color_temperature(&mut self, value: u8) {
+        let value = value.min(COLOR_TEMPERATURE_MAX);
+        self.state.status.color_temperature = value;
+        self.settings.color_temperature = value;
+        self.save_settings();
+        self.state
+            .osd
+            .show(OsdKind::ColorTemperature, value, Instant::now());
         self.state.dirty = true;
     }
 
@@ -657,6 +887,18 @@ impl Session {
                 self.save_settings();
             }
             Err(error) => log::error!("cannot switch Wi-Fi: {error}"),
+        }
+        self.state.dirty = true;
+    }
+
+    fn apply_bluetooth(&mut self, on: bool) {
+        match self.hal.set_bluetooth(on) {
+            Ok(()) => {
+                self.state.status.bluetooth = Some(on);
+                self.settings.bluetooth = on;
+                self.save_settings();
+            }
+            Err(error) => log::error!("cannot switch Bluetooth: {error}"),
         }
         self.state.dirty = true;
     }
@@ -943,7 +1185,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use start_core::{Catalog, Config, UserSettings};
+    use start_core::{Catalog, Config, UserSettings, MENU_BLUETOOTH, MENU_WIFI};
     use start_gfx::TextRenderer;
     use start_platform::MockHal;
 
@@ -961,6 +1203,25 @@ mod tests {
             "test",
         );
         (dir, session)
+    }
+
+    #[test]
+    fn power_hold_opens_the_screen_after_1500ms() {
+        assert_eq!(POWER_HOLD, Duration::from_millis(1500));
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+
+        session.input.push((Button::Power, true));
+        assert!(matches!(session.handle_input(t0), Outcome::None));
+        assert!(session.state.power_modal.is_none());
+
+        let before = t0 + POWER_HOLD - Duration::from_millis(1);
+        assert!(matches!(session.handle_input(before), Outcome::None));
+        assert!(session.state.power_modal.is_none());
+
+        let at = t0 + POWER_HOLD;
+        assert!(matches!(session.handle_input(at), Outcome::None));
+        assert_eq!(session.state.power_modal, Some(0));
     }
 
     #[test]
@@ -986,6 +1247,94 @@ mod tests {
         session.state.route = Route::About;
         session.dispatch(Action::VolumeUp, now);
         assert_eq!(session.state.status.volume, 13);
+    }
+
+    #[test]
+    fn menu_switches_toggle_without_leaving_the_menu() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        session.dispatch(Action::Menu, now);
+        session.state.menu_sel = MENU_WIFI;
+        session.dispatch(Action::Left, now);
+        assert_eq!(session.state.status.wifi, Some(false));
+        assert_eq!(session.state.route, Route::Menu);
+
+        session.state.menu_sel = MENU_BLUETOOTH;
+        session.dispatch(Action::Right, now);
+        assert_eq!(session.state.status.bluetooth, Some(true));
+        assert_eq!(session.state.route, Route::Menu);
+
+        let saved = UserSettings::load(&session.paths.userdata).unwrap();
+        assert!(!saved.wifi);
+        assert!(saved.bluetooth);
+    }
+
+    #[test]
+    fn menu_key_opens_on_release_but_mdpad_consumes_it_as_a_combo() {
+        let (_dir, mut short) = session();
+        let now = Instant::now();
+        let home = short.state.route;
+
+        // M down alone must not open the menu.
+        short.input.push((Button::Menu, true));
+        assert!(matches!(short.handle_input(now), Outcome::None));
+        assert!(short.menu_held);
+        assert_eq!(short.state.route, home);
+
+        // M up with no combo opens the menu.
+        short.input.push((Button::Menu, false));
+        short.handle_input(now);
+        assert!(!short.menu_held);
+        assert_eq!(short.state.route, Route::Menu);
+
+        // M + Up adjusts brightness and does not open the menu on release.
+        let (_dir2, mut combo) = session();
+        let home = combo.state.route;
+        let level = combo.state.status.brightness;
+        combo.input.push((Button::Menu, true));
+        combo.handle_input(now);
+        combo.input.push((Button::Up, true));
+        combo.handle_input(now);
+        assert!(combo.menu_combo_used);
+        let next = (level + 1).min(BRIGHTNESS_MAX);
+        assert_eq!(combo.state.status.brightness, next);
+        assert_eq!(
+            combo.state.osd.visible(now),
+            Some((
+                OsdKind::Brightness,
+                (next as u16 * 100 / BRIGHTNESS_MAX as u16) as u8
+            ))
+        );
+        combo.input.push((Button::Up, false));
+        combo.input.push((Button::Menu, false));
+        combo.handle_input(now);
+        assert_eq!(combo.state.route, home);
+        assert_eq!(
+            UserSettings::load(&combo.paths.userdata).unwrap().brightness,
+            next
+        );
+
+        // M + Right tints the frame and persists the grade.
+        combo.input.push((Button::Menu, true));
+        combo.handle_input(now);
+        combo.input.push((Button::Right, true));
+        combo.handle_input(now);
+        assert_eq!(combo.state.status.color_temperature, 55);
+        assert_eq!(
+            combo.state.osd.visible(now),
+            Some((OsdKind::ColorTemperature, 55))
+        );
+        combo.input.push((Button::Right, false));
+        combo.input.push((Button::Menu, false));
+        combo.handle_input(now);
+        assert_eq!(combo.state.route, home);
+        assert_eq!(
+            UserSettings::load(&combo.paths.userdata)
+                .unwrap()
+                .color_temperature,
+            55
+        );
     }
 
     #[test]

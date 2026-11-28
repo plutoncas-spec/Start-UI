@@ -249,6 +249,36 @@ impl FbdevPresenter {
         Ok(())
     }
 
+    /// Entrega del primer frame: pisa el bootlogo en la página visible y deja
+    /// la oculta sincronizada, sin esperar a ningún evento de entrada.
+    ///
+    /// A diferencia de `present()`, escribe en ambas páginas antes de fijar
+    /// `yoffset`, de modo que un último repintado tardío del BaseOS no pueda
+    /// recuperar el logotipo al conmutar de buffer.
+    pub fn present_boot_handoff(&mut self, framebuffer: &Framebuffer) -> Result<(), PlatformError> {
+        let width = framebuffer.width().min(self.width);
+        let height = framebuffer.height().min(self.height);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+
+        let visible = self.page;
+        self.wait_vsync();
+        self.write_page(framebuffer, width, height, visible);
+        if self.double {
+            self.write_page(framebuffer, width, height, 1 - visible);
+        }
+        let pan_ok = self.pan(visible);
+        self.blank(false);
+        self.wait_vsync();
+        self.page = visible;
+        log::info!(
+            "boot handoff: visible_page={visible} pan_ok={pan_ok} {}",
+            self.info()
+        );
+        Ok(())
+    }
+
     /// Escala un frame 0x00RRGGBB directamente al fbdev con NEAREST, evitando
     /// un framebuffer intermedio 720x480. Usado por start-player en hot path.
     pub fn present_nearest(&mut self, src: &[u32], sw: u32, sh: u32, aspect: f32) -> Result<(), PlatformError> {

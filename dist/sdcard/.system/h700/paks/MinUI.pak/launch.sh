@@ -88,6 +88,14 @@ log() {
     printf 'launch: %s %s\n' "$1" "$(date)" >> "$LOG"
 }
 
+# BaseOS may keep a boot animation painting /dev/fb0 until the first key.
+# Stop only well-known animation process names; never touch system services.
+for logo in bootlogo boot-logo bootanim bootanimation; do
+    if killall "$logo" 2>/dev/null; then
+        log "stopped boot animation: $logo"
+    fi
+done
+
 log "starting Start-UI (DEVICE=$DEVICE RGXX_MODEL=$RGXX_MODEL)"
 while :; do
     (cd "$HOME" && "$SYS/bin/start-ui" --device --config "$SYS/bin/config.toml") \

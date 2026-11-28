@@ -13,6 +13,9 @@ use crate::timezone::{timezone_by_name, timezone_by_offset, timezone_offset_at, 
 
 pub const BRIGHTNESS_MAX: u8 = 10;
 pub const VOLUME_MAX: u8 = 20;
+/// Soft colour grade: 0 = warm, 50 = neutral, 100 = cool.
+pub const COLOR_TEMPERATURE_MAX: u8 = 100;
+pub const COLOR_TEMPERATURE_NEUTRAL: u8 = 50;
 pub const TZ_MIN: i8 = -12;
 pub const TZ_MAX: i8 = 14;
 
@@ -21,8 +24,11 @@ pub const TZ_MAX: i8 = 14;
 #[serde(default)]
 pub struct UserSettings {
     pub wifi: bool,
+    pub bluetooth: bool,
     pub brightness: u8,
     pub volume: u8,
+    /// Colour-temperature grade applied by the renderer, not by the panel HAL.
+    pub color_temperature: u8,
     pub tz_offset: i8,
     /// IANA zone selected in CLOCK. Older files only have `tz_offset`, so the
     /// field stays optional until `clamped()` resolves a representative zone.
@@ -34,8 +40,10 @@ impl Default for UserSettings {
     fn default() -> Self {
         Self {
             wifi: false,
+            bluetooth: false,
             brightness: 7,
             volume: 12,
+            color_temperature: COLOR_TEMPERATURE_NEUTRAL,
             tz_offset: 0,
             timezone: None,
         }
@@ -88,8 +96,10 @@ impl UserSettings {
         Some(
             Self {
                 wifi,
+                bluetooth: false,
                 brightness: int(1).clamp(0, BRIGHTNESS_MAX as i32) as u8,
                 volume: volume.clamp(0, VOLUME_MAX as i32) as u8,
+                color_temperature: COLOR_TEMPERATURE_NEUTRAL,
                 tz_offset: 0,
                 timezone: None,
             }
@@ -107,6 +117,7 @@ impl UserSettings {
     pub fn clamped(mut self) -> Self {
         self.brightness = self.brightness.min(BRIGHTNESS_MAX);
         self.volume = self.volume.min(VOLUME_MAX);
+        self.color_temperature = self.color_temperature.min(COLOR_TEMPERATURE_MAX);
         self.tz_offset = self.tz_offset.clamp(TZ_MIN, TZ_MAX);
         let zone = self.timezone();
         self.timezone = Some(zone.id.to_string());
@@ -284,25 +295,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = UserSettings {
             wifi: true,
+            bluetooth: true,
             brightness: 9,
             volume: 3,
+            color_temperature: 80,
             tz_offset: -5,
             timezone: None,
         }
         .clamped();
         settings.save(dir.path()).unwrap();
         assert_eq!(UserSettings::load(dir.path()), Some(settings.clone()));
+        assert!(UserSettings::load(dir.path()).unwrap().bluetooth);
         assert_eq!(settings.timezone(), timezone_by_offset(-5));
 
         let corrupt = UserSettings {
             brightness: 99,
             volume: 99,
+            color_temperature: 250,
             tz_offset: 99,
             ..settings
         }
         .clamped();
         assert_eq!(corrupt.brightness, BRIGHTNESS_MAX);
         assert_eq!(corrupt.volume, VOLUME_MAX);
+        assert_eq!(corrupt.color_temperature, COLOR_TEMPERATURE_MAX);
         assert_eq!(corrupt.tz_offset, TZ_MAX);
         assert_eq!(UserSettings::load(&dir.path().join("missing")), None);
     }

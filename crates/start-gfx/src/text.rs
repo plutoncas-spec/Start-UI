@@ -40,7 +40,7 @@ const OUTLINE_OFFSETS: [(i32, i32); 8] = [
 /// Badge: estilo dedicado para letras de medallones.
 /// List: listas generales; Body intacto para OSK/Wi-Fi.
 /// MenuList: menús; Title intacto para cabeceras.
-const SIZES: [(f32, f32); 8] = [(8.0, 1.0), (16.0, 1.0), (24.0, 1.0), (32.0, 1.0), (10.0, 1.0), (23.0, 1.0), (24.0, 1.0), (32.0, 1.0)];
+const SIZES: [(f32, f32); 9] = [(8.0, 1.0), (16.0, 1.0), (24.0, 1.0), (32.0, 1.0), (10.0, 1.0), (23.0, 1.0), (24.0, 1.0), (32.0, 1.0), (40.0, 1.0)];
 
 /// Text size buckets. Glyphs are rasterized once at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,8 @@ pub enum TextStyle {
     List,
     /// +1px sobre Title para ítems del menú principal; Title se conserva para cabeceras.
     MenuList,
+    /// Uso exclusivo: Power Screen a 5x (40 px). No afecta a otras pantallas.
+    Power,
 }
 
 impl TextStyle {
@@ -70,6 +72,7 @@ impl TextStyle {
             TextStyle::Badge => 5,
             TextStyle::List => 6,
             TextStyle::MenuList => 7,
+            TextStyle::Power => 8,
         }
     }
 }
@@ -275,7 +278,7 @@ struct BadgeMask {
 
 /// Rasterizer plus prebaked glyph atlas for every style.
 pub struct TextRenderer {
-    atlases: [Atlas; 8],
+    atlases: [Atlas; 9],
     badge_masks: Vec<BadgeMask>, // 5 keys * 5 q, index = key_idx*5 + q_idx
 }
 
@@ -291,6 +294,7 @@ impl TextRenderer {
             Atlas::build(&font, SIZES[5].0, SIZES[5].1, true), // Badge: conserva gray para subpixel
             Atlas::build(&font, SIZES[6].0, SIZES[6].1, false), // List
             Atlas::build(&font, SIZES[7].0, SIZES[7].1, false), // MenuList
+            Atlas::build(&font, SIZES[8].0, SIZES[8].1, false), // Power: 40 px
         ];
         let mut r = Self { atlases, badge_masks: Vec::new() };
         r.build_badge_masks();
@@ -730,6 +734,13 @@ mod tests {
         assert!(text.measure(TextStyle::Body, "Start-UI") > 20);
         assert!(text.line_height(TextStyle::Title) >= 20);
         assert_eq!(text.measure(TextStyle::Body, ""), 0);
+    }
+
+    #[test]
+    fn power_style_is_exactly_forty_pixels() {
+        let text = TextRenderer::embedded().unwrap();
+        assert_eq!(text.measure(TextStyle::Power, "M"), 40);
+        assert!(text.line_height(TextStyle::Power) >= 40);
     }
 
     #[test]

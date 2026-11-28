@@ -2,7 +2,7 @@
 
 use std::fmt::{self, Write};
 
-use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
+use start_gfx::{Color, Framebuffer, Rect, TextRenderer, TextStyle};
 use start_ui::theme;
 
 /// One 16 px line plus comfortable breathing room.
@@ -48,6 +48,54 @@ pub fn block_y(area: Rect, count: usize) -> i32 {
     area.y + (area.h - count as i32 * ROW_HEIGHT).max(0) / 2
 }
 
+/// A crisp 16 px label on the left, using the global focus/active colour rule.
+pub fn draw_label(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    area: Rect,
+    y: i32,
+    label: &str,
+    selected: bool,
+    active: bool,
+) {
+    let max_label = (area.w / 2 - 16).max(0);
+    text.draw_truncated(
+        fb,
+        TextStyle::Body,
+        area.x,
+        y + 4,
+        max_label,
+        label,
+        theme::focus_color(selected, active),
+    );
+}
+
+/// Right-aligned 16 px value, right-aligned inside the row's half.
+pub fn draw_value(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    area: Rect,
+    y: i32,
+    value: &str,
+    color: Color,
+) {
+    let right = area.right() - 8;
+    let max_value = (area.w / 2).max(80);
+    if text.measure(TextStyle::Body, value) <= max_value {
+        text.draw_right(fb, TextStyle::Body, right, y + 4, value, color);
+    } else {
+        text.draw_truncated(
+            fb,
+            TextStyle::Body,
+            right - max_value,
+            y + 4,
+            max_value,
+            value,
+            color,
+        );
+    }
+}
+
 /// A crisp 16 px label on the left and its muted value on the right.
 pub fn draw_key_value(
     fb: &mut Framebuffer,
@@ -58,34 +106,6 @@ pub fn draw_key_value(
     value: &str,
     selected: bool,
 ) {
-    let max_label = (area.w / 2 - 16).max(0);
-    text.draw_truncated(
-        fb,
-        TextStyle::Body,
-        area.x,
-        y + 4,
-        max_label,
-        label,
-        if selected {
-            theme::SELECTED
-        } else {
-            theme::MUTED
-        },
-    );
-    let value_color = if selected { theme::SELECTED } else { theme::MUTED };
-    let right = area.right() - 8;
-    let max_value = (area.w / 2).max(80);
-    if text.measure(TextStyle::Body, value) <= max_value {
-        text.draw_right(fb, TextStyle::Body, right, y + 4, value, value_color);
-    } else {
-        text.draw_truncated(
-            fb,
-            TextStyle::Body,
-            right - max_value,
-            y + 4,
-            max_value,
-            value,
-            value_color,
-        );
-    }
+    draw_label(fb, text, area, y, label, selected, false);
+    draw_value(fb, text, area, y, value, theme::focus_color(selected, false));
 }
