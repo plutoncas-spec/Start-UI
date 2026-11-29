@@ -50,8 +50,12 @@ fn is_ro_fs(e: &io::Error) -> bool {
 }
 
 fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
+    match File::open(dir).and_then(|d| d.sync_all()) {
+        Ok(()) => {}
+        Err(error) => eprintln!(
+            "start-player: persist sync_all failed dir={}: {error}",
+            dir.display()
+        ),
     }
 }
 
@@ -59,30 +63,52 @@ fn should_retry_write(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(5) | Some(30) | Some(22)) // EIO, EROFS, EINVAL
 }
 
+/// Reintento de una escritura atómica. El destino anterior **nunca** se borra:
+/// si el segundo intento falla, el guardado válido sigue en su sitio.
+fn retry_atomic_write<F>(path: &Path, data: &[u8], error: &io::Error, write_once: F) -> io::Result<()>
+where
+    F: Fn(&Path, &[u8]) -> io::Result<()>,
+{
+    eprintln!(
+        "start-player: persist write failed path={} err={} os={:?}; retrying after remount",
+        path.display(), error, error.raw_os_error()
+    );
+    if error.raw_os_error() == Some(30) {
+        remount_rw(path);
+    }
+    let _ = fs::remove_file(tmp_path_for(path));
+    if let Some(parent) = path.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            eprintln!(
+                "start-player: persist create_dir_all failed dir={}: {error}",
+                parent.display()
+            );
+        }
+    }
+    match write_once(path, data) {
+        Ok(()) => {
+            eprintln!(
+                "start-player: persist retry succeeded path={}; previous save preserved",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(second) => {
+            eprintln!(
+                "start-player: persist retry failed path={}: {second}; previous save left untouched",
+                path.display()
+            );
+            Err(second)
+        }
+    }
+}
+
 /// Escribe `data` en `path` con `.tmp` + `fsync` + `rename`, sin dejar archivos rotos.
-/// Crea directorio padre si falta. Reintenta una vez ante EROFS/EIO/EINVAL (FAT corrupto/RO).
+/// Crea directorio padre si falta. Reintenta una vez ante EROFS/EIO/EINVAL (FAT corrupto/RO)
+/// sin eliminar nunca el archivo destino previo.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     match atomic_write_once(path, data) {
-        Err(e) if should_retry_write(&e) => {
-            eprintln!(
-                "start-player: persist write failed path={} err={} os={:?}; retrying after cleanup/remount",
-                path.display(), e, e.raw_os_error()
-            );
-            if e.raw_os_error() == Some(30) {
-                remount_rw(path);
-            }
-            // Si el destino tiene cluster/cadena FAT dañada, rename puede fallar con EIO/EINVAL.
-            if let Err(rm) = fs::remove_file(path) {
-                if rm.kind() != io::ErrorKind::NotFound {
-                    eprintln!("start-player: persist remove corrupted dest {}: {}", path.display(), rm);
-                }
-            }
-            let _ = fs::remove_file(tmp_path_for(path));
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            atomic_write_once(path, data)
-        }
+        Err(e) if should_retry_write(&e) => retry_atomic_write(path, data, &e, atomic_write_once),
         other => other,
     }
 }
@@ -110,9 +136,7 @@ fn atomic_write_once(path: &Path, data: &[u8]) -> io::Result<()> {
         return Err(error);
     }
     if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        sync_dir(parent);
     }
     Ok(())
 }
@@ -429,15 +453,32 @@ impl Store {
         height: u32,
     ) -> io::Result<()> {
         self.save_state(slot, state)?;
-        let (thumb_w, thumb_h) = state_thumb_size(&self.system);
-        let rgb = thumbnail_rgb(frame, width, height, thumb_w, thumb_h);
-        if !rgb.is_empty() {
-            atomic_write(
-                &self.thumb_path(slot),
-                &png_rgb(thumb_w, thumb_h, &rgb),
-            )?;
+        // La miniatura es información auxiliar: un fallo al escribirla no debe
+        // convertir un guardado de estado correcto en un error.
+        if let Err(error) = self.save_thumb(slot, frame, width, height) {
+            eprintln!(
+                "start-player: thumbnail failed (non-fatal) slot={slot} path={}: {error}",
+                self.thumb_path(slot).display()
+            );
         }
         Ok(())
+    }
+
+    /// Escribe sólo la miniatura PNG. Separada de `save_state` para que el
+    /// guardado final pueda tratar su fallo como no fatal.
+    pub fn save_thumb(
+        &self,
+        slot: u8,
+        frame: &[u32],
+        width: u32,
+        height: u32,
+    ) -> io::Result<()> {
+        let (thumb_w, thumb_h) = state_thumb_size(&self.system);
+        let rgb = thumbnail_rgb(frame, width, height, thumb_w, thumb_h);
+        if rgb.is_empty() {
+            return Ok(());
+        }
+        atomic_write(&self.thumb_path(slot), &png_rgb(thumb_w, thumb_h, &rgb))
     }
 
     pub fn load_thumb(&self, slot: u8) -> Option<Vec<u8>> {
@@ -558,6 +599,33 @@ mod tests {
         atomic_write(&file, b"old").unwrap();
         atomic_write(&file, b"new").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retry_never_removes_a_valid_previous_save() {
+        let root = temp_root();
+        let file = root.join("Pokemon.sav");
+        atomic_write(&file, b"save anterior").unwrap();
+        let error = io::Error::from_raw_os_error(30); // EROFS
+
+        // El segundo intento también falla: el guardado anterior debe seguir ahí.
+        let failed = retry_atomic_write(&file, b"nuevo", &error, |_, _| {
+            Err(io::Error::from_raw_os_error(30))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"save anterior");
+
+        // Con un segundo intento correcto se reemplaza atómicamente.
+        retry_atomic_write(&file, b"nuevo", &error, atomic_write_once).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"nuevo");
         assert!(fs::read_dir(&root).unwrap().all(|entry| {
             !entry
                 .unwrap()

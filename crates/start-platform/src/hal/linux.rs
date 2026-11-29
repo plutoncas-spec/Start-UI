@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use start_core::{
     posix_tz, set_process_timezone, timezone_by_name, timezone_by_offset, ClockSettings,
@@ -176,6 +177,46 @@ impl LinuxHal {
         }
     }
 
+    /// Estado real del radio, sin fiar del último toggle pedido por la UI.
+    fn wifi_probe() -> Option<bool> {
+        if rfkill_blocked("wlan") == Some(true) {
+            return Some(false);
+        }
+        if read_trim(Path::new(WIFI_STATE)).as_deref() == Some("up") {
+            return Some(true);
+        }
+        let status = Command::new("wpa_cli")
+            .args(["-p", WIFI_SOCKET_DIR, "-i", "wlan0", "status"])
+            .output()
+            .ok()?;
+        if status.status.success() {
+            return Some(true);
+        }
+        rfkill_blocked("wlan")
+    }
+
+    fn bluetooth_probe() -> Option<bool> {
+        let output = Command::new("rfkill")
+            .args(["list", "bluetooth"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        bluetooth_enabled(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// Espera hasta 2 s a que el estado confirmado coincida con lo pedido.
+    fn wait_for_state<T: PartialEq + Copy>(wanted: T, probe: fn() -> Option<T>) -> Option<T> {
+        for _ in 0..20 {
+            if probe() == Some(wanted) {
+                return Some(wanted);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        None
+    }
+
     fn wifi_config(&self) -> String {
         let mut candidates = Vec::new();
         if let Ok(root) = std::env::var("USERDATA_PATH") {
@@ -236,61 +277,80 @@ impl Hal for LinuxHal {
     }
 
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError> {
-        if let Some(script) = self.wifi_script() {
+        let launched = if let Some(script) = self.wifi_script() {
             let action = if on { "start" } else { "stop" };
-            let _ = Command::new("/bin/sh")
+            Command::new("/bin/sh")
                 .args([&script, action])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
-            self.wifi = Some(on);
-            return Ok(());
+                .spawn()
+                .is_ok()
+        } else {
+            let config = self.wifi_config();
+            // Fire-and-forget: evitar bloquear el loop UI en dispositivos sin wifi_init.sh.
+            std::thread::spawn(move || {
+                if on {
+                    let _ = fs::create_dir_all(WIFI_SOCKET_DIR);
+                    let _ = try_run("killall", &["udhcpc"]);
+                    let _ = try_run("rfkill", &["unblock", "wlan"]);
+                    let _ = try_run("ifconfig", &["wlan0", "up"]);
+                    let _ = try_run(
+                        "wpa_supplicant",
+                        &["-B", "-i", "wlan0", "-c", &config, "-p", WIFI_SOCKET_DIR],
+                    );
+                    let _ = Command::new("udhcpc")
+                        .args(["-i", "wlan0", "-n", "-q"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else {
+                    let _ = try_run(
+                        "wpa_cli",
+                        &["-p", WIFI_SOCKET_DIR, "-i", "wlan0", "terminate"],
+                    );
+                    let _ = try_run("killall", &["wpa_supplicant"]);
+                    let _ = try_run("killall", &["udhcpc"]);
+                    let _ = try_run("ifconfig", &["wlan0", "down"]);
+                    let _ = try_run("rfkill", &["block", "wlan"]);
+                }
+            });
+            true
+        };
+        if !launched {
+            return Err(HalError::Device("cannot launch Wi-Fi setup".into()));
         }
-
-        let config = self.wifi_config();
-        // Fire-and-forget: evitar bloquear el loop UI en dispositivos sin wifi_init.sh.
-        std::thread::spawn(move || {
-            if on {
-                let _ = fs::create_dir_all(WIFI_SOCKET_DIR);
-                let _ = try_run("killall", &["udhcpc"]);
-                let _ = try_run("rfkill", &["unblock", "wlan"]);
-                let _ = try_run("ifconfig", &["wlan0", "up"]);
-                let _ = try_run(
-                    "wpa_supplicant",
-                    &["-B", "-i", "wlan0", "-c", &config, "-p", WIFI_SOCKET_DIR],
-                );
-                let _ = Command::new("udhcpc")
-                    .args(["-i", "wlan0", "-n", "-q"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-            } else {
-                let _ = try_run(
-                    "wpa_cli",
-                    &["-p", WIFI_SOCKET_DIR, "-i", "wlan0", "terminate"],
-                );
-                let _ = try_run("killall", &["wpa_supplicant"]);
-                let _ = try_run("killall", &["udhcpc"]);
-                let _ = try_run("ifconfig", &["wlan0", "down"]);
-                let _ = try_run("rfkill", &["block", "wlan"]);
-            }
-        });
-        self.wifi = Some(on);
-        Ok(())
+        // Sólo se marca como activo si el radio responde al cambio pedido.
+        let confirmed = Self::wait_for_state(on, Self::wifi_probe);
+        self.wifi = confirmed;
+        if confirmed == Some(on) {
+            Ok(())
+        } else {
+            Err(HalError::Device(format!(
+                "Wi-Fi toggle to {on} not confirmed by rfkill/wpa_cli"
+            )))
+        }
     }
 
     fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError> {
-        // Igual que Wi-Fi: nunca bloqueamos el loop UI esperando a bluetoothctl.
+        // No bloqueamos el loop UI esperando a bluetoothctl, pero sí esperamos
+        // unos instantes a que rfkill confirme el estado antes de publicarlo.
         std::thread::spawn(move || {
             let rfkill_action = if on { "unblock" } else { "block" };
             let power = if on { "on" } else { "off" };
             let _ = try_run("rfkill", &[rfkill_action, "bluetooth"]);
             let _ = try_run("bluetoothctl", &["power", power]);
         });
-        self.bluetooth = Some(on);
-        Ok(())
+        let confirmed = Self::wait_for_state(on, Self::bluetooth_probe);
+        self.bluetooth = confirmed;
+        if confirmed == Some(on) {
+            Ok(())
+        } else {
+            Err(HalError::Device(format!(
+                "Bluetooth toggle to {on} not confirmed by rfkill"
+            )))
+        }
     }
 
     fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError> {
@@ -409,6 +469,47 @@ fn brightness_table(level: u8) -> u32 {
 /// access point is associated even though `wpa_supplicant` is running.
 fn wifi_enabled(last: Option<bool>, operstate: Option<&str>) -> Option<bool> {
     last.or_else(|| operstate.map(|state| state == "up"))
+}
+
+/// `true` si **todos** los radios listados están bloqueados, `false` si alguno
+/// está desbloqueado, `None` si la herramienta no está disponible. En H700
+/// pueden aparecer dos PHY Wi-Fi; basta uno desbloqueado para considerar el
+/// radio encendido.
+fn rfkill_blocked(kind: &str) -> Option<bool> {
+    let output = Command::new("rfkill").args(["list", kind]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut radios: Vec<bool> = Vec::new();
+    let mut current = false;
+    let mut in_radio = false;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let line = line.trim();
+        let starts_radio = line.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && line.contains(':');
+        if starts_radio {
+            if in_radio {
+                radios.push(current);
+            }
+            in_radio = true;
+            current = false;
+            continue;
+        }
+        if let Some(value) = line
+            .strip_prefix("Soft blocked:")
+            .or_else(|| line.strip_prefix("Hard blocked:"))
+        {
+            current |= value.trim() == "yes";
+        }
+    }
+    if in_radio {
+        radios.push(current);
+    }
+    if radios.is_empty() {
+        None
+    } else {
+        Some(radios.iter().all(|blocked| *blocked))
+    }
 }
 
 /// Parse `rfkill list bluetooth`: any soft/hard block means off; a listed but

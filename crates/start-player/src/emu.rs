@@ -5,6 +5,7 @@
 //! un `Mutex` compartido; así el menú puede congelar la imagen sin detener ni
 //! descargar el core prematuramente.
 
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -92,41 +93,78 @@ pub fn save_slot(core: &mut impl RetroCore, store: &Store, slot: u8) -> PlayerRe
     Ok(())
 }
 
-/// Guarda `resume.state` y la SRAM antes de soltar el core.
+/// Guarda la SRAM (`.sav`) primero y de forma independiente, y después
+/// `resume.state`. Los fallos se acumulan para que un problema en la miniatura
+/// no descarte un guardado correcto ni impida intentar el resto de archivos.
 pub fn save_resume(core: &mut impl RetroCore, store: &Store) -> PlayerResult<()> {
-    let state = core.serialize()?;
+    let mut failures: Vec<String> = Vec::new();
+
+    // SRAM primero: es el guardado canónico y no depende de `serialize()`.
+    if let Some(sram) = core.save_ram() {
+        let sram_path = store.sram_path();
+        match store.save_sram(&sram) {
+            Ok(()) => match std::fs::metadata(&sram_path) {
+                Ok(m) => eprintln!(
+                    "start-player: auto-resume sram saved ({} bytes) path={} disk_bytes={}",
+                    sram.len(),
+                    sram_path.display(),
+                    m.len()
+                ),
+                Err(e) => eprintln!(
+                    "start-player: auto-resume sram saved but metadata failed path={}: {e}",
+                    sram_path.display()
+                ),
+            },
+            Err(e) => {
+                eprintln!("start-player: auto-resume sram save failed path={}: {e}", sram_path.display());
+                failures.push(format!(".sav: {e}"));
+            }
+        }
+    }
+
+    let state = match core.serialize() {
+        Ok(state) => state,
+        Err(error) => {
+            failures.push(format!("serialize: {error}"));
+            return Err(io::Error::other(failures.join("; ")).into());
+        }
+    };
+    let resume_path = store.state_path(0);
+    match store.save_state(0, &state) {
+        Ok(()) => match std::fs::metadata(&resume_path) {
+            Ok(m) => eprintln!(
+                "start-player: auto-resume saved ({} bytes) path={} disk_bytes={}",
+                state.len(),
+                resume_path.display(),
+                m.len()
+            ),
+            Err(e) => eprintln!(
+                "start-player: auto-resume saved but metadata failed path={}: {e}",
+                resume_path.display()
+            ),
+        },
+        Err(e) => {
+            eprintln!("start-player: auto-resume state save failed path={}: {e}", resume_path.display());
+            failures.push(format!("resume.state: {e}"));
+        }
+    }
+
     let (pixels, width, height) = {
         let (pixels, width, height) = core.video();
         (pixels.to_vec(), width, height)
     };
-    let resume_path = store.state_path(0);
-    store.save_state_with_thumb(0, &state, &pixels, width, height)?;
-    match std::fs::metadata(&resume_path) {
-        Ok(m) => eprintln!(
-            "start-player: auto-resume saved ({} bytes) path={} disk_bytes={}",
-            state.len(),
-            resume_path.display(),
-            m.len()
-        ),
-        Err(e) => eprintln!(
-            "start-player: auto-resume saved but metadata failed path={}: {e}",
-            resume_path.display()
-        ),
+    if let Err(error) = store.save_thumb(0, &pixels, width, height) {
+        eprintln!(
+            "start-player: auto-resume thumbnail failed (non-fatal) path={}: {error}",
+            store.thumb_path(0).display()
+        );
     }
-    if let Some(sram) = core.save_ram() {
-        let sram_path = store.sram_path();
-        store.save_sram(&sram)?;
-        match std::fs::metadata(&sram_path) {
-            Ok(m) => eprintln!(
-                "start-player: auto-resume sram saved ({} bytes) path={} disk_bytes={}",
-                sram.len(),
-                sram_path.display(),
-                m.len()
-            ),
-            Err(e) => eprintln!("start-player: auto-resume sram metadata failed: {e}"),
-        }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(failures.join("; ")).into())
     }
-    Ok(())
 }
 
 /// Carga un slot; devuelve `false` si no existe o el core lo rechaza.

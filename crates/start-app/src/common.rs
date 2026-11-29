@@ -55,6 +55,10 @@ pub struct Session {
     pub layout: Layout,
     pub backdrops: Backdrops,
     pub cover_cache: CoverCache,
+    /// Última selección buscada en `.media`; evita `read_dir` en cada frame.
+    cover_lookup_key: Option<(Route, usize, usize, usize)>,
+    /// Cadencia explícita del marquee (30 FPS) cuando el texto no cabe.
+    next_marquee_paint: Option<Instant>,
     pub state: AppState,
     pub modules: Registry,
     pub hal: Box<dyn Hal>,
@@ -92,14 +96,18 @@ enum WifiJobMsg {
     ConnectDone { ok: bool, ssid: String, message: String },
 }
 
-fn wpa_cli_cmd(args: &[&str]) -> std::process::Output {
+fn wpa_cli_cmd(args: &[&str]) -> std::io::Result<std::process::Output> {
     let mut cmd = std::process::Command::new("wpa_cli");
     cmd.args(["-p", "/tmp/wifi/sockets", "-i", "wlan0"]).args(args);
-    cmd.output().unwrap_or_else(|_| std::process::Output {
-        status: std::process::ExitStatus::default(),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    })
+    cmd.output()
+}
+
+/// Texto de `wpa_cli status`, vacío si la herramienta no responde. Nunca se
+/// fabrica un `Output` falso que la UI pudiera interpretar como éxito.
+fn wpa_status_text() -> String {
+    wpa_cli_cmd(&["status"])
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
 }
 
 /// Module that owns the full-screen body of a route, if any.
@@ -179,6 +187,8 @@ impl Session {
         let layout = Layout::new(fb.width(), fb.height());
         let backdrops = Backdrops::load(&paths.sdcard, fb.width(), fb.height());
         let cover_cache = CoverCache::none();
+        let cover_lookup_key = None;
+        let next_marquee_paint = None;
         let mut modules = Registry::new();
         modules.register(Box::new(SettingsModule::new()));
         modules.register(Box::new(AboutModule::new()));
@@ -200,6 +210,8 @@ impl Session {
             layout,
             backdrops,
             cover_cache,
+            cover_lookup_key,
+            next_marquee_paint,
             state,
             modules,
             hal,
@@ -227,6 +239,10 @@ impl Session {
         self.menu_held = false;
         self.menu_combo_used = false;
         self.menu_armed_in_ui = false;
+        // `Select + A` lanza el juego, pero el soltar de Select llega después
+        // de que el player haya devuelto el control: sin esto, B se interpreta
+        // como Select+B (HOME) al volver.
+        self.select_held = false;
         self.repeat.clear();
     }
 
@@ -251,16 +267,38 @@ impl Session {
     }
 
     fn update_cover_cache(&mut self) {
-        if self.state.route == Route::Menu {
-            self.cover_cache.clear();
+        let key = match self.state.route {
+            Route::Games => Some((
+                Route::Games,
+                self.state.system_sel,
+                self.state.game_sel,
+                usize::MAX,
+            )),
+            Route::RecentGames => Some((
+                Route::RecentGames,
+                0,
+                0,
+                self.state.recent_sel,
+            )),
+            _ => None,
+        };
+        if key == self.cover_lookup_key {
             return;
         }
-        let path = match self.state.route {
-            Route::Games => self.state.selected_game(&self.catalog).and_then(|g| start_ui::find_cover(&g.path)),
-            Route::RecentGames => self.state.selected_recent().and_then(|g| start_ui::find_cover(&g.rom_path)),
-            _ => { self.cover_cache.clear(); return; }
-        };
-        self.cover_cache.ensure(path);
+        self.cover_lookup_key = key;
+        match self.state.route {
+            Route::Games => {
+                let path = self.state.selected_game(&self.catalog)
+                    .and_then(|g| start_ui::find_cover(&g.path));
+                self.cover_cache.ensure(path);
+            }
+            Route::RecentGames => {
+                let path = self.state.selected_recent()
+                    .and_then(|g| start_ui::find_cover(&g.rom_path));
+                self.cover_cache.ensure(path);
+            }
+            _ => self.cover_cache.clear(),
+        }
     }
 
     pub fn draw(&mut self, now: Instant) {
@@ -590,6 +628,7 @@ impl Session {
     pub fn resync(&mut self) {
         self.repeat.clear();
         self.input.clear();
+        self.select_held = false;
         // The player may have persisted brightness/temperature while the UI
         // was suspended; reload before saving anything back.
         if let Some(saved) = UserSettings::load(&self.paths.userdata) {
@@ -617,26 +656,37 @@ impl Session {
     }
 
     fn update_marquee(&mut self, now: Instant) {
+        // Con el modal de apagado la pantalla es estática: nada de marquee ni
+        // de repintados a 100 Hz mientras el usuario decide.
+        if self.state.power_modal.is_some() {
+            return;
+        }
         let Some((key, label, style, max_w)) = self.marquee_candidate() else {
             if self.state.marquee_key.take().is_some() {
                 self.state.marquee_started = None;
             }
+            self.next_marquee_paint = None;
             return;
         };
         if self.text.measure(style, label) <= max_w {
             if self.state.marquee_key.take().is_some() {
                 self.state.marquee_started = None;
             }
+            self.next_marquee_paint = None;
             return;
         }
         if self.state.marquee_key != Some(key) {
             self.state.marquee_key = Some(key);
             self.state.marquee_started = Some(now);
+            self.next_marquee_paint = Some(now + Duration::from_millis(33));
             self.state.dirty = true;
             return;
         }
-        // Marquee activo en cualquier lista: mantener repintado suave.
-        self.state.dirty = true;
+        // Marquee activo: 30 FPS explícitos en vez de un repintado por tick.
+        if self.next_marquee_paint.is_none_or(|deadline| now >= deadline) {
+            self.state.dirty = true;
+            self.next_marquee_paint = Some(now + Duration::from_millis(33));
+        }
     }
 
     /// (ruta, selección, subselección), texto y ancho útil de la fila con foco.
@@ -1089,7 +1139,10 @@ impl Session {
         std::thread::spawn(move || {
             let _ = wpa_cli_cmd(&["scan"]);
             std::thread::sleep(std::time::Duration::from_millis(1200));
-            let out = wpa_cli_cmd(&["scan_results"]);
+            let Ok(out) = wpa_cli_cmd(&["scan_results"]) else {
+                let _ = tx.send(WifiJobMsg::ScanDone { networks: Vec::new() });
+                return;
+            };
             let mut nets: Vec<start_core::WifiNetwork> = Vec::new();
             let s = String::from_utf8_lossy(&out.stdout);
             for line in s.lines().skip(1) {
@@ -1107,8 +1160,7 @@ impl Session {
                     nets.push(start_core::WifiNetwork { ssid, signal, secured, connected: false });
                 }
             }
-            let status = wpa_cli_cmd(&["status"]);
-            let status = String::from_utf8_lossy(&status.stdout);
+            let status = wpa_status_text();
             let cur_ssid = status.lines().find_map(|l| l.strip_prefix("ssid=")).unwrap_or("").to_string();
             for n in &mut nets { n.connected = !cur_ssid.is_empty() && n.ssid == cur_ssid; }
             nets.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal.cmp(&a.signal)).then(a.ssid.cmp(&b.ssid)));
@@ -1144,8 +1196,7 @@ impl Session {
     }
 
     fn open_wifi_info(&mut self, net: &start_core::WifiNetwork) {
-        let st = wpa_cli_cmd(&["status"]);
-        let st = String::from_utf8_lossy(&st.stdout);
+        let st = wpa_status_text();
         let ip = st.lines().find_map(|l| l.strip_prefix("ip_address=")).unwrap_or("").to_string();
         let mac = st.lines().find_map(|l| l.strip_prefix("address=")).unwrap_or("").to_string();
         let gw = std::process::Command::new("sh")
@@ -1170,8 +1221,8 @@ impl Session {
     fn wifi_forget(&mut self) {
         let ssid = self.state.wifi.info.ssid.clone();
         if ssid.is_empty() { return; }
-        let st = wpa_cli_cmd(&["list_networks"]);
-        let st = String::from_utf8_lossy(&st.stdout);
+        let Ok(list) = wpa_cli_cmd(&["list_networks"]) else { return; };
+        let st = String::from_utf8_lossy(&list.stdout);
         for line in st.lines().skip(1) {
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() >= 2 && cols[1] == ssid {
@@ -1208,27 +1259,71 @@ impl Session {
         self.wifi_job = Some(WifiJob::Connect(rx));
         std::thread::spawn(move || {
             let _ = conf;
-            let ssid_q = format!("\"{}\"", ssid.replace('\\', "\\\\").replace('"', "\\\""));
-            let _ = wpa_cli_cmd(&["remove_network", "all"]);
-            let add = wpa_cli_cmd(&["add_network"]);
-            let id = String::from_utf8_lossy(&add.stdout).lines().last().unwrap_or("0").trim().to_string();
-            let id = if id.is_empty() { "0".to_string() } else { id };
-            let _ = wpa_cli_cmd(&["set_network", &id, "ssid", &ssid_q]);
-            if let Some(pass) = password {
-                let pass_q = format!("\"{}\"", pass.replace('\\', "\\\\").replace('"', "\\\""));
-                let _ = wpa_cli_cmd(&["set_network", &id, "psk", &pass_q]);
-            } else {
-                let _ = wpa_cli_cmd(&["set_network", &id, "key_mgmt", "NONE"]);
-            }
-            let _ = wpa_cli_cmd(&["enable_network", &id]);
-            let _ = wpa_cli_cmd(&["select_network", &id]);
-            let _ = wpa_cli_cmd(&["save_config"]);
-            let _ = std::process::Command::new("udhcpc").args(["-i", "wlan0", "-n", "-q"]).status();
-            std::thread::sleep(std::time::Duration::from_millis(2200));
-            let st = wpa_cli_cmd(&["status"]);
-            let st = String::from_utf8_lossy(&st.stdout);
-            let ok = st.lines().any(|l| l == "wpa_state=COMPLETED") && st.lines().any(|l| l.strip_prefix("ssid=") == Some(ssid.as_str()));
-            let message = if ok { "Connected".into() } else { "Connection failed".into() };
+            let outcome: Result<(), String> = (|| {
+                // Sólo se eliminan las redes guardadas con el mismo SSID: las
+                // demás credenciales del usuario deben sobrevivir al cambio.
+                let list = wpa_cli_cmd(&["list_networks"]).map_err(|e| e.to_string())?;
+                if !list.status.success() {
+                    return Err("wpa_cli list_networks failed".into());
+                }
+                let listed = String::from_utf8_lossy(&list.stdout);
+                for line in listed.lines().skip(1) {
+                    let cols: Vec<&str> = line.split('\t').collect();
+                    if cols.len() < 2 || cols[1].trim_matches('"') != ssid {
+                        continue;
+                    }
+                    let removed = wpa_cli_cmd(&["remove_network", cols[0]])
+                        .map_err(|e| e.to_string())?;
+                    if !removed.status.success() {
+                        return Err(format!("wpa_cli remove_network {} failed", cols[0]));
+                    }
+                }
+                let ssid_q = format!("\"{}\"", ssid.replace('\\', "\\\\").replace('"', "\\\""));
+                let add = wpa_cli_cmd(&["add_network"]).map_err(|e| e.to_string())?;
+                let id = String::from_utf8_lossy(&add.stdout)
+                    .lines().last().unwrap_or("0").trim().to_string();
+                let id = if id.is_empty() { "0".to_string() } else { id };
+                let set = wpa_cli_cmd(&["set_network", &id, "ssid", &ssid_q])
+                    .map_err(|e| e.to_string())?;
+                if !set.status.success() {
+                    return Err("wpa_cli set_network ssid failed".into());
+                }
+                if let Some(pass) = password {
+                    let pass_q = format!("\"{}\"", pass.replace('\\', "\\\\").replace('"', "\\\""));
+                    let set = wpa_cli_cmd(&["set_network", &id, "psk", &pass_q])
+                        .map_err(|e| e.to_string())?;
+                    if !set.status.success() {
+                        return Err("wpa_cli set_network psk failed".into());
+                    }
+                } else {
+                    let set = wpa_cli_cmd(&["set_network", &id, "key_mgmt", "NONE"])
+                        .map_err(|e| e.to_string())?;
+                    if !set.status.success() {
+                        return Err("wpa_cli set_network key_mgmt failed".into());
+                    }
+                }
+                for args in [
+                    vec!["enable_network", id.as_str()],
+                    vec!["select_network", id.as_str()],
+                    vec!["save_config"],
+                ] {
+                    let result = wpa_cli_cmd(&args).map_err(|e| e.to_string())?;
+                    if !result.status.success() {
+                        return Err(format!("wpa_cli {} failed", args[0]));
+                    }
+                }
+                let _ = std::process::Command::new("udhcpc")
+                    .args(["-i", "wlan0", "-n", "-q"]).status();
+                std::thread::sleep(std::time::Duration::from_millis(2200));
+                let st = wpa_status_text();
+                let ok = st.lines().any(|l| l == "wpa_state=COMPLETED")
+                    && st.lines().any(|l| l.strip_prefix("ssid=") == Some(ssid.as_str()));
+                if ok { Ok(()) } else { Err("no se pudo asociar a la red".into()) }
+            })();
+            let (ok, message) = match outcome {
+                Ok(()) => (true, "Connected".into()),
+                Err(error) => (false, format!("Connection failed: {error}")),
+            };
             let _ = tx.send(WifiJobMsg::ConnectDone { ok, ssid, message });
         });
     }
@@ -1686,5 +1781,32 @@ mod tests {
             saved.timezone(),
             start_core::timezone_by_name("America/Bogota").unwrap()
         );
+    }
+
+    #[test]
+    fn select_held_is_cleared_when_leaving_for_a_game_and_on_resync() {
+        let (_dir, mut session) = session();
+        session.select_held = true;
+        session.reset_menu_modifier();
+        assert!(!session.select_held);
+
+        session.select_held = true;
+        session.resync();
+        assert!(!session.select_held);
+    }
+
+    #[test]
+    fn marquee_is_paused_while_the_power_modal_is_open() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.state.marquee_key = Some((Route::Systems, 0, 0));
+        session.state.marquee_started = Some(now);
+        session.state.dirty = false;
+        session.state.power_modal = Some(0);
+
+        session.tick(now + Duration::from_millis(100));
+
+        assert!(!session.state.dirty);
+        assert_eq!(session.state.marquee_started, Some(now));
     }
 }

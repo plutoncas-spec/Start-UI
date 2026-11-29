@@ -144,9 +144,15 @@ impl UserSettings {
     pub const FILE: &'static str = "settings.toml";
 
     pub fn load(dir: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(dir.join(Self::FILE)).ok()?;
-        let settings: Self = toml::from_str(&text).ok()?;
-        Some(settings.clamped())
+        let path = dir.join(Self::FILE);
+        let text = crate::persist::read_toml_with_backup(&path)?;
+        match toml::from_str::<Self>(&text) {
+            Ok(settings) => Some(settings.clamped()),
+            Err(error) => {
+                eprintln!("start-core: invalid settings TOML {}: {error}", path.display());
+                None
+            }
+        }
     }
 
     /// The IANA zone to restore at boot, falling back to the legacy offset.
@@ -201,10 +207,9 @@ impl UserSettings {
     }
 
     pub fn save(&self, dir: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(dir)?;
         let text = toml::to_string(&self.clone().clamped())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        std::fs::write(dir.join(Self::FILE), text)
+        crate::persist::atomic_write_toml(&dir.join(Self::FILE), &text)
     }
 
     pub fn clamped(mut self) -> Self {

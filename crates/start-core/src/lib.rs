@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod config;
 pub mod input;
 pub mod osd;
+pub mod persist;
 pub mod resume;
 pub mod settings;
 pub mod state;

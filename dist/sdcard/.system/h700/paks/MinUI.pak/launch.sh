@@ -76,9 +76,10 @@ for system in \
     "Sega Genesis (SG)"; do
     mkdir -p "$SD/Roms/$system"
 done
-for governor in /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; do
-    [ -w "$governor" ] && echo performance > "$governor" 2>/dev/null || :
-done
+# Start-UI descansa la mayor parte del tiempo: arrancar en `auto` (schedutil)
+# evita mantener 1,5 GHz con la CPU al 97% en reposo. start-player fija
+# `performance` mientras el juego está activo y restaura `auto` al salir.
+sh "$SYS/bin/governor.sh" auto >/dev/null 2>&1 || :
 for backlight in /sys/class/backlight/*/brightness; do
     [ -w "$backlight" ] && echo 8 > "$backlight" 2>/dev/null || :
 done

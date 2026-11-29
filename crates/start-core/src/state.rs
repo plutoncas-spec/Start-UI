@@ -235,15 +235,21 @@ impl Navigation {
     pub const FILE: &'static str = "navigation.toml";
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
         let text = toml::to_string(self)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        std::fs::write(dir.join(Self::FILE), text)
+        crate::persist::atomic_write_toml(&dir.join(Self::FILE), &text)
     }
 
     pub fn load(dir: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(dir.join(Self::FILE)).ok()?;
-        toml::from_str(&text).ok()
+        let path = dir.join(Self::FILE);
+        let text = crate::persist::read_toml_with_backup(&path)?;
+        match toml::from_str::<Self>(&text) {
+            Ok(nav) => Some(nav),
+            Err(error) => {
+                eprintln!("start-core: invalid navigation TOML {}: {error}", path.display());
+                None
+            }
+        }
     }
 }
 
@@ -469,16 +475,16 @@ impl AppState {
     pub fn recent_file() -> &'static str { "recent_games.toml" }
 
     pub fn save_recent(&self, dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
         #[derive(Serialize)]
         struct Wrap<'a> { games: &'a [RecentGame] }
         let text = toml::to_string(&Wrap { games: &self.recent_games })
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(dir.join(Self::recent_file()), text)
+        crate::persist::atomic_write_toml(&dir.join(Self::recent_file()), &text)
     }
 
     pub fn load_recent(dir: &Path) -> Vec<RecentGame> {
-        let Ok(text) = std::fs::read_to_string(dir.join(Self::recent_file())) else { return Vec::new(); };
+        let path = dir.join(Self::recent_file());
+        let Some(text) = crate::persist::read_toml_with_backup(&path) else { return Vec::new(); };
         #[derive(Deserialize, Default)]
         struct Wrap { #[serde(default)] games: Vec<RecentGame> }
         let mut wrap: Wrap = toml::from_str(&text).unwrap_or_default();

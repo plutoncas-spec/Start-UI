@@ -52,6 +52,7 @@ copy_persisted() {
         "Wallpapers:Wallpapers" \
         "Bios:Bios" \
         "Saves:Saves" \
+        "States:States" \
         ".system/h700/userdata:userdata"; do
         src=${pair%%:*}
         name=${pair#*:}
@@ -76,7 +77,7 @@ mkdir -p "$DIST/.system/h700/bin" \
     "$DIST/.system/h700/bios" \
     "$DIST/.system/res" \
     "$DIST/.media" "$DIST/Wallpapers" \
-    "$DIST/Roms" "$DIST/Bios" "$DIST/Saves" "$DIST/logs"
+    "$DIST/Roms" "$DIST/Bios" "$DIST/Saves" "$DIST/States" "$DIST/logs"
 
 install -m 0755 "$BIN" "$DIST/.system/h700/bin/start-ui"
 install -m 0755 "$NEXTUI_SYSTEM/bin/minarch.elf" \
@@ -109,6 +110,7 @@ for pair in \
     "Wallpapers:Wallpapers" \
     "Bios:Bios" \
     "Saves:Saves" \
+    "States:States" \
     "userdata:.system/h700/userdata"; do
     name=${pair%%:*}
     dst=${pair#*:}
@@ -241,9 +243,10 @@ for system in \
     "Sega Genesis (SG)"; do
     mkdir -p "$SD/Roms/$system"
 done
-for governor in /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; do
-    [ -w "$governor" ] && echo performance > "$governor" 2>/dev/null || :
-done
+# Start-UI descansa la mayor parte del tiempo: arrancar en `auto` (schedutil)
+# evita mantener 1,5 GHz con la CPU al 97% en reposo. start-player fija
+# `performance` mientras el juego está activo y restaura `auto` al salir.
+sh "$SYS/bin/governor.sh" auto >/dev/null 2>&1 || :
 for backlight in /sys/class/backlight/*/brightness; do
     [ -w "$backlight" ] && echo 8 > "$backlight" 2>/dev/null || :
 done

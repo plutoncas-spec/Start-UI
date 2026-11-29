@@ -53,7 +53,8 @@ pub fn read_auto_resume(sdcard: &std::path::Path) -> Option<(String, PathBuf)> {
 }
 
 use start_core::{
-    state_view_inner_width, Button, Osd, OsdKind, PlatformSnapshot, UserSettings, BRIGHTNESS_MAX,
+    state_view_inner_width, BatteryPercentage, Button, ClockVisibility, Osd, OsdKind,
+    PlatformSnapshot, UserSettings, BRIGHTNESS_MAX,
 };
 use start_gfx::TextRenderer;
 use start_platform::device::{EvdevInput, FbdevPresenter};
@@ -134,24 +135,67 @@ fn apply_or_exit(
     exit
 }
 
+const CPU_GOVERNOR_PATH: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
+
+/// El launcher opera en `auto` (schedutil en H700); `performance` es sólo para
+/// el tiempo que dura el juego. El script del paquete también aplica `auto` al
+/// arrancar y al salir de un comando externo con `/tmp/next`.
+fn set_cpu_mode(mode: &str) {
+    let script = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("governor.sh")))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from("/mnt/sdcard/.system/h700/bin/governor.sh")
+        });
+    let applied = std::process::Command::new("sh")
+        .arg(&script)
+        .arg(mode)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !applied {
+        // Rootfs sin governor.sh: al menos el governor de CPU queda correcto.
+        let direct = if mode == "auto" { "schedutil" } else { mode };
+        if let Err(error) = std::fs::write(CPU_GOVERNOR_PATH, direct) {
+            eprintln!("start-player: cannot set cpu governor {mode}: {error}");
+        }
+    }
+    let actual = std::fs::read_to_string(CPU_GOVERNOR_PATH)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let expected = if mode == "auto" { "schedutil" } else { mode };
+    if actual == expected {
+        eprintln!("start-player: cpu governor verified: {actual} ({mode})");
+    } else {
+        eprintln!("start-player: cpu governor {mode} requested, sysfs reports '{actual}'");
+    }
+}
+
 struct CpuGovernor {
-    prev: Option<String>,
+    restored: bool,
 }
 impl CpuGovernor {
     fn performance() -> Self {
-        let path = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
-        let prev = std::fs::read_to_string(path).ok().map(|s| s.trim().to_string());
-        let _ = std::fs::write(path, "performance");
-        if let Some(p) = &prev { eprintln!("start-player: cpu governor {p} -> performance"); }
-        Self { prev }
+        set_cpu_mode("performance");
+        Self { restored: false }
+    }
+
+    fn restore_auto(&mut self) {
+        if self.restored {
+            return;
+        }
+        set_cpu_mode("auto");
+        self.restored = true;
     }
 }
 impl Drop for CpuGovernor {
     fn drop(&mut self) {
-        if let Some(prev) = &self.prev {
-            let _ = std::fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", prev);
-            eprintln!("start-player: cpu governor restored to {prev}");
-        }
+        self.restore_auto();
     }
 }
 
@@ -183,6 +227,18 @@ fn clear_preview(preview: &mut Option<CoverImage>, key: &mut Option<PreviewKey>)
     *key = None;
 }
 
+/// Restaura el frame limpio capturado al abrir el menú/modal. Sólo se vuelve a
+/// blit desde el core si no hay copia válida (p. ej. primer frame tras resize).
+fn restore_menu_backdrop(ui: &Ui, frame: &mut start_gfx::Framebuffer, core: &impl RetroCore) {
+    if ui.menu_backdrop.len() == frame.pixels().len() {
+        frame.pixels_mut().copy_from_slice(&ui.menu_backdrop);
+        return;
+    }
+    let (pixels, width, height) = RetroCore::video(core);
+    let aspect = RetroCore::geometry(core).aspect_ratio;
+    crate::video::blit_nearest(pixels, width, height, aspect, frame);
+}
+
 struct Ui {
     menu: bool,
     selected: usize,
@@ -206,6 +262,11 @@ struct Ui {
     delete_armed: Option<Instant>,
     /// Pantalla de apagado: `Some(selected)` while it is visible.
     power_modal: Option<usize>,
+    /// Copia limpia del frame del juego: se rellena al abrir el menú o el modal
+    /// para no clonar 1,38 MB de framebuffer en cada iteración.
+    menu_backdrop: Vec<u32>,
+    /// Preferencias leídas una sola vez al abrir el menú (no dos por frame).
+    menu_prefs: Option<(BatteryPercentage, ClockVisibility)>,
 }
 
 impl Ui {
@@ -231,6 +292,8 @@ impl Ui {
             preview: None,
             delete_armed: None,
             power_modal: None,
+            menu_backdrop: Vec::new(),
+            menu_prefs: None,
         };
         ui.status.volume = volume.min(MAX_VOLUME);
         ui.status.color_temperature = color_temperature.min(100);
@@ -645,6 +708,10 @@ pub fn run(
                 let (pixels, fw, fh) = RetroCore::video(&core);
                 let aspect = RetroCore::geometry(&core).aspect_ratio;
                 crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                // Una sola copia del fondo limpio y una sola lectura de ajustes.
+                ui.menu_backdrop = game_frame.pixels().to_vec();
+                let prefs = UserSettings::load(&launch.userdata).unwrap_or_default();
+                ui.menu_prefs = Some((prefs.battery_percentage, prefs.clock));
                 // Guardar resume al abrir menú (protege ante corte de energía), en background.
                 if let Ok(state) = core.serialize() {
                     autosave.submit(crate::autosave::SaveJob {
@@ -684,6 +751,7 @@ pub fn run(
                     let (pixels, fw, fh) = RetroCore::video(&core);
                     let aspect = RetroCore::geometry(&core).aspect_ratio;
                     crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                    ui.menu_backdrop = game_frame.pixels().to_vec();
                     if let Some(mut g) = gpu.take() {
                         g.close();
                     }
@@ -711,18 +779,15 @@ pub fn run(
 
         if ui.power_modal.is_some() {
             let selected = ui.power_modal.unwrap_or(0);
-            let mut frame = game_frame.clone();
-            render_power_screen(&mut frame, text, selected, &layout);
-            frame.apply_color_temperature(ui.status.color_temperature);
+            restore_menu_backdrop(&ui, &mut game_frame, &core);
+            render_power_screen(&mut game_frame, text, selected, &layout);
+            game_frame.apply_color_temperature(ui.status.color_temperature);
             if let Some(device) = presenter.as_mut() {
-                device.present(&frame)?;
+                device.present(&game_frame)?;
             }
             std::thread::sleep(Duration::from_millis(16));
         } else if ui.menu {
-            let (pixels, fw, fh) = RetroCore::video(&core);
-            let aspect = RetroCore::geometry(&core).aspect_ratio;
-            crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
-            let mut frame = game_frame.clone();
+            restore_menu_backdrop(&ui, &mut game_frame, &core);
             let message = ui.message.as_deref();
             let controls_view: Vec<(&str, &str)> = ui.controls.iter().map(|(l,v)| (*l, v.as_str())).collect();
             // Decodificación fuera del render: sólo cambia al mover el cursor
@@ -745,6 +810,7 @@ pub fn run(
                     .and_then(|(path, w, h)| decode_scaled_png(path, *w, *h));
                 ui.preview_key = want_preview;
             }
+            let (battery_percentage, clock) = ui.menu_prefs.unwrap_or_default();
             let menu = InGameMenu {
                 title: &launch.game,
                 system: &system_tag,
@@ -755,12 +821,8 @@ pub fn run(
                 delete_armed: delete_confirm_active(ui.delete_armed, now),
                 dot_text: dot_text.as_ref(),
                 status: ui.status,
-                battery_percentage: UserSettings::load(&launch.userdata)
-                    .map(|settings| settings.battery_percentage)
-                    .unwrap_or_default(),
-                clock: UserSettings::load(&launch.userdata)
-                    .map(|settings| settings.clock)
-                    .unwrap_or_default(),
+                battery_percentage,
+                clock,
                 message,
                 settings_mode: ui.settings_mode,
                 settings_selected: ui.settings_selected,
@@ -769,12 +831,12 @@ pub fn run(
                 controls_selected: ui.controls_selected,
                 capturing: ui.capturing,
             };
-            render_in_game(&mut frame, text, &menu, &layout);
+            render_in_game(&mut game_frame, text, &menu, &layout);
             if let Some((kind, value)) = ui.osd.visible(now) {
-                draw_osd(&mut frame, &layout, kind, value);
+                draw_osd(&mut game_frame, &layout, kind, value);
             }
-            frame.apply_color_temperature(ui.status.color_temperature);
-            if let Some(device) = presenter.as_mut() { device.present(&frame)?; }
+            game_frame.apply_color_temperature(ui.status.color_temperature);
+            if let Some(device) = presenter.as_mut() { device.present(&game_frame)?; }
             std::thread::sleep(Duration::from_millis(16));
         } else {
             // H700 fbdev+Mali: eglSwapInterval(1) puede ser no-op/triple-buffer.
@@ -885,18 +947,24 @@ pub fn run(
 
     // Flush autosave worker antes del guardado final para evitar carreras.
     autosave.flush();
-    if let Err(e) = save_resume(&mut core, &store) {
-        eprintln!(
-            "start-player: final save_resume failed path={}: {e}",
-            store.state_path(0).display()
-        );
-    }
-    if voluntary_quit {
-        clear_auto_resume(&sdcard_root);
-    } else {
-        // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
-        write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
-        unsafe { libc::sync(); }
+    match save_resume(&mut core, &store) {
+        Ok(()) => {
+            if voluntary_quit {
+                // Sólo se descarta el marcador cuando el guardado final fue bueno.
+                clear_auto_resume(&sdcard_root);
+            } else {
+                // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
+                write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
+                unsafe { libc::sync(); }
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "start-player: final save_resume failed path={}: {e}; keeping auto_resume marker",
+                store.state_path(0).display()
+            );
+            ui.set_message("Save failed", Instant::now());
+        }
     }
 
     // Devolver control a UI con frame limpio.
