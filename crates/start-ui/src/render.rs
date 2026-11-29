@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use start_core::{
     state_view_inner_width, AppState, BatteryPercentage, Catalog, ClockVisibility, OsdKind,
-    PlatformSnapshot, Route, STATE_VIEW_BORDER, STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT,
-    STATE_VIEW_INNER_HEIGHT, MENU_BLUETOOTH, MENU_ITEMS, MENU_WIFI,
+    PlatformSnapshot, Route, CUSTOMIZE_ROWS, MENU_BLUETOOTH, MENU_ITEMS, MENU_WIFI,
+    STATE_VIEW_BORDER, STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
 use start_gfx::{
     Color, Framebuffer, Rect, TextRenderer, TextStyle, INNER_SHADOW, TEXT_OUTLINE_ALPHA,
@@ -226,9 +226,7 @@ pub fn draw_adjustable_value(
         selected,
     );
     if selected {
-        text.draw_truncated_selected(
-            fb, style, text_x, y, text_w, value, value_color,
-        );
+        text.draw_truncated_selected(fb, style, text_x, y, text_w, value, value_color);
     } else {
         text.draw_truncated(fb, style, text_x, y, text_w, value, value_color);
     }
@@ -245,26 +243,44 @@ pub fn draw_adjustable_value(
 }
 
 fn selected_game_has_resume(state: &AppState, catalog: &Catalog) -> bool {
-    let Some(system) = state.selected_system(catalog) else { return false; };
-    let Some(game) = state.selected_game(catalog) else { return false; };
+    let Some(system) = state.selected_system(catalog) else {
+        return false;
+    };
+    let Some(game) = state.selected_game(catalog) else {
+        return false;
+    };
     start_core::has_resume(&system.tag, &game.path)
 }
 
 fn selected_recent_has_resume(state: &AppState) -> bool {
-    let Some(g) = state.selected_recent() else { return false; };
+    let Some(g) = state.selected_recent() else {
+        return false;
+    };
     start_core::has_resume(&g.system_tag, &g.rom_path)
 }
 
 fn b_label(select_held: bool, is_root: bool) -> &'static str {
-    if select_held && !is_root { "HOME" } else { "BACK" }
+    if select_held && !is_root {
+        "HOME"
+    } else {
+        "BACK"
+    }
 }
 
 /// Active hints for the current view. M only on Systems/Games/RecentGames.
-fn footer_hints<'a>(state: &AppState, catalog: &Catalog, select_held: bool, buf: &'a mut [Hint; 5]) -> &'a [Hint] {
+fn footer_hints<'a>(
+    state: &AppState,
+    catalog: &Catalog,
+    select_held: bool,
+    buf: &'a mut [Hint; 5],
+) -> &'a [Hint] {
     let is_root = state.is_root();
     let back = b_label(select_held, is_root);
     let mut n = 0usize;
-    let mut push = |k: &'static str, a: &'static str| { buf[n] = Hint { key: k, action: a }; n += 1; };
+    let mut push = |k: &'static str, a: &'static str| {
+        buf[n] = Hint { key: k, action: a };
+        n += 1;
+    };
 
     match state.route {
         Route::Menu => {
@@ -273,31 +289,57 @@ fn footer_hints<'a>(state: &AppState, catalog: &Catalog, select_held: bool, buf:
             push("A", if toggle { "TOGGLE" } else { "SELECT" });
             return &buf[..n];
         }
-        Route::Settings => { push("B", back); push("A", "SELECT"); }
-        Route::About => { push("B", back); }
-        Route::Clock => { push("B", back); push("A", "SAVE"); }
-        Route::Wifi => { push("X", "SCAN"); push("B", back); push("A", "SELECT"); }
+        Route::Settings => {
+            push("B", back);
+            push("A", "SELECT");
+        }
+        Route::About => {
+            push("B", back);
+        }
+        Route::Clock => {
+            push("B", back);
+            push("A", "SAVE");
+        }
+        Route::Wifi => {
+            push("X", "SCAN");
+            push("B", back);
+            push("A", "SELECT");
+        }
         Route::WifiPassword => {
             push("Y", "SHIFT");
             push("X", "DEL");
             push("B", "BACK");
             push("A", "KEY");
         }
-        Route::WifiInfo => { push("X", "FORGET"); push("B", back); }
-        Route::Systems => { push("M", "MENU"); push("Y", "RECENT"); push("A", "OPEN"); }
+        Route::WifiInfo => {
+            push("X", "FORGET");
+            push("B", back);
+        }
+        Route::Systems => {
+            push("M", "MENU");
+            push("Y", "RECENT");
+            push("A", "OPEN");
+        }
         Route::Games => {
             let has_resume = selected_game_has_resume(state, catalog) && !select_held;
             push("M", "MENU");
             push("B", back);
             push("A", if has_resume { "RESUME" } else { "LAUNCH" });
         }
-        Route::Customize => { push("B", back); push("A", "SELECT"); }
+        Route::Customize => {
+            push("B", back);
+            push("A", "SELECT");
+        }
         Route::RecentGames => {
             if state.recent_games.is_empty() {
                 push("B", back);
             } else {
                 let has_resume = selected_recent_has_resume(state);
-                let a = if select_held || !has_resume { "LAUNCH" } else { "RESUME" };
+                let a = if select_held || !has_resume {
+                    "LAUNCH"
+                } else {
+                    "RESUME"
+                };
                 let x = if select_held { "CLEAR" } else { "QUIT" };
                 push("M", "MENU");
                 push("X", x);
@@ -387,17 +429,17 @@ pub fn render(
 ) {
     render_shell(fb, text, state, catalog, layout, backdrops, select_held);
     match state.route {
-            Route::Menu => draw_menu_screen(fb, text, state, layout, now),
-            Route::Systems => draw_systems_screen(fb, text, state, catalog, layout, now),
-            Route::Games => draw_games_screen(fb, text, state, catalog, layout, cover, now),
-            Route::Customize => draw_customize_screen(fb, text, state, layout),
-            Route::RecentGames => draw_recent_screen(fb, text, state, layout, cover, now),
-            Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
-            Route::WifiPassword => draw_wifi_password_screen(fb, text, state, layout),
-            Route::WifiInfo => draw_wifi_info_screen(fb, text, state, layout),
-            // The app draws plugin modules between the shell and the overlays.
-            Route::Settings | Route::About | Route::Clock => {}
-        }
+        Route::Menu => draw_menu_screen(fb, text, state, layout, now),
+        Route::Systems => draw_systems_screen(fb, text, state, catalog, layout, now),
+        Route::Games => draw_games_screen(fb, text, state, catalog, layout, cover, now),
+        Route::Customize => draw_customize_screen(fb, text, state, layout),
+        Route::RecentGames => draw_recent_screen(fb, text, state, layout, cover, now),
+        Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
+        Route::WifiPassword => draw_wifi_password_screen(fb, text, state, layout),
+        Route::WifiInfo => draw_wifi_info_screen(fb, text, state, layout),
+        // The app draws plugin modules between the shell and the overlays.
+        Route::Settings | Route::About | Route::Clock => {}
+    }
     // The app calls `render_overlays` once after the body (including plugin
     // screens) so the transient OSD is never composited twice.
 }
@@ -438,16 +480,22 @@ pub const MENU_ITEM_LABELS: [&str; MENU_ITEMS] = ["Customize", "Settings", "Wi-F
 pub const POWER_ITEMS: [&str; 2] = ["Power Off", "Reset"];
 /// Espacio libre entre el final de una fila y el inicio de la siguiente.
 const POWER_ROW_GAP: i32 = 40;
+/// Y del número de cuenta regresiva, centrado en la parte superior.
+pub const POWER_COUNTDOWN_Y: i32 = 16;
+/// Separación bajo las opciones del aviso `Powering off in Ns` (2x = 16 px).
+const POWER_NOTICE_GAP: i32 = 16;
 
 /// Pantalla de apagado: se compone sobre el fondo ya presente en el
-/// framebuffer (fondo de Start-UI o frame pausado del juego). La lista usa
-/// `TextStyle::Power` (5x = 40 px), separa ambas filas 40 px libres, se centra
-/// en los ejes X e Y exactos y sólo muestra `[B] BACK` en la última casilla.
-/// `draw_centered` aplica el contorno negro al 50 % a ambas opciones.
+/// framebuffer (fondo de Start-UI o frame pausado del juego). Número y opciones
+/// usan `TextStyle::Power` a 4x (32 px), con separación vertical holgada y
+/// centrado exacto en X. El número superior (5..1) adopta el estilo de texto
+/// seleccionado: blanco puro, contorno negro al 50 % y sombra interior.
+/// Medallones: `[B] BACK` en la última casilla y `[A] SELECT` a su izquierda.
 pub fn render_power_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
     selected: usize,
+    seconds: Option<u8>,
     layout: &Layout,
 ) {
     for pixel in fb.pixels_mut() {
@@ -486,16 +534,49 @@ pub fn render_power_screen(
         );
     }
 
+    // Sólo mientras `Power Off` está enfocado: número superior y aviso 2x.
+    if let Some(seconds) = seconds.filter(|seconds| (1..=5).contains(seconds)) {
+        let number = seconds.to_string();
+        text.draw_centered_selected(
+            fb,
+            TextStyle::Power,
+            layout.width / 2,
+            POWER_COUNTDOWN_Y,
+            &number,
+            Color::WHITE,
+        );
+        let notice = format!("Powering off in {seconds}s");
+        text.draw_centered(
+            fb,
+            TextStyle::Body,
+            layout.width / 2,
+            block_y + block_h + POWER_NOTICE_GAP,
+            &notice,
+            theme::MUTED,
+        );
+    }
+
     let bar_h = BADGE_DIAMETER + 16;
     let bar_y = (layout.height - bar_h).max(0);
     draw_bottom_bar(fb, layout, bar_y, bar_h);
-    draw_hints(
+    draw_hint_in_cell(
         fb,
         text,
-        &[Hint {
+        Hint {
+            key: "A",
+            action: "SELECT",
+        },
+        HINT_CELLS - 2,
+        layout,
+    );
+    draw_hint_in_cell(
+        fb,
+        text,
+        Hint {
             key: "B",
             action: "BACK",
-        }],
+        },
+        HINT_CELLS - 1,
         layout,
     );
 }
@@ -547,8 +628,14 @@ pub const SETTINGS_ITEMS: [&str; 7] = [
 
 /// Medallones de la subpantalla `Settings` y de la pantalla de mapeo.
 const HINTS_SUBSCREEN: &[Hint] = &[
-    Hint { key: "B", action: "BACK" },
-    Hint { key: "A", action: "SELECT" },
+    Hint {
+        key: "B",
+        action: "BACK",
+    },
+    Hint {
+        key: "A",
+        action: "SELECT",
+    },
 ];
 
 /// Rectángulo del visor: misma alineación derecha que las carátulas de Games
@@ -661,7 +748,12 @@ fn draw_state_view(
 }
 
 /// Subpantalla `Settings`: misma tipografía 2x que las etiquetas, centrada.
-fn render_settings(fb: &mut Framebuffer, text: &TextRenderer, menu: &InGameMenu<'_>, layout: &Layout) {
+fn render_settings(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    menu: &InGameMenu<'_>,
+    layout: &Layout,
+) {
     let row_h = theme::GAME_ROW_HEIGHT;
     let block_h = SETTINGS_ITEMS.len() as i32 * row_h;
     let top = (layout.height - block_h) / 2;
@@ -672,7 +764,11 @@ fn render_settings(fb: &mut Framebuffer, text: &TextRenderer, menu: &InGameMenu<
         let x = layout.width / 2 - text.measure(style, item) / 2;
         let y = center_y - line_h / 2;
         let selected = index == menu.settings_selected.min(SETTINGS_ITEMS.len() - 1);
-        let color = if selected { theme::SELECTED } else { theme::MUTED };
+        let color = if selected {
+            theme::SELECTED
+        } else {
+            theme::MUTED
+        };
         if selected {
             text.draw_selected(fb, style, x, y, item, color);
         } else {
@@ -702,16 +798,16 @@ pub fn render_in_game(
         menu.clock,
         menu.status.wifi == Some(true),
         menu.status.bluetooth == Some(true),
-    ) - x - 8).max(0);
-    let header = if menu.settings_mode { "SETTINGS" } else { menu.title };
+    ) - x
+        - 8)
+    .max(0);
+    let header = if menu.settings_mode {
+        "SETTINGS"
+    } else {
+        menu.title
+    };
     text.draw_truncated(fb, TextStyle::Body, x, y, available, header, Color::WHITE);
-    draw_status(
-        fb,
-        text,
-        &menu.status,
-        menu.battery_percentage,
-        menu.clock,
-    );
+    draw_status(fb, text, &menu.status, menu.battery_percentage, menu.clock);
 
     if menu.settings_mode {
         render_settings(fb, text, menu, layout);
@@ -734,7 +830,11 @@ pub fn render_in_game(
         for (index, item) in IN_GAME_ITEMS.iter().enumerate() {
             let row_y = block_y + index as i32 * theme::MENU_ROW_HEIGHT;
             let row_h = theme::MENU_ROW_HEIGHT - 2 * theme::ROW_INSET;
-            let color = if index == menu.selected { theme::SELECTED } else { theme::MUTED };
+            let color = if index == menu.selected {
+                theme::SELECTED
+            } else {
+                theme::MUTED
+            };
             let text_y = row_y + (row_h - text.line_height(TextStyle::List)) / 2;
             draw_list_text(
                 fb,
@@ -762,11 +862,20 @@ pub fn render_in_game(
     let bar_y = (layout.height - bar_h).max(0);
     draw_bottom_bar(fb, layout, bar_y, bar_h);
     // La casilla 1 sólo se ocupa con X cuando hay un estado que borrar.
-    let mut slot_hints = [HINTS_IN_GAME[0], HINTS_IN_GAME[1], HINTS_IN_GAME[2], HINT_DELETE];
+    let mut slot_hints = [
+        HINTS_IN_GAME[0],
+        HINTS_IN_GAME[1],
+        HINTS_IN_GAME[2],
+        HINT_DELETE,
+    ];
     let hints = if menu.settings_mode || menu.controls_mode {
         HINTS_SUBSCREEN
     } else if matches!(menu.selected, 0 | 1) && menu.slot_occupied {
-        slot_hints[3] = if menu.delete_armed { HINT_CONFIRM } else { HINT_DELETE };
+        slot_hints[3] = if menu.delete_armed {
+            HINT_CONFIRM
+        } else {
+            HINT_DELETE
+        };
         &slot_hints
     } else {
         HINTS_IN_GAME
@@ -775,16 +884,30 @@ pub fn render_in_game(
     let _ = menu.message; // Toasts deshabilitados temporalmente en todo el UI.
 }
 
-fn render_controls(fb: &mut Framebuffer, text: &TextRenderer, menu: &InGameMenu<'_>, layout: &Layout) {
+fn render_controls(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    menu: &InGameMenu<'_>,
+    layout: &Layout,
+) {
     let row_h = theme::GAME_ROW_HEIGHT;
-    let visible = menu.controls.len().min((layout.list.h / row_h).max(1) as usize);
-    let start = menu.controls_selected.saturating_sub(visible.saturating_sub(1));
+    let visible = menu
+        .controls
+        .len()
+        .min((layout.list.h / row_h).max(1) as usize);
+    let start = menu
+        .controls_selected
+        .saturating_sub(visible.saturating_sub(1));
     let block_h = visible as i32 * row_h;
     let top = (layout.height - block_h) / 2;
     for (i, (label, mapped)) in menu.controls.iter().enumerate().skip(start).take(visible) {
         let y = top + (i - start) as i32 * row_h;
         let selected = i == menu.controls_selected;
-        let color = if selected { theme::SELECTED } else { theme::MUTED };
+        let color = if selected {
+            theme::SELECTED
+        } else {
+            theme::MUTED
+        };
         let left = layout.list.x + 40;
         let right = layout.list.right() - 40;
         let text_y = y + (row_h - text.line_height(TextStyle::Body)) / 2;
@@ -793,9 +916,17 @@ fn render_controls(fb: &mut Framebuffer, text: &TextRenderer, menu: &InGameMenu<
         } else {
             text.draw(fb, TextStyle::Body, left, text_y, label, color);
         }
-        let value = if menu.capturing && selected && *label != "Reset Defaults" { "Press button..." } else { *mapped };
+        let value = if menu.capturing && selected && *label != "Reset Defaults" {
+            "Press button..."
+        } else {
+            *mapped
+        };
         let vw = text.measure(TextStyle::Body, value);
-        let value_color = if selected { theme::SELECTED } else { theme::DIM };
+        let value_color = if selected {
+            theme::SELECTED
+        } else {
+            theme::DIM
+        };
         let value_y = y + (row_h - text.line_height(TextStyle::Body)) / 2;
         if selected {
             text.draw_selected(fb, TextStyle::Body, right - vw, value_y, value, value_color);
@@ -955,7 +1086,12 @@ fn draw_header(
         state.clock,
         state.status.wifi == Some(true),
         state.status.bluetooth == Some(true),
-    ) - x - 8 - badge_w - gap - count_w).max(0);
+    ) - x
+        - 8
+        - badge_w
+        - gap
+        - count_w)
+        .max(0);
     let title = header_title(state, catalog);
     let pen = if title == "START-UI" {
         let start_w = text.measure(title_style, "START");
@@ -1046,7 +1182,8 @@ fn draw_status(
     // Centre the taller pill on the same 16 px text line as the clock.
     let text_h = text.line_height(TextStyle::Counter);
     let pad = GAMES_BADGE_PAD_Y;
-    let pill_h = ((text_h + 2 * pad) + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
+    let pill_h =
+        ((text_h + 2 * pad) + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
     let pill_y = line_y + (text.line_height(TextStyle::Body) - pill_h) / 2;
 
     if status.wifi == Some(true) {
@@ -1188,7 +1325,9 @@ fn draw_battery(
         }
     }
 
-    let core_cols = (0..cols).filter(|&col| (0..rows).any(|row| core(row, col))).count();
+    let core_cols = (0..cols)
+        .filter(|&col| (0..rows).any(|row| core(row, col)))
+        .count();
     let core_cells = core_cols;
     let filled_cells = match percent {
         Some(0) | None => 0,
@@ -1204,14 +1343,20 @@ fn draw_battery(
     // Cada columna del pozo tiene el mismo número de celdas, así que el
     // porcentaje se traduce en columnas enteras. Las columnas cargadas son las
     // más a la derecha: el vacío crece desde el borde izquierdo interior.
-    let filled_cols = (filled_cells * core_cols + core_cells / 2).checked_div(core_cells).unwrap_or(0);
+    let filled_cols = (filled_cells * core_cols + core_cells / 2)
+        .checked_div(core_cells)
+        .unwrap_or(0);
     let first_filled = core_cols.saturating_sub(filled_cols) as i32;
     let mut col_index = 0;
     for col in 0..cols {
         if !(0..rows).any(|row| core(row, col)) {
             continue;
         }
-        let color = if col_index >= first_filled { level_color } else { theme::DIM };
+        let color = if col_index >= first_filled {
+            level_color
+        } else {
+            theme::DIM
+        };
         for row in 0..rows {
             if core(row, col) {
                 block(row, col, color);
@@ -1304,8 +1449,8 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
             if !white_at(px, py) {
                 continue;
             }
-            let near_edge = (1..=BADGE_INNER_SHADOW_PX)
-                .any(|d| !white_at(px - d, py) || !white_at(px, py + d));
+            let near_edge =
+                (1..=BADGE_INNER_SHADOW_PX).any(|d| !white_at(px - d, py) || !white_at(px, py + d));
             if near_edge {
                 fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_INNER_SHADOW);
             }
@@ -1347,18 +1492,21 @@ fn draw_key_letter(fb: &mut Framebuffer, text: &TextRenderer, x: i32, y: i32, ke
     } else {
         (2 * BADGE_SCALE, 2 * BADGE_SCALE)
     };
-    text.draw_badge_plain(
-        fb,
-        x + offset_x,
-        y + offset_y,
-        key,
-        Color::BLACK,
-        sub_q,
-    );
+    text.draw_badge_plain(fb, x + offset_x, y + offset_y, key, Color::BLACK, sub_q);
 }
 
-fn draw_footer(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, catalog: &Catalog, layout: &Layout, select_held: bool) {
-    let mut buf = [Hint { key: "", action: "" }; 5];
+fn draw_footer(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    catalog: &Catalog,
+    layout: &Layout,
+    select_held: bool,
+) {
+    let mut buf = [Hint {
+        key: "",
+        action: "",
+    }; 5];
     let hints = footer_hints(state, catalog, select_held, &mut buf);
     draw_hints(fb, text, hints, layout);
 }
@@ -1371,13 +1519,6 @@ fn draw_footer(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, cata
 /// cells always remain on the left. Every badge is left-aligned inside its own
 /// cell, so changing a label never moves the medallion; no cell edge is drawn.
 fn draw_hints(fb: &mut Framebuffer, text: &TextRenderer, hints: &[Hint], layout: &Layout) {
-    let label_style = TextStyle::Body;
-    // Medallones 8px despegados del borde inferior de pantalla en todo el UI.
-    let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
-    let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
-    let cell_w = hint_cell_width(layout);
-    let max_label_w = (cell_w - BADGE_DIAMETER - HINT_KEY_ACTION_GAP).max(0);
-
     // Slot by priority: A, B, X, Y, M. Keeps the frame allocation-free.
     let mut active: [Option<Hint>; 5] = [None; 5];
     for hint in hints {
@@ -1398,21 +1539,38 @@ fn draw_hints(fb: &mut Framebuffer, text: &TextRenderer, hints: &[Hint], layout:
 
     for (slot, cell) in cells.iter().enumerate() {
         let Some(hint) = cell else { continue };
-        let x = hint_cell_x(slot as i32, layout);
-        draw_key_badge(fb, x, badge_y);
-        draw_key_letter(fb, text, x, badge_y, hint.key);
-
-        let label_x = x + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
-        text.draw_truncated(
-            fb,
-            label_style,
-            label_x,
-            label_y,
-            max_label_w,
-            hint.action,
-            theme::BADGE_LABEL,
-        );
+        draw_hint_in_cell(fb, text, *hint, slot as i32, layout);
     }
+}
+
+/// Draws one medallion in an explicit cell. The Power screen needs `[B] BACK`
+/// at the far right and `[A] SELECT` immediately to its left, instead of the
+/// global A-first packing used by the rest of the UI.
+fn draw_hint_in_cell(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    hint: Hint,
+    slot: i32,
+    layout: &Layout,
+) {
+    let label_style = TextStyle::Body;
+    let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
+    let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
+    let max_label_w = (hint_cell_width(layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP).max(0);
+    let x = hint_cell_x(slot, layout);
+    draw_key_badge(fb, x, badge_y);
+    draw_key_letter(fb, text, x, badge_y, hint.key);
+
+    let label_x = x + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
+    text.draw_truncated(
+        fb,
+        label_style,
+        label_x,
+        label_y,
+        max_label_w,
+        hint.action,
+        theme::BADGE_LABEL,
+    );
 }
 
 /// Screen 1: every system in one full-width column, just its name.
@@ -1479,7 +1637,7 @@ fn draw_systems_screen(
     }
 }
 
-/// `Customize`: tres filas, cada una con su valor justificado al margen derecho.
+/// `Customize`: cuatro filas, cada una con su valor justificado al margen derecho.
 /// La fila activa lleva el foco (blanco puro y sombra interior de 1 px); las
 /// demás quedan en gris. Arriba/Abajo cambian de fila e Izquierda/Derecha/A el valor.
 fn draw_customize_screen(
@@ -1491,12 +1649,14 @@ fn draw_customize_screen(
     let style = TextStyle::Body;
     let line_h = text.line_height(style);
     let row_gap = line_h + 12;
-    let block_h = 3 * line_h + 2 * row_gap;
+    let rows_count = CUSTOMIZE_ROWS as i32;
+    let block_h = rows_count * line_h + (rows_count - 1) * row_gap;
     let top = layout.list.y + (layout.list.h - block_h) / 2;
     let rows = [
         ("Startup Screen", state.startup_screen.label()),
         ("Battery Percentage", state.battery_percentage.label()),
         ("Clock", state.clock.label()),
+        ("Sleep Timeout", state.screen_timeout.label()),
     ];
     let selected = state.customize_sel.min(rows.len() - 1);
     for (index, (label, value)) in rows.iter().enumerate() {
@@ -1546,11 +1706,19 @@ fn draw_chamfered_panel(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, fi
 
     for row in -1..=rows {
         for col in -1..=cols {
-            if filled(row, col) { continue; }
-            let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| (dr != 0 || dc != 0) && filled(row + dr, col + dc)));
+            if filled(row, col) {
+                continue;
+            }
+            let touches = (-1..=1)
+                .any(|dr| (-1..=1).any(|dc| (dr != 0 || dc != 0) && filled(row + dr, col + dc)));
             if touches {
                 fb.fill_rect_alpha(
-                    Rect::new(x + col * GAMES_BADGE_BLOCK, y + row * GAMES_BADGE_BLOCK, GAMES_BADGE_BLOCK, GAMES_BADGE_BLOCK),
+                    Rect::new(
+                        x + col * GAMES_BADGE_BLOCK,
+                        y + row * GAMES_BADGE_BLOCK,
+                        GAMES_BADGE_BLOCK,
+                        GAMES_BADGE_BLOCK,
+                    ),
                     Color::rgb(0, 0, 0),
                     128,
                 );
@@ -1562,7 +1730,12 @@ fn draw_chamfered_panel(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, fi
         for col in 0..cols {
             if filled(row, col) {
                 fb.fill_rect_alpha(
-                    Rect::new(x + col * GAMES_BADGE_BLOCK, y + row * GAMES_BADGE_BLOCK, GAMES_BADGE_BLOCK, GAMES_BADGE_BLOCK),
+                    Rect::new(
+                        x + col * GAMES_BADGE_BLOCK,
+                        y + row * GAMES_BADGE_BLOCK,
+                        GAMES_BADGE_BLOCK,
+                        GAMES_BADGE_BLOCK,
+                    ),
                     Color::BLACK,
                     fill_alpha,
                 );
@@ -1573,7 +1746,13 @@ fn draw_chamfered_panel(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, fi
 
 /// Píldora de estado con margen perimetral uniforme: pad = (h-text_h)/2, w = text_w + 2*pad.
 /// Misma estética que numerador de juegos: chamfer 2px, relleno negro 160, contorno negro 50%.
-fn draw_status_pill(fb: &mut Framebuffer, text: &TextRenderer, right: i32, y: i32, label: &str) -> Rect {
+fn draw_status_pill(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    right: i32,
+    y: i32,
+    label: &str,
+) -> Rect {
     let text_w = text.measure(TextStyle::Counter, label);
     let text_h = text.line_height(TextStyle::Counter);
     let pad = GAMES_BADGE_PAD_Y; // uniforme en 4 lados
@@ -1585,7 +1764,14 @@ fn draw_status_pill(fb: &mut Framebuffer, text: &TextRenderer, right: i32, y: i3
 
     let text_x = x + (w - text_w) / 2;
     let text_y = y + (h - text_h) / 2;
-    text.draw_plain(fb, TextStyle::Counter, text_x, text_y, label, theme::BADGE_LABEL);
+    text.draw_plain(
+        fb,
+        TextStyle::Counter,
+        text_x,
+        text_y,
+        label,
+        theme::BADGE_LABEL,
+    );
     Rect::new(x, y, w, h)
 }
 
@@ -1596,34 +1782,13 @@ fn draw_games_counter(fb: &mut Framebuffer, text: &TextRenderer, right: i32, y: 
 // Glifos nativos 8x8 en la retícula de píxeles enteros de Start.ttf.
 // `#` = Color::WHITE, `.` = transparente. Se escalan por enteros sin AA.
 const OSD_ICON_VOLUME: [&str; 8] = [
-    "...#.#..",
-    "..##..#.",
-    "####.#.#",
-    "####.#.#",
-    "####.#.#",
-    "####.#.#",
-    "..##..#.",
-    "...#.#..",
+    "...#.#..", "..##..#.", "####.#.#", "####.#.#", "####.#.#", "####.#.#", "..##..#.", "...#.#..",
 ];
 const OSD_ICON_BRIGHTNESS: [&str; 8] = [
-    "#..##..#",
-    "........",
-    "..####..",
-    "#.####.#",
-    "#.####.#",
-    "..####..",
-    "........",
-    "#..##..#",
+    "#..##..#", "........", "..####..", "#.####.#", "#.####.#", "..####..", "........", "#..##..#",
 ];
 const OSD_ICON_TEMPERATURE: [&str; 8] = [
-    "...##...",
-    "...##.#.",
-    "...##...",
-    "...##.#.",
-    "..####..",
-    ".######.",
-    ".######.",
-    "..####..",
+    "...##...", "...##.#.", "...##...", "...##.#.", "..####..", ".######.", ".######.", "..####..",
 ];
 
 /// Escala entera de los glifos: 1x = 8 px, 2x = 16 px, 3x = 24 px.
@@ -1695,7 +1860,9 @@ fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u
     // Mismo contorno de 2 px al 50 % que el cuerpo de la batería.
     for row in -1..=rows {
         for col in -1..=cols {
-            if body_filled(row, col) { continue; }
+            if body_filled(row, col) {
+                continue;
+            }
             let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| body_filled(row + dr, col + dc)));
             if touches {
                 fb.fill_rect_alpha(cell(row, col), Color::BLACK, 128);
@@ -1739,15 +1906,23 @@ fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u
     let mut cells = 0;
     for row in 0..rows {
         for col in 0..cols {
-            if well(row, col) { cells += 1; }
+            if well(row, col) {
+                cells += 1;
+            }
         }
     }
     let filled = (percent.min(100) as i32 * cells + 50) / 100;
     let mut seen = 0;
     for col in 0..cols {
         for row in 0..rows {
-            if !well(row, col) { continue; }
-            let color = if seen < filled { theme::SELECTED } else { theme::DIM };
+            if !well(row, col) {
+                continue;
+            }
+            let color = if seen < filled {
+                theme::SELECTED
+            } else {
+                theme::DIM
+            };
             fb.fill_rect(cell(row, col), color);
             seen += 1;
         }
@@ -1856,7 +2031,11 @@ fn draw_recent_screen(
             row.y + (row.h - text.line_height(TextStyle::Body)) / 2,
             max_w,
             &game.name,
-            if selected { theme::SELECTED } else { theme::MUTED },
+            if selected {
+                theme::SELECTED
+            } else {
+                theme::MUTED
+            },
             selected,
             now,
             state.marquee_started,
@@ -1961,40 +2140,88 @@ fn draw_wifi_screen(
     }
 }
 
-fn draw_wifi_password_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, layout: &Layout) {
+fn draw_wifi_password_screen(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    layout: &Layout,
+) {
     let wifi = &state.wifi;
-    let title = if wifi.ssid.is_empty() { "WIFI PASSWORD".to_string() } else { wifi.ssid.clone() };
-    text.draw_truncated(fb, TextStyle::Body, layout.list.x + theme::ROW_TEXT_PAD, layout.list.y, layout.list.w - theme::ROW_TEXT_PAD * 2, &title, theme::HEADER);
+    let title = if wifi.ssid.is_empty() {
+        "WIFI PASSWORD".to_string()
+    } else {
+        wifi.ssid.clone()
+    };
+    text.draw_truncated(
+        fb,
+        TextStyle::Body,
+        layout.list.x + theme::ROW_TEXT_PAD,
+        layout.list.y,
+        layout.list.w - theme::ROW_TEXT_PAD * 2,
+        &title,
+        theme::HEADER,
+    );
 
     let box_y = layout.list.y + 34;
-    let box_rect = Rect::new(layout.list.x + theme::ROW_TEXT_PAD, box_y, layout.list.w - theme::ROW_TEXT_PAD * 2, 36);
+    let box_rect = Rect::new(
+        layout.list.x + theme::ROW_TEXT_PAD,
+        box_y,
+        layout.list.w - theme::ROW_TEXT_PAD * 2,
+        36,
+    );
     stroke_rect(fb, box_rect, theme::BORDER);
     let mut shown = String::new();
     if wifi.show_password {
         shown.push_str(&wifi.password);
     } else {
-        for _ in wifi.password.chars() { shown.push('*'); }
+        for _ in wifi.password.chars() {
+            shown.push('*');
+        }
     }
-    if shown.is_empty() { shown.push_str("Enter password"); }
-    let shown_color = if wifi.password.is_empty() { theme::DIM } else { theme::SELECTED };
-    text.draw_truncated(fb, TextStyle::Body, box_rect.x + 10, box_rect.y + 10, box_rect.w - 20, &shown, shown_color);
+    if shown.is_empty() {
+        shown.push_str("Enter password");
+    }
+    let shown_color = if wifi.password.is_empty() {
+        theme::DIM
+    } else {
+        theme::SELECTED
+    };
+    text.draw_truncated(
+        fb,
+        TextStyle::Body,
+        box_rect.x + 10,
+        box_rect.y + 10,
+        box_rect.w - 20,
+        &shown,
+        shown_color,
+    );
     if !wifi.password.is_empty() {
         let cursor_x = box_rect.x + 10 + text.measure(TextStyle::Body, &shown).min(box_rect.w - 24);
-        fb.fill_rect(Rect::new(cursor_x + 2, box_rect.y + 8, 2, box_rect.h - 16), theme::SELECTED);
+        fb.fill_rect(
+            Rect::new(cursor_x + 2, box_rect.y + 8, 2, box_rect.h - 16),
+            theme::SELECTED,
+        );
     }
 
     let layout_keys = start_core::wifi_osk_layout(wifi.layout);
     let grid_y = box_y + 54;
-    let cell_w = ((layout.list.w - theme::ROW_TEXT_PAD * 2) / start_core::WIFI_OSK_COLS as i32).max(20);
+    let cell_w =
+        ((layout.list.w - theme::ROW_TEXT_PAD * 2) / start_core::WIFI_OSK_COLS as i32).max(20);
     let cell_h = 32;
     let grid_x = layout.list.x + theme::ROW_TEXT_PAD;
 
-    for (r, row_keys) in layout_keys.iter().enumerate().take(start_core::WIFI_OSK_ROWS) {
+    for (r, row_keys) in layout_keys
+        .iter()
+        .enumerate()
+        .take(start_core::WIFI_OSK_ROWS)
+    {
         let mut c = 0usize;
         while c < start_core::WIFI_OSK_COLS {
             let key = row_keys[c];
             let mut span = 1usize;
-            while c + span < start_core::WIFI_OSK_COLS && row_keys[c + span] == key { span += 1; }
+            while c + span < start_core::WIFI_OSK_COLS && row_keys[c + span] == key {
+                span += 1;
+            }
             let is_blank = matches!(key, start_core::WifiOskKey::Char('\0'));
             if !is_blank {
                 let x = grid_x + c as i32 * cell_w;
@@ -2007,7 +2234,15 @@ fn draw_wifi_password_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &
                 let fg = if selected { Color::WHITE } else { theme::MUTED };
                 let bg = Color::rgb(28, 28, 28);
                 fb.fill_rect(rect, bg);
-                stroke_rect(fb, rect, if selected { Color::WHITE } else { theme::BORDER });
+                stroke_rect(
+                    fb,
+                    rect,
+                    if selected {
+                        Color::WHITE
+                    } else {
+                        theme::BORDER
+                    },
+                );
                 let mut buf = [0u8; 4];
                 let label: &str = match key {
                     start_core::WifiOskKey::Char(ch) => ch.encode_utf8(&mut buf),
@@ -2024,24 +2259,68 @@ fn draw_wifi_password_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &
         }
     }
 
-    let status = if wifi.connecting() { "Connecting..." } else { wifi.status.as_str() };
+    let status = if wifi.connecting() {
+        "Connecting..."
+    } else {
+        wifi.status.as_str()
+    };
     if !status.is_empty() {
         let y = layout.list.bottom() - text.line_height(TextStyle::Body) - 8;
-        text.draw_centered(fb, TextStyle::Body, layout.width / 2, y, status, Color::WHITE);
+        text.draw_centered(
+            fb,
+            TextStyle::Body,
+            layout.width / 2,
+            y,
+            status,
+            Color::WHITE,
+        );
     }
 }
 
-fn draw_wifi_info_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, layout: &Layout) {
+fn draw_wifi_info_screen(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    layout: &Layout,
+) {
     let info = &state.wifi.info;
     let lh = text.line_height(TextStyle::Body) + 10;
     let label_w = 150;
     let rows: [(&str, String); 6] = [
         ("STATUS", "Connected".to_string()),
         ("SSID", info.ssid.clone()),
-        ("IP", if info.ip.is_empty() { "-".to_string() } else { info.ip.clone() }),
-        ("MAC", if info.mac.is_empty() { "-".to_string() } else { info.mac.clone() }),
-        ("GATEWAY", if info.gateway.is_empty() { "-".to_string() } else { info.gateway.clone() }),
-        ("SIGNAL", format!("{}% {}", info.signal, if info.secured { "SECURED" } else { "OPEN" })),
+        (
+            "IP",
+            if info.ip.is_empty() {
+                "-".to_string()
+            } else {
+                info.ip.clone()
+            },
+        ),
+        (
+            "MAC",
+            if info.mac.is_empty() {
+                "-".to_string()
+            } else {
+                info.mac.clone()
+            },
+        ),
+        (
+            "GATEWAY",
+            if info.gateway.is_empty() {
+                "-".to_string()
+            } else {
+                info.gateway.clone()
+            },
+        ),
+        (
+            "SIGNAL",
+            format!(
+                "{}% {}",
+                info.signal,
+                if info.secured { "SECURED" } else { "OPEN" }
+            ),
+        ),
     ];
 
     let block_h = rows.len() as i32 * lh - 10;
@@ -2056,7 +2335,15 @@ fn draw_wifi_info_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppS
 
     for (label, value) in rows {
         text.draw(fb, TextStyle::Body, x, y, label, theme::BADGE_LABEL);
-        text.draw_truncated(fb, TextStyle::Body, x + label_w, y, (w - label_w).max(40), &value, theme::MUTED);
+        text.draw_truncated(
+            fb,
+            TextStyle::Body,
+            x + label_w,
+            y,
+            (w - label_w).max(40),
+            &value,
+            theme::MUTED,
+        );
         y += lh;
     }
 }
@@ -2075,7 +2362,9 @@ fn draw_marquee_clipped(
     offset: i32,
     color: Color,
 ) {
-    if max_w <= 0 { return; }
+    if max_w <= 0 {
+        return;
+    }
     let full_w = text.measure(style, label);
     let sep_w = text.measure(style, sep);
     let cycle = (full_w + sep_w).max(1);
@@ -2086,7 +2375,9 @@ fn draw_marquee_clipped(
         draw_x += full_w;
         text.draw_clipped_selected(fb, style, draw_x, y, clip_x, max_w, sep, color);
         draw_x += sep_w;
-        if draw_x >= clip_x + max_w { break; }
+        if draw_x >= clip_x + max_w {
+            break;
+        }
     }
 }
 
@@ -2206,9 +2497,18 @@ fn draw_games_screen(
     for (visible, index) in (state.game_scroll..end).enumerate() {
         let game = &games[index];
         let y = layout.list.y + visible as i32 * theme::GAME_ROW_HEIGHT;
-        let row = Rect::new(layout.list.x, y, list_w, theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET);
+        let row = Rect::new(
+            layout.list.x,
+            y,
+            list_w,
+            theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET,
+        );
         let selected = index == state.game_sel;
-        let color = if selected { theme::SELECTED } else { theme::MUTED };
+        let color = if selected {
+            theme::SELECTED
+        } else {
+            theme::MUTED
+        };
         let text_x = row.x + theme::ROW_TEXT_PAD;
         let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
         draw_list_text(
@@ -2478,7 +2778,13 @@ mod tests {
         fb.clear(background);
         let (x, y) = (100, 20);
         draw_battery(
-            &mut fb, &text, x, y, Some(100), false, BatteryPercentage::Hidden,
+            &mut fb,
+            &text,
+            x,
+            y,
+            Some(100),
+            false,
+            BatteryPercentage::Hidden,
         );
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
@@ -2505,10 +2811,7 @@ mod tests {
         assert_eq!(px(x - 3, terminal_y + 4), outline);
         assert_eq!(px(x - 5, terminal_y + 4), background.0);
         assert_eq!(px(x - 1, terminal_y - TEXT_OUTLINE_PX), outline);
-        assert_eq!(
-            px(x - 1, terminal_y + BATTERY_TERMINAL_HEIGHT),
-            outline
-        );
+        assert_eq!(px(x - 1, terminal_y + BATTERY_TERMINAL_HEIGHT), outline);
 
         // The casing stays flush left above and below the tab, as in the PNG.
         assert_eq!(px(x + 1, y + 2), theme::SELECTED.0, "upper left casing");
@@ -2562,7 +2865,13 @@ mod tests {
         let mut full = Framebuffer::new(720, 480);
         full.clear(Color::BLACK);
         draw_battery(
-            &mut full, &text, x, y, Some(100), false, BatteryPercentage::Shown,
+            &mut full,
+            &text,
+            x,
+            y,
+            Some(100),
+            false,
+            BatteryPercentage::Shown,
         );
         assert_eq!(px(&full, frame_x, sample_y), theme::SELECTED.0);
         assert_eq!(px(&full, gap_x, sample_y), Color::BLACK.0);
@@ -2573,7 +2882,13 @@ mod tests {
         let mut partial = Framebuffer::new(720, 480);
         partial.clear(Color::BLACK);
         draw_battery(
-            &mut partial, &text, x, y, Some(95), false, BatteryPercentage::Shown,
+            &mut partial,
+            &text,
+            x,
+            y,
+            Some(95),
+            false,
+            BatteryPercentage::Shown,
         );
         // El drenado va de izquierda a derecha: la carga restante queda pegada
         // al borde derecho interior.
@@ -2584,7 +2899,13 @@ mod tests {
         let mut low = Framebuffer::new(720, 480);
         low.clear(Color::BLACK);
         draw_battery(
-            &mut low, &text, x, y, Some(10), false, BatteryPercentage::Shown,
+            &mut low,
+            &text,
+            x,
+            y,
+            Some(10),
+            false,
+            BatteryPercentage::Shown,
         );
         assert_eq!(px(&low, core_x, sample_y), theme::DIM.0);
         assert_eq!(px(&low, core_right, right_y), BATTERY_LOW.0);
@@ -2592,7 +2913,13 @@ mod tests {
         let mut charging = Framebuffer::new(720, 480);
         charging.clear(Color::BLACK);
         draw_battery(
-            &mut charging, &text, x, y, Some(100), true, BatteryPercentage::Shown,
+            &mut charging,
+            &text,
+            x,
+            y,
+            Some(100),
+            true,
+            BatteryPercentage::Shown,
         );
         assert_eq!(px(&charging, core_x, sample_y), BATTERY_CHARGING.0);
         assert!(has_black_label(&charging, "100"));
@@ -2600,7 +2927,13 @@ mod tests {
         let mut unknown = Framebuffer::new(720, 480);
         unknown.clear(Color::BLACK);
         draw_battery(
-            &mut unknown, &text, x, y, None, false, BatteryPercentage::Shown,
+            &mut unknown,
+            &text,
+            x,
+            y,
+            None,
+            false,
+            BatteryPercentage::Shown,
         );
         assert_eq!(px(&unknown, core_x, sample_y), theme::DIM.0);
         assert_eq!(px(&unknown, core_right, right_y), theme::DIM.0);
@@ -2615,7 +2948,13 @@ mod tests {
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_battery(
-            &mut fb, &text, x, y, Some(50), false, BatteryPercentage::Shown,
+            &mut fb,
+            &text,
+            x,
+            y,
+            Some(50),
+            false,
+            BatteryPercentage::Shown,
         );
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
@@ -2629,11 +2968,17 @@ mod tests {
             "the left half of the well must be empty at 50%"
         );
         assert!(
-            right_half.clone().all(|xx| px(xx, sample_y) == theme::SELECTED.0),
+            right_half
+                .clone()
+                .all(|xx| px(xx, sample_y) == theme::SELECTED.0),
             "the right half of the well must stay filled at 50%"
         );
         assert_eq!(px(x + 5, sample_y), theme::DIM.0, "inner left edge empty");
-        assert_eq!(px(x + 30, sample_y), theme::SELECTED.0, "inner right edge full");
+        assert_eq!(
+            px(x + 30, sample_y),
+            theme::SELECTED.0,
+            "inner right edge full"
+        );
         assert_eq!(body_h, 20);
     }
 
@@ -2655,14 +3000,29 @@ mod tests {
         let mut shown = Framebuffer::new(720, 480);
         shown.clear(Color::BLACK);
         draw_battery(
-            &mut shown, &text, x, y, Some(87), false, BatteryPercentage::Shown,
+            &mut shown,
+            &text,
+            x,
+            y,
+            Some(87),
+            false,
+            BatteryPercentage::Shown,
         );
-        assert!(has_black_text(&shown), "Shown must draw the 8 px percentage");
+        assert!(
+            has_black_text(&shown),
+            "Shown must draw the 8 px percentage"
+        );
 
         let mut hidden = Framebuffer::new(720, 480);
         hidden.clear(Color::BLACK);
         draw_battery(
-            &mut hidden, &text, x, y, Some(87), false, BatteryPercentage::Hidden,
+            &mut hidden,
+            &text,
+            x,
+            y,
+            Some(87),
+            false,
+            BatteryPercentage::Hidden,
         );
         assert!(
             !has_black_text(&hidden),
@@ -2750,7 +3110,10 @@ mod tests {
         // exactamente el ancho del reloj + un GAP hacia la derecha.
         let wifi_right_hidden = cluster_left - CLOCK_BATTERY_GAP;
         let bt_right_hidden = wifi_right_hidden - wifi_w - TEXT_OUTLINE_PX - CLOCK_BATTERY_GAP;
-        assert_eq!(wifi_right_hidden - wifi_right_shown, CLOCK_BATTERY_GAP + time_w);
+        assert_eq!(
+            wifi_right_hidden - wifi_right_shown,
+            CLOCK_BATTERY_GAP + time_w
+        );
         assert_eq!(bt_right_hidden - bt_right_shown, CLOCK_BATTERY_GAP + time_w);
 
         let has_color = |fb: &Framebuffer, x0: i32, x1: i32, color: Color| {
@@ -2759,32 +3122,64 @@ mod tests {
 
         let mut fb = Framebuffer::new(width as u32, 480);
         fb.clear(Color::BLACK);
-        draw_status(&mut fb, &text, &status, BatteryPercentage::Hidden, ClockVisibility::Shown);
+        draw_status(
+            &mut fb,
+            &text,
+            &status,
+            BatteryPercentage::Hidden,
+            ClockVisibility::Shown,
+        );
         assert!(
             has_color(&fb, time_x_shown, time_x_shown + time_w, theme::SELECTED),
             "Shown must draw the white clock"
         );
         assert!(
-            has_color(&fb, wifi_right_shown - wifi_w, wifi_right_shown, theme::BADGE_LABEL),
+            has_color(
+                &fb,
+                wifi_right_shown - wifi_w,
+                wifi_right_shown,
+                theme::BADGE_LABEL
+            ),
             "Wi-Fi pill must sit one GAP left of the clock"
         );
         assert!(
-            has_color(&fb, bt_right_shown - bt_w, bt_right_shown, theme::BADGE_LABEL),
+            has_color(
+                &fb,
+                bt_right_shown - bt_w,
+                bt_right_shown,
+                theme::BADGE_LABEL
+            ),
             "BT pill must sit one GAP left of Wi-Fi"
         );
 
         fb.clear(Color::BLACK);
-        draw_status(&mut fb, &text, &status, BatteryPercentage::Hidden, ClockVisibility::Hidden);
+        draw_status(
+            &mut fb,
+            &text,
+            &status,
+            BatteryPercentage::Hidden,
+            ClockVisibility::Hidden,
+        );
         assert!(
             !has_color(&fb, time_x_shown, time_x_shown + time_w, theme::SELECTED),
             "Hidden must remove the clock entirely"
         );
         assert!(
-            has_color(&fb, wifi_right_hidden - wifi_w, wifi_right_hidden, theme::BADGE_LABEL),
+            has_color(
+                &fb,
+                wifi_right_hidden - wifi_w,
+                wifi_right_hidden,
+                theme::BADGE_LABEL
+            ),
             "Wi-Fi must shift right by the clock width + GAP"
         );
         assert!(
-            has_color(&fb, bt_right_hidden - bt_w, bt_right_hidden, theme::BADGE_LABEL),
+            has_color(
+                &fb,
+                bt_right_hidden - bt_w,
+                bt_right_hidden,
+                theme::BADGE_LABEL
+            ),
             "BT must shift right by the same amount and keep the GAP"
         );
     }
@@ -2891,7 +3286,10 @@ mod tests {
         );
         let clean_margin = (y..y + text.line_height(TextStyle::Body))
             .all(|py| (layout.list.x..x).all(|px| fb.pixels()[(py * 720 + px) as usize] != white));
-        assert!(clean_margin, "left margin must stay clean: no triangle cursor");
+        assert!(
+            clean_margin,
+            "left margin must stay clean: no triangle cursor"
+        );
         assert_eq!(text.measure(TextStyle::Body, "M"), 16);
     }
 
@@ -2926,7 +3324,8 @@ mod tests {
 
         // El texto usa el color de etiquetas de medallones.
         let has_label = (left + GAMES_BADGE_PAD_X..left + GAMES_BADGE_PAD_X + text_w).any(|x| {
-            (top + GAMES_BADGE_PAD_Y..top + GAMES_BADGE_PAD_Y + text.line_height(TextStyle::Counter))
+            (top + GAMES_BADGE_PAD_Y
+                ..top + GAMES_BADGE_PAD_Y + text.line_height(TextStyle::Counter))
                 .any(|y| px(x, y) == theme::BADGE_LABEL.0)
         });
         assert!(has_label, "games counter text must use badge label color");
@@ -3022,7 +3421,9 @@ mod tests {
         let layout = Layout::new(720, 480);
         assert_eq!(hint_cell_width(&layout), 172);
         assert_eq!(
-            (0..HINT_CELLS).map(|s| hint_cell_x(s, &layout)).collect::<Vec<_>>(),
+            (0..HINT_CELLS)
+                .map(|s| hint_cell_x(s, &layout))
+                .collect::<Vec<_>>(),
             [16, 188, 360, 532]
         );
         let cases = [
@@ -3036,14 +3437,31 @@ mod tests {
         ];
         for (route, select_held) in cases {
             state.route = route;
-            let mut buf = [Hint { key: "", action: "" }; 5];
+            let mut buf = [Hint {
+                key: "",
+                action: "",
+            }; 5];
             let hints = footer_hints(&state, &catalog, select_held, &mut buf);
             let mut ordered: Vec<Hint> = hints.to_vec();
-            ordered.sort_by_key(|h| match h.key { "M"=>0,"Y"=>1,"X"=>2,"B"=>3,"A"=>4,_=>99 });
-            assert_eq!(ordered.as_slice(), hints, "hints must follow global M,Y,X,B,A order for {route:?}");
+            ordered.sort_by_key(|h| match h.key {
+                "M" => 0,
+                "Y" => 1,
+                "X" => 2,
+                "B" => 3,
+                "A" => 4,
+                _ => 99,
+            });
+            assert_eq!(
+                ordered.as_slice(),
+                hints,
+                "hints must follow global M,Y,X,B,A order for {route:?}"
+            );
             for hint in hints {
-                assert!(matches!(hint.key, "A"|"B"|"X"|"Y"|"M"));
-                assert!(!hint.action.contains("D-PAD") && !hint.action.contains("NAV"), "redundant label in footer hint {hint:?}");
+                assert!(matches!(hint.key, "A" | "B" | "X" | "Y" | "M"));
+                assert!(
+                    !hint.action.contains("D-PAD") && !hint.action.contains("NAV"),
+                    "redundant label in footer hint {hint:?}"
+                );
             }
             let mut priorities = Vec::new();
             for hint in hints {
@@ -3058,56 +3476,113 @@ mod tests {
     fn footer_hints_follow_the_active_view() {
         let catalog = catalog_with_system("Game Boy Advance");
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
             &[
-                Hint { key: "M", action: "MENU" },
-                Hint { key: "Y", action: "RECENT" },
-                Hint { key: "A", action: "OPEN" },
+                Hint {
+                    key: "M",
+                    action: "MENU"
+                },
+                Hint {
+                    key: "Y",
+                    action: "RECENT"
+                },
+                Hint {
+                    key: "A",
+                    action: "OPEN"
+                },
             ]
         );
         state.route = Route::Games;
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
             &[
-                Hint { key: "M", action: "MENU" },
-                Hint { key: "B", action: "BACK" },
-                Hint { key: "A", action: "LAUNCH" },
+                Hint {
+                    key: "M",
+                    action: "MENU"
+                },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+                Hint {
+                    key: "A",
+                    action: "LAUNCH"
+                },
             ]
         );
         state.route = Route::Settings;
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
             &[
-                Hint { key: "B", action: "BACK" },
-                Hint { key: "A", action: "SELECT" },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+                Hint {
+                    key: "A",
+                    action: "SELECT"
+                },
             ]
         );
         state.route = Route::About;
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
-            &[Hint { key: "B", action: "BACK" }]
+            &[Hint {
+                key: "B",
+                action: "BACK"
+            }]
         );
         state.route = Route::Clock;
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
             &[
-                Hint { key: "B", action: "BACK" },
-                Hint { key: "A", action: "SAVE" },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+                Hint {
+                    key: "A",
+                    action: "SAVE"
+                },
             ]
         );
         state.route = Route::Menu;
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
             &[
-                Hint { key: "B", action: "BACK" },
-                Hint { key: "A", action: "SELECT" },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+                Hint {
+                    key: "A",
+                    action: "SELECT"
+                },
             ]
         );
     }
@@ -3162,7 +3637,11 @@ mod tests {
         let fill = Color::rgb(255, 255, 255).0;
         assert_eq!(opx(114, 100), fill, "top cell interior stays pure white");
         assert_eq!(opx(113, 100), BADGE_INNER_SHADOW.0, "inner shaded pixel");
-        assert_eq!(opx(112, 100), BADGE_INNER_SHADOW.0, "left edge is shaded inside");
+        assert_eq!(
+            opx(112, 100),
+            BADGE_INNER_SHADOW.0,
+            "left edge is shaded inside"
+        );
         assert_eq!(opx(109, 100), outline, "3 px stepped outline");
         assert_eq!(
             opx(100, 100),
@@ -3171,7 +3650,11 @@ mod tests {
         );
         assert_eq!(opx(102, 112), fill, "middle cell interior stays pure white");
         assert_eq!(opx(101, 112), BADGE_INNER_SHADOW.0, "inner shaded pixel");
-        assert_eq!(opx(100, 112), BADGE_INNER_SHADOW.0, "bottom-left edge is shaded");
+        assert_eq!(
+            opx(100, 112),
+            BADGE_INNER_SHADOW.0,
+            "bottom-left edge is shaded"
+        );
         assert_eq!(opx(97, 112), outline);
         assert_eq!(opx(96, 112), background.0);
     }
@@ -3185,7 +3668,10 @@ mod tests {
         draw_hints(
             &mut fb,
             &text,
-            &[Hint { key: "A", action: "LAUNCH" }],
+            &[Hint {
+                key: "A",
+                action: "LAUNCH",
+            }],
             &layout,
         );
         draw_osd(&mut fb, &layout, OsdKind::Volume, 100);
@@ -3234,12 +3720,19 @@ mod tests {
             for px in 0..BADGE_DIAMETER {
                 let idx = ((100 + py) * 720 + 100 + px) as usize;
                 if before.pixels()[idx] != fb.pixels()[idx] {
-                    assert_eq!(fb.pixels()[idx], Color::BLACK.0, "letter cutout stays black");
+                    assert_eq!(
+                        fb.pixels()[idx],
+                        Color::BLACK.0,
+                        "letter cutout stays black"
+                    );
                     cutout += 1;
                 }
             }
         }
-        assert!(cutout > 0, "the key glyph must still be cut out of the badge");
+        assert!(
+            cutout > 0,
+            "the key glyph must still be cut out of the badge"
+        );
     }
 
     #[test]
@@ -3259,8 +3752,8 @@ mod tests {
         assert!(inside, "the OSD must be drawn at the screen centre");
         let outside = (0..layout.height).any(|py| {
             (0..layout.width).any(|px| {
-                let panel = (x - 2..x + rect_w + 2).contains(&px)
-                    && (y - 2..y + rect_h + 2).contains(&py);
+                let panel =
+                    (x - 2..x + rect_w + 2).contains(&px) && (y - 2..y + rect_h + 2).contains(&py);
                 !panel && fb.pixels()[(py * 720 + px) as usize] != Color::BLACK.0
             })
         });
@@ -3341,7 +3834,8 @@ mod tests {
         ];
         let layout = Layout::new(720, 480);
         let rect_h = OSD_PAD + OSD_ICON_SLOT + OSD_PAD;
-        let rect_x = (layout.width - (OSD_PAD + OSD_ICON_SLOT + OSD_GAP + OSD_BAR_WIDTH + OSD_PAD)) / 2;
+        let rect_x =
+            (layout.width - (OSD_PAD + OSD_ICON_SLOT + OSD_GAP + OSD_BAR_WIDTH + OSD_PAD)) / 2;
         let rect_y = (layout.height - rect_h) / 2;
         let bar_y = rect_y + (rect_h - OSD_BAR_HEIGHT) / 2;
         let icon_x = rect_x + OSD_PAD;
@@ -3350,7 +3844,10 @@ mod tests {
 
         for (kind, rows) in cases {
             assert_eq!(rows.len(), 8, "bitmaps must be native 8x8");
-            assert!(rows.iter().all(|row| row.len() == 8), "every row must be 8 cells wide");
+            assert!(
+                rows.iter().all(|row| row.len() == 8),
+                "every row must be 8 cells wide"
+            );
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
             draw_osd(&mut fb, &layout, kind, 100);
@@ -3360,9 +3857,17 @@ mod tests {
                     let py = icon_y + row as i32 * scale + scale / 2;
                     let actual = fb.pixels()[(py * 720 + px) as usize];
                     if cell == b'#' {
-                        assert_eq!(actual, Color::WHITE.0, "{kind:?} cell ({row},{col}) must be pure white");
+                        assert_eq!(
+                            actual,
+                            Color::WHITE.0,
+                            "{kind:?} cell ({row},{col}) must be pure white"
+                        );
                     } else {
-                        assert_ne!(actual, Color::WHITE.0, "{kind:?} cell ({row},{col}) must stay transparent");
+                        assert_ne!(
+                            actual,
+                            Color::WHITE.0,
+                            "{kind:?} cell ({row},{col}) must stay transparent"
+                        );
                     }
                 }
             }
@@ -3390,7 +3895,10 @@ mod tests {
             let mut fb = Framebuffer::new(64, 64);
             fb.clear(Color::BLACK);
             draw_osd_icon(&mut fb, 8, 8, &OSD_ICON_VOLUME, scale);
-            let hashes = OSD_ICON_VOLUME.iter().map(|row| row.bytes().filter(|b| *b == b'#').count()).sum::<usize>();
+            let hashes = OSD_ICON_VOLUME
+                .iter()
+                .map(|row| row.bytes().filter(|b| *b == b'#').count())
+                .sum::<usize>();
             let whites = (8..8 + 8 * scale)
                 .flat_map(|py| (8..8 + 8 * scale).map(move |px| (px, py)))
                 .filter(|(px, py)| fb.pixels()[*py as usize * 64 + *px as usize] == Color::WHITE.0)
@@ -3410,7 +3918,10 @@ mod tests {
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
 
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         let hints = footer_hints(&state, &catalog, false, &mut buf);
         let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
         let label_y = badge_y + (BADGE_DIAMETER - text.line_height(TextStyle::Body)) / 2;
@@ -3449,7 +3960,11 @@ mod tests {
                 (label_y..label_y + text.line_height(TextStyle::Body))
                     .any(|py| px(px_x, py) == theme::BADGE_LABEL.0)
             });
-            assert!(label_color, "{} label must use badge label color at 16 px", hint.action);
+            assert!(
+                label_color,
+                "{} label must use badge label color at 16 px",
+                hint.action
+            );
         }
         // Con 3 medallones se usan las casillas 1, 2 y 3; la 0 queda vacía.
         assert_eq!(used_slots, 1);
@@ -3490,21 +4005,51 @@ mod tests {
         let layout = Layout::new(720, 480);
         let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
         let white = Color::rgb(255, 255, 255).0;
-        let one = [Hint { key: "B", action: "BACK" }];
+        let one = [Hint {
+            key: "B",
+            action: "BACK",
+        }];
         let two = [
-            Hint { key: "B", action: "BACK" },
-            Hint { key: "A", action: "SELECT" },
+            Hint {
+                key: "B",
+                action: "BACK",
+            },
+            Hint {
+                key: "A",
+                action: "SELECT",
+            },
         ];
         let three = [
-            Hint { key: "X", action: "SCAN" },
-            Hint { key: "B", action: "BACK" },
-            Hint { key: "A", action: "SELECT" },
+            Hint {
+                key: "X",
+                action: "SCAN",
+            },
+            Hint {
+                key: "B",
+                action: "BACK",
+            },
+            Hint {
+                key: "A",
+                action: "SELECT",
+            },
         ];
         let four = [
-            Hint { key: "Y", action: "SHIFT" },
-            Hint { key: "X", action: "DEL" },
-            Hint { key: "B", action: "BACK" },
-            Hint { key: "A", action: "KEY" },
+            Hint {
+                key: "Y",
+                action: "SHIFT",
+            },
+            Hint {
+                key: "X",
+                action: "DEL",
+            },
+            Hint {
+                key: "B",
+                action: "BACK",
+            },
+            Hint {
+                key: "A",
+                action: "KEY",
+            },
         ];
         for (hints, first_used) in [
             (&one[..], 3),
@@ -3538,14 +4083,26 @@ mod tests {
         let catalog = catalog_with_system("Game Boy Advance");
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Systems;
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         let hints = footer_hints(&state, &catalog, false, &mut buf).to_vec();
         assert_eq!(
             hints,
             [
-                Hint { key: "M", action: "MENU" },
-                Hint { key: "Y", action: "RECENT" },
-                Hint { key: "A", action: "OPEN" },
+                Hint {
+                    key: "M",
+                    action: "MENU"
+                },
+                Hint {
+                    key: "Y",
+                    action: "RECENT"
+                },
+                Hint {
+                    key: "A",
+                    action: "OPEN"
+                },
             ]
         );
 
@@ -3739,10 +4296,8 @@ mod tests {
             assert_eq!(px(frame.x, frame.y + 2), Color::WHITE.0, "left border");
             assert_eq!(px(inner_x, inner_y), Color::BLACK.0, "empty inner area");
             assert!(
-                (inner_x..inner_x + 330).any(|x| {
-                    (inner_y..inner_y + 220)
-                        .any(|y| px(x, y) == theme::MUTED.0)
-                }),
+                (inner_x..inner_x + 330)
+                    .any(|x| { (inner_y..inner_y + 220).any(|y| px(x, y) == theme::MUTED.0) }),
                 "empty slot label must use the muted text colour"
             );
 
@@ -3756,9 +4311,8 @@ mod tests {
                 "selected 3x dot must be black inside the white strip"
             );
             assert!(
-                (other_x - 2..other_x + 3).any(|x| {
-                    (center_y - 2..center_y + 3).any(|y| px(x, y) == theme::MUTED.0)
-                }),
+                (other_x - 2..other_x + 3)
+                    .any(|x| { (center_y - 2..center_y + 3).any(|y| px(x, y) == theme::MUTED.0) }),
                 "other 1x dots must use the muted text colour"
             );
         }
@@ -3779,15 +4333,18 @@ mod tests {
         assert_eq!(frame.h, STATE_VIEW_HEIGHT);
         assert_eq!(frame.w, 330 + 2 * STATE_VIEW_BORDER);
         assert_eq!(px(frame.x + 8, frame.y), Color::WHITE.0, "white top border");
-        assert_eq!(px(frame.x, frame.y + 2), Color::WHITE.0, "white left border");
+        assert_eq!(
+            px(frame.x, frame.y + 2),
+            Color::WHITE.0,
+            "white left border"
+        );
 
         let inner_x = frame.x + STATE_VIEW_BORDER;
         let inner_y = frame.y + STATE_VIEW_BORDER;
         assert_eq!(px(inner_x, inner_y), Color::BLACK.0, "empty preview area");
         assert!(
             (inner_x..inner_x + 330).any(|x| {
-                (inner_y..inner_y + STATE_VIEW_INNER_HEIGHT)
-                    .any(|y| px(x, y) == theme::MUTED.0)
+                (inner_y..inner_y + STATE_VIEW_INNER_HEIGHT).any(|y| px(x, y) == theme::MUTED.0)
             }),
             "Empty Slot must be drawn on the black area"
         );
@@ -3823,7 +4380,11 @@ mod tests {
         })
     }
 
-    fn in_game_delete_label_last_ink(fb: &Framebuffer, text: &TextRenderer, layout: &Layout) -> i32 {
+    fn in_game_delete_label_last_ink(
+        fb: &Framebuffer,
+        text: &TextRenderer,
+        layout: &Layout,
+    ) -> i32 {
         let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
         let line_h = text.line_height(TextStyle::Body);
         let x0 = hint_cell_x(1, layout) + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
@@ -3851,12 +4412,18 @@ mod tests {
 
         let menu = in_game_menu("Game", "GBA", 0);
         let fb = render(&menu);
-        assert!(!in_game_badge_is_x(&fb, &text, &layout), "empty slot hides X");
+        assert!(
+            !in_game_badge_is_x(&fb, &text, &layout),
+            "empty slot hides X"
+        );
 
         let mut menu = in_game_menu("Game", "GBA", 0);
         menu.slot_occupied = true;
         let fb = render(&menu);
-        assert!(in_game_badge_is_x(&fb, &text, &layout), "occupied slot shows X");
+        assert!(
+            in_game_badge_is_x(&fb, &text, &layout),
+            "occupied slot shows X"
+        );
         let delete_end = in_game_delete_label_last_ink(&fb, &text, &layout);
         assert!(delete_end > 0, "DELETE label must be drawn");
 
@@ -3871,13 +4438,19 @@ mod tests {
 
         menu.selected = 2;
         let fb = render(&menu);
-        assert!(!in_game_badge_is_x(&fb, &text, &layout), "other rows hide X");
+        assert!(
+            !in_game_badge_is_x(&fb, &text, &layout),
+            "other rows hide X"
+        );
 
         menu.selected = 0;
         menu.slot_occupied = false;
         menu.delete_armed = false;
         let fb = render(&menu);
-        assert!(!in_game_badge_is_x(&fb, &text, &layout), "deleted slot hides X");
+        assert!(
+            !in_game_badge_is_x(&fb, &text, &layout),
+            "deleted slot hides X"
+        );
     }
 
     #[test]
@@ -3904,7 +4477,11 @@ mod tests {
             let center_y = top + index as i32 * row_h + row_h / 2;
             let x = layout.width / 2 - text.measure(TextStyle::Body, item) / 2;
             let y = center_y - text.line_height(TextStyle::Body) / 2;
-            let expected = if index == 4 { Color::WHITE } else { theme::MUTED };
+            let expected = if index == 4 {
+                Color::WHITE
+            } else {
+                theme::MUTED
+            };
             assert!(
                 (x..x + text.measure(TextStyle::Body, item))
                     .any(|xx| (y..y + 16).any(|yy| px(xx, yy) == expected.0)),
@@ -3987,7 +4564,15 @@ mod tests {
             let right = 140;
             let y = 20;
             let left_x = draw_adjustable_value(
-                &mut selected, &text, style, right, y, 80, "X", true, Color::WHITE,
+                &mut selected,
+                &text,
+                style,
+                right,
+                y,
+                80,
+                "X",
+                true,
+                Color::WHITE,
             );
             let value_w = text.measure(style, "X");
             let text_x = right - width - gap - value_w;
@@ -4003,12 +4588,14 @@ mod tests {
             let ink_at = |fb: &Framebuffer, x: i32, y: i32| fb.pixels()[(y * 160 + x) as usize];
             let is_ink = |color: u32| color == Color::WHITE.0 || color == INNER_SHADOW.0;
             let rows: Vec<i32> = (tri_y - 2..tri_y + height + 2)
-                .filter(|&py| {
-                    (left_x..left_x + width).any(|px| is_ink(ink_at(&selected, px, py)))
-                })
+                .filter(|&py| (left_x..left_x + width).any(|px| is_ink(ink_at(&selected, px, py))))
                 .collect();
             assert_eq!(rows.first(), Some(&tri_y), "{style:?}: triangle top");
-            assert_eq!(rows.last(), Some(&(tri_y + height - 1)), "{style:?}: triangle bottom");
+            assert_eq!(
+                rows.last(),
+                Some(&(tri_y + height - 1)),
+                "{style:?}: triangle bottom"
+            );
 
             let apex_y = tri_y + height / 2;
             let apex_x = (left_x..left_x + width)
@@ -4027,8 +4614,7 @@ mod tests {
             );
             assert!(
                 (text_x - gap + 1..text_x - 1).all(|px| {
-                    (tri_y..tri_y + height)
-                        .all(|py| !is_ink(ink_at(&selected, px, py)))
+                    (tri_y..tri_y + height).all(|py| !is_ink(ink_at(&selected, px, py)))
                 }),
                 "{style:?}: {gap} px of clean space before the value"
             );
@@ -4036,7 +4622,15 @@ mod tests {
             let mut idle = Framebuffer::new(160, 80);
             idle.clear(background);
             draw_adjustable_value(
-                &mut idle, &text, style, right, y, 80, "X", false, theme::MUTED,
+                &mut idle,
+                &text,
+                style,
+                right,
+                y,
+                80,
+                "X",
+                false,
+                theme::MUTED,
             );
             assert!(
                 (left_x..left_x + width)
@@ -4045,7 +4639,9 @@ mod tests {
                 "{style:?}: idle triangles use TEXT_MUTED"
             );
             assert!(
-                idle.pixels().iter().all(|px| *px != Color::WHITE.0 && *px != INNER_SHADOW.0),
+                idle.pixels()
+                    .iter()
+                    .all(|px| *px != Color::WHITE.0 && *px != INNER_SHADOW.0),
                 "{style:?}: idle selector is white-free and shadow-free"
             );
         }
@@ -4078,7 +4674,7 @@ mod tests {
 
         let line_h = text.line_height(style);
         let row_gap = line_h + 12;
-        let block_h = 3 * line_h + 2 * row_gap;
+        let block_h = CUSTOMIZE_ROWS as i32 * line_h + (CUSTOMIZE_ROWS as i32 - 1) * row_gap;
         let block_y = layout.list.y + (layout.list.h - block_h) / 2;
         let row_y = |row: usize| block_y + row as i32 * row_gap;
         let label_w = text.measure(style, "Startup Screen");
@@ -4108,10 +4704,23 @@ mod tests {
             let has = |fb: &Framebuffer, x0: i32, x1: i32, y0: i32, y1: i32| {
                 (x0..x1).any(|x| (y0..y1).any(|y| fb.pixels()[(y * 720 + x) as usize] == ink.0))
             };
-            assert!(has(fb, left_x, left_x + width, ty, ty + height), "{value}: ◀");
-            assert!(has(fb, text_x, text_x + value_w, y, y + line_h), "{value}: value");
-            assert!(has(fb, right_x, right_x + width, ty, ty + height), "{value}: ▶");
-            assert_eq!(right_x + width, right, "the selector must end at the right margin");
+            assert!(
+                has(fb, left_x, left_x + width, ty, ty + height),
+                "{value}: ◀"
+            );
+            assert!(
+                has(fb, text_x, text_x + value_w, y, y + line_h),
+                "{value}: value"
+            );
+            assert!(
+                has(fb, right_x, right_x + width, ty, ty + height),
+                "{value}: ▶"
+            );
+            assert_eq!(
+                right_x + width,
+                right,
+                "the selector must end at the right margin"
+            );
             assert!(
                 !has(fb, right, layout.width, ty, ty + height),
                 "nothing may be drawn past the right margin"
@@ -4136,6 +4745,7 @@ mod tests {
             check_row(&fb, 0, value, true);
             check_row(&fb, 1, state.battery_percentage.label(), false);
             check_row(&fb, 2, state.clock.label(), false);
+            check_row(&fb, 3, state.screen_timeout.label(), false);
         }
         state.customize_sel = 1;
         fb.clear(Color::BLACK);
@@ -4143,6 +4753,7 @@ mod tests {
         check_row(&fb, 0, state.startup_screen.label(), false);
         check_row(&fb, 1, "Hidden", true);
         check_row(&fb, 2, state.clock.label(), false);
+        check_row(&fb, 3, state.screen_timeout.label(), false);
 
         state.customize_sel = 2;
         state.clock = start_core::ClockVisibility::Hidden;
@@ -4151,6 +4762,7 @@ mod tests {
         check_row(&fb, 0, state.startup_screen.label(), false);
         check_row(&fb, 1, state.battery_percentage.label(), false);
         check_row(&fb, 2, "Hidden", true);
+        check_row(&fb, 3, state.screen_timeout.label(), false);
 
         let clock_label_x = HINT_SIDE_MARGIN;
         assert!(
@@ -4161,12 +4773,21 @@ mod tests {
             "the focused Clock label must be pure white"
         );
 
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
             &[
-                Hint { key: "B", action: "BACK" },
-                Hint { key: "A", action: "SELECT" },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+                Hint {
+                    key: "A",
+                    action: "SELECT"
+                },
             ]
         );
     }
@@ -4203,7 +4824,8 @@ mod tests {
         let menu_w = text.measure(TextStyle::Title, "START-UI");
         let system_w = text.measure(TextStyle::Title, "Game Boy Advance");
         assert!(
-            (16 + menu_w + 8..16 + system_w).all(|x| (8..8 + text.line_height(TextStyle::Title)).all(|y| px(x, y) != theme::HEADER.0)),
+            (16 + menu_w + 8..16 + system_w).all(|x| (8..8 + text.line_height(TextStyle::Title))
+                .all(|y| px(x, y) != theme::HEADER.0)),
             "the previous screen's header title must not be drawn"
         );
 
@@ -4248,9 +4870,8 @@ mod tests {
             if matches!(index, MENU_WIFI | MENU_BLUETOOTH) {
                 let clear_from = left + text.measure(TextStyle::Title, item) + 16;
                 assert!(
-                    (clear_from..layout.list.right()).all(|x| {
-                        (row_y..row_y + row_h).all(|y| px(x, y) == Color::BLACK.0)
-                    }),
+                    (clear_from..layout.list.right())
+                        .all(|x| { (row_y..row_y + row_h).all(|y| px(x, y) == Color::BLACK.0) }),
                     "{item} must not draw a right-hand ON/OFF label"
                 );
             }
@@ -4266,10 +4887,13 @@ mod tests {
         let mut selected_fb = Framebuffer::new(720, 480);
         selected_fb.clear(Color::BLACK);
         draw(&mut selected_fb, &text, &state, &catalog, &layout);
-        assert!((bt_left..bt_left + bt_w).any(|x| {
-            (bt_text_y..bt_text_y + text.line_height(TextStyle::Title))
-                .any(|y| selected_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
-        }), "an OFF switch turns pure white when selected");
+        assert!(
+            (bt_left..bt_left + bt_w).any(|x| {
+                (bt_text_y..bt_text_y + text.line_height(TextStyle::Title))
+                    .any(|y| selected_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+            }),
+            "an OFF switch turns pure white when selected"
+        );
 
         // Wi-Fi ON también pasa a blanco puro cuando tiene el foco.
         state.menu_sel = MENU_WIFI;
@@ -4280,10 +4904,13 @@ mod tests {
         let wifi_text_y = wifi_y + (bt_row_h - text.line_height(TextStyle::Title)) / 2;
         let wifi_w = text.measure(TextStyle::Title, "Wi-Fi");
         let wifi_left = layout.width / 2 - wifi_w / 2;
-        assert!((wifi_left..wifi_left + wifi_w).any(|x| {
-            (wifi_text_y..wifi_text_y + text.line_height(TextStyle::Title))
-                .any(|y| on_selected_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
-        }), "focus overrides the ON purple with pure white");
+        assert!(
+            (wifi_left..wifi_left + wifi_w).any(|x| {
+                (wifi_text_y..wifi_text_y + text.line_height(TextStyle::Title))
+                    .any(|y| on_selected_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+            }),
+            "focus overrides the ON purple with pure white"
+        );
 
         // The game list underneath is not drawn at all.
         let game_x = layout.list.x + theme::ROW_TEXT_PAD;
@@ -4301,20 +4928,35 @@ mod tests {
         );
 
         state.menu_sel = MENU_CUSTOMIZE;
-        let mut buf = [Hint { key: "", action: "" }; 5];
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
             &[
-                Hint { key: "B", action: "BACK" },
-                Hint { key: "A", action: "SELECT" },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+                Hint {
+                    key: "A",
+                    action: "SELECT"
+                },
             ]
         );
         state.menu_sel = MENU_WIFI;
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
             &[
-                Hint { key: "B", action: "BACK" },
-                Hint { key: "A", action: "TOGGLE" },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+                Hint {
+                    key: "A",
+                    action: "TOGGLE"
+                },
             ]
         );
     }
@@ -4355,62 +4997,280 @@ mod tests {
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0)
             })
         };
-        assert!(has_color(&fb, Color::WHITE), "focused connected SSID is white");
+        assert!(
+            has_color(&fb, Color::WHITE),
+            "focused connected SSID is white"
+        );
 
         state.wifi.sel = 1;
         let mut idle_fb = Framebuffer::new(720, 480);
         idle_fb.clear(Color::BLACK);
         draw(&mut idle_fb, &text, &state, &catalog, &layout);
-        assert!(has_color(&idle_fb, theme::ACTIVE), "idle connected SSID is purple");
+        assert!(
+            has_color(&idle_fb, theme::ACTIVE),
+            "idle connected SSID is purple"
+        );
     }
 
     #[test]
-    fn power_screen_centers_both_options_and_shows_only_b_back() {
+    fn power_screen_uses_4x_type_top_countdown_and_both_badges() {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
-        let mut fb = Framebuffer::new(720, 480);
-        fb.clear(Color::BLACK);
-        render_power_screen(&mut fb, &text, 0, &layout);
-
         let line_h = text.line_height(TextStyle::Power);
         let block_h = 2 * line_h + POWER_ROW_GAP;
         let block_y = (layout.height - block_h) / 2;
-        let has_color = |fb: &Framebuffer, color: Color, top: i32, bottom: i32| {
-            (0..layout.width).any(|x| {
-                (top..bottom).any(|y| fb.pixels()[(y * layout.width + x) as usize] == color.0)
-            })
-        };
+        assert_eq!(
+            text.measure(TextStyle::Power, "M"),
+            32,
+            "Power style must be 4x"
+        );
+        assert!(line_h >= 32, "Power line height must fit 32 px glyphs");
         assert_eq!(POWER_ROW_GAP, 40);
-        assert!(has_color(
-            &fb,
-            Color::WHITE,
-            block_y,
-            block_y + line_h
-        ), "Power Off must be pure white at 5x when selected");
+        assert_eq!(text.line_height(TextStyle::Body), 16, "notice must be 2x");
+
+        let has_color =
+            |fb: &Framebuffer, color: Color, left: i32, right: i32, top: i32, bottom: i32| {
+                (left.max(0)..right.min(layout.width)).any(|x| {
+                    (top.max(0)..bottom.min(layout.height))
+                        .any(|y| fb.pixels()[(y * layout.width + x) as usize] == color.0)
+                })
+            };
         let reset_y = block_y + line_h + POWER_ROW_GAP;
-        assert!(has_color(
-            &fb,
-            theme::MUTED,
-            reset_y,
-            reset_y + line_h
-        ), "Reset must stay muted when not selected");
+        let mut previous_number: Option<Vec<u32>> = None;
+        for seconds in 1..=5u8 {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            render_power_screen(&mut fb, &text, 0, Some(seconds), &layout);
 
-        let gap_mid = block_y + line_h + POWER_ROW_GAP / 2;
-        assert!(!has_color(&fb, Color::WHITE, gap_mid - 4, gap_mid + 4));
-        assert!(!has_color(&fb, theme::MUTED, gap_mid - 4, gap_mid + 4));
+            // Opciones a 4x, centradas y con separación holgada.
+            assert!(
+                has_color(
+                    &fb,
+                    Color::WHITE,
+                    0,
+                    layout.width,
+                    block_y,
+                    block_y + line_h
+                ),
+                "Power Off must be pure white at 4x when selected"
+            );
+            assert!(
+                has_color(
+                    &fb,
+                    theme::MUTED,
+                    0,
+                    layout.width,
+                    reset_y,
+                    reset_y + line_h
+                ),
+                "Reset must stay muted when not selected"
+            );
+            let gap_mid = block_y + line_h + POWER_ROW_GAP / 2;
+            assert!(!has_color(
+                &fb,
+                Color::WHITE,
+                0,
+                layout.width,
+                gap_mid - 4,
+                gap_mid + 4
+            ));
+            assert!(!has_color(
+                &fb,
+                theme::MUTED,
+                0,
+                layout.width,
+                gap_mid - 4,
+                gap_mid + 4
+            ));
 
-        let badge_y = layout.height - BADGE_DIAMETER - 8;
-        let has_badge = |slot: i32| {
-            let x = hint_cell_x(slot, &layout);
-            (x..x + BADGE_DIAMETER).any(|xx| {
-                (badge_y..badge_y + BADGE_DIAMETER)
-                    .any(|yy| fb.pixels()[(yy * layout.width + xx) as usize] != 0)
-            })
-        };
-        assert!(!has_badge(0), "no badge in the leftmost cell");
-        assert!(!has_badge(1), "no badge in the second cell");
-        assert!(!has_badge(2), "no badge in the third cell");
-        assert!(has_badge(3), "only [B] BACK sits at the rightmost cell");
+            // Número superior centrado en x=360, con estilo de selección.
+            let label = seconds.to_string();
+            let num_w = text.measure(TextStyle::Power, &label);
+            let left = layout.width / 2 - num_w / 2 - 4;
+            let right = layout.width / 2 + num_w / 2 + 4;
+            let number_bottom = (POWER_COUNTDOWN_Y + line_h).min(block_y - 1);
+            assert!(
+                has_color(
+                    &fb,
+                    Color::WHITE,
+                    left,
+                    right,
+                    POWER_COUNTDOWN_Y,
+                    number_bottom
+                ),
+                "{seconds} must be pure white at the top centre"
+            );
+            // La sombra interior del texto seleccionado es `#8C8C8C` en el
+            // renderer, distinta del gris frío de los medallones.
+            assert!(
+                has_color(
+                    &fb,
+                    Color::rgb(0x8C, 0x8C, 0x8C),
+                    left,
+                    right,
+                    POWER_COUNTDOWN_Y,
+                    number_bottom
+                ),
+                "{seconds} must use the selected-text inner shadow"
+            );
+
+            // Aviso 2x justo debajo de las opciones.
+            let notice_y = block_y + block_h + POWER_NOTICE_GAP;
+            assert!(
+                has_color(
+                    &fb,
+                    theme::MUTED,
+                    0,
+                    layout.width,
+                    notice_y,
+                    notice_y + text.line_height(TextStyle::Body)
+                ),
+                "the 2x Powering off notice must be visible below the options"
+            );
+
+            // Cada segundo cambia el número superior.
+            let mut number_pixels = Vec::new();
+            for x in left..right {
+                for y in POWER_COUNTDOWN_Y..number_bottom {
+                    number_pixels.push(fb.pixels()[(y * layout.width + x) as usize]);
+                }
+            }
+            if let Some(previous) = &previous_number {
+                assert_ne!(
+                    previous, &number_pixels,
+                    "each countdown second must repaint the number"
+                );
+            }
+            previous_number = Some(number_pixels);
+
+            // Medallones: A SELECT a la izquierda de B BACK, extremo derecho.
+            let badge_y = layout.height - BADGE_DIAMETER - 8;
+            let has_badge = |slot: i32| {
+                let x = hint_cell_x(slot, &layout);
+                (x..x + BADGE_DIAMETER).any(|xx| {
+                    (badge_y..badge_y + BADGE_DIAMETER)
+                        .any(|yy| fb.pixels()[(yy * layout.width + xx) as usize] != 0)
+                })
+            };
+            assert!(!has_badge(0), "no badge in the leftmost cell");
+            assert!(!has_badge(1), "no badge in the second cell");
+            assert!(has_badge(2), "[A] SELECT must sit next to [B] BACK");
+            assert!(has_badge(3), "[B] BACK must sit at the rightmost cell");
+            let label_y = badge_y + (BADGE_DIAMETER - text.line_height(TextStyle::Body)) / 2;
+            let max_label_w = hint_cell_width(&layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
+            let has_label = |slot: i32| {
+                let x = hint_cell_x(slot, &layout) + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
+                (x..x + max_label_w).any(|xx| {
+                    (label_y..label_y + text.line_height(TextStyle::Body)).any(|yy| {
+                        fb.pixels()[(yy * layout.width + xx) as usize] == theme::BADGE_LABEL.0
+                    })
+                })
+            };
+            assert!(has_label(2), "the SELECT label must be visible next to [A]");
+            assert!(has_label(3), "the BACK label must be visible next to [B]");
+        }
+
+        // Al pasar a Reset: cuenta detenida, número y aviso desaparecen.
+        let mut reset_fb = Framebuffer::new(720, 480);
+        reset_fb.clear(Color::BLACK);
+        render_power_screen(&mut reset_fb, &text, 1, None, &layout);
+        assert!(
+            has_color(
+                &reset_fb,
+                Color::WHITE,
+                0,
+                layout.width,
+                reset_y,
+                reset_y + line_h
+            ),
+            "Reset must be pure white when selected"
+        );
+        assert!(
+            !has_color(
+                &reset_fb,
+                Color::WHITE,
+                0,
+                layout.width,
+                POWER_COUNTDOWN_Y,
+                block_y
+            ),
+            "the top number must disappear on Reset"
+        );
+        let notice_y = block_y + block_h + POWER_NOTICE_GAP;
+        assert!(
+            !has_color(
+                &reset_fb,
+                theme::MUTED,
+                0,
+                layout.width,
+                notice_y,
+                notice_y + text.line_height(TextStyle::Body)
+            ),
+            "the notice must disappear on Reset"
+        );
+    }
+
+    #[test]
+    fn customize_draws_all_four_screen_timeout_options() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Customize;
+        state.customize_sel = 3;
+        let style = TextStyle::Body;
+        let line_h = text.line_height(style);
+        let row_gap = line_h + 12;
+        let block_h = CUSTOMIZE_ROWS as i32 * line_h + (CUSTOMIZE_ROWS as i32 - 1) * row_gap;
+        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_gap;
+
+        for value in start_core::ScreenTimeout::ALL {
+            state.screen_timeout = value;
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            draw(&mut fb, &text, &state, &catalog, &layout);
+            let right = layout.width - HINT_SIDE_MARGIN;
+            let value_w = text.measure(style, value.label());
+            let value_x = right
+                - selector_triangle_width(5 * selector_scale(&text, style))
+                - 4 * selector_scale(&text, style)
+                - value_w;
+            assert!(
+                (value_x..value_x + value_w).any(|x| {
+                    (row_y..row_y + line_h)
+                        .any(|y| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+                }),
+                "{} must be drawn as the focused 2x value",
+                value.label()
+            );
+        }
+    }
+
+    #[test]
+    fn customize_draws_the_sleep_timeout_label() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Customize;
+        state.customize_sel = 3;
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+
+        let style = TextStyle::Body;
+        let line_h = text.line_height(style);
+        let row_gap = line_h + 12;
+        let block_h = CUSTOMIZE_ROWS as i32 * line_h + (CUSTOMIZE_ROWS as i32 - 1) * row_gap;
+        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_gap;
+        let label_w = text.measure(style, "Sleep Timeout");
+        assert!(
+            (HINT_SIDE_MARGIN..HINT_SIDE_MARGIN + label_w).any(|x| {
+                (row_y..row_y + line_h)
+                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+            }),
+            "the focused 'Sleep Timeout' label must be drawn in white"
+        );
     }
 
     #[test]
@@ -4455,6 +5315,10 @@ mod tests {
             false,
             start + Duration::from_millis(2_000),
         );
-        assert_ne!(first.pixels(), second.pixels(), "marquee must advance smoothly");
+        assert_ne!(
+            first.pixels(),
+            second.pixels(),
+            "marquee must advance smoothly"
+        );
     }
 }

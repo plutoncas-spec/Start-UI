@@ -1,7 +1,12 @@
+pub mod audio_ctl;
+pub mod bluez;
 pub mod clock;
 #[cfg(feature = "device")]
 pub mod linux;
 pub mod mock;
+pub mod netlink;
+pub mod rfkill;
+pub mod wpa_ctrl;
 
 use std::path::PathBuf;
 
@@ -9,8 +14,10 @@ use start_core::{ClockSettings, PlatformSnapshot, Timezone};
 
 pub use mock::MockHal;
 
+pub use audio_ctl::{set_system_volume, system_volume};
+
 #[cfg(feature = "device")]
-pub use linux::{set_system_volume, LinuxHal};
+pub use linux::LinuxHal;
 
 /// Small, synchronous hardware abstraction. Refreshed at most once per second.
 pub trait Hal {

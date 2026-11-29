@@ -2,23 +2,33 @@
 
 ## Principios
 
-- **Independencia**: la SD no necesita NextUI. Solo se reutilizan bins,
-  librerías, fuentes y shaders de su árbol de build durante el empaquetado.
+- **Independencia**: la SD no necesita NextUI. Sólo se reutilizan cores,
+  fuentes y shaders de su árbol de build durante el empaquetado.
+- **100 % Rust en dispositivo**: `start-ui`, `start-player` y la HAL son Rust
+  nativo. No se lanza `minarch.elf`, `governor.sh`, `amixer`, `timedatectl` ni
+  el binario `sync`.
+- **Sin handoff por shell**: `launch.sh` hace una sola transferencia con
+  `exec "$SYSTEM_PATH/bin/start-ui" --device`. No hay bucle, `eval "$CMD"`,
+  `/tmp/next` ni centinelas `/tmp/start-ui-power-action`, `/tmp/poweroff` o
+  `/tmp/reboot`.
+- **Redes nativas**: `wpa_ctrl` habla con el datagrama Unix de
+  `wpa_supplicant`; `rfkill` lee/escribe `/dev/rfkill`; `netlink` usa
+  RTM_NEWLINK/GETLINK/GETADDR/GETROUTE; `bluez` usa D-Bus directo. No hay
+  `wpa_cli`, `rfkill`, `ifconfig`, `bluetoothctl` ni `wifi_init.sh`.
 - **Sin dependencias gráficas en Rust**: el render es un framebuffer CPU
   `0x00RRGGBB`. En escritorio se presenta con `winit + softbuffer`; en
   dispositivo con `/dev/fb0` y entrada `evdev` mediante `libc`.
-- **Handoff limpio**: Start-UI muere antes de lanzar el core. El boot script es
-  el único dueño del ciclo de vida y ejecuta el comando desde `/tmp/next`.
 
 ## Crates
 
 | Crate | Responsabilidad |
 | --- | --- |
-| `start-core` | `Config`, resolución de rutas, estado del menú, catálogo y eventos de entrada. |
-| `start-gfx` | Framebuffer, blitting, texto con fuente embebida y color. |
+| `start-core` | `Config`, resolución de rutas, estado del menú, catálogo y eventos. |
+| `start-gfx` | Framebuffer, blitting, texto y color. |
 | `start-ui` | Layout y dibujo de la pantalla de 720x480. |
-| `start-platform` | HAL (mock/Linux), `/dev/fb0`, `evdev`, batería/hora/volumen. |
-| `start-launcher` | Escaneo de ROMs, resolución del plan de lanzamiento, `command_line()` y `/tmp/next`. |
+| `start-platform` | HAL Linux, `/dev/fb0`, `evdev`, gobernador CPU/GPU, ALSA nativo, zona horaria, suspensión/apagado y control nativo de Wi-Fi/Bluetooth (`wpa_ctrl`, `rfkill`, `netlink`, `bluez`). |
+| `start-launcher` | Escaneo de ROMs y resolución de planes: `player`, `pak`, `mock`, `command`. |
+| `start-player` | Frontend libretro nativo; corre en proceso, sin subprocess. |
 | `start-plugins` | Registro y pantalla de ajustes. |
 | `start-app` | `main`, sesión común y backends desktop/device. |
 
@@ -26,38 +36,25 @@
 
 1. BaseOS monta la SD en `/mnt/sdcard` y ejecuta
    `.system/h700/paks/MinUI.pak/launch.sh`.
-2. El script crea `/mnt/SDCARD` si hace falta. Es imprescindible: `minarch.elf`
-   tiene `SDCARD_PATH="/mnt/SDCARD"` compilado y busca los shaders en
-   `/mnt/SDCARD/.system/h700/shaders`, aunque `SDCARD_PATH` en el entorno valga
-   `/mnt/sdcard`.
-3. Exporta el entorno probado en BaseOS 1.4.0:
-
-   ```sh
-   PLATFORM=h700 DEVICE=rg34xx RGXX_MODEL=RG34xx
-   LD_LIBRARY_PATH=<sys>/lib:/usr/lib:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu
-   SDL_VIDEODRIVER=mali SDL_AUDIODRIVER=alsa
-   SDL_JOYSTICK_DISABLE_UDEV=1 SDL_HIDAPI_JOYSTICK_DISABLE_UDEV=1
-   SDL_VIDEO_EGL_DRIVER=<primer libEGL encontrado>
-   SDL_VIDEO_GL_DRIVER=<primer libGLESv2 encontrado>
-   ```
-
-4. Lanza `start-ui --device --config ...`, redirigiendo su salida a
-   `logs/start-ui.log`.
-5. Al elegir un juego, `device::run()` dibuja el último frame, escribe
-   `/tmp/next` y cierra framebuffer/entrada antes de retornar.
-6. El script lee `/tmp/next`, aplica `governor.sh performance`, ejecuta el
-   comando con `eval >> logs/launch.log` y restaura `governor.sh auto` al volver.
-7. El bucle reinicia Start-UI. `/tmp/poweroff` y `/tmp/reboot` se comprueban en
-   cada iteración.
+2. El script crea `/mnt/SDCARD` si falta (compatibilidad con rutas absolutas
+   heredadas) y las carpetas base (`userdata`, `Bios`, `Roms`, `Saves`, logs).
+3. Exporta sólo `SYSTEM_PATH`, `USERDATA_PATH` y `LD_LIBRARY_PATH`.
+4. Hace `exec "$SYSTEM_PATH/bin/start-ui" --device`. `start-ui` encuentra
+   `config.toml` en `$SYSTEM_PATH/bin` aunque no se pase `--config`.
+5. Al elegir un juego, `device::run()` llama a `start_player::run` en el mismo
+   proceso. Si falla, registra el error y vuelve al menú; no termina ni escribe
+   un fichero de handoff.
+6. `Power Off`/`Reset` ejecutan `/sbin/poweroff`/`/sbin/reboot` directamente
+   (sin `-f`, para que `init` controle el PMIC), con `libc::reboot` como último
+   recurso.
 
 ## Resolución del core
 
-`LaunchPlan::Minarch` se construye en `start-launcher::plan`:
+`LaunchPlan::Player` se construye en `start-launcher::plan`:
 
 ```text
-minarch = config.launcher.minarch (o "minarch.elf")
-core    = paths.cores / <nombre resuelto>
-rom     = game.path
+core = paths.cores / <nombre resuelto>
+rom  = game.path
 ```
 
 El nombre se resuelve así:
@@ -67,43 +64,41 @@ El nombre se resuelve así:
 3. `<tag>_libretro.so` derivado del folder (`GBA` → `gba_libretro.so`).
 
 Si el valor ya termina en `.so` se usa tal cual; si no, se añade
-`_libretro.so`.
+`_libretro.so`. `mode = "minarch"` de configuraciones antiguas es un alias de
+`player`. Los planes `pak`, `mock` y `command` siguen disponibles para el
+preview de escritorio; el backend de dispositivo acepta sólo el plan nativo y
+muestra un error en el log para cualquier otro.
 
-## Por qué el segfault ocurría después de `Supported texture formats:`
+## Empaquetado y dependencias
 
-`PLAT_initVideo()` crea el renderer OpenGL ES, imprime los formatos y después
-`GFX_initShaders()` carga:
+`scripts/package-sdcard.sh` compila para `aarch64-unknown-linux-gnu` con
+`--profile device --features device --no-default-features`. Después usa
+`readelf -d` sobre `start-ui` y los seis núcleos `*_libretro.so` para:
 
-- `.system/h700/shaders/default.glsl`
-- `.system/h700/shaders/overlay.glsl`
-- `.system/h700/shaders/noshader.glsl`
+- copiar a `.system/h700/lib` únicamente las bibliotecas enlazadas;
+- descartar el runtime exclusivo de NextUI/minarch (`SDL2*`, `libmsettings`,
+  `libbatmondb`, `libgametimedb`, etc.);
+- verificar que cada `NEEDED` resuelve en esa carpeta o en la rootfs BaseOS
+  (`libc`, `libm`, `libpthread`, `libdl`, `libstdc++`, `libgcc_s`, `libz`).
 
-Sin esos archivos, `load_shader_source()` devuelve `NULL` y
-`loadShaderPragmas()` llama a `extractPragmaParameters(NULL, ...)`, que
-desreferencia el puntero. El paquete incluye los cinco `.glsl` de NextUI y la
-ruta uppercase, por lo que la secuencia observada en consola es:
+No se empaquetan `minarch.elf`, `governor.sh` ni `system.cfg`.
 
-```text
-Supported texture formats:
-...
-default shaders loaded, 3
-total startup time 923ms
-```
+## Nota histórica
 
-## Compilación musl
-
-`.cargo/config.toml` usa `lld` con `-Wl,-m,aarch64linux`. `start-platform` define
-`IoctlRequest = libc::Ioctl` para que los ioctls compilen igual con glibc
-(desarrollo) y musl (dispositivo). El binario resultante es AArch64 estático y
-stripped; no depende del toolchain ni de bibliotecas de Rust en la consola.
+El antiguo frontend `minarch.elf` necesitaba los `.glsl` de NextUI: sin
+`default.glsl`, `GFX_initShaders()` llamaba a `extractPragmaParameters(NULL, …)`
+y terminaba enseguida de imprimir `Supported texture formats:`. El paquete
+sigue incluyendo esos shaders por compatibilidad, pero el frontend nativo ya no
+depende de ese camino.
 
 ## Verificación
 
 ```sh
-sh -n dist/sdcard/.system/h700/paks/MinUI.pak/launch.sh
-find dist/sdcard -type l                  # debe estar vacío
-file dist/sdcard/.system/h700/bin/start-ui
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+./scripts/package-sdcard.sh
+sh -n dist/sdcard/.system/h700/paks/MinUI.pak/launch.sh
+readelf -d dist/sdcard/.system/h700/bin/start-ui
+readelf -d dist/sdcard/.system/h700/cores/*_libretro.so
+cargo build -p start-app --features desktop --no-default-features
 ```

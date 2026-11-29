@@ -184,9 +184,7 @@ pub struct Launcher {
     pub mock_command: String,
     /// Redirect the child's stdout/stderr to `<logs>/launch.log`.
     pub log: bool,
-    /// Path to `minarch.elf` for direct launches.
-    pub minarch: PathBuf,
-    /// Core name (without `_libretro.so`) for direct `minarch` launches.
+    /// Core name (without `_libretro.so`) for native player launches.
     pub core: String,
     /// Explicit command for `mode = "command"`. First item is the program.
     /// Placeholders: `{rom}`, `{system}`, `{core}`, `{sdcard}`, `{name}`.
@@ -202,7 +200,6 @@ impl Default for Launcher {
             strict_systems: false,
             mock_command: "sleep 1".into(),
             log: true,
-            minarch: PathBuf::new(),
             core: String::new(),
             command: Vec::new(),
             env: Vec::new(),
@@ -213,16 +210,15 @@ impl Default for Launcher {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LaunchMode {
-    /// Pak if available, then minarch if configured, then mock.
+    /// Pak if available, otherwise the in-process native player.
     #[default]
     Auto,
     /// Always run `<tag>.pak/launch.sh`.
     Pak,
-    /// Run the in-process `start-player` (native libretro core) on device
-    /// builds. Desktop builds fall back to `minarch.elf`.
+    /// Run the in-process `start-player` (native Rust libretro frontend).
+    /// Legacy `mode = "minarch"` configs deserialize to this variant.
+    #[serde(alias = "minarch")]
     Player,
-    /// Always run `minarch.elf <core> <rom>`.
-    Minarch,
     /// Simulated launch, useful on a desktop.
     Mock,
     /// Explicit command configured by the user.
@@ -235,7 +231,6 @@ impl fmt::Display for LaunchMode {
             LaunchMode::Auto => "auto",
             LaunchMode::Pak => "pak",
             LaunchMode::Player => "player",
-            LaunchMode::Minarch => "minarch",
             LaunchMode::Mock => "mock",
             LaunchMode::Command => "command",
         };
@@ -376,6 +371,24 @@ mock_command = "true"
         assert_eq!(cfg.ui.width, 640);
         assert_eq!(cfg.launcher.mode, LaunchMode::Mock);
         assert_eq!(cfg.paths.platform, "h700");
+    }
+
+    #[test]
+    fn legacy_minarch_config_still_deserializes_as_native_player() {
+        // Ancient config.toml files may carry `mode = "minarch"` and a
+        // `launcher.minarch` path. Neither may break loading: both are treated
+        // as the native Rust player and the obsolete key is ignored.
+        let cfg = Config::parse(
+            r#"
+[launcher]
+mode = "minarch"
+minarch = "/mnt/sdcard/.system/h700/bin/minarch.elf"
+"#,
+            Path::new("legacy.toml"),
+        )
+        .unwrap();
+        assert_eq!(cfg.launcher.mode, LaunchMode::Player);
+        assert_eq!(cfg.launcher.mode.to_string(), "player");
     }
 
     #[test]

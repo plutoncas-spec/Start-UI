@@ -194,6 +194,14 @@ impl EvdevInput {
             }
         }
     }
+
+    /// Descarta todos los eventos pendientes. Se usa justo después de un
+    /// `resume` para que el soltar de `Power` que despertó el kernel no se
+    /// interprete como una nueva pulsación.
+    pub fn drain(&mut self) {
+        let mut discarded = Vec::new();
+        self.poll(&mut discarded);
+    }
 }
 
 impl Drop for EvdevInput {

@@ -10,8 +10,8 @@ pub enum LaunchPlan {
         rom: PathBuf,
         tag: String,
     },
-    Minarch {
-        minarch: PathBuf,
+    /// Native `start-player` launch, run in-process by the device backend.
+    Player {
         core: PathBuf,
         rom: PathBuf,
     },
@@ -28,9 +28,9 @@ impl LaunchPlan {
     pub fn describe(&self) -> String {
         match self {
             LaunchPlan::Pak { script, .. } => format!("pak {}", script.display()),
-            LaunchPlan::Minarch { core, .. } => {
+            LaunchPlan::Player { core, .. } => {
                 format!(
-                    "minarch {}",
+                    "native player {}",
                     core.file_name().unwrap_or_default().to_string_lossy()
                 )
             }
@@ -42,8 +42,9 @@ impl LaunchPlan {
 
 /// Pick the emulator entry point for a game.
 ///
-/// `auto` prefers a NextUI-compatible pak, then a configured `minarch`, and
-/// finally a mock command so the handoff can be exercised on a desktop.
+/// `auto` prefers a compatible pak and otherwise selects the native Rust
+/// player. `player` always selects the native player; `mock`/`command` remain
+/// available for the desktop preview and tests.
 pub fn resolve(
     config: &Config,
     paths: &ResolvedPaths,
@@ -60,9 +61,8 @@ pub fn resolve(
                 tag: system.tag.clone(),
             })
             .ok_or_else(|| LaunchError::MissingPak(system.tag.clone())),
-        // The device backend runs this plan through start-player; other
-        // backends hand the same core/ROM pair to minarch.
-        LaunchMode::Player | LaunchMode::Minarch => Ok(minarch_plan(config, paths, system, game)),
+        // The device backend runs this plan in-process through start-player.
+        LaunchMode::Player => Ok(player_plan(config, paths, system, game)),
         LaunchMode::Mock => mock_plan(config),
         LaunchMode::Command => command_plan(config, paths, system, game),
         LaunchMode::Auto => {
@@ -72,10 +72,8 @@ pub fn resolve(
                     rom: game.path.clone(),
                     tag: system.tag.clone(),
                 })
-            } else if !config.launcher.minarch.as_os_str().is_empty() {
-                Ok(minarch_plan(config, paths, system, game))
             } else {
-                mock_plan(config)
+                Ok(player_plan(config, paths, system, game))
             }
         }
     }
@@ -97,17 +95,7 @@ pub fn pak_script(paths: &ResolvedPaths, tag: &str) -> Option<PathBuf> {
     internal.is_file().then_some(internal)
 }
 
-fn minarch_plan(
-    config: &Config,
-    paths: &ResolvedPaths,
-    system: &System,
-    game: &Game,
-) -> LaunchPlan {
-    let minarch = if config.launcher.minarch.as_os_str().is_empty() {
-        PathBuf::from("minarch.elf")
-    } else {
-        config.launcher.minarch.clone()
-    };
+fn player_plan(config: &Config, paths: &ResolvedPaths, system: &System, game: &Game) -> LaunchPlan {
     // `[cores]` is the primary source. `launcher.core` remains a global
     // fallback, and the tag-derived name keeps older configurations working.
     let core_name = config
@@ -125,8 +113,7 @@ fn minarch_plan(
     } else {
         format!("{core_name}_libretro.so")
     };
-    LaunchPlan::Minarch {
-        minarch,
+    LaunchPlan::Player {
         core: paths.cores.join(core_file),
         rom: game.path.clone(),
     }
@@ -221,21 +208,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_falls_back_to_mock() {
+    fn auto_falls_back_to_the_native_player() {
         let (_temp, config, paths, system, game) = fixture();
-        let plan = resolve(&config, &paths, &system, &game).unwrap();
-        assert!(matches!(plan, LaunchPlan::Mock { .. }));
-    }
-
-    #[test]
-    fn player_resolves_the_same_core_and_rom() {
-        let (_temp, mut config, paths, system, game) = fixture();
-        config.launcher.mode = LaunchMode::Player;
         let plan = resolve(&config, &paths, &system, &game).unwrap();
         assert_eq!(
             plan,
-            LaunchPlan::Minarch {
-                minarch: PathBuf::from("minarch.elf"),
+            LaunchPlan::Player {
                 core: paths.cores.join("mgba_libretro.so"),
                 rom: game.path.clone(),
             }
@@ -243,13 +221,27 @@ mod tests {
     }
 
     #[test]
-    fn minarch_uses_the_default_core_for_the_tag() {
+    fn player_resolves_the_native_core_and_rom() {
         let (_temp, mut config, paths, system, game) = fixture();
-        config.launcher.mode = LaunchMode::Minarch;
-        config.launcher.minarch = PathBuf::from("/bin/true");
+        config.launcher.mode = LaunchMode::Player;
+        let plan = resolve(&config, &paths, &system, &game).unwrap();
+        assert_eq!(
+            plan,
+            LaunchPlan::Player {
+                core: paths.cores.join("mgba_libretro.so"),
+                rom: game.path.clone(),
+            }
+        );
+        assert!(plan.describe().contains("native player"));
+    }
+
+    #[test]
+    fn player_uses_the_default_core_for_the_tag() {
+        let (_temp, mut config, paths, system, game) = fixture();
+        config.launcher.mode = LaunchMode::Player;
         let plan = resolve(&config, &paths, &system, &game).unwrap();
         match plan {
-            LaunchPlan::Minarch { core, .. } => {
+            LaunchPlan::Player { core, .. } => {
                 assert!(core.ends_with("mgba_libretro.so"));
             }
             other => panic!("unexpected plan: {other:?}"),
@@ -259,12 +251,12 @@ mod tests {
     #[test]
     fn configured_core_overrides_tag_and_global_fallback() {
         let (_temp, mut config, paths, system, game) = fixture();
-        config.launcher.mode = LaunchMode::Minarch;
+        config.launcher.mode = LaunchMode::Player;
         config.launcher.core = "default_libretro.so".into();
         config.cores.insert("GBA".into(), "mgba_libretro.so".into());
         let plan = resolve(&config, &paths, &system, &game).unwrap();
         match plan {
-            LaunchPlan::Minarch { core, .. } => {
+            LaunchPlan::Player { core, .. } => {
                 assert!(core.ends_with("mgba_libretro.so"));
             }
             other => panic!("unexpected plan: {other:?}"),
@@ -274,7 +266,7 @@ mod tests {
     #[test]
     fn configured_core_matches_tag_case_insensitively() {
         let (_temp, mut config, paths, system, game) = fixture();
-        config.launcher.mode = LaunchMode::Minarch;
+        config.launcher.mode = LaunchMode::Player;
         config.cores.insert("GBA".into(), "mgba_libretro.so".into());
         let lowercase_tag = System {
             tag: "gba".into(),
@@ -282,7 +274,7 @@ mod tests {
         };
         let plan = resolve(&config, &paths, &lowercase_tag, &game).unwrap();
         match plan {
-            LaunchPlan::Minarch { core, .. } => {
+            LaunchPlan::Player { core, .. } => {
                 assert!(core.ends_with("mgba_libretro.so"));
             }
             other => panic!("unexpected plan: {other:?}"),

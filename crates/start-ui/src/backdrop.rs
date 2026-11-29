@@ -127,7 +127,10 @@ pub struct CoverCache {
 
 impl CoverCache {
     pub fn none() -> Self {
-        Self { path: None, image: None }
+        Self {
+            path: None,
+            image: None,
+        }
     }
 
     pub fn image(&self) -> Option<&CoverImage> {
@@ -164,8 +167,12 @@ pub fn find_cover(rom: &Path) -> Option<PathBuf> {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.is_file()
-                && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(&stem))
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&stem))
         })
         .collect();
     candidates.sort();
@@ -201,7 +208,11 @@ pub fn decode_scaled_png(path: &Path, width: u32, height: u32) -> Option<CoverIm
         width as usize,
         height as usize,
     );
-    Some(CoverImage { width, height, rgba })
+    Some(CoverImage {
+        width,
+        height,
+        rgba,
+    })
 }
 
 /// Escala `nearest` conservando el aspecto y centrando sobre negro opaco.
@@ -387,6 +398,9 @@ mod tests {
         let top = (40 - scaled_h) / 2;
         assert!(top > 0);
         let first_content_y = top * 40 * 4;
-        assert_eq!(&out[first_content_y..first_content_y + 4], &[220, 10, 30, 255]);
+        assert_eq!(
+            &out[first_content_y..first_content_y + 4],
+            &[220, 10, 30, 255]
+        );
     }
 }

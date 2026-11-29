@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["desktop"]
 desktop = ["dep:winit", "dep:softbuffer", "dep:gilrs"]
-device = []
+device = ["dep:libloading"]
 
 [dependencies]
 start-core.workspace = true
@@ -16,7 +16,11 @@ start-gfx.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 log.workspace = true
+libloading = { version = "0.8", optional = true }
 
 winit = { workspace = true, optional = true }
 softbuffer = { workspace = true, optional = true }
 gilrs = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

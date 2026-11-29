@@ -1812,10 +1812,12 @@ version = "0.1.0"
 dependencies = [
  "gilrs",
  "libc",
+ "libloading",
  "log",
  "softbuffer",
  "start-core",
  "start-gfx",
+ "tempfile",
  "thiserror 2.0.21",
  "winit",
 ]

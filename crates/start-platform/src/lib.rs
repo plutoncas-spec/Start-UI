@@ -3,6 +3,7 @@
 //! The desktop feature is only compiled for the host; the device feature only
 //! depends on `libc` and is safe to cross-compile to aarch64.
 
+pub mod governor;
 pub mod hal;
 pub mod system;
 
@@ -15,10 +16,12 @@ pub mod device;
 #[cfg(not(any(feature = "desktop", feature = "device")))]
 compile_error!("enable the `desktop` or `device` feature of start-platform");
 
-pub use hal::{Hal, HalError, MockHal};
+pub use hal::{
+    bluez, netlink, rfkill, set_system_volume, system_volume, wpa_ctrl, Hal, HalError, MockHal,
+};
 
 #[cfg(feature = "device")]
-pub use hal::{set_system_volume, LinuxHal};
+pub use hal::LinuxHal;
 
 /// Errors from a window, framebuffer or input backend.
 #[derive(Debug, thiserror::Error)]

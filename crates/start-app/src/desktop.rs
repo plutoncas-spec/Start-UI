@@ -86,7 +86,9 @@ impl App {
     }
 
     fn save_sim_state(&self) {
-        let Some(path) = &self.sim_state else { return; };
+        let Some(path) = &self.sim_state else {
+            return;
+        };
         let nav = self.session.state.navigation();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -254,9 +256,13 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 if self.launch.is_none() {
                     let now = Instant::now();
-                    self.session.draw(now);
+                    if !self.session.suspended {
+                        self.session.draw(now);
+                        self.session.state.dirty = false;
+                    }
+                    // Presenta siempre el último frame: mientras está
+                    // "suspendida" la ventana permanece visible sin texto.
                     self.present();
-                    self.session.state.dirty = false;
                 }
             }
             WindowEvent::Focused(true) => {
@@ -283,11 +289,22 @@ impl ApplicationHandler for App {
             poll_gamepad(gilrs, &mut self.gamepad, &mut self.session.input);
         }
 
-        let outcome = self.session.handle_input(now);
+        let input = self.session.handle_input(now);
         self.session.tick(now);
         self.session.refresh_status(now);
+        let outcome = if matches!(input, Outcome::None) {
+            self.session.poll_screen_timeout(now)
+        } else {
+            input
+        };
 
         match outcome {
+            Outcome::Suspend => {
+                // La ventana sigue abierta y conserva el último frame: no hay
+                // cortina de texto. Sólo vuelve con un toque de Power.
+                self.session.mark_suspended();
+                log::info!("desktop preview: suspended (press Power to wake)");
+            }
             Outcome::Quit => {
                 self.save_sim_state();
                 event_loop.exit();
@@ -310,7 +327,8 @@ impl ApplicationHandler for App {
         }
 
         let osd_active = self.session.state.osd.visible(now).is_some();
-        let redraw = self.session.state.dirty || self.session.config.ui.always_redraw || osd_active;
+        let redraw = !self.session.suspended
+            && (self.session.state.dirty || self.session.config.ui.always_redraw || osd_active);
         if redraw {
             if let Some(window) = &self.window {
                 window.request_redraw();

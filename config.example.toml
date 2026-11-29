@@ -5,7 +5,7 @@
 # $SDCARD_PATH from launch.sh wins over this value on device.
 sdcard = "/mnt/sdcard"
 roms = "/mnt/sdcard/Roms"
-# Kept for compatibility with NextUI-style paks; unused in mode = "minarch".
+# Kept for compatibility with optional paks; unused in mode = "player".
 emus = "/mnt/sdcard/Emus/h700"
 cores = "/mnt/sdcard/.system/h700/cores"
 userdata = "/mnt/sdcard/.system/h700/userdata"
@@ -14,11 +14,11 @@ platform = "h700"
 device = "rg34xx"
 
 [launcher]
-# auto | pak | minarch | mock | command
-mode = "minarch"
+# auto | pak | player | mock | command
+# Legacy "minarch" is accepted and treated as "player".
+mode = "player"
 strict_systems = false
 log = true
-minarch = "/mnt/sdcard/.system/h700/bin/minarch.elf"
 
 # Global fallback when a ROM folder tag has no [cores] entry.
 # "gba" resolves to gba_libretro.so; "gba_libretro.so" is used verbatim.

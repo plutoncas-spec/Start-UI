@@ -1,0 +1,334 @@
+//! Control nativo del gobernador CPU/GPU de H700.
+//!
+//! Reemplaza `governor.sh` de NextUI sin lanzar `sh` ni `coreutils`: lee las
+//! frecuencias disponibles desde sysfs, calculate `min`/`mid`/`max` en Rust y
+//! escribe el gobernador y la ventana de frecuencias. La ausencia de nodos en
+//! escritorio (o en un kernel que no expone devfreq) es un no-op seguro.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+const POLICY0: &str = "/sys/devices/system/cpu/cpufreq/policy0";
+const CPU0: &str = "/sys/devices/system/cpu/cpu0/cpufreq";
+const DEVFREQ: &str = "/sys/class/devfreq";
+
+/// Modos expuestos por el antiguo `governor.sh`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuMode {
+    Auto,
+    Performance,
+    Powersave,
+}
+
+impl CpuMode {
+    /// Nombre usado por la UI y los logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Performance => "performance",
+            Self::Powersave => "powersave",
+        }
+    }
+
+    /// Gobernador exacto que escribía el script de NextUI.
+    pub fn governor(self) -> &'static str {
+        match self {
+            Self::Auto => "schedutil",
+            Self::Performance => "performance",
+            Self::Powersave => "conservative",
+        }
+    }
+
+    fn caps_at_mid(self) -> bool {
+        matches!(self, Self::Powersave)
+    }
+
+    fn gpu_floor_is_min(self) -> bool {
+        matches!(self, Self::Powersave)
+    }
+}
+
+/// Frecuencias H700 ordenadas, con el mismo criterio que `governor.sh`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frequencies {
+    pub min: u32,
+    pub mid: u32,
+    pub max: u32,
+}
+
+impl Frequencies {
+    /// Parsea `scaling_available_frequencies` / `available_frequencies`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut values: Vec<u32> = text
+            .split_whitespace()
+            .filter_map(|value| value.parse().ok())
+            .collect();
+        values.sort_unstable();
+        values.dedup();
+        let min = *values.first()?;
+        let max = *values.last()?;
+        // El script calcula MID=((COUNT+1)/2) en base 1.
+        let mid = values[values.len().div_ceil(2) - 1];
+        Some(Self { min, mid, max })
+    }
+
+    fn cap(self, mode: CpuMode) -> u32 {
+        if mode.caps_at_mid() {
+            self.mid
+        } else {
+            self.max
+        }
+    }
+}
+
+/// Aplica un modo a todos los nodos H700 disponibles. Nunca falla por nodos
+/// ausentes; sí informa de escrituras que no se pueden verificar.
+pub fn apply(mode: CpuMode) -> io::Result<()> {
+    let policy0 = apply_policy(mode, Path::new(POLICY0))?;
+    let cpu0 = apply_policy(mode, Path::new(CPU0))?;
+    let gpu = apply_gpu_floors(mode, Path::new(DEVFREQ));
+    if !policy0 && !cpu0 && gpu == 0 {
+        log::debug!(
+            "governor: no H700 cpufreq/devfreq nodes for {}; nothing to apply",
+            mode.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn apply_policy(mode: CpuMode, dir: &Path) -> io::Result<bool> {
+    let frequencies_path = dir.join("scaling_available_frequencies");
+    let text = match fs::read_to_string(&frequencies_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some(frequencies) = Frequencies::parse(&text) else {
+        return Ok(false);
+    };
+    let cap = frequencies.cap(mode).to_string();
+    write_optional(&dir.join("scaling_governor"), mode.governor())?;
+    write_optional(&dir.join("scaling_min_freq"), &frequencies.min.to_string())?;
+    write_optional(&dir.join("scaling_max_freq"), &cap)?;
+    verify_policy(mode, dir, frequencies.min, &cap)?;
+    Ok(true)
+}
+
+fn verify_policy(mode: CpuMode, dir: &Path, min: u32, max: &str) -> io::Result<()> {
+    if let Some(actual) = read_optional(&dir.join("scaling_governor"))? {
+        if actual != mode.governor() {
+            return Err(io::Error::other(format!(
+                "{}: governor is '{actual}', expected '{}'",
+                dir.display(),
+                mode.governor()
+            )));
+        }
+    }
+    if let Some(actual) = read_optional(&dir.join("scaling_min_freq"))? {
+        if actual != min.to_string() {
+            return Err(io::Error::other(format!(
+                "{}: min_freq is '{actual}', expected '{min}'",
+                dir.display()
+            )));
+        }
+    }
+    if let Some(actual) = read_optional(&dir.join("scaling_max_freq"))? {
+        if actual != max {
+            return Err(io::Error::other(format!(
+                "{}: max_freq is '{actual}', expected '{max}'",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn apply_gpu_floors(mode: CpuMode, root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut applied = 0;
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("gpu")
+        {
+            continue;
+        }
+        let dir = entry.path();
+        if let Some(floor) = apply_gpu_floor(mode, &dir) {
+            applied += 1;
+            log::debug!("governor: {} min_freq={floor}", dir.display());
+        }
+    }
+    applied
+}
+
+fn apply_gpu_floor(mode: CpuMode, dir: &Path) -> Option<u32> {
+    let text = fs::read_to_string(dir.join("available_frequencies")).ok()?;
+    let frequencies = Frequencies::parse(&text)?;
+    let floor = if mode.gpu_floor_is_min() {
+        frequencies.min
+    } else {
+        frequencies.max
+    };
+    let path = dir.join("min_freq");
+    if !write_optional(&path, &floor.to_string()).ok()? {
+        return None;
+    }
+    let actual = read_optional(&path).ok()??.parse::<u32>().ok()?;
+    if actual != floor {
+        log::warn!(
+            "governor: {} reports {actual}, expected {floor}",
+            path.display()
+        );
+        return None;
+    }
+    Some(floor)
+}
+
+fn write_optional(path: &Path, value: &str) -> io::Result<bool> {
+    match fs::write(path, value.as_bytes()) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim().to_string())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes_match_the_nextui_script() {
+        assert_eq!(CpuMode::Auto.governor(), "schedutil");
+        assert_eq!(CpuMode::Performance.governor(), "performance");
+        assert_eq!(CpuMode::Powersave.governor(), "conservative");
+        assert_eq!(CpuMode::Auto.as_str(), "auto");
+        assert_eq!(CpuMode::Performance.as_str(), "performance");
+        assert_eq!(CpuMode::Powersave.as_str(), "powersave");
+    }
+
+    #[test]
+    fn frequencies_sort_select_mid_and_cap_powersave() {
+        let frequencies = Frequencies::parse("300000 100000 200000\n").unwrap();
+        assert_eq!(frequencies.min, 100_000);
+        assert_eq!(frequencies.mid, 200_000);
+        assert_eq!(frequencies.max, 300_000);
+        assert_eq!(frequencies.cap(CpuMode::Powersave), 200_000);
+        assert_eq!(frequencies.cap(CpuMode::Auto), 300_000);
+
+        let even = Frequencies::parse("400000 100000 300000 200000").unwrap();
+        assert_eq!(even.mid, 200_000);
+        assert!(Frequencies::parse("bogus\n").is_none());
+        assert_eq!(Frequencies::parse("100000 100000").unwrap().min, 100_000);
+    }
+
+    #[test]
+    fn policy_writes_and_verifies_governor_and_frequency_window() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("policy0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("scaling_available_frequencies"),
+            "600000 1000000 1500000\n",
+        )
+        .unwrap();
+        for name in ["scaling_governor", "scaling_min_freq", "scaling_max_freq"] {
+            fs::write(dir.join(name), "0\n").unwrap();
+        }
+
+        assert!(apply_policy(CpuMode::Performance, &dir).unwrap());
+        assert_eq!(
+            read_optional(&dir.join("scaling_governor"))
+                .unwrap()
+                .unwrap(),
+            "performance"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_min_freq"))
+                .unwrap()
+                .unwrap(),
+            "600000"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_max_freq"))
+                .unwrap()
+                .unwrap(),
+            "1500000"
+        );
+
+        assert!(apply_policy(CpuMode::Powersave, &dir).unwrap());
+        assert_eq!(
+            read_optional(&dir.join("scaling_governor"))
+                .unwrap()
+                .unwrap(),
+            "conservative"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_max_freq"))
+                .unwrap()
+                .unwrap(),
+            "1000000"
+        );
+    }
+
+    #[test]
+    fn absent_sysfs_nodes_are_a_safe_noop() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!apply_policy(CpuMode::Auto, &root.path().join("missing")).unwrap());
+        assert_eq!(
+            apply_gpu_floors(CpuMode::Performance, &root.path().join("devfreq")),
+            0
+        );
+    }
+
+    #[test]
+    fn gpu_floor_pins_max_or_min_like_nextui() {
+        let root = tempfile::tempdir().unwrap();
+        let gpu = root.path().join("devfreq");
+        let device = gpu.join("ffb0000.gpu");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(
+            device.join("available_frequencies"),
+            "300000 500000 800000\n",
+        )
+        .unwrap();
+        fs::write(device.join("min_freq"), "0\n").unwrap();
+
+        assert_eq!(
+            apply_gpu_floor(CpuMode::Performance, &device),
+            Some(800_000)
+        );
+        assert_eq!(
+            read_optional(&device.join("min_freq")).unwrap().unwrap(),
+            "800000"
+        );
+        assert_eq!(apply_gpu_floor(CpuMode::Powersave, &device), Some(300_000));
+        assert_eq!(
+            read_optional(&device.join("min_freq")).unwrap().unwrap(),
+            "300000"
+        );
+    }
+
+    #[test]
+    fn failed_verification_is_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("policy0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("scaling_governor"), "powersave\n").unwrap();
+        let error = verify_policy(CpuMode::Performance, &dir, 100_000, "200000").unwrap_err();
+        assert!(error.to_string().contains("expected 'performance'"));
+    }
+}

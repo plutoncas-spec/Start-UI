@@ -10,6 +10,21 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(feature = "device")]
+use std::ffi::CString;
+#[cfg(feature = "device")]
+use std::fs;
+#[cfg(feature = "device")]
+use std::path::PathBuf;
+#[cfg(feature = "device")]
+use std::time::Instant;
+
+#[cfg(feature = "device")]
+use start_core::UserSettings;
+
+#[cfg(feature = "device")]
+use crate::hal::{Hal, LinuxHal};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
     Reset,
@@ -25,10 +40,210 @@ impl PowerAction {
     }
 }
 
-/// Written before the standard command runs. `launch.sh` checks it as soon as
-/// `start-ui` exits and stops its boot loop, so it cannot relaunch the UI
-/// while `init` is shutting the console down.
-pub const DONE_SENTINEL: &str = "/tmp/start-ui-power-action";
+/// Kernel entry point used for suspend (`echo mem > /sys/power/state`).
+pub const SUSPEND_STATE_PATH: &str = "/sys/power/state";
+pub const SUSPEND_STATE: &str = "mem";
+
+/// H700 hardware nodes mirrored from the stock suspend path. Every write is
+/// optional: a missing node (desktop preview, non-RGB board, non-SP kernel)
+/// must never make the UI panic.
+pub const FB_BLANK_PATH: &str = "/sys/class/graphics/fb0/blank";
+pub const WORK_LED_PATH: &str = "/sys/class/power_supply/axp2202-battery/work_led";
+pub const MCU_PWR_PATH: &str = "/sys/class/power_supply/axp2202-battery/mcu_pwr";
+pub const OS_SLEEP_PATH: &str = "/sys/class/power_supply/axp2202-battery/os_sleep";
+
+#[cfg(feature = "device")]
+const DISP_DEVICE: &str = "/dev/disp";
+#[cfg(feature = "device")]
+const DISP_LCD_SET_BRIGHTNESS: libc::Ioctl = 0x102;
+#[cfg(feature = "device")]
+const SUSPEND_RETRIES: u8 = 5;
+#[cfg(feature = "device")]
+const SUSPEND_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(feature = "device")]
+const SUSPEND_FALSE_NEGATIVE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Suspend to RAM and restore the H700 display/LED/radio state before returning.
+///
+/// On the device build this is a native implementation: no external suspend
+/// script is invoked. The RAII guard restores hardware even if a write fails
+/// or the kernel reports a false-negative wake. The desktop build keeps the
+/// same signature but performs no hardware access.
+#[cfg(feature = "device")]
+pub fn suspend(brightness: u8) -> io::Result<()> {
+    // Armed before the first write so an error during preparation still
+    // restores blank, LEDs, brightness and radios.
+    let _restore = SuspendGuard::new(brightness);
+
+    set_raw_brightness(0);
+    write_optional(FB_BLANK_PATH, "1");
+    write_optional(WORK_LED_PATH, "0");
+    write_optional(MCU_PWR_PATH, "0");
+    // Super Standby. Non-SP kernels do not expose the attribute and already
+    // suspend the USB controller fully, so this write is best-effort.
+    write_optional(OS_SLEEP_PATH, "16");
+
+    sync_storage();
+    write_suspend_state()?;
+
+    log::info!("H700 suspend: awake, restoring display and radios");
+    Ok(())
+}
+
+#[cfg(not(feature = "device"))]
+pub fn suspend(brightness: u8) -> io::Result<()> {
+    log::warn!(
+        "system::suspend is a desktop no-op (brightness={brightness}); no hardware was touched"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "device")]
+struct SuspendGuard {
+    brightness: u8,
+    armed: bool,
+}
+
+#[cfg(feature = "device")]
+impl SuspendGuard {
+    fn new(brightness: u8) -> Self {
+        Self {
+            brightness,
+            armed: true,
+        }
+    }
+}
+
+#[cfg(feature = "device")]
+impl Drop for SuspendGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+
+        write_optional(MCU_PWR_PATH, "1");
+        write_optional(WORK_LED_PATH, "1");
+        write_optional(FB_BLANK_PATH, "0");
+
+        if let Err(error) = restore_brightness(self.brightness) {
+            log::warn!("cannot restore brightness after suspend: {error}");
+        }
+        restore_radios();
+    }
+}
+
+#[cfg(feature = "device")]
+fn write_optional(path: &str, value: &str) {
+    match fs::write(path, value.as_bytes()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            log::debug!("suspend: {path} is absent, skipping");
+        }
+        Err(error) => log::warn!("suspend: cannot write {value} to {path}: {error}"),
+    }
+}
+
+#[cfg(feature = "device")]
+fn set_raw_brightness(raw: u32) {
+    let Ok(path) = CString::new(DISP_DEVICE) else {
+        return;
+    };
+    // SAFETY: `path` is NUL-terminated and the fd is always closed below.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if fd < 0 {
+            log::debug!("suspend: {DISP_DEVICE} is absent, skipping raw brightness off");
+            return;
+        }
+        let mut param: [libc::c_ulong; 4] = [0, raw as libc::c_ulong, 0, 0];
+        let result = libc::ioctl(fd, DISP_LCD_SET_BRIGHTNESS, param.as_mut_ptr());
+        libc::close(fd);
+        if result < 0 {
+            log::warn!(
+                "suspend: DISP_LCD_SET_BRIGHTNESS failed: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "device")]
+fn restore_brightness(level: u8) -> io::Result<()> {
+    let mut hal = LinuxHal::new();
+    hal.set_brightness(level)
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+#[cfg(feature = "device")]
+fn userdata_dir() -> PathBuf {
+    std::env::var_os("USERDATA_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.system/h700/userdata"))
+}
+
+#[cfg(feature = "device")]
+fn restore_radios() {
+    let Some(settings) = UserSettings::load(&userdata_dir()) else {
+        log::debug!("suspend: no Start-UI settings found; radios left as the kernel restored them");
+        return;
+    };
+    let mut hal = LinuxHal::new();
+    // Both setters now delegate exclusively to the native controllers:
+    // rfkill + netlink + wpa_ctrl for Wi-Fi, rfkill + D-Bus/BlueZ for
+    // Bluetooth. No wifi_init.sh, wpa_cli, rfkill CLI or bluetoothctl is used.
+    if let Err(error) = hal.set_wifi(settings.wifi) {
+        log::warn!("cannot restore Wi-Fi after suspend: {error}");
+    }
+    if let Err(error) = hal.set_bluetooth(settings.bluetooth) {
+        log::warn!("cannot restore Bluetooth after suspend: {error}");
+    }
+}
+
+#[cfg(feature = "device")]
+fn sync_storage() {
+    // SAFETY: libc::sync is a synchronous flush with no arguments. Native
+    // call only: no `sync` subprocess is spawned before suspend.
+    unsafe {
+        libc::sync();
+    }
+}
+
+#[cfg(feature = "device")]
+fn write_suspend_state() -> io::Result<()> {
+    if let Ok(state) = fs::read_to_string(SUSPEND_STATE_PATH) {
+        log::info!("H700 power states: {}", state.trim());
+    }
+
+    let mut last_error = None;
+    for attempt in 1..=SUSPEND_RETRIES {
+        let started = Instant::now();
+        match fs::write(SUSPEND_STATE_PATH, SUSPEND_STATE.as_bytes()) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let elapsed = started.elapsed();
+                let message = error.to_string();
+                last_error = Some(error);
+                // The kernel may sleep correctly but still report an error on
+                // resume. Only a quick failure is worth retrying.
+                if elapsed >= SUSPEND_FALSE_NEGATIVE {
+                    log::warn!(
+                        "suspend returned after {elapsed:?}; treating it as a false negative"
+                    );
+                    return Ok(());
+                }
+                log::warn!(
+                    "suspend attempt {attempt}/{SUSPEND_RETRIES} failed after {elapsed:?}: {message}"
+                );
+                if attempt < SUSPEND_RETRIES {
+                    std::thread::sleep(SUSPEND_RETRY_DELAY);
+                }
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| io::Error::other("suspend state write failed")))
+}
 
 /// The only user-space entry points allowed: no `-f`, so `init` keeps control.
 pub fn power_command(action: PowerAction) -> &'static str {
@@ -38,50 +253,32 @@ pub fn power_command(action: PowerAction) -> &'static str {
     }
 }
 
-fn write_done_sentinel() -> io::Result<()> {
-    std::fs::write(DONE_SENTINEL, b"1")
-}
-
-fn remove_done_sentinel() {
-    let _ = std::fs::remove_file(DONE_SENTINEL);
-}
-
-/// Flush storage, mark the loop, then ask `init` to reboot or power off.
+/// Flush storage, then ask `init` to reboot or power off directly.
 /// `libc::reboot` is only a last resort when the standard binaries are absent.
-/// On failure the sentinel is removed so the UI can keep running.
+/// Minimal `launch.sh` only execs the UI, so no `/tmp` sentinel is involved.
 pub fn perform(action: PowerAction) -> io::Result<()> {
-    let _ = Command::new("sync").status();
+    // Native flush: the old `sync` subprocess added a fork on every power action.
     #[cfg(unix)]
     unsafe {
         libc::sync();
     }
 
-    // The marker must exist before the command, because a successful reboot
-    // normally never returns to this process.
-    write_done_sentinel()?;
-
     let program = power_command(action);
     if Path::new(program).exists() {
-        match Command::new(program).status() {
+        return match Command::new(program).status() {
             Ok(status) if status.success() => {
                 log::info!(
                     "{} via {program} accepted; waiting for init",
                     action.as_str()
                 );
-                return Ok(());
+                Ok(())
             }
-            Ok(status) => {
-                remove_done_sentinel();
-                return Err(io::Error::other(format!(
-                    "{} via {program} returned {status}",
-                    action.as_str()
-                )));
-            }
-            Err(error) => {
-                remove_done_sentinel();
-                return Err(error);
-            }
-        }
+            Ok(status) => Err(io::Error::other(format!(
+                "{} via {program} returned {status}",
+                action.as_str()
+            ))),
+            Err(error) => Err(error),
+        };
     }
 
     #[cfg(target_os = "linux")]
@@ -95,14 +292,11 @@ pub fn perform(action: PowerAction) -> io::Result<()> {
             libc::sync();
             libc::reboot(how);
         }
-        let error = io::Error::last_os_error();
-        remove_done_sentinel();
-        Err(error)
+        Err(io::Error::last_os_error())
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        remove_done_sentinel();
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "power actions are only implemented on Linux",
@@ -127,7 +321,31 @@ mod tests {
     }
 
     #[test]
-    fn both_actions_stop_the_launch_loop() {
-        assert_eq!(DONE_SENTINEL, "/tmp/start-ui-power-action");
+    fn power_actions_use_absolute_init_binaries_without_a_tmp_handoff() {
+        // Minimal launch.sh execs the UI once; power actions must be direct.
+        for action in [PowerAction::Reset, PowerAction::PowerOff] {
+            let program = power_command(action);
+            assert!(program.starts_with("/sbin/"));
+            assert!(!program.contains(' '));
+        }
+    }
+
+    #[test]
+    fn suspend_uses_the_kernel_mem_state() {
+        assert_eq!(SUSPEND_STATE_PATH, "/sys/power/state");
+        assert_eq!(SUSPEND_STATE, "mem");
+        assert_eq!(FB_BLANK_PATH, "/sys/class/graphics/fb0/blank");
+        assert_eq!(
+            WORK_LED_PATH,
+            "/sys/class/power_supply/axp2202-battery/work_led"
+        );
+        assert_eq!(
+            MCU_PWR_PATH,
+            "/sys/class/power_supply/axp2202-battery/mcu_pwr"
+        );
+        assert_eq!(
+            OS_SLEEP_PATH,
+            "/sys/class/power_supply/axp2202-battery/os_sleep"
+        );
     }
 }

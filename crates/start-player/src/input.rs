@@ -35,7 +35,9 @@ pub fn retro_mask(button: Button) -> ButtonMask {
 /// `logical` es el ID RETRO_DEVICE_JOYPAD que se entrega al core.
 pub fn retro_mask_for(physical: Button, logical: Button) -> ButtonMask {
     match physical {
-        Button::Menu | Button::VolumeUp | Button::VolumeDown | Button::Power => ButtonMask::default(),
+        Button::Menu | Button::VolumeUp | Button::VolumeDown | Button::Power => {
+            ButtonMask::default()
+        }
         _ => match logical {
             Button::Up => ButtonMask::UP,
             Button::Down => ButtonMask::DOWN,
@@ -51,7 +53,9 @@ pub fn retro_mask_for(physical: Button, logical: Button) -> ButtonMask {
             Button::R2 => ButtonMask::R2,
             Button::Select => ButtonMask::SELECT,
             Button::Start => ButtonMask::START,
-            Button::Menu | Button::VolumeUp | Button::VolumeDown | Button::Power => ButtonMask::default(),
+            Button::Menu | Button::VolumeUp | Button::VolumeDown | Button::Power => {
+                ButtonMask::default()
+            }
         },
     }
 }
@@ -87,37 +91,69 @@ pub struct Mapping {
 }
 
 pub const DEFAULT_MAPPINGS: [Mapping; 14] = [
-    Mapping { physical: Button::A, logical: Button::A },
-    Mapping { physical: Button::B, logical: Button::B },
-    Mapping { physical: Button::X, logical: Button::X },
-    Mapping { physical: Button::Y, logical: Button::Y },
-    Mapping { physical: Button::L1, logical: Button::L1 },
-    Mapping { physical: Button::R1, logical: Button::R1 },
-    Mapping { physical: Button::L2, logical: Button::L2 },
-    Mapping { physical: Button::R2, logical: Button::R2 },
-    Mapping { physical: Button::Start, logical: Button::Start },
-    Mapping { physical: Button::Select, logical: Button::Select },
-    Mapping { physical: Button::Up, logical: Button::Up },
-    Mapping { physical: Button::Down, logical: Button::Down },
-    Mapping { physical: Button::Left, logical: Button::Left },
-    Mapping { physical: Button::Right, logical: Button::Right },
+    Mapping {
+        physical: Button::A,
+        logical: Button::A,
+    },
+    Mapping {
+        physical: Button::B,
+        logical: Button::B,
+    },
+    Mapping {
+        physical: Button::X,
+        logical: Button::X,
+    },
+    Mapping {
+        physical: Button::Y,
+        logical: Button::Y,
+    },
+    Mapping {
+        physical: Button::L1,
+        logical: Button::L1,
+    },
+    Mapping {
+        physical: Button::R1,
+        logical: Button::R1,
+    },
+    Mapping {
+        physical: Button::L2,
+        logical: Button::L2,
+    },
+    Mapping {
+        physical: Button::R2,
+        logical: Button::R2,
+    },
+    Mapping {
+        physical: Button::Start,
+        logical: Button::Start,
+    },
+    Mapping {
+        physical: Button::Select,
+        logical: Button::Select,
+    },
+    Mapping {
+        physical: Button::Up,
+        logical: Button::Up,
+    },
+    Mapping {
+        physical: Button::Down,
+        logical: Button::Down,
+    },
+    Mapping {
+        physical: Button::Left,
+        logical: Button::Left,
+    },
+    Mapping {
+        physical: Button::Right,
+        logical: Button::Right,
+    },
 ];
 
 fn read_system_volume() -> Result<u8, String> {
-    let out = std::process::Command::new("amixer")
-        .args(["sget", "lineout volume"])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(start) = line.find('[') {
-            if let Some(end) = line[start..].find("%]") {
-                let pct: u8 = line[start + 1..start + end].trim().parse().unwrap_or(0);
-                return Ok((pct / 5).min(MAX_VOLUME));
-            }
-        }
-    }
-    Ok(DEFAULT_VOLUME)
+    // Native ALSA mixer read; no `amixer` subprocess and no text parsing.
+    start_platform::system_volume()
+        .map(|level| level.min(MAX_VOLUME))
+        .ok_or_else(|| "lineout volume is not available".to_string())
 }
 
 pub struct Pad {
@@ -220,7 +256,8 @@ impl Pad {
     }
 
     fn adjust_volume(&mut self, delta: i8) {
-        let next = (i16::from(self.volume) + i16::from(delta)).clamp(0, i16::from(MAX_VOLUME)) as u8;
+        let next =
+            (i16::from(self.volume) + i16::from(delta)).clamp(0, i16::from(MAX_VOLUME)) as u8;
         if next == self.volume {
             return;
         }

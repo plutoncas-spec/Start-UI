@@ -15,7 +15,7 @@ MENU_FONT="$ROOT/assets/fonts/PressStart2P-Regular.ttf"
 ALLOWED_CORES="gambatte_libretro.so fceumm_libretro.so mgba_libretro.so pcsx_rearmed_libretro.so picodrive_libretro.so snes9x_libretro.so"
 SYSTEM_FOLDERS="Game Boy Advance (GBA)|Game Boy Color (GBC)|Game Boy (GB)|Nintendo (NES)|Super Nintendo (SNES)|Play Station (PS)|Sega Genesis (SG)"
 
-for required in "$NEXTUI_SYSTEM/bin/minarch.elf" "$NEXTUI_SYSTEM/lib" \
+for required in "$NEXTUI_SYSTEM/lib" \
     "$NEXTUI_SYSTEM/shaders" "$NEXTUI_RES" "$MENU_FONT"; do
     if [ ! -e "$required" ]; then
         echo "error: missing NextUI runtime resource: $required" >&2
@@ -80,28 +80,21 @@ mkdir -p "$DIST/.system/h700/bin" \
     "$DIST/Roms" "$DIST/Bios" "$DIST/Saves" "$DIST/States" "$DIST/logs"
 
 install -m 0755 "$BIN" "$DIST/.system/h700/bin/start-ui"
-install -m 0755 "$NEXTUI_SYSTEM/bin/minarch.elf" \
-    "$DIST/.system/h700/bin/minarch.elf"
-install -m 0755 "$NEXTUI_SYSTEM/bin/governor.sh" \
-    "$DIST/.system/h700/bin/governor.sh"
+# minarch.elf and governor.sh are gone: the Rust binary owns both jobs.
 
 # NextUI/MinUI general wallpaper. User-owned images are restored below, so a
 # repackage never overwrites a custom wallpaper.
 install -m 0644 "$ROOT/assets/images/bg.png" "$DIST/.media/bg.png"
 
-# FAT32-safe copies: no symlinks from the NextUI build tree.
-cp -rL "$NEXTUI_SYSTEM/lib/." "$DIST/.system/h700/lib/"
+# FAT32-safe copies: no symlinks from the NextUI build tree. lib/ is filled
+# below only with libraries that start-ui or the six cores actually link.
 cp -rL "$NEXTUI_SYSTEM/shaders/." "$DIST/.system/h700/shaders/"
 cp -rL "$NEXTUI_RES/." "$DIST/.system/res/"
-# minarch opens RES_PATH "/font1.ttf" at startup; ship the pixel font there
-# as well as under its explicit name so both the shared theme and the menu
-# resolve to Press Start 2P.
+# Keep both the explicit font name and the legacy font1.ttf path used by
+# existing SD trees; the Rust UI itself renders with its embedded font.
 install -m 0644 "$MENU_FONT" "$DIST/.system/res/PressStart2P-Regular.ttf"
 install -m 0644 "$MENU_FONT" "$DIST/.system/res/font1.ttf"
-if [ -f "$NEXTUI_SYSTEM/system.cfg" ]; then
-    install -m 0644 "$NEXTUI_SYSTEM/system.cfg" \
-        "$DIST/.system/h700/system.cfg"
-fi
+# system.cfg was exclusive to minarch.elf and is deliberately not shipped.
 # Restore ROMs, BIOSes, saves and userdata from the previous package. Cores
 # are intentionally not restored: only the six allowed files are installed.
 for pair in \
@@ -154,6 +147,51 @@ for core in $ALLOWED_CORES; do
     install -m 0644 "$src" "$DIST/.system/h700/cores/$core"
 done
 
+# Ship only libraries that start-ui or one of the six native cores links.
+# SDL2, libmsettings, libbatmondb, libgametimedb and friends were exclusive to
+# minarch.elf; nothing in this package links them, so they are discarded.
+READELF=${READELF:-readelf}
+NEEDED_LIST=$(mktemp "${TMPDIR:-/tmp}/start-ui-needed.XXXXXX")
+trap 'rm -f "$NEEDED_LIST"' EXIT INT TERM
+needed_of() {
+    "$READELF" -d "$1" 2>/dev/null \
+        | sed -n 's/^[[:space:]]*0x[0-9a-fA-F]* (NEEDED).*Shared library: \[\([^]]*\)\].*$/\1/p'
+}
+soname_of() {
+    "$READELF" -d "$1" 2>/dev/null \
+        | sed -n 's/^[[:space:]]*0x[0-9a-fA-F]* (SONAME).*Library soname: \[\([^]]*\)\].*$/\1/p' \
+        | head -n 1
+}
+: > "$NEEDED_LIST"
+needed_of "$BIN" >> "$NEEDED_LIST"
+for core in $ALLOWED_CORES; do
+    needed_of "$NEXTUI_SYSTEM/cores/$core" >> "$NEEDED_LIST"
+done
+sort -u "$NEEDED_LIST" -o "$NEEDED_LIST"
+for lib in "$NEXTUI_SYSTEM"/lib/*; do
+    [ -e "$lib" ] || continue
+    [ -d "$lib" ] && continue
+    name=$(basename "$lib")
+    soname=$(soname_of "$lib")
+    if grep -qx "$soname" "$NEEDED_LIST" || grep -qx "$name" "$NEEDED_LIST"; then
+        install -m 0755 "$lib" "$DIST/.system/h700/lib/$name"
+    fi
+done
+# Everything else must be provided by the BaseOS rootfs. Fail the package
+# instead of shipping a binary with an unresolved dependency.
+BASEOS_LIBS="ld-linux-aarch64.so.1 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 libstdc++.so.6 libgcc_s.so.1 libz.so.1"
+for needed in $(cat "$NEEDED_LIST"); do
+    if [ -e "$DIST/.system/h700/lib/$needed" ]; then
+        continue
+    fi
+    case " $BASEOS_LIBS " in
+        *" $needed "*) continue ;;
+    esac
+    echo "error: unresolved dynamic dependency: $needed" >&2
+    exit 1
+done
+echo "==> readelf: $(wc -l < "$NEEDED_LIST" | tr -d ' ') dynamic dependencies resolved"
+
 # Create the seven supported ROM folders even when the package starts empty.
 old_ifs=$IFS
 IFS='|'
@@ -166,7 +204,7 @@ IFS=$old_ifs
 
 cat > "$DIST/.system/h700/paks/MinUI.pak/launch.sh" <<'EOF'
 #!/bin/sh
-# Self-contained Start-UI boot loop for BaseOS 1.4.0 (RG34XX).
+# Minimal BaseOS 1.4.0 handoff: one exec into the native Rust launcher.
 set -u
 
 SD=/mnt/sdcard
@@ -182,56 +220,6 @@ if [ ! -e "$COMPAT" ]; then
 fi
 mkdir -p "$COMPAT"
 
-export PLATFORM=h700
-export DEVICE=rg34xx
-export RGXX_MODEL=RG34xx
-export SDCARD_PATH=$SD
-export BIOS_PATH=$SD/Bios
-export ROMS_PATH=$SD/Roms
-export SAVES_PATH=$SD/Saves
-export CHEATS_PATH=$SD/Saves/cheats
-export SYSTEM_PATH=$SYS
-export CORES_PATH=$SYS/cores
-export USERDATA_PATH=$SYS/userdata
-export SHARED_USERDATA_PATH=$SYS/userdata/shared
-export LOGS_PATH=$SD/logs
-export HOME=$SYS/userdata
-export PATH=$SYS/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH
-export LD_LIBRARY_PATH=$SYS/lib:/usr/lib:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH:-}
-
-# Stock OS has no udev service and uses the Mali/ALSA backends explicitly.
-export SDL_VIDEODRIVER=mali
-export SDL_AUDIODRIVER=alsa
-export SDL_JOYSTICK_DISABLE_UDEV=1
-export SDL_HIDAPI_JOYSTICK_DISABLE_UDEV=1
-export SDL_ROTATION=0
-
-find_first() {
-    for candidate do
-        if [ -e "$candidate" ]; then
-            printf '%s' "$candidate"
-            return 0
-        fi
-    done
-    return 1
-}
-
-egl=$(find_first \
-    /usr/lib/libEGL.so \
-    /usr/lib/libEGL.so.1 \
-    /usr/lib/libEGL.so.1.4.0 \
-    /usr/lib/aarch64-linux-gnu/libEGL.so \
-    /usr/lib/aarch64-linux-gnu/libEGL.so.1 || :)
-[ -n "$egl" ] && export SDL_VIDEO_EGL_DRIVER="$egl"
-
-gles=$(find_first \
-    /usr/lib/libGLESv2.so \
-    /usr/lib/libGLESv2.so.2 \
-    /usr/lib/libGLESv2.so.2.1.0 \
-    /usr/lib/aarch64-linux-gnu/libGLESv2.so \
-    /usr/lib/aarch64-linux-gnu/libGLESv2.so.2 || :)
-[ -n "$gles" ] && export SDL_VIDEO_GL_DRIVER="$gles"
-
 mkdir -p "$SYS/userdata" "$SD/Bios" "$SD/Roms" "$SD/Saves" "$SD/logs"
 for system in \
     "Game Boy Advance (GBA)" \
@@ -243,64 +231,12 @@ for system in \
     "Sega Genesis (SG)"; do
     mkdir -p "$SD/Roms/$system"
 done
-# Start-UI descansa la mayor parte del tiempo: arrancar en `auto` (schedutil)
-# evita mantener 1,5 GHz con la CPU al 97% en reposo. start-player fija
-# `performance` mientras el juego está activo y restaura `auto` al salir.
-sh "$SYS/bin/governor.sh" auto >/dev/null 2>&1 || :
-for backlight in /sys/class/backlight/*/brightness; do
-    [ -w "$backlight" ] && echo 8 > "$backlight" 2>/dev/null || :
-done
 
-LOG=$SD/logs/launch.log
-log() {
-    printf 'launch: %s %s\n' "$1" "$(date)" >> "$LOG"
-}
+export SYSTEM_PATH=$SYS
+export USERDATA_PATH=$SYS/userdata
+export LD_LIBRARY_PATH=$SYS/lib:/usr/lib:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH:-}
 
-# BaseOS may keep a boot animation painting /dev/fb0 until the first key.
-# Stop only well-known animation process names; never touch system services.
-for logo in bootlogo boot-logo bootanim bootanimation; do
-    if killall "$logo" 2>/dev/null; then
-        log "stopped boot animation: $logo"
-    fi
-done
-
-log "starting Start-UI (DEVICE=$DEVICE RGXX_MODEL=$RGXX_MODEL)"
-while :; do
-    (cd "$HOME" && "$SYS/bin/start-ui" --device --config "$SYS/bin/config.toml") \
-        >> "$SD/logs/start-ui.log" 2>&1 || :
-
-    # start-ui has already run sync and /sbin/reboot or /sbin/poweroff (without
-    # -f, so init drives the H700 PMIC). Stop here: relaunching the UI while
-    # init is shutting down leaves the console blank but still running.
-    if [ -f /tmp/start-ui-power-action ]; then
-        rm -f /tmp/start-ui-power-action
-        break
-    fi
-
-    if [ -f /tmp/next ]; then
-        CMD=$(cat /tmp/next 2>/dev/null || :)
-        rm -f /tmp/next
-        if [ -n "$CMD" ]; then
-            log "launching: $CMD"
-            sh "$SYS/bin/governor.sh" performance >/dev/null 2>&1 || :
-            (cd "$HOME" && eval "$CMD") >> "$LOG" 2>&1 || :
-            sh "$SYS/bin/governor.sh" auto >/dev/null 2>&1 || :
-            log "launcher exited"
-        fi
-    fi
-
-    if [ -f /tmp/poweroff ]; then
-        rm -f /tmp/poweroff
-        poweroff 2>/dev/null || :
-        break
-    fi
-    if [ -f /tmp/reboot ]; then
-        rm -f /tmp/reboot
-        reboot 2>/dev/null || :
-        break
-    fi
-    sleep 1
-done
+exec "$SYSTEM_PATH/bin/start-ui" --device
 EOF
 chmod 0755 "$DIST/.system/h700/paks/MinUI.pak/launch.sh"
 sh -n "$DIST/.system/h700/paks/MinUI.pak/launch.sh"
@@ -319,7 +255,6 @@ logs = "/mnt/sdcard/logs"
 mode = "player"
 strict_systems = false
 log = true
-minarch = "/mnt/sdcard/.system/h700/bin/minarch.elf"
 
 # Roms folder tag -> one of the six cores in ../cores/.
 [cores]

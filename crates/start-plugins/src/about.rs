@@ -108,7 +108,7 @@ mod tests {
             catalog: &catalog,
             paths: &paths,
             backend: "device (fbdev + evdev)",
-            launch_mode: "minarch",
+            launch_mode: "player",
             font: "embedded",
             back_route: Route::Settings,
         };

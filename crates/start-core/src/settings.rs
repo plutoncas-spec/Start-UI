@@ -6,7 +6,7 @@
 use std::io;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::status::PlatformSnapshot;
 use crate::timezone::{timezone_by_name, timezone_by_offset, timezone_offset_at, Timezone};
@@ -97,6 +97,73 @@ impl ClockVisibility {
     }
 }
 
+/// Inactividad tras la que se suspende la consola, elegida en `Customize`.
+/// Se guarda como número de minutos (`1`, `2`, `5` o `10`) en `settings.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenTimeout {
+    #[default]
+    OneMin,
+    TwoMin,
+    FiveMin,
+    TenMin,
+}
+
+impl ScreenTimeout {
+    pub const ALL: [Self; 4] = [Self::OneMin, Self::TwoMin, Self::FiveMin, Self::TenMin];
+
+    pub fn minutes(self) -> u8 {
+        match self {
+            Self::OneMin => 1,
+            Self::TwoMin => 2,
+            Self::FiveMin => 5,
+            Self::TenMin => 10,
+        }
+    }
+
+    /// Any value outside the four options falls back to the default `1 min`.
+    pub fn from_minutes(minutes: u8) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|value| value.minutes() == minutes)
+            .unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OneMin => "1 min",
+            Self::TwoMin => "2 min",
+            Self::FiveMin => "5 min",
+            Self::TenMin => "10 min",
+        }
+    }
+
+    /// `Izquierda` / `Derecha` cycle through the four approved options.
+    pub fn step(self, direction: i32) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|value| *value == self)
+            .unwrap_or(0) as i32;
+        let count = Self::ALL.len() as i32;
+        Self::ALL[(index + direction).rem_euclid(count) as usize]
+    }
+
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.minutes()) * 60)
+    }
+}
+
+impl Serialize for ScreenTimeout {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.minutes())
+    }
+}
+
+impl<'de> Deserialize<'de> for ScreenTimeout {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::from_minutes(u8::deserialize(deserializer)?))
+    }
+}
+
 /// Values that must survive a reboot. Time itself is stored in the system RTC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -121,6 +188,9 @@ pub struct UserSettings {
     /// Mostrar u ocultar el reloj; ausente en archivos antiguos.
     #[serde(default)]
     pub clock: ClockVisibility,
+    /// Minutos de inactividad antes de suspender; ausente en archivos antiguos.
+    #[serde(default)]
+    pub screen_timeout: ScreenTimeout,
 }
 
 impl Default for UserSettings {
@@ -136,6 +206,7 @@ impl Default for UserSettings {
             startup_screen: StartupScreen::Systems,
             battery_percentage: BatteryPercentage::Hidden,
             clock: ClockVisibility::Shown,
+            screen_timeout: ScreenTimeout::OneMin,
         }
     }
 }
@@ -149,7 +220,10 @@ impl UserSettings {
         match toml::from_str::<Self>(&text) {
             Ok(settings) => Some(settings.clamped()),
             Err(error) => {
-                eprintln!("start-core: invalid settings TOML {}: {error}", path.display());
+                eprintln!(
+                    "start-core: invalid settings TOML {}: {error}",
+                    path.display()
+                );
                 None
             }
         }
@@ -201,6 +275,7 @@ impl UserSettings {
                 startup_screen: StartupScreen::Systems,
                 battery_percentage: BatteryPercentage::Hidden,
                 clock: ClockVisibility::Shown,
+                screen_timeout: ScreenTimeout::OneMin,
             }
             .clamped(),
         )
@@ -217,6 +292,7 @@ impl UserSettings {
         self.volume = self.volume.min(VOLUME_MAX);
         self.color_temperature = self.color_temperature.min(COLOR_TEMPERATURE_MAX);
         self.tz_offset = self.tz_offset.clamp(TZ_MIN, TZ_MAX);
+        self.screen_timeout = ScreenTimeout::from_minutes(self.screen_timeout.minutes());
         let zone = self.timezone();
         self.timezone = Some(zone.id.to_string());
         self
@@ -402,6 +478,7 @@ mod tests {
             startup_screen: StartupScreen::RecentGames,
             battery_percentage: BatteryPercentage::Shown,
             clock: ClockVisibility::Hidden,
+            screen_timeout: ScreenTimeout::TenMin,
         }
         .clamped();
         settings.save(dir.path()).unwrap();
@@ -448,6 +525,45 @@ mod tests {
         assert_eq!(loaded.battery_percentage, BatteryPercentage::Hidden);
         assert_eq!(loaded.clock, ClockVisibility::Shown);
         assert_eq!(loaded.startup_screen, StartupScreen::Systems);
+    }
+
+    #[test]
+    fn screen_timeout_defaults_to_one_minute_and_persists_every_option() {
+        assert_eq!(ScreenTimeout::default(), ScreenTimeout::OneMin);
+        assert_eq!(ScreenTimeout::OneMin.label(), "1 min");
+        assert_eq!(ScreenTimeout::TwoMin.label(), "2 min");
+        assert_eq!(ScreenTimeout::FiveMin.label(), "5 min");
+        assert_eq!(ScreenTimeout::TenMin.label(), "10 min");
+        assert_eq!(ScreenTimeout::from_minutes(3), ScreenTimeout::OneMin);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(UserSettings::FILE),
+            "brightness = 7\nvolume = 12\n",
+        )
+        .unwrap();
+        assert_eq!(
+            UserSettings::load(dir.path()).unwrap().screen_timeout,
+            ScreenTimeout::OneMin,
+            "older settings files must default to 1 min"
+        );
+
+        for value in ScreenTimeout::ALL {
+            let settings = UserSettings {
+                screen_timeout: value,
+                ..UserSettings::default()
+            };
+            settings.save(dir.path()).unwrap();
+            let raw = std::fs::read_to_string(dir.path().join(UserSettings::FILE)).unwrap();
+            assert!(
+                raw.contains(&format!("screen_timeout = {}", value.minutes())),
+                "{raw}"
+            );
+            assert_eq!(
+                UserSettings::load(dir.path()).unwrap().screen_timeout,
+                value
+            );
+        }
     }
 
     #[test]

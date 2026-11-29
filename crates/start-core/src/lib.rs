@@ -8,6 +8,7 @@ pub mod config;
 pub mod input;
 pub mod osd;
 pub mod persist;
+pub mod power;
 pub mod resume;
 pub mod settings;
 pub mod state;
@@ -18,23 +19,28 @@ pub mod timezone;
 pub use catalog::{Catalog, Game, System};
 pub use config::{Config, ConfigError, LaunchMode, ResolvedPaths};
 pub use input::{Action, Button, Repeat};
+pub use osd::{Osd, OsdKind, OSD_DURATION};
+pub use power::{
+    countdown_for, countdown_seconds, hold_reached, in_resume_guard, is_short_power_release,
+    move_selection, PowerChoice, POWER_HOLD, POWER_OFF_COUNTDOWN_SECS, POWER_RELEASE_GUARD,
+};
+pub use resume::{clear_resume, has_resume, resume_state_path};
 pub use settings::{
     clock_with_timezone, days_in_month, leap_year, local_parts, posix_tz, utc_minutes,
-    BatteryPercentage, ClockSettings, ClockVisibility, StartupScreen, UserSettings, BRIGHTNESS_MAX,
-    COLOR_TEMPERATURE_MAX, COLOR_TEMPERATURE_NEUTRAL, TZ_MAX, TZ_MIN, VOLUME_MAX,
+    BatteryPercentage, ClockSettings, ClockVisibility, ScreenTimeout, StartupScreen, UserSettings,
+    BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, COLOR_TEMPERATURE_NEUTRAL, TZ_MAX, TZ_MIN, VOLUME_MAX,
 };
-pub use osd::{Osd, OsdKind, OSD_DURATION};
 pub use state::{
     wifi_osk_layout, AppState, Effect, Navigation, Overlay, Route, Toast, WifiJobState,
-    WifiNetwork, WifiOskKey, WifiOskLayout, WifiUiState, MAX_RECENT_GAMES, MENU_ITEMS,
-    MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_SETTINGS, MENU_WIFI, WIFI_OSK_COLS, WIFI_OSK_ROWS,
+    WifiNetwork, WifiOskKey, WifiOskLayout, WifiUiState, CUSTOMIZE_ROWS, MAX_RECENT_GAMES,
+    MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_ITEMS, MENU_SETTINGS, MENU_WIFI, WIFI_OSK_COLS,
+    WIFI_OSK_ROWS,
 };
 pub use status::PlatformSnapshot;
 pub use systems::{
     state_thumb_size, state_view_aspect, state_view_inner_width, STATE_VIEW_BORDER,
     STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
-pub use resume::{clear_resume, has_resume, resume_state_path};
 pub use timezone::{
     set_process_timezone, step_timezone, timezone_by_index, timezone_by_name, timezone_by_offset,
     timezone_label, timezone_offset_at, with_timezone_lock, Timezone, TIMEZONES,

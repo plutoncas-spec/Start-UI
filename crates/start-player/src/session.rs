@@ -28,13 +28,19 @@ fn auto_resume_path(sdcard: &std::path::Path) -> PathBuf {
 
 pub fn write_auto_resume(sdcard: &std::path::Path, system: &str, rom: &std::path::Path) {
     let path = auto_resume_path(sdcard);
-    let body = format!("{}
+    let body = format!(
+        "{}
 {}
-", system, rom.to_string_lossy());
+",
+        system,
+        rom.to_string_lossy()
+    );
     if let Err(e) = crate::persist::atomic_write(&path, body.as_bytes()) {
         eprintln!("start-player: auto_resume write failed: {e}");
     } else {
-        unsafe { libc::sync(); }
+        unsafe {
+            libc::sync();
+        }
     }
 }
 
@@ -48,16 +54,20 @@ pub fn read_auto_resume(sdcard: &std::path::Path) -> Option<(String, PathBuf)> {
     let mut lines = text.lines();
     let system = lines.next()?.trim().to_string();
     let rom = lines.next()?.trim().to_string();
-    if system.is_empty() || rom.is_empty() { return None; }
+    if system.is_empty() || rom.is_empty() {
+        return None;
+    }
     Some((system, PathBuf::from(rom)))
 }
 
 use start_core::{
+    countdown_for, countdown_seconds, in_resume_guard, is_short_power_release, move_selection,
     state_view_inner_width, BatteryPercentage, Button, ClockVisibility, Osd, OsdKind,
-    PlatformSnapshot, UserSettings, BRIGHTNESS_MAX,
+    PlatformSnapshot, PowerChoice, ScreenTimeout, UserSettings, BRIGHTNESS_MAX, POWER_HOLD,
 };
 use start_gfx::TextRenderer;
 use start_platform::device::{EvdevInput, FbdevPresenter};
+use start_platform::governor::{self, CpuMode};
 use start_platform::system::{self, PowerAction};
 use start_platform::{set_system_volume, Hal, LinuxHal};
 use start_ui::{
@@ -72,20 +82,47 @@ use crate::input::{Pad, MAX_VOLUME};
 use crate::persist::Store;
 use crate::{PlayerResult, RetroCore};
 
-
 fn controls_rows(mappings: &[start_core::input::Button; 14]) -> [(&'static str, String); 15] {
     use crate::input::{button_name, DEFAULT_MAPPINGS};
-    let labels = ["A","B","X","Y","L1","R1","L2","R2","Start","Select","Up","Down","Left","Right","Reset Defaults"];
+    let labels = [
+        "A",
+        "B",
+        "X",
+        "Y",
+        "L1",
+        "R1",
+        "L2",
+        "R2",
+        "Start",
+        "Select",
+        "Up",
+        "Down",
+        "Left",
+        "Right",
+        "Reset Defaults",
+    ];
     let logicals = [
-        start_core::input::Button::A, start_core::input::Button::B, start_core::input::Button::X, start_core::input::Button::Y,
-        start_core::input::Button::L1, start_core::input::Button::R1, start_core::input::Button::L2, start_core::input::Button::R2,
-        start_core::input::Button::Start, start_core::input::Button::Select,
-        start_core::input::Button::Up, start_core::input::Button::Down, start_core::input::Button::Left, start_core::input::Button::Right,
+        start_core::input::Button::A,
+        start_core::input::Button::B,
+        start_core::input::Button::X,
+        start_core::input::Button::Y,
+        start_core::input::Button::L1,
+        start_core::input::Button::R1,
+        start_core::input::Button::L2,
+        start_core::input::Button::R2,
+        start_core::input::Button::Start,
+        start_core::input::Button::Select,
+        start_core::input::Button::Up,
+        start_core::input::Button::Down,
+        start_core::input::Button::Left,
+        start_core::input::Button::Right,
     ];
     let mut out: [(&'static str, String); 15] = std::array::from_fn(|i| (labels[i], String::new()));
     for (i, logical) in logicals.iter().enumerate() {
         // find physical button that maps to this logical
-        let physical = DEFAULT_MAPPINGS.iter().enumerate()
+        let physical = DEFAULT_MAPPINGS
+            .iter()
+            .enumerate()
             .find(|(j, _)| mappings[*j] == *logical)
             .map(|(_, m)| m.physical)
             .unwrap_or(*logical);
@@ -103,8 +140,6 @@ const REPEAT_FIRST: Duration = Duration::from_millis(300);
 const REPEAT_NEXT: Duration = Duration::from_millis(140);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_TTL: Duration = Duration::from_secs(2);
-/// Misma pulsación sostenida que en Start-UI: 3 s abren la pantalla de apagado.
-const POWER_HOLD: Duration = Duration::from_millis(1500);
 /// Ventana para el segundo toque de `[X]` antes de borrar el slot.
 const DELETE_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
 
@@ -135,53 +170,19 @@ fn apply_or_exit(
     exit
 }
 
-const CPU_GOVERNOR_PATH: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
-
 /// El launcher opera en `auto` (schedutil en H700); `performance` es sólo para
-/// el tiempo que dura el juego. El script del paquete también aplica `auto` al
-/// arrancar y al salir de un comando externo con `/tmp/next`.
-fn set_cpu_mode(mode: &str) {
-    let script = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("governor.sh")))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from("/mnt/sdcard/.system/h700/bin/governor.sh")
-        });
-    let applied = std::process::Command::new("sh")
-        .arg(&script)
-        .arg(mode)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if !applied {
-        // Rootfs sin governor.sh: al menos el governor de CPU queda correcto.
-        let direct = if mode == "auto" { "schedutil" } else { mode };
-        if let Err(error) = std::fs::write(CPU_GOVERNOR_PATH, direct) {
-            eprintln!("start-player: cannot set cpu governor {mode}: {error}");
-        }
-    }
-    let actual = std::fs::read_to_string(CPU_GOVERNOR_PATH)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let expected = if mode == "auto" { "schedutil" } else { mode };
-    if actual == expected {
-        eprintln!("start-player: cpu governor verified: {actual} ({mode})");
-    } else {
-        eprintln!("start-player: cpu governor {mode} requested, sysfs reports '{actual}'");
-    }
-}
-
+/// el tiempo que dura el juego. `start-platform::governor` aplica CPU y GPU
+/// directamente desde Rust, sin `governor.sh` ni `sh`.
 struct CpuGovernor {
     restored: bool,
 }
 impl CpuGovernor {
     fn performance() -> Self {
-        set_cpu_mode("performance");
+        if let Err(error) = governor::apply(CpuMode::Performance) {
+            eprintln!("start-player: cannot set performance governor: {error}");
+        } else {
+            eprintln!("start-player: cpu/gpu governor verified: performance");
+        }
         Self { restored: false }
     }
 
@@ -189,7 +190,11 @@ impl CpuGovernor {
         if self.restored {
             return;
         }
-        set_cpu_mode("auto");
+        if let Err(error) = governor::apply(CpuMode::Auto) {
+            eprintln!("start-player: cannot restore auto governor: {error}");
+        } else {
+            eprintln!("start-player: cpu/gpu governor verified: auto");
+        }
         self.restored = true;
     }
 }
@@ -262,11 +267,22 @@ struct Ui {
     delete_armed: Option<Instant>,
     /// Pantalla de apagado: `Some(selected)` while it is visible.
     power_modal: Option<usize>,
+    /// Deadline de la cuenta de 5 s mientras `Power Off` está enfocado.
+    power_countdown: Option<Instant>,
+    /// Suspendido por toque corto de Power o inactividad del menú.
+    suspended: bool,
+    power_down_at_suspend: bool,
+    /// Instante del wake real; durante ~1 s se descarta el soltar de Power.
+    resume_tick: Option<Instant>,
+    /// `Screen Timeout` persistido, leído al abrir el menú.
+    screen_timeout: ScreenTimeout,
+    /// Última pulsación vista: reinicia el temporizador de inactividad.
+    last_input_at: Instant,
     /// Copia limpia del frame del juego: se rellena al abrir el menú o el modal
     /// para no clonar 1,38 MB de framebuffer en cada iteración.
     menu_backdrop: Vec<u32>,
     /// Preferencias leídas una sola vez al abrir el menú (no dos por frame).
-    menu_prefs: Option<(BatteryPercentage, ClockVisibility)>,
+    menu_prefs: Option<(BatteryPercentage, ClockVisibility, ScreenTimeout)>,
 }
 
 impl Ui {
@@ -292,6 +308,12 @@ impl Ui {
             preview: None,
             delete_armed: None,
             power_modal: None,
+            power_countdown: None,
+            suspended: false,
+            power_down_at_suspend: false,
+            resume_tick: None,
+            screen_timeout: ScreenTimeout::OneMin,
+            last_input_at: Instant::now(),
             menu_backdrop: Vec::new(),
             menu_prefs: None,
         };
@@ -340,7 +362,9 @@ pub fn run(
     TERM_REQUESTED.store(false, Ordering::Relaxed);
     install_term_handlers();
     let _cpu = CpuGovernor::performance();
-    let sdcard = std::env::var_os("START_SD").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/mnt/sdcard"));
+    let sdcard = std::env::var_os("START_SD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard"));
     let (system_dir, save_dir) = default_dirs(&sdcard);
     let stem = launch
         .rom
@@ -369,7 +393,10 @@ pub fn run(
     let t0 = Instant::now();
     if let Some(sram) = store.load_sram() {
         match RetroCore::load_save_ram(&mut core, &sram) {
-            Ok(()) => eprintln!("start-player: auto-resume sram loaded ({} bytes)", sram.len()),
+            Ok(()) => eprintln!(
+                "start-player: auto-resume sram loaded ({} bytes)",
+                sram.len()
+            ),
             Err(e) => eprintln!("start-player: auto-resume sram load failed: {e}"),
         }
     }
@@ -385,16 +412,25 @@ pub fn run(
     let t_audio = t0.elapsed();
 
     let width = presenter.as_ref().map(FbdevPresenter::width).unwrap_or(720);
-    let height = presenter.as_ref().map(FbdevPresenter::height).unwrap_or(480);
+    let height = presenter
+        .as_ref()
+        .map(FbdevPresenter::height)
+        .unwrap_or(480);
     let layout = Layout::new(width, height);
     // Puntos del visor: `Start.ttf`, sin tocar la fuente del resto del UI.
     let dot_text = TextRenderer::start_font().ok();
     let mut game_frame = start_gfx::Framebuffer::new(width, height);
     let t0 = Instant::now();
     let mut gpu = crate::gpu::Gpu::open().ok();
-    if let Some(g) = &mut gpu { g.set_color_temperature(launch.color_temperature); }
+    if let Some(g) = &mut gpu {
+        g.set_color_temperature(launch.color_temperature);
+    }
     let t_gpu = t0.elapsed();
-    if let Some(g) = &gpu { eprintln!("start-player: gpu {}x{}", g.w, g.h); } else { eprintln!("start-player: gpu unavailable, using fbdev cpu"); }
+    if let Some(g) = &gpu {
+        eprintln!("start-player: gpu {}x{}", g.w, g.h);
+    } else {
+        eprintln!("start-player: gpu unavailable, using fbdev cpu");
+    }
 
     let mut pad = Pad::empty();
     pad.sync_volume();
@@ -437,7 +473,12 @@ pub fn run(
     write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
     eprintln!(
         "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
-        t_core.as_millis(), t_rom.as_millis(), t_state.as_millis(), t_audio.as_millis(), t_gpu.as_millis(), t_boot.elapsed().as_millis()
+        t_core.as_millis(),
+        t_rom.as_millis(),
+        t_state.as_millis(),
+        t_audio.as_millis(),
+        t_gpu.as_millis(),
+        t_boot.elapsed().as_millis()
     );
 
     // Entrada directa: presentar primer frame real del juego (nunca blanco).
@@ -447,7 +488,9 @@ pub fn run(
     if pixels.is_empty() || fw == 0 || fh == 0 {
         core.run_frame(ButtonMask::default());
         let (p, w, h) = RetroCore::video(&core);
-        pixels = p; fw = w; fh = h;
+        pixels = p;
+        fw = w;
+        fh = h;
     }
     let aspect = RetroCore::geometry(&core).aspect_ratio;
     if !pixels.is_empty() && fw > 0 && fh > 0 {
@@ -483,8 +526,52 @@ pub fn run(
         }
 
         let now = Instant::now();
+        // El release que despertó el kernel (o su eco en evdev) no debe
+        // interpretarse como un nuevo toque de Power.
+        if in_resume_guard(ui.resume_tick, now) {
+            samples.retain(|(button, _)| *button != Button::Power);
+            power_held_since = None;
+            power_modal_triggered = false;
+        }
+        if !samples.is_empty() {
+            ui.last_input_at = now;
+        }
+
+        // Suspender por toque corto de Power o inactividad del menú: se pausa
+        // el core y se cierra el PCM antes de dormir; al despertar se reanuda.
+        if ui.suspended {
+            let mut wake = false;
+            for (button, down) in &samples {
+                if *button == Button::Power {
+                    if *down && !ui.power_down_at_suspend {
+                        wake = true;
+                    }
+                    ui.power_down_at_suspend = *down;
+                }
+            }
+            if wake {
+                ui.suspended = false;
+                ui.power_down_at_suspend = true;
+                ui.resume_tick = Some(now);
+                ui.last_input_at = now;
+                core.audio_sink().ring().clear();
+                if let Err(error) = core.start_audio() {
+                    eprintln!("start-player: audio restart after wake failed: {error}");
+                }
+                if let Ok(g) = crate::gpu::Gpu::open() {
+                    gpu = Some(g);
+                }
+                next_autosave = now + Duration::from_secs(15);
+                eprintln!("start-player: Power woke the console; audio and core resumed");
+            } else {
+                std::thread::sleep(Duration::from_millis(16));
+                continue;
+            }
+        }
+
         let mut menu_toggle = false;
         let mut power_confirm: Option<usize> = None;
+        let mut suspend_game = false;
         for (button, down) in &samples {
             let was_menu = pad.hotkeys().menu;
             let was_power = pad.hotkeys().power;
@@ -503,20 +590,23 @@ pub fn run(
                     match *button {
                         Button::Up | Button::Down => {
                             if let Some(selected) = ui.power_modal.as_mut() {
-                                let delta = if *button == Button::Up {
-                                    POWER_ITEMS.len() - 1
-                                } else {
-                                    1
-                                };
-                                *selected = (*selected + delta) % POWER_ITEMS.len();
+                                *selected = move_selection(
+                                    *selected,
+                                    *button == Button::Up,
+                                    POWER_ITEMS.len(),
+                                );
+                                ui.power_countdown =
+                                    countdown_for(PowerChoice::from_index(*selected), now);
                             }
                         }
                         Button::A => {
                             power_confirm = ui.power_modal.take();
+                            ui.power_countdown = None;
                             power_modal_triggered = false;
                         }
                         Button::B => {
                             ui.power_modal = None;
+                            ui.power_countdown = None;
                             power_modal_triggered = false;
                             pad.clear();
                             repeat = None;
@@ -562,8 +652,12 @@ pub fn run(
                 if *down {
                     menu_combo_used = true;
                     apply_menu_combo(&mut ui, *button, now, &launch.userdata);
-                    repeat = Some(Repeat { button: *button, next: now + REPEAT_FIRST });
-                } else if matches!(repeat, Some(Repeat { button: active, .. }) if active == *button) {
+                    repeat = Some(Repeat {
+                        button: *button,
+                        next: now + REPEAT_FIRST,
+                    });
+                } else if matches!(repeat, Some(Repeat { button: active, .. }) if active == *button)
+                {
                     repeat = None;
                 }
                 continue;
@@ -584,15 +678,23 @@ pub fn run(
                 if *down && !was_power {
                     power_held_since = Some(now);
                 } else if !*down {
-                    if !power_modal_triggered {
-                        power_held_since = None;
+                    let held = power_held_since.take();
+                    if !is_short_power_release(held, now, power_modal_triggered) {
+                        power_held_since = held.filter(|_| power_modal_triggered);
+                    } else {
+                        suspend_game = true;
                     }
                     power_modal_triggered = false;
                 }
             }
             if *down && is_repeatable(*button) {
-                repeat = Some(Repeat { button: *button, next: now + REPEAT_FIRST });
-            } else if !*down && matches!(repeat, Some(Repeat { button: active, .. }) if active == *button) {
+                repeat = Some(Repeat {
+                    button: *button,
+                    next: now + REPEAT_FIRST,
+                });
+            } else if !*down
+                && matches!(repeat, Some(Repeat { button: active, .. }) if active == *button)
+            {
                 repeat = None;
             }
 
@@ -607,20 +709,38 @@ pub fn run(
 
             if ui.menu && !menu_held && *down {
                 if ui.controls_mode && ui.capturing {
-                    if !matches!(button, Button::Menu | Button::Power | Button::VolumeUp | Button::VolumeDown) {
+                    if !matches!(
+                        button,
+                        Button::Menu | Button::Power | Button::VolumeUp | Button::VolumeDown
+                    ) {
                         let mut map = *pad.mappings();
                         if ui.controls_selected < 14 {
                             let logicals = [
-                                Button::A, Button::B, Button::X, Button::Y,
-                                Button::L1, Button::R1, Button::L2, Button::R2,
-                                Button::Start, Button::Select,
-                                Button::Up, Button::Down, Button::Left, Button::Right,
+                                Button::A,
+                                Button::B,
+                                Button::X,
+                                Button::Y,
+                                Button::L1,
+                                Button::R1,
+                                Button::L2,
+                                Button::R2,
+                                Button::Start,
+                                Button::Select,
+                                Button::Up,
+                                Button::Down,
+                                Button::Left,
+                                Button::Right,
                             ];
                             let target_logical = logicals[ui.controls_selected];
-                            if let Some(phys_idx) = crate::input::DEFAULT_MAPPINGS.iter().position(|m| m.physical == *button) {
+                            if let Some(phys_idx) = crate::input::DEFAULT_MAPPINGS
+                                .iter()
+                                .position(|m| m.physical == *button)
+                            {
                                 let old_logical_of_pressed = map[phys_idx];
                                 for (j, slot) in map.iter_mut().enumerate() {
-                                    if *slot == target_logical && j != phys_idx { *slot = old_logical_of_pressed; }
+                                    if *slot == target_logical && j != phys_idx {
+                                        *slot = old_logical_of_pressed;
+                                    }
                                 }
                                 map[phys_idx] = target_logical;
                                 pad.set_mappings(map);
@@ -634,7 +754,14 @@ pub fn run(
                         ui.capturing = false;
                     }
                 } else if ui.controls_mode {
-                    if handle_controls_action(*button, &mut ui, &mut pad, now, &sdcard_root, &system_tag)? {
+                    if handle_controls_action(
+                        *button,
+                        &mut ui,
+                        &mut pad,
+                        now,
+                        &sdcard_root,
+                        &system_tag,
+                    )? {
                         voluntary_quit = true;
                         break 'main;
                     }
@@ -643,11 +770,99 @@ pub fn run(
                         voluntary_quit = true;
                         break 'main;
                     }
-                } else if handle_menu_action(*button, &mut ui, &mut core, &store, &mut pad, now, &sdcard_root, &system_tag)? {
+                } else if handle_menu_action(
+                    *button,
+                    &mut ui,
+                    &mut core,
+                    &store,
+                    &mut pad,
+                    now,
+                    &sdcard_root,
+                    &system_tag,
+                )? {
                     voluntary_quit = true;
                     break 'main;
                 }
             }
+        }
+
+        // Inactividad en el menú/pausa: misma suspensión que el botón Power.
+        if ui.menu
+            && ui.power_modal.is_none()
+            && now.saturating_duration_since(ui.last_input_at) >= ui.screen_timeout.duration()
+        {
+            suspend_game = true;
+        }
+
+        if suspend_game {
+            // Pausa limpia: sin run_frame ni pump_audio, y PCM cerrado antes de
+            // suspender. El estado en curso se conserva para el auto-resume.
+            autosave.flush();
+            if let Ok(state) = core.serialize() {
+                autosave.submit(crate::autosave::SaveJob {
+                    state_path: store.state_path(0),
+                    state,
+                    sram_path: store.sram_path(),
+                    sram: core.save_ram(),
+                });
+            }
+            autosave.flush();
+            write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
+            core.set_input(0, ButtonMask::default());
+            pad.clear();
+            repeat = None;
+            core.stop_audio();
+            if let Some(mut g) = gpu.take() {
+                g.close();
+            }
+            unsafe {
+                libc::sync();
+            }
+            match system::suspend(ui.status.brightness) {
+                Ok(()) => {
+                    // `system::suspend` returns only after the H700 hardware
+                    // is restored. Drop the wake release before reading input.
+                    if let Some(device) = input.as_mut() {
+                        device.drain();
+                    }
+                    let wake_now = Instant::now();
+                    ui.suspended = false;
+                    ui.power_down_at_suspend = true;
+                    ui.resume_tick = Some(wake_now);
+                    ui.last_input_at = wake_now;
+                    power_held_since = None;
+                    power_modal_triggered = false;
+                    core.audio_sink().ring().clear();
+                    if let Err(error) = core.start_audio() {
+                        eprintln!("start-player: audio restart after wake failed: {error}");
+                    }
+                    if let Ok(g) = crate::gpu::Gpu::open() {
+                        gpu = Some(g);
+                    }
+                    next_autosave = wake_now + Duration::from_secs(15);
+                    eprintln!("start-player: resumed from hardware sleep; Power release ignored");
+                    continue 'main;
+                }
+                Err(error) => {
+                    eprintln!("start-player: suspend failed: {error}; resuming game");
+                    ui.resume_tick = Some(now);
+                    core.audio_sink().ring().clear();
+                    if let Err(error) = core.start_audio() {
+                        eprintln!("start-player: audio restart after failed suspend: {error}");
+                    }
+                    if let Ok(g) = crate::gpu::Gpu::open() {
+                        gpu = Some(g);
+                    }
+                    next_autosave = now + Duration::from_secs(15);
+                }
+            }
+        }
+
+        // Al llegar a 0 se ejecuta Power Off igual que si se pulsara A.
+        if ui.power_modal == Some(0) && ui.power_countdown.is_some_and(|deadline| now >= deadline) {
+            power_confirm = Some(0);
+            ui.power_modal = None;
+            ui.power_countdown = None;
         }
 
         if let Some(selected) = power_confirm.take() {
@@ -657,7 +872,9 @@ pub fn run(
             match save_resume(&mut core, &store) {
                 Ok(()) => {
                     write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
-                    unsafe { libc::sync(); }
+                    unsafe {
+                        libc::sync();
+                    }
                     let action = if selected == 0 {
                         PowerAction::PowerOff
                     } else {
@@ -668,13 +885,20 @@ pub fn run(
                         action.as_str()
                     );
                     match system::perform(action) {
-                        Ok(()) => eprintln!("start-player: {} accepted; waiting for init", action.as_str()),
-                        Err(error) => eprintln!("start-player: {} failed: {error}", action.as_str()),
+                        Ok(()) => eprintln!(
+                            "start-player: {} accepted; waiting for init",
+                            action.as_str()
+                        ),
+                        Err(error) => {
+                            eprintln!("start-player: {} failed: {error}", action.as_str())
+                        }
                     }
                     break 'main;
                 }
                 Err(error) => {
-                    eprintln!("start-player: power screen save failed, keeping the game alive: {error}");
+                    eprintln!(
+                        "start-player: power screen save failed, keeping the game alive: {error}"
+                    );
                     autosave = crate::autosave::SaveWorker::spawn();
                     ui.set_message("Save failed", now);
                 }
@@ -688,11 +912,27 @@ pub fn run(
                     apply_menu_combo(&mut ui, active.button, now, &launch.userdata);
                 } else if ui.menu && !ui.capturing {
                     let quit = if ui.controls_mode {
-                        handle_controls_action(active.button, &mut ui, &mut pad, now, &sdcard_root, &system_tag)?
+                        handle_controls_action(
+                            active.button,
+                            &mut ui,
+                            &mut pad,
+                            now,
+                            &sdcard_root,
+                            &system_tag,
+                        )?
                     } else if ui.settings_mode {
                         handle_settings_action(active.button, &mut ui, &mut pad, now)?
                     } else {
-                        handle_menu_action(active.button, &mut ui, &mut core, &store, &mut pad, now, &sdcard_root, &system_tag)?
+                        handle_menu_action(
+                            active.button,
+                            &mut ui,
+                            &mut core,
+                            &store,
+                            &mut pad,
+                            now,
+                            &sdcard_root,
+                            &system_tag,
+                        )?
                     };
                     if quit {
                         voluntary_quit = true;
@@ -711,7 +951,9 @@ pub fn run(
                 // Una sola copia del fondo limpio y una sola lectura de ajustes.
                 ui.menu_backdrop = game_frame.pixels().to_vec();
                 let prefs = UserSettings::load(&launch.userdata).unwrap_or_default();
-                ui.menu_prefs = Some((prefs.battery_percentage, prefs.clock));
+                ui.menu_prefs = Some((prefs.battery_percentage, prefs.clock, prefs.screen_timeout));
+                ui.screen_timeout = prefs.screen_timeout;
+                ui.last_input_at = now;
                 // Guardar resume al abrir menú (protege ante corte de energía), en background.
                 if let Ok(state) = core.serialize() {
                     autosave.submit(crate::autosave::SaveJob {
@@ -721,7 +963,10 @@ pub fn run(
                         sram: core.save_ram(),
                     });
                 }
-                if let Some(g) = &mut gpu { g.close(); gpu = None; }
+                if let Some(g) = &mut gpu {
+                    g.close();
+                    gpu = None;
+                }
             }
             ui.menu = !ui.menu;
             ui.settings_mode = false;
@@ -738,8 +983,12 @@ pub fn run(
 
         ui.refresh(now);
         let pv = pad.volume();
-        if pv != ui.status.volume { ui.status.volume = pv; }
-        if pad.volume() != ui.status.volume { pad.set_volume(ui.status.volume); }
+        if pv != ui.status.volume {
+            ui.status.volume = pv;
+        }
+        if pad.volume() != ui.status.volume {
+            pad.set_volume(ui.status.volume);
+        }
 
         if let Some(since) = power_held_since {
             if now.duration_since(since) >= POWER_HOLD {
@@ -757,6 +1006,7 @@ pub fn run(
                     }
                 }
                 ui.power_modal = Some(0);
+                ui.power_countdown = countdown_for(PowerChoice::PowerOff, now);
                 pad.clear();
                 repeat = None;
                 core.set_input(0, ButtonMask::default());
@@ -779,8 +1029,11 @@ pub fn run(
 
         if ui.power_modal.is_some() {
             let selected = ui.power_modal.unwrap_or(0);
+            let seconds = (selected == 0)
+                .then(|| countdown_seconds(ui.power_countdown, now))
+                .filter(|seconds| *seconds > 0);
             restore_menu_backdrop(&ui, &mut game_frame, &core);
-            render_power_screen(&mut game_frame, text, selected, &layout);
+            render_power_screen(&mut game_frame, text, selected, seconds, &layout);
             game_frame.apply_color_temperature(ui.status.color_temperature);
             if let Some(device) = presenter.as_mut() {
                 device.present(&game_frame)?;
@@ -789,7 +1042,8 @@ pub fn run(
         } else if ui.menu {
             restore_menu_backdrop(&ui, &mut game_frame, &core);
             let message = ui.message.as_deref();
-            let controls_view: Vec<(&str, &str)> = ui.controls.iter().map(|(l,v)| (*l, v.as_str())).collect();
+            let controls_view: Vec<(&str, &str)> =
+                ui.controls.iter().map(|(l, v)| (*l, v.as_str())).collect();
             // Decodificación fuera del render: sólo cambia al mover el cursor
             // entre Save/Load, al cambiar de slot o al guardar un estado.
             let preview_w = state_view_inner_width(&system_tag) as u32;
@@ -810,7 +1064,7 @@ pub fn run(
                     .and_then(|(path, w, h)| decode_scaled_png(path, *w, *h));
                 ui.preview_key = want_preview;
             }
-            let (battery_percentage, clock) = ui.menu_prefs.unwrap_or_default();
+            let (battery_percentage, clock, _) = ui.menu_prefs.unwrap_or_default();
             let menu = InGameMenu {
                 title: &launch.game,
                 system: &system_tag,
@@ -836,7 +1090,9 @@ pub fn run(
                 draw_osd(&mut game_frame, &layout, kind, value);
             }
             game_frame.apply_color_temperature(ui.status.color_temperature);
-            if let Some(device) = presenter.as_mut() { device.present(&game_frame)?; }
+            if let Some(device) = presenter.as_mut() {
+                device.present(&game_frame)?;
+            }
             std::thread::sleep(Duration::from_millis(16));
         } else {
             // H700 fbdev+Mali: eglSwapInterval(1) puede ser no-op/triple-buffer.
@@ -937,7 +1193,9 @@ pub fn run(
     }
 
     // Salida directa: cerrar GPU y devolver fbdev a UI sin transiciones.
-    if let Some(mut g) = gpu { g.close(); }
+    if let Some(mut g) = gpu {
+        g.close();
+    }
     if let Some(device) = presenter.as_mut() {
         device.resync();
         if let Some(to_ui) = ui_frame.as_ref() {
@@ -955,7 +1213,9 @@ pub fn run(
             } else {
                 // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
                 write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
-                unsafe { libc::sync(); }
+                unsafe {
+                    libc::sync();
+                }
             }
         }
         Err(e) => {
@@ -977,7 +1237,10 @@ pub fn run(
 }
 
 fn is_repeatable(button: Button) -> bool {
-    matches!(button, Button::Up | Button::Down | Button::Left | Button::Right)
+    matches!(
+        button,
+        Button::Up | Button::Down | Button::Left | Button::Right
+    )
 }
 
 /// M + D-pad: Arriba/Abajo = brillo, Izquierda/Derecha = temperatura de color.
@@ -1077,12 +1340,30 @@ fn handle_menu_action(
     let slots = IN_GAME_ITEMS.len();
     match button {
         // Cualquier cambio de fila o de slot cancela la confirmación pendiente.
-        Button::Up => { ui.selected = ui.selected.saturating_sub(1); ui.delete_armed = None; }
-        Button::Down => { ui.selected = (ui.selected + 1).min(slots - 1); ui.delete_armed = None; }
-        Button::Left if matches!(ui.selected, 0 | 1) => { ui.slot = step_slot(ui.slot, -1); ui.delete_armed = None; }
-        Button::Right if matches!(ui.selected, 0 | 1) => { ui.slot = step_slot(ui.slot, 1); ui.delete_armed = None; }
-        Button::B | Button::Menu => { ui.menu = false; ui.delete_armed = None; }
-        Button::Y => { ui.delete_armed = None; return Ok(true); } // Quit desde botón físico Y
+        Button::Up => {
+            ui.selected = ui.selected.saturating_sub(1);
+            ui.delete_armed = None;
+        }
+        Button::Down => {
+            ui.selected = (ui.selected + 1).min(slots - 1);
+            ui.delete_armed = None;
+        }
+        Button::Left if matches!(ui.selected, 0 | 1) => {
+            ui.slot = step_slot(ui.slot, -1);
+            ui.delete_armed = None;
+        }
+        Button::Right if matches!(ui.selected, 0 | 1) => {
+            ui.slot = step_slot(ui.slot, 1);
+            ui.delete_armed = None;
+        }
+        Button::B | Button::Menu => {
+            ui.menu = false;
+            ui.delete_armed = None;
+        }
+        Button::Y => {
+            ui.delete_armed = None;
+            return Ok(true);
+        } // Quit desde botón físico Y
         Button::X if matches!(ui.selected, 0 | 1) => {
             match confirm_slot_delete(store, ui.slot, &mut ui.delete_armed, now) {
                 Ok(true) => {
@@ -1102,38 +1383,54 @@ fn handle_menu_action(
         Button::A => {
             ui.delete_armed = None;
             match ui.selected {
-            0 => {
-                if let Err(e) = crate::emu::save_slot(core, store, ui.slot) {
-                    ui.set_message(format!("Error: {e}"), now);
-                } else {
-                    ui.invalidate_preview();
-                    ui.set_message(format!("Guardado en slot {}", ui.slot), now);
+                0 => {
+                    if let Err(e) = crate::emu::save_slot(core, store, ui.slot) {
+                        ui.set_message(format!("Error: {e}"), now);
+                    } else {
+                        ui.invalidate_preview();
+                        ui.set_message(format!("Guardado en slot {}", ui.slot), now);
+                    }
                 }
-            }
-            1 => {
-                if store.state_path(ui.slot).is_file() {
-                    if load_slot(core, store, ui.slot) { core.audio_sink().ring().clear(); ui.menu = false; }
-                    else { ui.set_message("Slot incompatible", now); }
-                } else { ui.set_message("Slot vacío", now); }
-            }
-            2 => { ui.settings_mode = true; ui.settings_selected = 0; }
-            3 => {
-                core.reset();
-                core.audio_sink().ring().clear();
-                if let Err(e) = store.delete_slot(0) {
-                    eprintln!("start-player: restart delete resume failed: {e}");
-                } else {
-                    eprintln!("start-player: restart cleared auto-resume path={}", store.state_path(0).display());
+                1 => {
+                    if store.state_path(ui.slot).is_file() {
+                        if load_slot(core, store, ui.slot) {
+                            core.audio_sink().ring().clear();
+                            ui.menu = false;
+                        } else {
+                            ui.set_message("Slot incompatible", now);
+                        }
+                    } else {
+                        ui.set_message("Slot vacío", now);
+                    }
                 }
-                let _ = std::fs::remove_file(store.sram_path());
-                ui.menu = false;
-                ui.set_message("Reiniciado", now);
-            }
+                2 => {
+                    ui.settings_mode = true;
+                    ui.settings_selected = 0;
+                }
+                3 => {
+                    core.reset();
+                    core.audio_sink().ring().clear();
+                    if let Err(e) = store.delete_slot(0) {
+                        eprintln!("start-player: restart delete resume failed: {e}");
+                    } else {
+                        eprintln!(
+                            "start-player: restart cleared auto-resume path={}",
+                            store.state_path(0).display()
+                        );
+                    }
+                    let _ = std::fs::remove_file(store.sram_path());
+                    ui.menu = false;
+                    ui.set_message("Reiniciado", now);
+                }
                 _ => {}
             }
-        },
+        }
         Button::VolumeUp | Button::VolumeDown => {
-            let next = if button == Button::VolumeUp { (ui.status.volume + 1).min(MAX_VOLUME) } else { ui.status.volume.saturating_sub(1) };
+            let next = if button == Button::VolumeUp {
+                (ui.status.volume + 1).min(MAX_VOLUME)
+            } else {
+                ui.status.volume.saturating_sub(1)
+            };
             let _ = set_system_volume(next);
             pad.set_volume(next);
             ui.status.volume = next;
@@ -1153,9 +1450,15 @@ fn handle_settings_action(
     now: Instant,
 ) -> PlayerResult<bool> {
     match button {
-        Button::Up => { ui.settings_selected = ui.settings_selected.saturating_sub(1); }
-        Button::Down => { ui.settings_selected = (ui.settings_selected + 1).min(SETTINGS_ITEMS.len() - 1); }
-        Button::B | Button::Menu => { ui.settings_mode = false; }
+        Button::Up => {
+            ui.settings_selected = ui.settings_selected.saturating_sub(1);
+        }
+        Button::Down => {
+            ui.settings_selected = (ui.settings_selected + 1).min(SETTINGS_ITEMS.len() - 1);
+        }
+        Button::B | Button::Menu => {
+            ui.settings_mode = false;
+        }
         Button::A => {
             if ui.settings_selected == 4 {
                 ui.settings_mode = false;
@@ -1166,9 +1469,15 @@ fn handle_settings_action(
                 ui.set_message("Controls", now);
             }
         }
-        Button::Y => { return Ok(true); }
+        Button::Y => {
+            return Ok(true);
+        }
         Button::VolumeUp | Button::VolumeDown => {
-            let next = if button == Button::VolumeUp { (ui.status.volume + 1).min(MAX_VOLUME) } else { ui.status.volume.saturating_sub(1) };
+            let next = if button == Button::VolumeUp {
+                (ui.status.volume + 1).min(MAX_VOLUME)
+            } else {
+                ui.status.volume.saturating_sub(1)
+            };
             let _ = set_system_volume(next);
             pad.set_volume(next);
             ui.status.volume = next;
@@ -1187,8 +1496,12 @@ fn handle_controls_action(
     system: &str,
 ) -> PlayerResult<bool> {
     match button {
-        Button::Up => { ui.controls_selected = ui.controls_selected.saturating_sub(1); }
-        Button::Down => { ui.controls_selected = (ui.controls_selected + 1).min(ui.controls.len() - 1); }
+        Button::Up => {
+            ui.controls_selected = ui.controls_selected.saturating_sub(1);
+        }
+        Button::Down => {
+            ui.controls_selected = (ui.controls_selected + 1).min(ui.controls.len() - 1);
+        }
         Button::B | Button::Menu => {
             ui.controls_mode = false;
             ui.capturing = false;
@@ -1207,7 +1520,11 @@ fn handle_controls_action(
             }
         }
         Button::VolumeUp | Button::VolumeDown => {
-            let next = if button == Button::VolumeUp { (ui.status.volume + 1).min(MAX_VOLUME) } else { ui.status.volume.saturating_sub(1) };
+            let next = if button == Button::VolumeUp {
+                (ui.status.volume + 1).min(MAX_VOLUME)
+            } else {
+                ui.status.volume.saturating_sub(1)
+            };
             let _ = set_system_volume(next);
             pad.set_volume(next);
             ui.status.volume = next;
@@ -1220,11 +1537,70 @@ fn handle_controls_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use start_core::hold_reached;
 
     #[test]
     fn power_hold_is_one_and_a_half_seconds() {
         assert_eq!(POWER_HOLD, Duration::from_millis(1500));
         assert!(POWER_HOLD < Duration::from_secs(2));
+        let t0 = Instant::now();
+        assert!(hold_reached(Some(t0), t0 + POWER_HOLD));
+        assert!(!hold_reached(
+            Some(t0),
+            t0 + POWER_HOLD - Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn short_power_release_suspends_instead_of_returning_to_the_game() {
+        let t0 = Instant::now();
+        assert!(is_short_power_release(
+            Some(t0),
+            t0 + Duration::from_millis(200),
+            false
+        ));
+        assert!(!is_short_power_release(Some(t0), t0 + POWER_HOLD, false));
+        assert!(!is_short_power_release(
+            Some(t0),
+            t0 + Duration::from_millis(200),
+            true
+        ));
+    }
+
+    #[test]
+    fn power_countdown_stops_on_reset_and_restarts_on_power_off() {
+        let t0 = Instant::now();
+        let mut deadline = countdown_for(PowerChoice::PowerOff, t0);
+        assert_eq!(countdown_seconds(deadline, t0), 5);
+        assert_eq!(countdown_seconds(deadline, t0 + Duration::from_secs(4)), 1);
+        assert_eq!(countdown_seconds(deadline, t0 + Duration::from_secs(5)), 0);
+
+        deadline = countdown_for(PowerChoice::Reset, t0 + Duration::from_secs(2));
+        assert_eq!(countdown_seconds(deadline, t0 + Duration::from_secs(2)), 0);
+
+        let back = t0 + Duration::from_secs(3);
+        deadline = countdown_for(PowerChoice::PowerOff, back);
+        assert_eq!(countdown_seconds(deadline, back), 5);
+        let mut selected = 0;
+        selected = move_selection(selected, false, POWER_ITEMS.len());
+        assert_eq!(selected, 1);
+        selected = move_selection(selected, false, POWER_ITEMS.len());
+        assert_eq!(selected, 0);
+        assert_eq!(deadline, countdown_for(PowerChoice::PowerOff, back));
+    }
+
+    #[test]
+    fn screen_timeout_options_are_the_four_persisted_minutes() {
+        for (value, minutes) in [
+            (ScreenTimeout::OneMin, 1),
+            (ScreenTimeout::TwoMin, 2),
+            (ScreenTimeout::FiveMin, 5),
+            (ScreenTimeout::TenMin, 10),
+        ] {
+            assert_eq!(value.minutes(), minutes);
+            assert_eq!(value.duration(), Duration::from_secs(minutes as u64 * 60));
+        }
+        assert_eq!(ScreenTimeout::from_minutes(3), ScreenTimeout::OneMin);
     }
 
     #[test]
@@ -1233,20 +1609,47 @@ mod tests {
         let mut combo_used = false;
 
         // Y solo es un botón normal del juego cuando M no está pulsado.
-        assert!(!apply_or_exit(&mut pad, false, &mut combo_used, Button::Y, true));
+        assert!(!apply_or_exit(
+            &mut pad,
+            false,
+            &mut combo_used,
+            Button::Y,
+            true
+        ));
         assert!(pad.mask().has(ButtonMask::Y));
-        assert!(!apply_or_exit(&mut pad, false, &mut combo_used, Button::Y, false));
+        assert!(!apply_or_exit(
+            &mut pad,
+            false,
+            &mut combo_used,
+            Button::Y,
+            false
+        ));
         assert!(!pad.mask().has(ButtonMask::Y));
         assert!(!combo_used);
 
         // M sostenido + otros botones siguen llegando al core con normalidad.
-        assert!(!apply_or_exit(&mut pad, true, &mut combo_used, Button::A, true));
+        assert!(!apply_or_exit(
+            &mut pad,
+            true,
+            &mut combo_used,
+            Button::A,
+            true
+        ));
         assert!(pad.mask().has(ButtonMask::A));
         assert!(!combo_used);
 
         // M sostenido + Y dispara la salida, consume M y NO entrega Y al core.
-        assert!(apply_or_exit(&mut pad, true, &mut combo_used, Button::Y, true));
-        assert!(!pad.mask().has(ButtonMask::Y), "the chord Y must not reach the game");
+        assert!(apply_or_exit(
+            &mut pad,
+            true,
+            &mut combo_used,
+            Button::Y,
+            true
+        ));
+        assert!(
+            !pad.mask().has(ButtonMask::Y),
+            "the chord Y must not reach the game"
+        );
         assert!(combo_used, "M+Y must consume the M modifier");
     }
 
@@ -1304,14 +1707,22 @@ mod tests {
         assert!(armed.is_some());
         assert!(store.state_path(1).is_file());
         assert!(store.thumb_path(1).is_file());
-        assert!(delete_confirm_active(armed, t0 + Duration::from_millis(1999)));
+        assert!(delete_confirm_active(
+            armed,
+            t0 + Duration::from_millis(1999)
+        ));
 
         // Segundo toque dentro de la ventana: borra .state y .png.
-        assert!(confirm_slot_delete(&store, 1, &mut armed, t0 + Duration::from_millis(200)).unwrap());
+        assert!(
+            confirm_slot_delete(&store, 1, &mut armed, t0 + Duration::from_millis(200)).unwrap()
+        );
         assert!(armed.is_none());
         assert!(!store.state_path(1).is_file(), ".state must be gone");
         assert!(!store.thumb_path(1).is_file(), ".png must be gone");
-        assert!(!delete_confirm_active(armed, t0 + Duration::from_millis(300)));
+        assert!(!delete_confirm_active(
+            armed,
+            t0 + Duration::from_millis(300)
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1328,7 +1739,10 @@ mod tests {
         // Un toque tardío rearma; no borra. El siguiente sí.
         let t1 = t0 + DELETE_CONFIRM_WINDOW;
         assert!(!confirm_slot_delete(&store, 2, &mut armed, t1).unwrap());
-        assert!(store.state_path(2).is_file(), "expired confirmation must not delete");
+        assert!(
+            store.state_path(2).is_file(),
+            "expired confirmation must not delete"
+        );
         assert!(delete_confirm_active(armed, t1));
         assert!(confirm_slot_delete(&store, 2, &mut armed, t1 + Duration::from_millis(1)).unwrap());
         assert!(!store.state_path(2).is_file());

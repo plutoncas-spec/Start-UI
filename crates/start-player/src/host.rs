@@ -220,18 +220,16 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             *(data as *mut bool) = true;
             true
         }
-        ffi::GET_SYSTEM_DIRECTORY | ffi::GET_SAVE_DIRECTORY => {
-            with_host(|h| {
-                let dir = if cmd == ffi::GET_SYSTEM_DIRECTORY {
-                    &h.system_dir
-                } else {
-                    &h.save_dir
-                };
-                *(data as *mut *const c_char) = dir.as_ptr();
-                true
-            })
-            .unwrap_or(false)
-        }
+        ffi::GET_SYSTEM_DIRECTORY | ffi::GET_SAVE_DIRECTORY => with_host(|h| {
+            let dir = if cmd == ffi::GET_SYSTEM_DIRECTORY {
+                &h.system_dir
+            } else {
+                &h.save_dir
+            };
+            *(data as *mut *const c_char) = dir.as_ptr();
+            true
+        })
+        .unwrap_or(false),
         ffi::SET_PIXEL_FORMAT => {
             let want = match *(data as *const c_uint) {
                 ffi::PIXEL_FORMAT_0RGB1555 => PixelFormat::Rgb1555,
@@ -345,7 +343,12 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
     }
 }
 
-unsafe extern "C" fn video_refresh(data: *const c_void, width: c_uint, height: c_uint, pitch: usize) {
+unsafe extern "C" fn video_refresh(
+    data: *const c_void,
+    width: c_uint,
+    height: c_uint,
+    pitch: usize,
+) {
     if data.is_null() || width == 0 || height == 0 {
         return;
     }
@@ -468,6 +471,12 @@ impl LibretroCore {
         }
     }
 
+    /// Cierra el hilo ALSA sin tocar el resampler ni el DRC. Se usa antes de
+    /// suspender; `start_audio()` vuelve a abrirlo al despertar.
+    pub fn stop_audio(&mut self) {
+        self.sink.close();
+    }
+
     pub fn audio_sink(&self) -> &Sink {
         &self.sink
     }
@@ -560,7 +569,11 @@ impl RetroCore for LibretroCore {
     }
 
     fn video(&self) -> (&[u32], u32, u32) {
-        (&self.host.video, self.host.video_size.0, self.host.video_size.1)
+        (
+            &self.host.video,
+            self.host.video_size.0,
+            self.host.video_size.1,
+        )
     }
 
     fn geometry(&self) -> Geometry {
@@ -646,7 +659,10 @@ mod tests {
     #[test]
     fn xrgb8888_becomes_start_gfx_rgb() {
         // XRGB8888 little-endian: B, G, R, X.
-        assert_eq!(pixel_rgb(PixelFormat::Xrgb8888, &[0x34, 0x12, 0x56, 0xff]), 0x561234);
+        assert_eq!(
+            pixel_rgb(PixelFormat::Xrgb8888, &[0x34, 0x12, 0x56, 0xff]),
+            0x561234
+        );
     }
 
     #[test]

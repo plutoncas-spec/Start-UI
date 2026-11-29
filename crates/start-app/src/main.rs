@@ -115,6 +115,15 @@ fn default_config_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("START_UI_CONFIG") {
         return Some(PathBuf::from(path));
     }
+    // Minimal device launch.sh execs `start-ui --device` without --config.
+    // SYSTEM_PATH is the canonical location of the packaged config.toml and
+    // wins over a stray config.toml in the current directory.
+    if let Some(system) = std::env::var_os("SYSTEM_PATH") {
+        let path = PathBuf::from(system).join("bin").join("config.toml");
+        if path.is_file() {
+            return Some(path);
+        }
+    }
     let local = PathBuf::from("config.toml");
     if local.is_file() {
         return Some(local);

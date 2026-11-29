@@ -16,6 +16,12 @@ pub fn run(
     text: TextRenderer,
     backend: &'static str,
 ) -> Result<(), Box<dyn Error>> {
+    // Start-UI fija el modo reposo (schedutil + GPU a máximo) al arrancar;
+    // start-player alterna `performance` mientras dura el juego. Sin shell.
+    if let Err(error) = start_platform::governor::apply(start_platform::governor::CpuMode::Auto) {
+        log::warn!("cannot apply auto CPU governor at startup: {error}");
+    }
+
     let mut session = Session::new(
         config,
         paths,
@@ -64,12 +70,22 @@ pub fn run(
         }
 
         let now = Instant::now();
-        let outcome = if let Some(req) = pending_auto_resume.take() {
+        let input_outcome = if let Some(req) = pending_auto_resume.take() {
             Outcome::Launch(req)
         } else {
             session.handle_input(now)
         };
         session.tick(now);
+        let outcome = if matches!(input_outcome, Outcome::None) {
+            let timeout = session.poll_screen_timeout(now);
+            if matches!(timeout, Outcome::None) {
+                input_outcome
+            } else {
+                timeout
+            }
+        } else {
+            input_outcome
+        };
         if now >= next_status {
             session.refresh_status(now);
             next_status = now + Duration::from_secs(1);
@@ -77,6 +93,24 @@ pub fn run(
 
         match outcome {
             Outcome::Quit => break,
+            Outcome::Suspend => {
+                // Native H700 sleep blocks until KEY_POWER wakes the kernel.
+                // On return the hardware is restored, so we drop the pending
+                // Power release and resume immediately with a ~1 s guard.
+                session.mark_suspended();
+                let brightness = session.settings.brightness;
+                if let Err(error) = system::suspend(brightness) {
+                    log::error!("suspend failed: {error}; keeping the UI awake");
+                    session.resume(now);
+                } else {
+                    if let Some(input) = input.as_mut() {
+                        input.drain();
+                    }
+                    let wake_now = Instant::now();
+                    session.resume(wake_now);
+                    log::info!("resumed from hardware sleep; Power release ignored for 1s");
+                }
+            }
             Outcome::Reset => {
                 log::info!("power screen: Reset selected; syncing and rebooting");
                 match system::perform(PowerAction::Reset) {
@@ -94,67 +128,76 @@ pub fn run(
             Outcome::Launch(request) => {
                 session.state.dirty = false;
 
-                // Player nativo por defecto en device; minarch queda como fallback.
-                if let start_launcher::LaunchPlan::Minarch { core, rom, .. } = &request.plan {
-                    let launch = start_player::Launch {
-                        core: core.clone(),
-                        rom: rom.clone(),
-                        system: request.system.clone(),
-                        game: request.game.clone(),
-                        color_temperature: session.settings.color_temperature,
-                        userdata: session.paths.userdata.clone(),
-                    };
-                    let ui_frame = session.fb.clone();
-                    if let Some(p) = presenter.as_mut() {
-                        p.clear_all_black();
-                    }
-                    // El modificador M pertenece al juego mientras éste corre:
-                    // no heredamos su estado al entrar ni al volver.
-                    session.reset_menu_modifier();
-                    match start_player::run(launch, &session.text, &mut presenter, &mut input, Some(ui_frame)) {
-                        Ok(()) => {
-                            session.reset_menu_modifier();
-                            if let Some(p) = presenter.as_mut() { p.resync(); }
-                            session.resync();
-                            session.draw(Instant::now());
-                            present(&mut presenter, &session.fb)?;
-                            session.state.dirty = false;
-                            continue;
-                        }
-                        Err(error) => {
-                            session.reset_menu_modifier();
-                            if let Some(p) = presenter.as_mut() { p.resync(); }
-                            log::error!("start-player failed: {error}");
-                            let _ = std::fs::write("/tmp/start-player.log", format!("{error}\n"));
-                            session.resync();
-                            session.draw(Instant::now());
-                            present(&mut presenter, &session.fb)?;
-                            session.state.dirty = false;
-                            continue;
-                        }
-                    }
-                }
-
-                // Fallback: el boot script evalúa /tmp/next tras salir.
-                let command = start_launcher::process::command_line(&request.plan);
-                if let Err(error) = start_launcher::process::queue_next(&command) {
-                    session.launch_failed(&error.to_string(), now);
+                // En device el único lanzador es `start-player`, en proceso.
+                // No hay handoff por /tmp/next ni ejecutable minarch.elf.
+                let start_launcher::LaunchPlan::Player { core, rom } = &request.plan else {
+                    log::error!(
+                        "device backend rejects non-native plan: {}",
+                        request.plan.describe()
+                    );
+                    session.launch_failed(
+                        "only the native start-player can launch games on device",
+                        now,
+                    );
                     continue;
-                }
+                };
 
-                drop(input.take());
-                drop(presenter.take());
-                return Ok(());
+                let launch = start_player::Launch {
+                    core: core.clone(),
+                    rom: rom.clone(),
+                    system: request.system.clone(),
+                    game: request.game.clone(),
+                    color_temperature: session.settings.color_temperature,
+                    userdata: session.paths.userdata.clone(),
+                };
+                let ui_frame = session.fb.clone();
+                if let Some(p) = presenter.as_mut() {
+                    p.clear_all_black();
+                }
+                // El modificador M pertenece al juego mientras éste corre:
+                // no heredamos su estado al entrar ni al volver.
+                session.reset_menu_modifier();
+                match start_player::run(
+                    launch,
+                    &session.text,
+                    &mut presenter,
+                    &mut input,
+                    Some(ui_frame),
+                ) {
+                    Ok(()) => {
+                        session.reset_menu_modifier();
+                        if let Some(p) = presenter.as_mut() {
+                            p.resync();
+                        }
+                        session.resync();
+                        session.draw(Instant::now());
+                        present(&mut presenter, &session.fb)?;
+                        session.state.dirty = false;
+                    }
+                    Err(error) => {
+                        session.reset_menu_modifier();
+                        if let Some(p) = presenter.as_mut() {
+                            p.resync();
+                        }
+                        log::error!("start-player failed: {error}");
+                        session.launch_failed(&error.to_string(), now);
+                        session.resync();
+                        session.draw(Instant::now());
+                        present(&mut presenter, &session.fb)?;
+                        session.state.dirty = false;
+                    }
+                }
             }
             Outcome::None => {}
         }
 
         // El BaseOS puede repintar el bootlogo tarde durante el arranque.
         // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
-        if session.state.dirty
-            || session.config.ui.always_redraw
-            || now < boot_settled_until
-            || session.state.osd.visible(now).is_some()
+        if !session.suspended
+            && (session.state.dirty
+                || session.config.ui.always_redraw
+                || now < boot_settled_until
+                || session.state.osd.visible(now).is_some())
         {
             session.draw(now);
             present(&mut presenter, &session.fb)?;
@@ -167,7 +210,6 @@ pub fn run(
     Ok(())
 }
 
-
 fn resolve_auto_resume(session: &Session) -> Option<LaunchRequest> {
     let sd = session.paths.sdcard.clone();
     let (system_tag, rom_path) = start_player::read_auto_resume(&sd)?;
@@ -175,7 +217,11 @@ fn resolve_auto_resume(session: &Session) -> Option<LaunchRequest> {
         start_player::clear_auto_resume(&sd);
         return None;
     }
-    let system = session.catalog.systems.iter().find(|s| s.tag.eq_ignore_ascii_case(&system_tag))?;
+    let system = session
+        .catalog
+        .systems
+        .iter()
+        .find(|s| s.tag.eq_ignore_ascii_case(&system_tag))?;
     let game = system.games.iter().find(|g| g.path == rom_path)?;
     let plan = start_launcher::resolve(&session.config, &session.paths, system, game).ok()?;
     Some(LaunchRequest {

@@ -4,11 +4,13 @@ use std::process::ExitStatus;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use start_platform::{netlink, wpa_ctrl};
+
 use start_core::{
-    Action, AppState, Button, Catalog, Config, Effect, Navigation, OsdKind, Repeat,
-    BatteryPercentage, ClockVisibility, ResolvedPaths, Route, StartupScreen, UserSettings, BRIGHTNESS_MAX,
-    COLOR_TEMPERATURE_MAX,
-    VOLUME_MAX,
+    countdown_for, countdown_seconds, hold_reached, in_resume_guard, is_short_power_release,
+    move_selection, Action, AppState, BatteryPercentage, Button, Catalog, ClockVisibility, Config,
+    Effect, Navigation, OsdKind, PowerChoice, Repeat, ResolvedPaths, Route, ScreenTimeout,
+    StartupScreen, UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
@@ -16,9 +18,9 @@ use start_platform::Hal;
 use start_plugins::{AboutModule, ClockModule, ModuleCtx, Registry, SettingsModule};
 use start_ui::{theme, Backdrops, CoverCache, Layout, POWER_ITEMS};
 
-/// A launch ready to be spawned by the backend.
-/// The desktop backend spawns the child itself; the device backend only needs
-/// `plan` because the boot script runs `/tmp/next` after this process exits.
+/// A launch ready to be dispatched by the backend.
+/// The desktop backend spawns external plans itself; the device backend runs
+/// the native `start-player` plan in-process and never writes a handoff file.
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub struct LaunchRequest {
     pub plan: LaunchPlan,
@@ -30,9 +32,6 @@ pub struct LaunchRequest {
     pub system: String,
 }
 
-/// Hold duration that opens the Power screen from any Start-UI route.
-const POWER_HOLD: Duration = Duration::from_millis(1500);
-
 /// Fila con foco candidata a marquee: clave de estado, texto, estilo y ancho útil.
 type MarqueeCandidate<'a> = ((Route, usize, usize), &'a str, TextStyle, i32);
 
@@ -40,6 +39,7 @@ type MarqueeCandidate<'a> = ((Route, usize, usize), &'a str, TextStyle, i32);
 pub enum Outcome {
     None,
     Quit,
+    Suspend,
     Reset,
     PowerOff,
     Launch(LaunchRequest),
@@ -69,10 +69,22 @@ pub struct Session {
     pub input: Vec<(Button, bool)>,
     pub settings: UserSettings,
     pub select_held: bool,
-    /// Power hold-to-open state. A short release keeps the legacy Quit action;
-    /// after 3 s the modal opens and the release is ignored.
+    /// Power hold-to-open state. A short release now suspends; the 1.5 s hold
+    /// opens the modal and its release is ignored.
     pub power_pressed_at: Option<Instant>,
     pub power_modal_triggered: bool,
+    /// Deadline of the five-second countdown while `Power Off` is focused.
+    pub power_countdown: Option<Instant>,
+    /// Momento en que el hardware volvió de `mem`. Durante ~1 s se descartan
+    /// los eventos de `Power` pendientes para que el soltar que despertó la
+    /// consola no abra el modal ni vuelva a suspender.
+    pub resume_tick: Option<Instant>,
+    /// True while suspended (kernel suspend on device, visual simulation on
+    /// desktop). Only a fresh Power press wakes the UI.
+    pub suspended: bool,
+    pub power_down_at_suspend: bool,
+    /// Any button press restarts the `Screen Timeout` inactivity timer.
+    last_input_at: Instant,
     /// M is a modifier: a short press opens Menu, M+D-pad adjusts OSD levels.
     pub menu_held: bool,
     pub menu_combo_used: bool,
@@ -92,22 +104,14 @@ enum WifiJob {
 }
 
 enum WifiJobMsg {
-    ScanDone { networks: Vec<start_core::WifiNetwork> },
-    ConnectDone { ok: bool, ssid: String, message: String },
-}
-
-fn wpa_cli_cmd(args: &[&str]) -> std::io::Result<std::process::Output> {
-    let mut cmd = std::process::Command::new("wpa_cli");
-    cmd.args(["-p", "/tmp/wifi/sockets", "-i", "wlan0"]).args(args);
-    cmd.output()
-}
-
-/// Texto de `wpa_cli status`, vacío si la herramienta no responde. Nunca se
-/// fabrica un `Output` falso que la UI pudiera interpretar como éxito.
-fn wpa_status_text() -> String {
-    wpa_cli_cmd(&["status"])
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default()
+    ScanDone {
+        networks: Vec<start_core::WifiNetwork>,
+    },
+    ConnectDone {
+        ok: bool,
+        ssid: String,
+        message: String,
+    },
 }
 
 /// Module that owns the full-screen body of a route, if any.
@@ -116,7 +120,14 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         Route::Settings => Some("settings"),
         Route::About => Some("about"),
         Route::Clock => Some("clock"),
-        Route::Systems | Route::Games | Route::RecentGames | Route::Customize | Route::Wifi | Route::WifiPassword | Route::WifiInfo | Route::Menu => None,
+        Route::Systems
+        | Route::Games
+        | Route::RecentGames
+        | Route::Customize
+        | Route::Wifi
+        | Route::WifiPassword
+        | Route::WifiInfo
+        | Route::Menu => None,
     }
 }
 
@@ -165,6 +176,7 @@ impl Session {
                 startup_screen: StartupScreen::Systems,
                 battery_percentage: BatteryPercentage::Hidden,
                 clock: ClockVisibility::Shown,
+                screen_timeout: ScreenTimeout::OneMin,
             }
         };
         state.demo = catalog.demo;
@@ -182,6 +194,7 @@ impl Session {
             settings.startup_screen,
             settings.battery_percentage,
             settings.clock,
+            settings.screen_timeout,
         );
         let fb = Framebuffer::new(config.ui.width, config.ui.height);
         let layout = Layout::new(fb.width(), fb.height());
@@ -223,6 +236,11 @@ impl Session {
             select_held: false,
             power_pressed_at: None,
             power_modal_triggered: false,
+            power_countdown: None,
+            resume_tick: None,
+            suspended: false,
+            power_down_at_suspend: false,
+            last_input_at: Instant::now(),
             menu_held: false,
             menu_combo_used: false,
             menu_armed_in_ui: false,
@@ -274,12 +292,7 @@ impl Session {
                 self.state.game_sel,
                 usize::MAX,
             )),
-            Route::RecentGames => Some((
-                Route::RecentGames,
-                0,
-                0,
-                self.state.recent_sel,
-            )),
+            Route::RecentGames => Some((Route::RecentGames, 0, 0, self.state.recent_sel)),
             _ => None,
         };
         if key == self.cover_lookup_key {
@@ -288,12 +301,16 @@ impl Session {
         self.cover_lookup_key = key;
         match self.state.route {
             Route::Games => {
-                let path = self.state.selected_game(&self.catalog)
+                let path = self
+                    .state
+                    .selected_game(&self.catalog)
                     .and_then(|g| start_ui::find_cover(&g.path));
                 self.cover_cache.ensure(path);
             }
             Route::RecentGames => {
-                let path = self.state.selected_recent()
+                let path = self
+                    .state
+                    .selected_recent()
                     .and_then(|g| start_ui::find_cover(&g.rom_path));
                 self.cover_cache.ensure(path);
             }
@@ -308,7 +325,16 @@ impl Session {
 
         if let Some(selected) = self.state.power_modal {
             self.backdrops.draw(&mut self.fb);
-            start_ui::render_power_screen(&mut self.fb, &self.text, selected, &self.layout);
+            let countdown = (selected == 0)
+                .then(|| countdown_seconds(self.power_countdown, now))
+                .filter(|seconds| *seconds > 0);
+            start_ui::render_power_screen(
+                &mut self.fb,
+                &self.text,
+                selected,
+                countdown,
+                &self.layout,
+            );
             self.apply_color_grade();
             return;
         }
@@ -364,8 +390,40 @@ impl Session {
 
     /// Drain queued samples, apply auto-repeat and return at most one effect.
     pub fn handle_input(&mut self, now: Instant) -> Outcome {
-        // Power keeps its short-press Quit behaviour, but a 3 s hold opens the
-        // modal without depending on a key repeat or on a button release.
+        if !self.input.is_empty() {
+            self.last_input_at = now;
+        }
+
+        // Tras un wake real el soltar de Power (o un eco del fd de evdev)
+        // llega con el hardware ya restaurado. Se descarta durante ~1 s para
+        // que nunca abra el modal ni vuelva a suspender.
+        if in_resume_guard(self.resume_tick, now) {
+            self.input.retain(|(button, _)| *button != Button::Power);
+            self.power_pressed_at = None;
+            self.power_modal_triggered = false;
+        }
+
+        // Mientras está suspendido sólo se atiende Power: un toque nuevo
+        // despierta sin cerrar la ventana ni relanzar el juego.
+        if self.suspended {
+            let mut wake = false;
+            for (button, pressed) in &self.input {
+                if *button == Button::Power {
+                    if *pressed && !self.power_down_at_suspend {
+                        wake = true;
+                    }
+                    self.power_down_at_suspend = *pressed;
+                }
+            }
+            self.input.clear();
+            if wake {
+                self.resume(now);
+            }
+            return Outcome::None;
+        }
+
+        // Un toque corto de Power suspende; la pulsación sostenida de 1,5 s
+        // abre la pantalla sin depender de repeat ni del soltar del botón.
         if self.state.power_modal.is_none() {
             for (button, pressed) in &self.input {
                 if *button != Button::Power {
@@ -376,30 +434,29 @@ impl Session {
                         self.power_pressed_at = Some(now);
                     }
                 } else {
-                    let short_press = self.power_pressed_at.take().is_some()
-                        && !self.power_modal_triggered;
+                    let held = self.power_pressed_at.take();
+                    let short = is_short_power_release(held, now, self.power_modal_triggered);
                     self.power_modal_triggered = false;
-                    if short_press {
+                    if short {
                         self.input.clear();
-                        return self.dispatch(Action::Quit, now);
+                        return self.suspend(now);
                     }
                 }
             }
-            if let Some(since) = self.power_pressed_at {
-                if now.duration_since(since) >= POWER_HOLD {
-                    self.power_pressed_at = None;
-                    self.power_modal_triggered = true;
-                    self.state.power_modal = Some(0);
-                    self.state.dirty = true;
-                    self.input.clear();
-                    log::info!("power held for 1.5s; opening the power screen");
-                    return self.handle_power_modal();
-                }
+            if hold_reached(self.power_pressed_at, now) {
+                self.power_pressed_at = None;
+                self.power_modal_triggered = true;
+                self.state.power_modal = Some(0);
+                self.power_countdown = countdown_for(PowerChoice::PowerOff, now);
+                self.state.dirty = true;
+                self.input.clear();
+                log::info!("power held for 1.5s; opening the power screen");
+                return self.handle_power_modal(now);
             }
         }
 
         if self.state.power_modal.is_some() {
-            return self.handle_power_modal();
+            return self.handle_power_modal(now);
         }
 
         if self.state.input_blocked(now) {
@@ -485,8 +542,9 @@ impl Session {
     }
 
     /// Modales de la Pantalla de Apagado: Up/Down eligen, A ejecuta, B vuelve
-    /// sin tocar la navegación previa ni el estado del juego en curso.
-    fn handle_power_modal(&mut self) -> Outcome {
+    /// sin tocar la navegación previa ni el estado del juego en curso. La
+    /// cuenta de 5 s corre sólo con `Power Off` enfocado y se reinicia al volver.
+    fn handle_power_modal(&mut self, now: Instant) -> Outcome {
         self.repeat.clear();
         let events = std::mem::take(&mut self.input);
         let mut outcome = Outcome::None;
@@ -494,18 +552,16 @@ impl Session {
             match button {
                 Button::Power => {
                     if !pressed {
-                        // El soltar posterior a los 3 s no debe cancelar ni repetir.
+                        // El soltar posterior a los 1,5 s no cancela ni repite.
                         self.power_modal_triggered = false;
                     }
                 }
                 Button::Up | Button::Down if pressed => {
                     if let Some(selected) = self.state.power_modal.as_mut() {
-                        let delta = if button == Button::Up {
-                            POWER_ITEMS.len() - 1
-                        } else {
-                            1
-                        };
-                        *selected = (*selected + delta) % POWER_ITEMS.len();
+                        *selected =
+                            move_selection(*selected, button == Button::Up, POWER_ITEMS.len());
+                        self.power_countdown =
+                            countdown_for(PowerChoice::from_index(*selected), now);
                     }
                     self.state.dirty = true;
                 }
@@ -513,9 +569,10 @@ impl Session {
                     let selected = self
                         .state
                         .power_modal
+                        .take()
                         .unwrap_or(0)
                         .min(POWER_ITEMS.len() - 1);
-                    self.state.power_modal = None;
+                    self.power_countdown = None;
                     self.power_modal_triggered = false;
                     self.state.dirty = true;
                     outcome = if selected == 0 {
@@ -527,6 +584,7 @@ impl Session {
                 }
                 Button::B if pressed => {
                     self.state.power_modal = None;
+                    self.power_countdown = None;
                     self.power_modal_triggered = false;
                     self.state.dirty = true;
                     break;
@@ -534,7 +592,68 @@ impl Session {
                 _ => {}
             }
         }
+        // Al llegar a 0 se ejecuta Power Off igual que si se pulsara A.
+        if self.state.power_modal == Some(0)
+            && self.power_countdown.is_some_and(|deadline| now >= deadline)
+        {
+            self.state.power_modal = None;
+            self.power_countdown = None;
+            self.power_modal_triggered = false;
+            self.state.dirty = true;
+            outcome = Outcome::PowerOff;
+        }
         outcome
+    }
+
+    /// Solicitud de suspensión compartida por toque corto de Power y por
+    /// inactividad. El backend decide si duerme el kernel o simula el estado.
+    pub fn suspend(&mut self, now: Instant) -> Outcome {
+        self.last_input_at = now;
+        self.resume_tick = None;
+        self.power_pressed_at = None;
+        self.power_modal_triggered = false;
+        self.power_countdown = None;
+        self.state.power_modal = None;
+        self.power_down_at_suspend = self
+            .input
+            .iter()
+            .any(|(button, pressed)| *button == Button::Power && *pressed);
+        self.input.clear();
+        self.repeat.clear();
+        self.state.dirty = true;
+        Outcome::Suspend
+    }
+
+    /// El backend marca el estado suspendido tras aceptar la solicitud.
+    pub fn mark_suspended(&mut self) {
+        self.suspended = true;
+        self.state.dirty = true;
+    }
+
+    /// Despierta por un toque fresco de Power y descarta el soltar pendiente.
+    pub fn resume(&mut self, now: Instant) {
+        self.suspended = false;
+        self.power_down_at_suspend = true;
+        self.resume_tick = Some(now);
+        self.last_input_at = now;
+        self.power_pressed_at = None;
+        self.input.clear();
+        self.repeat.clear();
+        self.state.dirty = true;
+    }
+
+    /// Tras el tiempo configurado sin pulsaciones se suspende igual que con
+    /// el botón Power. El modal de apagado nunca dispara este temporizador.
+    pub fn poll_screen_timeout(&mut self, now: Instant) -> Outcome {
+        if self.suspended || self.state.power_modal.is_some() {
+            return Outcome::None;
+        }
+        if now.saturating_duration_since(self.last_input_at)
+            >= self.settings.screen_timeout.duration()
+        {
+            return self.suspend(now);
+        }
+        Outcome::None
     }
 
     /// M + D-pad: Up/Down = brightness, Left/Right = colour temperature.
@@ -559,7 +678,8 @@ impl Session {
             return Outcome::None;
         }
         // Select+A en Games/RecentGames: borra solo resume.state (slot 0)+thumb y lanza desde cero.
-        if button == Button::A && self.select_held
+        if button == Button::A
+            && self.select_held
             && matches!(self.state.route, Route::Games | Route::RecentGames)
         {
             return self.launch_request(now, true);
@@ -604,8 +724,9 @@ impl Session {
             self.next_status = now + Duration::from_secs(1);
 
             // El H700 tarda en levantar wlan0; reintentar con backoff sin bloquear UI.
-            let wifi_busy =
-                self.wifi_job.is_some() || self.state.wifi.scanning() || self.state.wifi.connecting();
+            let wifi_busy = self.wifi_job.is_some()
+                || self.state.wifi.scanning()
+                || self.state.wifi.connecting();
             let wifi_up = matches!(self.state.status.wifi, Some(true));
             if self.settings.wifi && !wifi_up {
                 if !wifi_busy
@@ -634,6 +755,7 @@ impl Session {
         if let Some(saved) = UserSettings::load(&self.paths.userdata) {
             self.settings = saved;
         }
+        self.state.screen_timeout = self.settings.screen_timeout;
         self.state.status = self.hal.snapshot();
         // Neither value comes from the HAL: temperature is a renderer grade,
         // and brightness is owned by the persisted settings after a game.
@@ -683,7 +805,10 @@ impl Session {
             return;
         }
         // Marquee activo: 30 FPS explícitos en vez de un repintado por tick.
-        if self.next_marquee_paint.is_none_or(|deadline| now >= deadline) {
+        if self
+            .next_marquee_paint
+            .is_none_or(|deadline| now >= deadline)
+        {
             self.state.dirty = true;
             self.next_marquee_paint = Some(now + Duration::from_millis(33));
         }
@@ -740,7 +865,8 @@ impl Session {
                 } else {
                     format!("{:>3}%", net.signal)
                 };
-                let right_draw_x = (right_x - self.text.measure(TextStyle::Body, &status)).max(left_x);
+                let right_draw_x =
+                    (right_x - self.text.measure(TextStyle::Body, &status)).max(left_x);
                 Some((
                     (Route::Wifi, self.state.wifi.sel, 0),
                     &net.ssid,
@@ -759,7 +885,11 @@ impl Session {
             // Misma geometría que draw_games_screen: cover alineada al borde derecho del contador.
             let mut count = String::new();
             use std::fmt::Write as _;
-            let _ = write!(count, "{} GAMES", self.catalog.games(self.state.system_sel).len());
+            let _ = write!(
+                count,
+                "{} GAMES",
+                self.catalog.games(self.state.system_sel).len()
+            );
             let counter_right = self.layout.width - start_ui::theme::PAD;
             let _raw_w = self.text.measure(start_gfx::TextStyle::Counter, &count) + 2 * 10; // GAMES_BADGE_PAD_X
             let cover_x = counter_right - w;
@@ -788,22 +918,45 @@ impl Session {
     }
 
     fn poll_wifi_job(&mut self) {
-        let Some(job) = self.wifi_job.take() else { return; };
+        let Some(job) = self.wifi_job.take() else {
+            return;
+        };
         match job {
             WifiJob::Scan(rx) => match rx.try_recv() {
                 Ok(WifiJobMsg::ScanDone { mut networks }) => {
-                    let cur_ssid = self.state.wifi.networks.iter().find(|n| n.connected).map(|n| n.ssid.clone());
+                    let cur_ssid = self
+                        .state
+                        .wifi
+                        .networks
+                        .iter()
+                        .find(|n| n.connected)
+                        .map(|n| n.ssid.clone());
                     if let Some(cur) = cur_ssid {
-                        for n in &mut networks { if n.ssid == cur { n.connected = true; } }
+                        for n in &mut networks {
+                            if n.ssid == cur {
+                                n.connected = true;
+                            }
+                        }
                     }
                     self.state.wifi.networks = networks;
                     self.state.wifi.job = start_core::WifiJobState::Idle;
-                    self.state.wifi.status = if self.state.wifi.networks.is_empty() { "No networks found".into() } else { String::new() };
-                    if self.state.wifi.sel >= self.state.wifi.networks.len() { self.state.wifi.sel = 0; self.state.wifi.scroll = 0; }
+                    self.state.wifi.status = if self.state.wifi.networks.is_empty() {
+                        "No networks found".into()
+                    } else {
+                        String::new()
+                    };
+                    if self.state.wifi.sel >= self.state.wifi.networks.len() {
+                        self.state.wifi.sel = 0;
+                        self.state.wifi.scroll = 0;
+                    }
                     self.state.dirty = true;
                 }
-                Ok(_) => { self.wifi_job = Some(WifiJob::Scan(rx)); }
-                Err(mpsc::TryRecvError::Empty) => { self.wifi_job = Some(WifiJob::Scan(rx)); }
+                Ok(_) => {
+                    self.wifi_job = Some(WifiJob::Scan(rx));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.wifi_job = Some(WifiJob::Scan(rx));
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.state.wifi.job = start_core::WifiJobState::Idle;
                     self.state.wifi.status = "Scan failed".into();
@@ -818,14 +971,22 @@ impl Session {
                         if self.state.route == Route::WifiPassword {
                             let _ = self.state.pop_nav();
                         }
-                        for n in &mut self.state.wifi.networks { n.connected = n.ssid == ssid; }
+                        for n in &mut self.state.wifi.networks {
+                            n.connected = n.ssid == ssid;
+                        }
                     }
                     self.state.dirty = true;
                     // refresh scan in background to update connected flags/signal
-                    if ok { self.wifi_scan(); }
+                    if ok {
+                        self.wifi_scan();
+                    }
                 }
-                Ok(_) => { self.wifi_job = Some(WifiJob::Connect(rx)); }
-                Err(mpsc::TryRecvError::Empty) => { self.wifi_job = Some(WifiJob::Connect(rx)); }
+                Ok(_) => {
+                    self.wifi_job = Some(WifiJob::Connect(rx));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.wifi_job = Some(WifiJob::Connect(rx));
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.state.wifi.job = start_core::WifiJobState::Idle;
                     self.state.wifi.status = "Connection failed".into();
@@ -862,6 +1023,7 @@ impl Session {
             self.settings.startup_screen,
             self.settings.battery_percentage,
             self.settings.clock,
+            self.settings.screen_timeout,
         );
     }
 
@@ -966,6 +1128,14 @@ impl Session {
             Effect::Clock(value) => {
                 self.state.clock = value;
                 self.settings.clock = value;
+                self.save_settings();
+                self.state.dirty = true;
+                Outcome::None
+            }
+            Effect::ScreenTimeout(value) => {
+                self.state.screen_timeout = value;
+                self.settings.screen_timeout = value;
+                self.last_input_at = now;
                 self.save_settings();
                 self.state.dirty = true;
                 Outcome::None
@@ -1115,20 +1285,13 @@ impl Session {
         self.state.dirty = true;
     }
 
-    fn wifi_config_path(&self) -> std::path::PathBuf {
-        let p = self.paths.userdata.join("shared/wpa_supplicant.conf");
-        if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
-        if !p.exists() {
-            let _ = std::fs::write(&p, "ctrl_interface=/tmp/wifi/sockets\nupdate_config=1\n");
-        }
-        p
-    }
-
     fn wifi_scan(&mut self) {
         if !self.settings.wifi {
             self.apply_wifi(true);
         }
-        if self.wifi_job.is_some() { return; }
+        if self.wifi_job.is_some() {
+            return;
+        }
         self.state.wifi.job = start_core::WifiJobState::Scanning;
         if self.state.wifi.networks.is_empty() {
             self.state.wifi.status = "Scanning...".into();
@@ -1137,33 +1300,45 @@ impl Session {
         let (tx, rx) = std::sync::mpsc::channel();
         self.wifi_job = Some(WifiJob::Scan(rx));
         std::thread::spawn(move || {
-            let _ = wpa_cli_cmd(&["scan"]);
-            std::thread::sleep(std::time::Duration::from_millis(1200));
-            let Ok(out) = wpa_cli_cmd(&["scan_results"]) else {
-                let _ = tx.send(WifiJobMsg::ScanDone { networks: Vec::new() });
-                return;
-            };
+            // SCAN + CTRL-EVENT-SCAN-RESULTS through the Unix datagram socket:
+            // no wpa_cli subprocess and no fixed 1.2 s sleep.
+            let results = wpa_ctrl::WpaCtrl::open()
+                .and_then(|mut ctrl| ctrl.scan(Duration::from_secs(8)))
+                .unwrap_or_default();
             let mut nets: Vec<start_core::WifiNetwork> = Vec::new();
-            let s = String::from_utf8_lossy(&out.stdout);
-            for line in s.lines().skip(1) {
-                let cols: Vec<&str> = line.split('\t').collect();
-                if cols.len() < 5 { continue; }
-                let signal = cols[2].parse::<i32>().unwrap_or(-90);
-                let signal = ((signal + 100).clamp(0, 70) * 100 / 70) as u8;
-                let flags = cols[3];
-                let ssid = cols[4].trim().to_string();
-                if ssid.is_empty() { continue; }
-                let secured = flags.contains("WPA") || flags.contains("WEP") || flags.contains("SAE");
-                if let Some(n) = nets.iter_mut().find(|n| n.ssid == ssid) {
-                    if signal > n.signal { n.signal = signal; n.secured = secured; }
+            for scan in results {
+                let signal = ((scan.signal + 100).clamp(0, 70) * 100 / 70) as u8;
+                let secured = scan.flags.contains("WPA")
+                    || scan.flags.contains("WEP")
+                    || scan.flags.contains("SAE");
+                if let Some(net) = nets.iter_mut().find(|n| n.ssid == scan.ssid) {
+                    if signal > net.signal {
+                        net.signal = signal;
+                        net.secured = secured;
+                    }
                 } else {
-                    nets.push(start_core::WifiNetwork { ssid, signal, secured, connected: false });
+                    nets.push(start_core::WifiNetwork {
+                        ssid: scan.ssid,
+                        signal,
+                        secured,
+                        connected: false,
+                    });
                 }
             }
-            let status = wpa_status_text();
-            let cur_ssid = status.lines().find_map(|l| l.strip_prefix("ssid=")).unwrap_or("").to_string();
-            for n in &mut nets { n.connected = !cur_ssid.is_empty() && n.ssid == cur_ssid; }
-            nets.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal.cmp(&a.signal)).then(a.ssid.cmp(&b.ssid)));
+            let current = wpa_ctrl::WpaCtrl::open()
+                .ok()
+                .and_then(|ctrl| ctrl.status().ok())
+                .map(|status| status.ssid().to_string())
+                .unwrap_or_default();
+            for net in &mut nets {
+                net.connected = !current.is_empty() && net.ssid == current;
+            }
+            nets.sort_by(|a, b| {
+                b.connected
+                    .cmp(&a.connected)
+                    .then(b.signal.cmp(&a.signal))
+                    .then(a.ssid.cmp(&b.ssid))
+            });
             let _ = tx.send(WifiJobMsg::ScanDone { networks: nets });
         });
     }
@@ -1173,7 +1348,9 @@ impl Session {
             self.wifi_connect_with_password();
             return;
         }
-        let Some(net) = self.state.wifi.networks.get(self.state.wifi.sel).cloned() else { return; };
+        let Some(net) = self.state.wifi.networks.get(self.state.wifi.sel).cloned() else {
+            return;
+        };
         self.state.wifi.ssid = net.ssid.clone();
         if net.connected {
             self.open_wifi_info(&net);
@@ -1196,19 +1373,14 @@ impl Session {
     }
 
     fn open_wifi_info(&mut self, net: &start_core::WifiNetwork) {
-        let st = wpa_status_text();
-        let ip = st.lines().find_map(|l| l.strip_prefix("ip_address=")).unwrap_or("").to_string();
-        let mac = st.lines().find_map(|l| l.strip_prefix("address=")).unwrap_or("").to_string();
-        let gw = std::process::Command::new("sh")
-            .args(["-lc", "ip route show default dev wlan0 | awk '/default/{print $3; exit}'"])
-            .output().ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
+        // IP, MAC and gateway come from RTM_GETADDR/GETLINK/GETROUTE; no
+        // `sh -lc "ip route ... | awk ..."`.
+        let info = netlink::interface_info(wpa_ctrl::IFACE).unwrap_or_default();
         self.state.wifi.info = start_core::state::WifiInfo {
             ssid: net.ssid.clone(),
-            ip,
-            mac,
-            gateway: gw,
+            ip: info.ip,
+            mac: info.mac,
+            gateway: info.gateway,
             signal: net.signal,
             secured: net.secured,
         };
@@ -1220,24 +1392,23 @@ impl Session {
 
     fn wifi_forget(&mut self) {
         let ssid = self.state.wifi.info.ssid.clone();
-        if ssid.is_empty() { return; }
-        let Ok(list) = wpa_cli_cmd(&["list_networks"]) else { return; };
-        let st = String::from_utf8_lossy(&list.stdout);
-        for line in st.lines().skip(1) {
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() >= 2 && cols[1] == ssid {
-                let _ = wpa_cli_cmd(&["remove_network", cols[0]]);
+        if ssid.is_empty() {
+            return;
+        }
+        if let Err(error) = wpa_ctrl::WpaCtrl::forget(&ssid) {
+            log::error!("cannot forget Wi-Fi network {ssid}: {error}");
+            return;
+        }
+        for n in &mut self.state.wifi.networks {
+            if n.ssid == ssid {
+                n.connected = false;
             }
         }
-        let _ = wpa_cli_cmd(&["save_config"]);
-        let _ = wpa_cli_cmd(&["disconnect"]);
-        for n in &mut self.state.wifi.networks { if n.ssid == ssid { n.connected = false; } }
         self.state.wifi.status = "Network forgotten".into();
         let _ = self.state.pop_nav(); // back to wifi list
         self.state.dirty = true;
         self.wifi_scan();
     }
-
 
     fn wifi_connect_open(&mut self, ssid: &str) {
         self.wifi_connect_async(ssid.to_string(), None);
@@ -1250,75 +1421,30 @@ impl Session {
     }
 
     fn wifi_connect_async(&mut self, ssid: String, password: Option<String>) {
-        if self.wifi_job.is_some() { return; }
+        if self.wifi_job.is_some() {
+            return;
+        }
         self.state.wifi.job = start_core::WifiJobState::Connecting;
         self.state.wifi.status = "Connecting...".into();
         self.state.dirty = true;
-        let conf = self.wifi_config_path();
         let (tx, rx) = mpsc::channel();
         self.wifi_job = Some(WifiJob::Connect(rx));
         std::thread::spawn(move || {
-            let _ = conf;
             let outcome: Result<(), String> = (|| {
-                // Sólo se eliminan las redes guardadas con el mismo SSID: las
-                // demás credenciales del usuario deben sobrevivir al cambio.
-                let list = wpa_cli_cmd(&["list_networks"]).map_err(|e| e.to_string())?;
-                if !list.status.success() {
-                    return Err("wpa_cli list_networks failed".into());
+                // The native controller removes only saved networks with the
+                // same SSID, quotes SSID/PSK correctly and waits for the
+                // `CTRL-EVENT-CONNECTED` datagram instead of sleeping.
+                let connected =
+                    wpa_ctrl::WpaCtrl::connect(&ssid, password.as_deref(), Duration::from_secs(12))
+                        .map_err(|error| error.to_string())?;
+                if !connected {
+                    return Err("no se pudo asociar a la red".into());
                 }
-                let listed = String::from_utf8_lossy(&list.stdout);
-                for line in listed.lines().skip(1) {
-                    let cols: Vec<&str> = line.split('\t').collect();
-                    if cols.len() < 2 || cols[1].trim_matches('"') != ssid {
-                        continue;
-                    }
-                    let removed = wpa_cli_cmd(&["remove_network", cols[0]])
-                        .map_err(|e| e.to_string())?;
-                    if !removed.status.success() {
-                        return Err(format!("wpa_cli remove_network {} failed", cols[0]));
-                    }
+                let _ = wpa_ctrl::start_dhcp();
+                if !wpa_ctrl::wait_for_ip(Duration::from_secs(5)) {
+                    return Err("la red asoció pero no obtuvo IP".into());
                 }
-                let ssid_q = format!("\"{}\"", ssid.replace('\\', "\\\\").replace('"', "\\\""));
-                let add = wpa_cli_cmd(&["add_network"]).map_err(|e| e.to_string())?;
-                let id = String::from_utf8_lossy(&add.stdout)
-                    .lines().last().unwrap_or("0").trim().to_string();
-                let id = if id.is_empty() { "0".to_string() } else { id };
-                let set = wpa_cli_cmd(&["set_network", &id, "ssid", &ssid_q])
-                    .map_err(|e| e.to_string())?;
-                if !set.status.success() {
-                    return Err("wpa_cli set_network ssid failed".into());
-                }
-                if let Some(pass) = password {
-                    let pass_q = format!("\"{}\"", pass.replace('\\', "\\\\").replace('"', "\\\""));
-                    let set = wpa_cli_cmd(&["set_network", &id, "psk", &pass_q])
-                        .map_err(|e| e.to_string())?;
-                    if !set.status.success() {
-                        return Err("wpa_cli set_network psk failed".into());
-                    }
-                } else {
-                    let set = wpa_cli_cmd(&["set_network", &id, "key_mgmt", "NONE"])
-                        .map_err(|e| e.to_string())?;
-                    if !set.status.success() {
-                        return Err("wpa_cli set_network key_mgmt failed".into());
-                    }
-                }
-                for args in [
-                    vec!["enable_network", id.as_str()],
-                    vec!["select_network", id.as_str()],
-                    vec!["save_config"],
-                ] {
-                    let result = wpa_cli_cmd(&args).map_err(|e| e.to_string())?;
-                    if !result.status.success() {
-                        return Err(format!("wpa_cli {} failed", args[0]));
-                    }
-                }
-                let _ = std::process::Command::new("udhcpc")
-                    .args(["-i", "wlan0", "-n", "-q"]).status();
-                std::thread::sleep(std::time::Duration::from_millis(2200));
-                let st = wpa_status_text();
-                let ok = st.lines().any(|l| l == "wpa_state=COMPLETED")
-                    && st.lines().any(|l| l.strip_prefix("ssid=") == Some(ssid.as_str()));
-                if ok { Ok(()) } else { Err("no se pudo asociar a la red".into()) }
+                Ok(())
             })();
             let (ok, message) = match outcome {
                 Ok(()) => (true, "Connected".into()),
@@ -1343,7 +1469,9 @@ impl Session {
         match key {
             start_core::WifiOskKey::Char(c) => self.state.wifi.password.push(c),
             start_core::WifiOskKey::Space => self.state.wifi.password.push(' '),
-            start_core::WifiOskKey::Backspace => { self.state.wifi.password.pop(); }
+            start_core::WifiOskKey::Backspace => {
+                self.state.wifi.password.pop();
+            }
             start_core::WifiOskKey::Shift => {
                 self.state.wifi.layout = match self.state.wifi.layout {
                     start_core::WifiOskLayout::Lower => start_core::WifiOskLayout::Upper,
@@ -1351,7 +1479,10 @@ impl Session {
                     start_core::WifiOskLayout::Special => start_core::WifiOskLayout::Lower,
                 };
             }
-            start_core::WifiOskKey::Enter => { self.wifi_connect_with_password(); return; }
+            start_core::WifiOskKey::Enter => {
+                self.wifi_connect_with_password();
+                return;
+            }
         }
         self.state.dirty = true;
     }
@@ -1364,16 +1495,31 @@ impl Session {
 
     fn launch_request(&mut self, now: Instant, clear_resume: bool) -> Outcome {
         let (system, game) = if self.state.route == Route::RecentGames {
-            let Some(recent) = self.state.selected_recent().cloned() else { return Outcome::None; };
-            let Some(system) = self.catalog.systems.iter().find(|s| s.tag == recent.system_tag).cloned() else {
+            let Some(recent) = self.state.selected_recent().cloned() else {
+                return Outcome::None;
+            };
+            let Some(system) = self
+                .catalog
+                .systems
+                .iter()
+                .find(|s| s.tag == recent.system_tag)
+                .cloned()
+            else {
                 self.launch_failed("system not found for recent game", now);
                 return Outcome::None;
             };
-            let game = start_core::Game { name: recent.name.clone(), path: recent.rom_path.clone() };
+            let game = start_core::Game {
+                name: recent.name.clone(),
+                path: recent.rom_path.clone(),
+            };
             (system, game)
         } else {
-            let Some(system) = self.state.selected_system(&self.catalog).cloned() else { return Outcome::None; };
-            let Some(game) = self.state.selected_game(&self.catalog).cloned() else { return Outcome::None; };
+            let Some(system) = self.state.selected_system(&self.catalog).cloned() else {
+                return Outcome::None;
+            };
+            let Some(game) = self.state.selected_game(&self.catalog).cloned() else {
+                return Outcome::None;
+            };
             (system, game)
         };
 
@@ -1422,7 +1568,10 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use start_core::{BatteryPercentage, Catalog, Config, StartupScreen, UserSettings, MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_WIFI};
+    use start_core::{
+        BatteryPercentage, Catalog, Config, StartupScreen, UserSettings, MENU_BLUETOOTH,
+        MENU_CUSTOMIZE, MENU_WIFI, POWER_HOLD, POWER_RELEASE_GUARD,
+    };
     use start_gfx::TextRenderer;
     use start_platform::MockHal;
 
@@ -1518,7 +1667,10 @@ mod tests {
         assert_eq!(session.state.route, Route::RecentGames);
         assert_eq!(session.state.recent_sel, 0);
         assert_eq!(session.state.recent_scroll, 0);
-        assert_eq!(session.state.nav_stack.last().unwrap().route, Route::Systems);
+        assert_eq!(
+            session.state.nav_stack.last().unwrap().route,
+            Route::Systems
+        );
 
         session.dispatch_press(Button::B, now);
         assert_eq!(session.state.route, Route::Systems);
@@ -1560,7 +1712,9 @@ mod tests {
 
         session.dispatch(Action::Left, now);
         assert_eq!(
-            UserSettings::load(&session.paths.userdata).unwrap().startup_screen,
+            UserSettings::load(&session.paths.userdata)
+                .unwrap()
+                .startup_screen,
             StartupScreen::Systems
         );
     }
@@ -1577,7 +1731,10 @@ mod tests {
 
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
-        assert_eq!(session.settings.battery_percentage, BatteryPercentage::Shown);
+        assert_eq!(
+            session.settings.battery_percentage,
+            BatteryPercentage::Shown
+        );
         let saved = UserSettings::load(&session.paths.userdata).unwrap();
         assert_eq!(saved.battery_percentage, BatteryPercentage::Shown);
         let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
@@ -1687,7 +1844,9 @@ mod tests {
         combo.handle_input(now);
         assert_eq!(combo.state.route, home);
         assert_eq!(
-            UserSettings::load(&combo.paths.userdata).unwrap().brightness,
+            UserSettings::load(&combo.paths.userdata)
+                .unwrap()
+                .brightness,
             next
         );
 
@@ -1808,5 +1967,200 @@ mod tests {
 
         assert!(!session.state.dirty);
         assert_eq!(session.state.marquee_started, Some(now));
+    }
+
+    #[test]
+    fn short_power_tap_suspends_and_a_fresh_press_wakes() {
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        let home = session.state.route;
+
+        session.input.push((Button::Power, true));
+        assert!(matches!(session.handle_input(t0), Outcome::None));
+        session.input.push((Button::Power, false));
+        assert!(matches!(
+            session.handle_input(t0 + Duration::from_millis(200)),
+            Outcome::Suspend
+        ));
+        assert_eq!(
+            session.state.route, home,
+            "a short tap must not go home or quit"
+        );
+        assert!(session.power_countdown.is_none());
+
+        session.mark_suspended();
+        assert!(session.suspended);
+        session.input.push((Button::Power, true));
+        assert!(matches!(
+            session.handle_input(t0 + Duration::from_millis(300)),
+            Outcome::None
+        ));
+        assert!(!session.suspended);
+        // El soltar de la pulsación que despertó no debe volver a suspender.
+        session.input.push((Button::Power, false));
+        assert!(matches!(
+            session.handle_input(t0 + Duration::from_millis(320)),
+            Outcome::None
+        ));
+    }
+
+    #[test]
+    fn suspending_never_draws_a_suspended_curtain() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.draw(now);
+        let awake = session.fb.pixels().to_vec();
+
+        session.mark_suspended();
+        session.draw(now);
+
+        assert_eq!(
+            session.fb.pixels(),
+            awake.as_slice(),
+            "the suspended frame must stay identical: no overlay or 'SUSPENDED' text"
+        );
+    }
+
+    #[test]
+    fn resume_guard_ignores_the_residual_power_release() {
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        session.resume(t0);
+        assert_eq!(session.resume_tick, Some(t0));
+
+        session.input.push((Button::Power, false));
+        assert!(matches!(
+            session.handle_input(t0 + Duration::from_millis(50)),
+            Outcome::None
+        ));
+        assert!(session.power_pressed_at.is_none());
+        assert!(session.state.power_modal.is_none());
+
+        // Fuera de la guardia un toque corto vuelve a suspender normalmente.
+        session.input.push((Button::Power, true));
+        assert!(matches!(
+            session.handle_input(t0 + POWER_RELEASE_GUARD + Duration::from_millis(1)),
+            Outcome::None
+        ));
+        session.input.push((Button::Power, false));
+        assert!(matches!(
+            session.handle_input(t0 + POWER_RELEASE_GUARD + Duration::from_millis(80)),
+            Outcome::Suspend
+        ));
+    }
+
+    #[test]
+    fn power_off_countdown_runs_for_five_seconds_stops_on_reset_and_restarts() {
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        session.state.power_modal = Some(0);
+        session.power_countdown = countdown_for(PowerChoice::PowerOff, t0);
+
+        assert_eq!(
+            countdown_seconds(session.power_countdown, t0 + Duration::from_secs(4)),
+            1
+        );
+        assert!(matches!(
+            session.handle_input(t0 + Duration::from_secs(4)),
+            Outcome::None
+        ));
+        assert!(matches!(
+            session.handle_input(t0 + Duration::from_secs(5)),
+            Outcome::PowerOff
+        ));
+        assert_eq!(session.state.power_modal, None);
+
+        // Reset detiene y oculta la cuenta; volver a Power Off la reinicia.
+        session.state.power_modal = Some(0);
+        session.power_countdown = countdown_for(PowerChoice::PowerOff, t0);
+        session.input.push((Button::Down, true));
+        session.handle_input(t0 + Duration::from_secs(2));
+        assert_eq!(session.state.power_modal, Some(1));
+        assert_eq!(session.power_countdown, None);
+        assert!(matches!(
+            session.handle_input(t0 + Duration::from_secs(9)),
+            Outcome::None
+        ));
+        session.input.push((Button::Up, true));
+        session.handle_input(t0 + Duration::from_secs(10));
+        assert_eq!(session.state.power_modal, Some(0));
+        assert_eq!(session.power_countdown, Some(t0 + Duration::from_secs(15)));
+        assert!(matches!(
+            session.handle_input(t0 + Duration::from_secs(14)),
+            Outcome::None
+        ));
+        assert!(matches!(
+            session.handle_input(t0 + Duration::from_secs(15)),
+            Outcome::PowerOff
+        ));
+    }
+
+    #[test]
+    fn power_modal_a_confirms_immediately_and_b_keeps_the_previous_route() {
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        let home = session.state.route;
+        session.state.power_modal = Some(0);
+        session.power_countdown = countdown_for(PowerChoice::PowerOff, t0);
+
+        session.input.push((Button::B, true));
+        assert!(matches!(session.handle_input(t0), Outcome::None));
+        assert_eq!(session.state.power_modal, None);
+        assert_eq!(session.state.route, home);
+
+        session.state.power_modal = Some(1);
+        session.input.push((Button::A, true));
+        assert!(matches!(session.handle_input(t0), Outcome::Reset));
+    }
+
+    #[test]
+    fn customize_persists_the_screen_timeout_choice() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.dispatch(Action::Menu, now);
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(session.state.route, Route::Customize);
+        assert_eq!(session.state.customize_sel, 0);
+
+        session.dispatch(Action::Down, now);
+        session.dispatch(Action::Down, now);
+        session.dispatch(Action::Down, now);
+        assert_eq!(session.state.customize_sel, 3);
+        session.dispatch(Action::Right, now);
+        assert_eq!(session.settings.screen_timeout, ScreenTimeout::TwoMin);
+        assert_eq!(session.state.screen_timeout, ScreenTimeout::TwoMin);
+        let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
+        assert!(raw.contains("screen_timeout = 2"), "{raw}");
+        assert_eq!(
+            UserSettings::load(&session.paths.userdata)
+                .unwrap()
+                .screen_timeout,
+            ScreenTimeout::TwoMin
+        );
+
+        session.dispatch(Action::Left, now);
+        assert_eq!(session.settings.screen_timeout, ScreenTimeout::OneMin);
+    }
+
+    #[test]
+    fn inactivity_suspends_like_power_but_not_while_the_modal_is_open() {
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        session.settings.screen_timeout = ScreenTimeout::OneMin;
+        assert!(matches!(
+            session.poll_screen_timeout(t0 + Duration::from_secs(59)),
+            Outcome::None
+        ));
+        assert!(matches!(
+            session.poll_screen_timeout(t0 + Duration::from_secs(60)),
+            Outcome::Suspend
+        ));
+
+        session.resume(t0 + Duration::from_secs(61));
+        session.state.power_modal = Some(0);
+        assert!(matches!(
+            session.poll_screen_timeout(t0 + Duration::from_secs(200)),
+            Outcome::None
+        ));
     }
 }

@@ -45,7 +45,17 @@ const OUTLINE_OFFSETS: [(i32, i32); 8] = [
 /// Badge: estilo dedicado para letras de medallones.
 /// List: listas generales; Body intacto para OSK/Wi-Fi.
 /// MenuList: menús; Title intacto para cabeceras.
-const SIZES: [(f32, f32); 9] = [(8.0, 1.0), (16.0, 1.0), (24.0, 1.0), (32.0, 1.0), (10.0, 1.0), (23.0, 1.0), (24.0, 1.0), (32.0, 1.0), (40.0, 1.0)];
+const SIZES: [(f32, f32); 9] = [
+    (8.0, 1.0),
+    (16.0, 1.0),
+    (24.0, 1.0),
+    (32.0, 1.0),
+    (10.0, 1.0),
+    (23.0, 1.0),
+    (24.0, 1.0),
+    (32.0, 1.0),
+    (32.0, 1.0),
+];
 
 /// Text size buckets. Glyphs are rasterized once at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +72,7 @@ pub enum TextStyle {
     List,
     /// +1px sobre Title para ítems del menú principal; Title se conserva para cabeceras.
     MenuList,
-    /// Uso exclusivo: Power Screen a 5x (40 px). No afecta a otras pantallas.
+    /// Uso exclusivo: Power Screen a 4x (32 px, `(32.0, 1.0)`). No afecta a otras pantallas.
     Power,
 }
 
@@ -171,7 +181,11 @@ impl Atlas {
         for code in FIRST_CHAR..=LAST_CHAR {
             let ch = char::from_u32(code as u32).unwrap_or('?');
             let (metrics, bitmap) = font.rasterize(ch, px);
-            let gray = if keep_gray { Some(bitmap.clone()) } else { None };
+            let gray = if keep_gray {
+                Some(bitmap.clone())
+            } else {
+                None
+            };
             let mut bitmap = bitmap;
             for coverage in &mut bitmap {
                 *coverage = if *coverage >= COVERAGE_THRESHOLD {
@@ -228,7 +242,11 @@ impl Atlas {
             .max(1)
             .next_power_of_two();
         let mut pixels = vec![0u8; ATLAS_WIDTH * height];
-        let mut gray_pixels = if keep_gray { Some(vec![0u8; ATLAS_WIDTH * height]) } else { None };
+        let mut gray_pixels = if keep_gray {
+            Some(vec![0u8; ATLAS_WIDTH * height])
+        } else {
+            None
+        };
         let mut outline_pixels = vec![0u8; ATLAS_WIDTH * outline_height];
         for (x, y, w, h, bitmap, gray) in rows {
             for row in 0..h {
@@ -326,9 +344,12 @@ impl TextRenderer {
             Atlas::build(&font, SIZES[5].0, SIZES[5].1, true), // Badge: conserva gray para subpixel
             Atlas::build(&font, SIZES[6].0, SIZES[6].1, false), // List
             Atlas::build(&font, SIZES[7].0, SIZES[7].1, false), // MenuList
-            Atlas::build(&font, SIZES[8].0, SIZES[8].1, false), // Power: 40 px
+            Atlas::build(&font, SIZES[8].0, SIZES[8].1, false), // Power: 32 px (4x)
         ];
-        let mut r = Self { atlases, badge_masks: Vec::new() };
+        let mut r = Self {
+            atlases,
+            badge_masks: Vec::new(),
+        };
         r.build_badge_masks();
         Ok(r)
     }
@@ -340,9 +361,29 @@ impl TextRenderer {
             for q in -2..=2 {
                 let atlas = &self.atlases[TextStyle::Badge.index()];
                 let glyph = *atlas.glyph(ch);
-                let (mask, w, h, ink) = self.compute_badge_subpixel_mask(ch, q)
-                    .unwrap_or_else(|| (Vec::new(), 0, 0, GlyphInk { offset_x: 0, offset_y: 0, width: 0, height: 0 }));
-                masks.push(BadgeMask { mask, w, h, ink, left: glyph.left as i32 - 1, top: glyph.top as i32, advance: glyph.advance as i32 });
+                let (mask, w, h, ink) =
+                    self.compute_badge_subpixel_mask(ch, q).unwrap_or_else(|| {
+                        (
+                            Vec::new(),
+                            0,
+                            0,
+                            GlyphInk {
+                                offset_x: 0,
+                                offset_y: 0,
+                                width: 0,
+                                height: 0,
+                            },
+                        )
+                    });
+                masks.push(BadgeMask {
+                    mask,
+                    w,
+                    h,
+                    ink,
+                    left: glyph.left as i32 - 1,
+                    top: glyph.top as i32,
+                    advance: glyph.advance as i32,
+                });
             }
         }
         self.badge_masks = masks;
@@ -425,7 +466,11 @@ impl TextRenderer {
         }
     }
 
-    fn compute_badge_subpixel_mask(&self, ch: char, sub_x_q: i32) -> Option<(Vec<u8>, usize, usize, GlyphInk)> {
+    fn compute_badge_subpixel_mask(
+        &self,
+        ch: char,
+        sub_x_q: i32,
+    ) -> Option<(Vec<u8>, usize, usize, GlyphInk)> {
         let atlas = &self.atlases[TextStyle::Badge.index()];
         let gray = atlas.gray_pixels.as_ref()?;
         let glyph = *atlas.glyph(ch);
@@ -451,7 +496,11 @@ impl TextRenderer {
                     let c1 = gray[base + x1] as f32;
                     c0 + (c1 - c0) * t
                 };
-                out[row * out_w + col] = if coverage >= COVERAGE_THRESHOLD as f32 { 255 } else { 0 };
+                out[row * out_w + col] = if coverage >= COVERAGE_THRESHOLD as f32 {
+                    255
+                } else {
+                    0
+                };
             }
         }
 
@@ -470,7 +519,17 @@ impl TextRenderer {
             }
         }
         if max_x < 0 {
-            return Some((out, out_w, h, GlyphInk { offset_x: 0, offset_y: 0, width: 0, height: 0 }));
+            return Some((
+                out,
+                out_w,
+                h,
+                GlyphInk {
+                    offset_x: 0,
+                    offset_y: 0,
+                    width: 0,
+                    height: 0,
+                },
+            ));
         }
         let ink = GlyphInk {
             offset_x: glyph.left as i32 + min_x - 1,
@@ -483,7 +542,12 @@ impl TextRenderer {
 
     fn badge_mask_index(ch: char, sub_x_q: i32) -> Option<usize> {
         let key_idx = match ch {
-            'A' => 0, 'B' => 1, 'X' => 2, 'Y' => 3, 'M' => 4, _ => return None,
+            'A' => 0,
+            'B' => 1,
+            'X' => 2,
+            'Y' => 3,
+            'M' => 4,
+            _ => return None,
         };
         let q = sub_x_q.clamp(-2, 2);
         let q_idx = (q + 2) as usize;
@@ -498,7 +562,12 @@ impl TextRenderer {
         }
         self.compute_badge_subpixel_mask(ch, sub_x_q)
             .map(|(_, _, _, ink)| ink)
-            .unwrap_or(GlyphInk { offset_x: 0, offset_y: 0, width: 0, height: 0 })
+            .unwrap_or(GlyphInk {
+                offset_x: 0,
+                offset_y: 0,
+                width: 0,
+                height: 0,
+            })
     }
 
     pub fn draw_badge_plain(
@@ -517,7 +586,15 @@ impl TextRenderer {
             if let Some(idx) = Self::badge_mask_index(ch, sub_x_q) {
                 if let Some(m) = self.badge_masks.get(idx) {
                     if m.w > 0 && m.h > 0 {
-                        fb.draw_mask(pen + m.left, baseline + m.top, m.w as i32, m.h as i32, &m.mask, m.w, color);
+                        fb.draw_mask(
+                            pen + m.left,
+                            baseline + m.top,
+                            m.w as i32,
+                            m.h as i32,
+                            &m.mask,
+                            m.w,
+                            color,
+                        );
                     }
                     pen += m.advance;
                     continue;
@@ -528,8 +605,19 @@ impl TextRenderer {
                 continue;
             };
             let glyph = atlas.glyph(ch);
-            if glyph.w == 0 || h == 0 { pen += glyph.advance as i32; continue; }
-            fb.draw_mask(pen + glyph.left as i32 - 1, baseline + glyph.top as i32, w as i32, h as i32, &mask, w, color);
+            if glyph.w == 0 || h == 0 {
+                pen += glyph.advance as i32;
+                continue;
+            }
+            fb.draw_mask(
+                pen + glyph.left as i32 - 1,
+                baseline + glyph.top as i32,
+                w as i32,
+                h as i32,
+                &mask,
+                w,
+                color,
+            );
             pen += glyph.advance as i32;
         }
         pen
@@ -691,7 +779,10 @@ impl TextRenderer {
                     ATLAS_WIDTH,
                     TEXT_OUTLINE_COLOR,
                     TEXT_OUTLINE_ALPHA,
-                    clip_x, 0, clip_w, clip_h,
+                    clip_x,
+                    0,
+                    clip_w,
+                    clip_h,
                 );
             }
             pen += glyph.advance as i32;
@@ -711,7 +802,10 @@ impl TextRenderer {
                     ATLAS_WIDTH,
                     color,
                     255,
-                    clip_x, 0, clip_w, clip_h,
+                    clip_x,
+                    0,
+                    clip_w,
+                    clip_h,
                 );
             }
             pen += glyph.advance as i32;
@@ -795,7 +889,10 @@ impl TextRenderer {
                     ATLAS_WIDTH,
                     TEXT_OUTLINE_COLOR,
                     TEXT_OUTLINE_ALPHA,
-                    clip_x, 0, clip_w, clip_h,
+                    clip_x,
+                    0,
+                    clip_w,
+                    clip_h,
                 );
             }
             pen += glyph.advance as i32;
@@ -816,7 +913,10 @@ impl TextRenderer {
                     ATLAS_WIDTH,
                     color,
                     255,
-                    clip_x, 0, clip_w, clip_h,
+                    clip_x,
+                    0,
+                    clip_w,
+                    clip_h,
                 );
             }
             pen += glyph.advance as i32;
@@ -952,10 +1052,11 @@ mod tests {
     }
 
     #[test]
-    fn power_style_is_exactly_forty_pixels() {
+    fn power_style_is_exactly_thirty_two_pixels() {
         let text = TextRenderer::embedded().unwrap();
-        assert_eq!(text.measure(TextStyle::Power, "M"), 40);
-        assert!(text.line_height(TextStyle::Power) >= 40);
+        assert_eq!(SIZES[TextStyle::Power.index()], (32.0, 1.0));
+        assert_eq!(text.measure(TextStyle::Power, "M"), 32);
+        assert!(text.line_height(TextStyle::Power) >= 32);
     }
 
     #[test]

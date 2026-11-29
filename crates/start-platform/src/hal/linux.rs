@@ -1,8 +1,9 @@
 use std::ffi::CString;
 use std::fs;
+use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use start_core::{
@@ -10,7 +11,12 @@ use start_core::{
     PlatformSnapshot, Timezone,
 };
 
+use super::audio_ctl::{enable_output_switches, set_system_volume as apply_system_volume};
+use super::bluez;
 use super::clock;
+use super::netlink;
+use super::rfkill::{self, Radio};
+use super::wpa_ctrl;
 use super::{Hal, HalError};
 
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/axp2202-battery/capacity";
@@ -20,9 +26,8 @@ const WIFI_STATE: &str = "/sys/class/net/wlan0/operstate";
 const BACKLIGHT_DIR: &str = "/sys/class/backlight";
 const DISP_DEVICE: &str = "/dev/disp";
 const DISP_LCD_SET_BRIGHTNESS: libc::Ioctl = 0x102;
-const WIFI_SOCKET_DIR: &str = "/tmp/wifi/sockets";
 
-/// Real H700 HAL: sysfs where available, `/dev/disp`, ALSA and Wi-Fi tools.
+/// Real H700 HAL: sysfs, `/dev/disp`, ALSA and native Wi-Fi/Bluetooth control.
 #[derive(Debug, Clone)]
 pub struct LinuxHal {
     brightness: u8,
@@ -52,14 +57,8 @@ impl LinuxHal {
             .unwrap_or(7);
 
         // NextUI enables the H700 codec output switches during initialization.
-        // Do the same so volume steps are audible on both speaker and jack.
-        for control in [
-            "OutputL Mixer DACL",
-            "OutputL Mixer DACR",
-            "OutputR Mixer DACR",
-        ] {
-            let _ = try_run("amixer", &["-q", "sset", control, "on"]);
-        }
+        // Native snd_mixer_* calls do the same, with no `amixer` subprocess.
+        enable_output_switches();
 
         Self {
             brightness,
@@ -76,15 +75,8 @@ impl LinuxHal {
     }
 
     fn system_timezone() -> Timezone {
-        let current = Command::new("timedatectl")
-            .args(["show", "-p", "Timezone", "--value"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-            .and_then(|name| timezone_by_name(&name));
-        current
-            .copied()
+        read_zone_name(Path::new("/etc"))
+            .and_then(|name| timezone_by_name(&name).copied())
             .unwrap_or_else(|| *timezone_by_offset(clock::local_now().tz_offset))
     }
 
@@ -103,23 +95,14 @@ impl LinuxHal {
     }
 
     fn wifi(&self) -> Option<bool> {
-        // `operstate` stays `down` until an access point associates, so the
-        // last explicit toggle is authoritative for the Wi-Fi switch.
-        wifi_enabled(self.wifi, read_trim(&self.wifi_state).as_deref())
+        // Native rfkill/netlink/wpa_ctrl state wins; `operstate` and the last
+        // explicit toggle remain a fallback on a minimal rootfs.
+        Self::wifi_probe()
+            .or_else(|| wifi_enabled(self.wifi, read_trim(&self.wifi_state).as_deref()))
     }
 
     fn bluetooth(&self) -> Option<bool> {
-        if let Some(on) = self.bluetooth {
-            return Some(on);
-        }
-        let output = Command::new("rfkill")
-            .args(["list", "bluetooth"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        bluetooth_enabled(&String::from_utf8_lossy(&output.stdout))
+        Self::bluetooth_probe().or(self.bluetooth)
     }
 
     fn set_sysfs_brightness(&self, level: u8) -> Result<(), HalError> {
@@ -166,78 +149,58 @@ impl LinuxHal {
         Ok(())
     }
 
-    fn wifi_script(&self) -> Option<String> {
-        let root =
-            std::env::var("SYSTEM_PATH").unwrap_or_else(|_| "/mnt/sdcard/.system/h700".to_string());
-        let script = Path::new(&root).join("etc/wifi/wifi_init.sh");
-        if script.is_file() {
-            script.to_str().map(str::to_string)
-        } else {
-            None
-        }
-    }
-
     /// Estado real del radio, sin fiar del último toggle pedido por la UI.
     fn wifi_probe() -> Option<bool> {
-        if rfkill_blocked("wlan") == Some(true) {
+        let blocked = rfkill::blocked(Radio::Wlan);
+        if blocked == Some(true) {
             return Some(false);
         }
-        if read_trim(Path::new(WIFI_STATE)).as_deref() == Some("up") {
+        let up = netlink::link_is_up(wpa_ctrl::IFACE).ok();
+        if up == Some(true) || wpa_ctrl::WpaCtrl::open().is_ok() {
             return Some(true);
         }
-        let status = Command::new("wpa_cli")
-            .args(["-p", WIFI_SOCKET_DIR, "-i", "wlan0", "status"])
-            .output()
-            .ok()?;
-        if status.status.success() {
-            return Some(true);
+        if blocked == Some(false) && up == Some(false) {
+            return Some(false);
         }
-        rfkill_blocked("wlan")
+        None
     }
 
+    /// BlueZ's `Powered` property is authoritative; `/dev/rfkill` covers a
+    /// minimal rootfs where the D-Bus daemon is not running.
     fn bluetooth_probe() -> Option<bool> {
-        let output = Command::new("rfkill")
-            .args(["list", "bluetooth"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
+        if let Ok(on) = bluez::powered() {
+            return Some(on);
         }
-        bluetooth_enabled(&String::from_utf8_lossy(&output.stdout))
+        rfkill::blocked(Radio::Bluetooth).map(|blocked| !blocked)
     }
 
-    /// Espera hasta 2 s a que el estado confirmado coincida con lo pedido.
+    /// Bounded convergence wait after an explicit radio toggle.
     fn wait_for_state<T: PartialEq + Copy>(wanted: T, probe: fn() -> Option<T>) -> Option<T> {
         for _ in 0..20 {
             if probe() == Some(wanted) {
                 return Some(wanted);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
         }
         None
     }
 
-    fn wifi_config(&self) -> String {
+    fn wifi_config(&self) -> PathBuf {
         let mut candidates = Vec::new();
         if let Ok(root) = std::env::var("USERDATA_PATH") {
-            candidates.push(format!("{root}/shared/wpa_supplicant.conf"));
+            candidates.push(PathBuf::from(root).join("shared/wpa_supplicant.conf"));
         }
-        candidates.push("/mnt/sdcard/.system/h700/userdata/shared/wpa_supplicant.conf".to_string());
-        candidates.push("/etc/wpa_supplicant.conf".to_string());
+        candidates.push(PathBuf::from(
+            "/mnt/sdcard/.system/h700/userdata/shared/wpa_supplicant.conf",
+        ));
+        candidates.push(PathBuf::from("/etc/wpa_supplicant.conf"));
         for candidate in candidates {
-            if Path::new(&candidate).is_file() {
+            if candidate.is_file() {
                 return candidate;
             }
         }
-        let generated = format!("{WIFI_SOCKET_DIR}/wpa_supplicant.conf");
-        if !Path::new(&generated).is_file() {
-            let _ = fs::create_dir_all(WIFI_SOCKET_DIR);
-            let _ = fs::write(
-                &generated,
-                "ctrl_interface=/tmp/wifi/sockets\nupdate_config=1\n",
-            );
-        }
-        generated
+        // `ensure_supplicant` creates this minimal config when missing.
+        Path::new(wpa_ctrl::SOCKET_DIR).join("wpa_supplicant.conf")
     }
 }
 
@@ -271,102 +234,75 @@ impl Hal for LinuxHal {
     }
 
     fn set_volume(&mut self, level: u8) -> Result<(), HalError> {
-        set_system_volume(level)?;
+        apply_system_volume(level)?;
         self.volume = level.min(20);
         Ok(())
     }
 
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError> {
-        let launched = if let Some(script) = self.wifi_script() {
-            let action = if on { "start" } else { "stop" };
-            Command::new("/bin/sh")
-                .args([&script, action])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok()
+        if on {
+            if let Err(error) = rfkill::set_blocked(Radio::Wlan, false) {
+                log::debug!("no rfkill WLAN event to unblock: {error}");
+            }
+            if let Err(error) = netlink::set_link(wpa_ctrl::IFACE, true) {
+                log::debug!("cannot raise wlan0 through netlink: {error}");
+            }
+            wpa_ctrl::ensure_supplicant(&self.wifi_config()).map_err(|error| {
+                HalError::Device(format!("cannot start wpa_supplicant: {error}"))
+            })?;
+            if let Err(error) = wpa_ctrl::start_dhcp() {
+                log::debug!("DHCP client not started yet: {error}");
+            }
         } else {
-            let config = self.wifi_config();
-            // Fire-and-forget: evitar bloquear el loop UI en dispositivos sin wifi_init.sh.
-            std::thread::spawn(move || {
-                if on {
-                    let _ = fs::create_dir_all(WIFI_SOCKET_DIR);
-                    let _ = try_run("killall", &["udhcpc"]);
-                    let _ = try_run("rfkill", &["unblock", "wlan"]);
-                    let _ = try_run("ifconfig", &["wlan0", "up"]);
-                    let _ = try_run(
-                        "wpa_supplicant",
-                        &["-B", "-i", "wlan0", "-c", &config, "-p", WIFI_SOCKET_DIR],
-                    );
-                    let _ = Command::new("udhcpc")
-                        .args(["-i", "wlan0", "-n", "-q"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
-                } else {
-                    let _ = try_run(
-                        "wpa_cli",
-                        &["-p", WIFI_SOCKET_DIR, "-i", "wlan0", "terminate"],
-                    );
-                    let _ = try_run("killall", &["wpa_supplicant"]);
-                    let _ = try_run("killall", &["udhcpc"]);
-                    let _ = try_run("ifconfig", &["wlan0", "down"]);
-                    let _ = try_run("rfkill", &["block", "wlan"]);
-                }
-            });
-            true
-        };
-        if !launched {
-            return Err(HalError::Device("cannot launch Wi-Fi setup".into()));
+            wpa_ctrl::stop_dhcp();
+            if let Err(error) = wpa_ctrl::terminate_supplicant() {
+                log::debug!("cannot terminate wpa_supplicant cleanly: {error}");
+            }
+            if let Err(error) = netlink::set_link(wpa_ctrl::IFACE, false) {
+                log::debug!("cannot lower wlan0 through netlink: {error}");
+            }
+            if let Err(error) = rfkill::set_blocked(Radio::Wlan, true) {
+                log::debug!("no rfkill WLAN event to block: {error}");
+            }
         }
-        // Sólo se marca como activo si el radio responde al cambio pedido.
+        // Sólo se publica el cambio si los controladores nativos lo confirman.
         let confirmed = Self::wait_for_state(on, Self::wifi_probe);
         self.wifi = confirmed;
         if confirmed == Some(on) {
             Ok(())
         } else {
             Err(HalError::Device(format!(
-                "Wi-Fi toggle to {on} not confirmed by rfkill/wpa_cli"
+                "Wi-Fi toggle to {on} not confirmed by rfkill/netlink/wpa_ctrl"
             )))
         }
     }
 
     fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError> {
-        // No bloqueamos el loop UI esperando a bluetoothctl, pero sí esperamos
-        // unos instantes a que rfkill confirme el estado antes de publicarlo.
-        std::thread::spawn(move || {
-            let rfkill_action = if on { "unblock" } else { "block" };
-            let power = if on { "on" } else { "off" };
-            let _ = try_run("rfkill", &[rfkill_action, "bluetooth"]);
-            let _ = try_run("bluetoothctl", &["power", power]);
-        });
+        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, !on) {
+            log::debug!("no rfkill Bluetooth event to change: {error}");
+        }
+        if let Err(error) = bluez::set_powered(on) {
+            log::debug!("BlueZ Powered could not be set directly: {error}");
+        }
         let confirmed = Self::wait_for_state(on, Self::bluetooth_probe);
         self.bluetooth = confirmed;
         if confirmed == Some(on) {
             Ok(())
         } else {
             Err(HalError::Device(format!(
-                "Bluetooth toggle to {on} not confirmed by rfkill"
+                "Bluetooth toggle to {on} not confirmed by BlueZ/rfkill"
             )))
         }
     }
 
     fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError> {
-        // Match NextUI: the IANA zone drives libc's localtime and timedatectl.
+        // El IANA zone gobierna `localtime_r`; el POSIX TZ se escribe aparte
+        // para las rootfs mínimas sin base de datos zoneinfo. Sin timedatectl.
         set_process_timezone(&zone);
-        let offset = clock::local_now().tz_offset;
-        let posix = posix_tz(offset);
-        let _ = fs::write("/etc/TZ", format!("{posix}\n"));
-
-        // H700 NextUI delegates /etc/localtime to timedatectl. Keep the
-        // direct symlink as a fallback for the same minimal rootfs.
-        let _ = try_run("timedatectl", &["set-timezone", zone.id]);
-        let target = Path::new("/usr/share/zoneinfo").join(zone.id);
-        if target.is_file() {
-            let _ = link_localtime(&target);
-        }
+        apply_zone(Path::new("/etc"), zone).map_err(|source| HalError::Io {
+            path: PathBuf::from("/etc"),
+            source,
+        })?;
         self.timezone = zone;
         Ok(())
     }
@@ -375,8 +311,11 @@ impl Hal for LinuxHal {
         if !clock.valid() {
             return Err(HalError::Device("invalid clock settings".into()));
         }
-        // A manually chosen date must not be overwritten by NTP on the next sync.
-        let _ = try_run("timedatectl", &["set-ntp", "false"]);
+        // A manually chosen date must not be overwritten by NTP on the next
+        // sync. Native config edit replaces `timedatectl set-ntp false`.
+        if let Err(error) = disable_ntp(Path::new("/etc")) {
+            log::warn!("cannot disable NTP via timesyncd.conf: {error}");
+        }
         let zone = timezone_by_name(clock.zone)
             .copied()
             .unwrap_or(self.timezone);
@@ -397,44 +336,77 @@ fn date_stamp(clock: &ClockSettings) -> String {
     )
 }
 
-fn link_localtime(target: &Path) -> Result<(), HalError> {
-    let temporary = Path::new("/etc/localtime.start-ui");
-    let _ = fs::remove_file(temporary);
-    symlink(target, temporary).map_err(|source| HalError::Io {
-        path: temporary.to_path_buf(),
-        source,
-    })?;
-    fs::rename(temporary, "/etc/localtime").map_err(|source| HalError::Io {
-        path: PathBuf::from("/etc/localtime"),
-        source,
-    })
+const ZONEINFO_DIR: &str = "/usr/share/zoneinfo";
+
+/// Zona IANA leída de `/etc/timezone` o del enlace `/etc/localtime`, sin
+/// `timedatectl`. Un nombre desconocido se ignora para probar la otra fuente.
+fn read_zone_name(root: &Path) -> Option<String> {
+    let from_file = fs::read_to_string(root.join("timezone"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .next()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        });
+    if let Some(name) = from_file.filter(|name| timezone_by_name(name).is_some()) {
+        return Some(name);
+    }
+    let target = fs::read_link(root.join("localtime")).ok()?;
+    let zone = target
+        .to_string_lossy()
+        .rsplit_once("zoneinfo/")?
+        .1
+        .trim_matches('/')
+        .to_string();
+    timezone_by_name(&zone).map(|_| zone)
 }
 
-/// Aplica el volumen del sistema H700 sin construir un `Hal` completo.
-///
-/// RG34XX/H700 (NextUI msettings): `digital volume` inverso, `lineout volume`
-/// directo, `SPK`/`LINEOUT` on/off. No spamea logs si un control falta.
-pub fn set_system_volume(level: u8) -> Result<(), HalError> {
-    let level = level.min(20);
-    let percent = level * 5;
-    let switch = if percent == 0 { "off" } else { "on" };
-    let digital = 100u8.saturating_sub(percent);
-    // NextUI H700: digital volume reversed, lineout volume direct.
-    let _ = try_run_quiet("amixer", &["-q", "sset", "digital volume", &format!("{digital}%")]);
-    let _ = try_run_quiet("amixer", &["-q", "sset", "lineout volume", &format!("{percent}%")]);
-    let _ = try_run_quiet("amixer", &["-q", "sset", "SPK", switch]);
-    let _ = try_run_quiet("amixer", &["-q", "sset", "LINEOUT", switch]);
+/// Escribe `/etc/TZ`, `/etc/timezone` y `/etc/localtime` sin subprocesses.
+fn apply_zone(root: &Path, zone: Timezone) -> io::Result<()> {
+    fs::write(root.join("TZ"), format!("{}\n", posix_tz(zone.offset)))?;
+    fs::write(root.join("timezone"), format!("{}\n", zone.id))?;
+    let target = Path::new(ZONEINFO_DIR).join(zone.id);
+    if target.is_file() {
+        let temporary = root.join("localtime.start-ui");
+        let _ = fs::remove_file(&temporary);
+        symlink(&target, &temporary)?;
+        fs::rename(&temporary, root.join("localtime"))?;
+    }
     Ok(())
 }
 
-fn try_run_quiet(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// Equivalente nativo de `timedatectl set-ntp false`: vacía las claves NTP de
+/// `timesyncd.conf` conservando el resto del fichero.
+fn disable_ntp(root: &Path) -> io::Result<bool> {
+    let path = root.join("systemd/timesyncd.conf");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let mut body = String::new();
+    let mut changed = false;
+    for line in text.lines() {
+        let key = line.trim_start();
+        let replacement = if !key.starts_with('#') && key.starts_with("NTP=") {
+            changed = true;
+            "NTP="
+        } else if !key.starts_with('#') && key.starts_with("FallbackNTP=") {
+            changed = true;
+            "FallbackNTP="
+        } else {
+            line
+        };
+        body.push_str(replacement);
+        body.push('\n');
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let temporary = path.with_extension("conf.start-ui");
+    fs::write(&temporary, body)?;
+    fs::rename(&temporary, &path)?;
+    Ok(true)
 }
 
 fn discover_backlight() -> Option<PathBuf> {
@@ -469,66 +441,6 @@ fn brightness_table(level: u8) -> u32 {
 /// access point is associated even though `wpa_supplicant` is running.
 fn wifi_enabled(last: Option<bool>, operstate: Option<&str>) -> Option<bool> {
     last.or_else(|| operstate.map(|state| state == "up"))
-}
-
-/// `true` si **todos** los radios listados están bloqueados, `false` si alguno
-/// está desbloqueado, `None` si la herramienta no está disponible. En H700
-/// pueden aparecer dos PHY Wi-Fi; basta uno desbloqueado para considerar el
-/// radio encendido.
-fn rfkill_blocked(kind: &str) -> Option<bool> {
-    let output = Command::new("rfkill").args(["list", kind]).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut radios: Vec<bool> = Vec::new();
-    let mut current = false;
-    let mut in_radio = false;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let line = line.trim();
-        let starts_radio = line.chars().next().is_some_and(|c| c.is_ascii_digit())
-            && line.contains(':');
-        if starts_radio {
-            if in_radio {
-                radios.push(current);
-            }
-            in_radio = true;
-            current = false;
-            continue;
-        }
-        if let Some(value) = line
-            .strip_prefix("Soft blocked:")
-            .or_else(|| line.strip_prefix("Hard blocked:"))
-        {
-            current |= value.trim() == "yes";
-        }
-    }
-    if in_radio {
-        radios.push(current);
-    }
-    if radios.is_empty() {
-        None
-    } else {
-        Some(radios.iter().all(|blocked| *blocked))
-    }
-}
-
-/// Parse `rfkill list bluetooth`: any soft/hard block means off; a listed but
-/// unblocked radio means on. No radio (or an unavailable tool) means unknown.
-fn bluetooth_enabled(output: &str) -> Option<bool> {
-    let mut listed = false;
-    for line in output.lines() {
-        let line = line.trim();
-        let blocked = line
-            .strip_prefix("Soft blocked:")
-            .or_else(|| line.strip_prefix("Hard blocked:"));
-        if let Some(value) = blocked {
-            listed = true;
-            if value.trim() == "yes" {
-                return Some(false);
-            }
-        }
-    }
-    listed.then_some(true)
 }
 
 fn voltage_to_percent(millivolts: u32) -> u8 {
@@ -566,16 +478,6 @@ fn run(program: &str, args: &[&str]) -> Result<(), HalError> {
     } else {
         format!("{program} {} failed: {detail}", args.join(" "))
     }))
-}
-
-fn try_run(program: &str, args: &[&str]) -> bool {
-    match run(program, args) {
-        Ok(()) => true,
-        Err(error) => {
-            log::debug!("optional command {program} skipped: {error}");
-            false
-        }
-    }
 }
 
 fn read_u32(path: &Path) -> Option<u32> {
@@ -622,6 +524,72 @@ mod tests {
     }
 
     #[test]
+    fn timezone_is_read_from_files_without_timedatectl() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("timezone"), "America/Bogota\n").unwrap();
+        assert_eq!(
+            read_zone_name(root.path()).as_deref(),
+            Some("America/Bogota")
+        );
+
+        fs::remove_file(root.path().join("timezone")).unwrap();
+        symlink(
+            Path::new(ZONEINFO_DIR).join("Asia/Tokyo"),
+            root.path().join("localtime"),
+        )
+        .unwrap();
+        assert_eq!(read_zone_name(root.path()).as_deref(), Some("Asia/Tokyo"));
+
+        // Un nombre inventado en /etc/timezone no tapa el enlace válido.
+        fs::write(root.path().join("timezone"), "Mars/Olympus\n").unwrap();
+        assert_eq!(read_zone_name(root.path()).as_deref(), Some("Asia/Tokyo"));
+    }
+
+    #[test]
+    fn timezone_is_written_to_tz_timezone_and_localtime() {
+        let root = tempfile::tempdir().unwrap();
+        let zone = *timezone_by_name("America/Bogota").unwrap();
+        apply_zone(root.path(), zone).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.path().join("TZ")).unwrap(),
+            "UTC+5\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("timezone")).unwrap(),
+            "America/Bogota\n"
+        );
+        if Path::new(ZONEINFO_DIR).join(zone.id).is_file() {
+            let target = fs::read_link(root.path().join("localtime")).unwrap();
+            assert!(target.ends_with("America/Bogota"));
+        }
+        assert!(!root.path().join("localtime.start-ui").exists());
+    }
+
+    #[test]
+    fn ntp_is_disabled_by_editing_timesyncd_conf() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!disable_ntp(root.path()).unwrap());
+
+        let dir = root.path().join("systemd");
+        fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("timesyncd.conf");
+        fs::write(
+            &conf,
+            "[Time]\nNTP=0.pool.ntp.org\nFallbackNTP=1.pool.ntp.org\n#NTP=comment\n",
+        )
+        .unwrap();
+        assert!(disable_ntp(root.path()).unwrap());
+        let lines: Vec<String> = fs::read_to_string(&conf)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines[1], "NTP=");
+        assert_eq!(lines[2], "FallbackNTP=");
+        assert_eq!(lines[3], "#NTP=comment");
+    }
+
+    #[test]
     fn date_stamp_is_padded_for_date_dash_s() {
         let clock = ClockSettings {
             year: 2026,
@@ -645,12 +613,11 @@ mod tests {
     }
 
     #[test]
-    fn rfkill_reports_bluetooth_switch_state() {
-        let unblocked = "0: hci0: Bluetooth\n\tSoft blocked: no\n\tHard blocked: no\n";
-        let soft_blocked = "0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no\n";
-        assert_eq!(bluetooth_enabled(unblocked), Some(true));
-        assert_eq!(bluetooth_enabled(soft_blocked), Some(false));
-        assert_eq!(bluetooth_enabled(""), None);
+    fn native_controllers_expose_the_expected_device_paths() {
+        assert_eq!(rfkill::DEVICE, "/dev/rfkill");
+        assert_eq!(wpa_ctrl::IFACE, "wlan0");
+        assert_eq!(wpa_ctrl::SOCKET_DIR, "/tmp/wifi/sockets");
+        assert_eq!(bluez::SYSTEM_BUS, "/var/run/dbus/system_bus_socket");
     }
 
     #[test]
