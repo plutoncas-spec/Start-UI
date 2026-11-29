@@ -32,7 +32,7 @@ pub fn has_resume(system: &str, rom: &Path) -> bool {
     std::fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
 }
 
-/// Borra solo `resume.state` (slot 0) y su `.thumb.png`. Conserva `.srm` y slots 1..=9.
+/// Borra solo `resume.state` (slot 0) y su `.thumb.png`. Conserva `.sav` y slots 1..=9.
 pub fn clear_resume(system: &str, rom: &Path) -> std::io::Result<()> {
     let root = std::env::var_os("START_SD")
         .or_else(|| std::env::var_os("SDCARD_PATH"))

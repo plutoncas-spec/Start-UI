@@ -37,7 +37,7 @@ pub fn has_resume(system: &str, rom: &std::path::Path) -> bool {
     start_core::has_resume(system, rom)
 }
 
-/// Borra solo `resume.state` (slot 0) y su thumbnail. Conserva `.srm` y slots 1..=9.
+/// Borra solo `resume.state` (slot 0) y su thumbnail. Conserva `.sav` y slots 1..=9.
 /// `system` y `rom` deben ser los mismos valores usados por `Outcome::Launch`.
 pub fn clear_resume(system: &str, rom: &std::path::Path) -> std::io::Result<()> {
     let root = std::env::var_os("START_SD")

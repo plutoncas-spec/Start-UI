@@ -35,15 +35,16 @@ pub use timezone::{
     timezone_label, timezone_offset_at, with_timezone_lock, Timezone, TIMEZONES,
 };
 
-/// Extensión canónica de la memoria interna del cartucho (SRAM).
-pub const SRAM_EXT: &str = "srm";
+/// Extensión canónica de la memoria interna del cartucho (SRAM):
+/// `<NombreSinExtension>.sav`, sin duplicar la extensión de la ROM.
+pub const SRAM_EXT: &str = "sav";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sram_extension_is_always_srm() {
-        assert_eq!(SRAM_EXT, "srm");
+    fn sram_extension_is_always_canonical_sav() {
+        assert_eq!(SRAM_EXT, "sav");
     }
 }

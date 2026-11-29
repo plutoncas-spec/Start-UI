@@ -102,6 +102,38 @@ const MESSAGE_TTL: Duration = Duration::from_secs(2);
 /// Misma pulsación sostenida que en Start-UI: 3 s abren la pantalla de apagado.
 const POWER_HOLD: Duration = Duration::from_millis(1500);
 
+/// Atajo global `Select` sostenido + `Y`, igual en todos los sistemas: se lee
+/// del botón físico, así que no depende del core ni del remapeo de controles.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ExitChord {
+    select_held: bool,
+}
+
+impl ExitChord {
+    fn track(&mut self, button: Button, down: bool) {
+        if button == Button::Select {
+            self.select_held = down;
+        }
+    }
+
+    /// Detecta el acorde. El `Y` que lo dispara debe descartarse antes de
+    /// llegar al `Pad` para que no quede pulsación residual dentro del juego.
+    fn update(&mut self, button: Button, down: bool) -> bool {
+        self.track(button, down);
+        button == Button::Y && down && self.select_held
+    }
+}
+
+/// Aplica el evento al pad salvo que active la salida; devuelve `true` en ese
+/// caso. Es el punto por el que entran los eventos normales del juego.
+fn apply_or_exit(pad: &mut Pad, chord: &mut ExitChord, button: Button, down: bool) -> bool {
+    let exit = chord.update(button, down);
+    if !exit {
+        pad.apply_event(button, down);
+    }
+    exit
+}
+
 struct CpuGovernor {
     prev: Option<String>,
 }
@@ -225,8 +257,8 @@ pub fn run(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| launch.game.clone());
     let store = Store::new(&sdcard, &launch.system, &stem);
-    // Preserva partidas antiguas en `.sav` (o `.srm` con el sanitizado viejo)
-    // copiándolas a la ruta canónica antes de que el core toque la SRAM.
+    // Preserva partidas antiguas en `.srm` o `.<ext>.sav` copiándolas a
+    // `<NombreSinExtension>.sav` antes de que el core toque la SRAM.
     match store.migrate_legacy_sram(&launch.rom) {
         Ok(Some(from)) => eprintln!(
             "start-player: migrated legacy SRAM {} -> {}",
@@ -309,6 +341,7 @@ pub fn run(
     // adjusts an OSD level and consumes the press.
     let mut menu_held = pad.hotkeys().menu;
     let mut menu_combo_used = false;
+    let mut exit_chord = ExitChord::default();
     write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
     eprintln!(
         "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
@@ -444,7 +477,23 @@ pub fn run(
                 continue;
             }
 
-            pad.apply_event(*button, *down);
+            // `Select + Y` sale del juego como `[Y] EXIT`, sin dejar que ese Y
+            // se cuele en la máscara del core. M sigue siendo modificador y sus
+            // combinaciones no se ven afectadas.
+            let exit = if menu_held {
+                exit_chord.track(*button, *down);
+                pad.apply_event(*button, *down);
+                false
+            } else {
+                apply_or_exit(&mut pad, &mut exit_chord, *button, *down)
+            };
+            if exit {
+                pad.clear();
+                core.set_input(0, ButtonMask::default());
+                eprintln!("start-player: Select+Y exit chord; saving resume.state and .sav");
+                voluntary_quit = true;
+                break 'main;
+            }
             if *button == Button::Power {
                 if *down && !was_power {
                     power_held_since = Some(now);
@@ -519,7 +568,7 @@ pub fn run(
                         PowerAction::Reset
                     };
                     eprintln!(
-                        "start-player: power screen: {} selected; saved resume.state and .srm",
+                        "start-player: power screen: {} selected; saved resume.state and .sav",
                         action.as_str()
                     );
                     match system::perform(action) {
@@ -939,5 +988,37 @@ mod tests {
     fn power_hold_is_one_and_a_half_seconds() {
         assert_eq!(POWER_HOLD, Duration::from_millis(1500));
         assert!(POWER_HOLD < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn select_plus_y_exits_without_leaving_y_in_the_game_mask() {
+        let mut chord = ExitChord::default();
+        let mut pad = Pad::empty();
+
+        // Y solo es un botón normal del juego, en cualquier sistema.
+        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Y, true));
+        assert!(pad.mask().has(ButtonMask::Y));
+        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Y, false));
+        assert!(!pad.mask().has(ButtonMask::Y));
+
+        // Select sostenido + Y dispara la salida y NO entrega Y al core.
+        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Select, true));
+        assert!(apply_or_exit(&mut pad, &mut chord, Button::Y, true));
+        assert!(!pad.mask().has(ButtonMask::Y), "the chord Y must not reach the game");
+        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Y, false));
+
+        // Tras soltar Select, Y vuelve a ser un botón de juego normal.
+        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Select, false));
+        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Y, true));
+        assert!(pad.mask().has(ButtonMask::Y));
+    }
+
+    #[test]
+    fn chord_tracking_is_system_agnostic() {
+        for tag in ["GBA", "GB", "GBC", "NES", "SNES", "SG", "PS", "ARCADE"] {
+            let mut chord = ExitChord::default();
+            assert!(!chord.update(Button::Select, true), "{tag}");
+            assert!(chord.update(Button::Y, true), "{tag}");
+        }
     }
 }
