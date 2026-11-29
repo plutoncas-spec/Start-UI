@@ -52,13 +52,16 @@ pub fn read_auto_resume(sdcard: &std::path::Path) -> Option<(String, PathBuf)> {
     Some((system, PathBuf::from(rom)))
 }
 
-use start_core::{Button, Osd, OsdKind, PlatformSnapshot, UserSettings, BRIGHTNESS_MAX};
+use start_core::{
+    state_view_inner_width, Button, Osd, OsdKind, PlatformSnapshot, UserSettings, BRIGHTNESS_MAX,
+};
 use start_gfx::TextRenderer;
 use start_platform::device::{EvdevInput, FbdevPresenter};
 use start_platform::system::{self, PowerAction};
 use start_platform::{set_system_volume, Hal, LinuxHal};
 use start_ui::{
-    draw_osd, render_in_game, render_power_screen, InGameMenu, Layout, IN_GAME_ITEMS, POWER_ITEMS,
+    decode_scaled_png, draw_osd, render_in_game, render_power_screen, CoverImage, InGameMenu,
+    Layout, IN_GAME_ITEMS, POWER_ITEMS, SETTINGS_ITEMS,
 };
 
 use crate::core::ButtonMask;
@@ -101,34 +104,31 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_TTL: Duration = Duration::from_secs(2);
 /// Misma pulsación sostenida que en Start-UI: 3 s abren la pantalla de apagado.
 const POWER_HOLD: Duration = Duration::from_millis(1500);
+/// Ventana para el segundo toque de `[X]` antes de borrar el slot.
+const DELETE_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
 
-/// Atajo global `Select` sostenido + `Y`, igual en todos los sistemas: se lee
-/// del botón físico, así que no depende del core ni del remapeo de controles.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ExitChord {
-    select_held: bool,
-}
-
-impl ExitChord {
-    fn track(&mut self, button: Button, down: bool) {
-        if button == Button::Select {
-            self.select_held = down;
-        }
-    }
-
-    /// Detecta el acorde. El `Y` que lo dispara debe descartarse antes de
-    /// llegar al `Pad` para que no quede pulsación residual dentro del juego.
-    fn update(&mut self, button: Button, down: bool) -> bool {
-        self.track(button, down);
-        button == Button::Y && down && self.select_held
-    }
+/// Atajo global `M` (Menú) sostenido + `Y`, igual en todos los sistemas: se lee
+/// de los botones físicos, así que no depende del core ni del remapeo. `M` ya es
+/// el modificador del bucle, por eso basta con consultar `menu_held`.
+fn is_exit_chord(menu_held: bool, button: Button, down: bool) -> bool {
+    menu_held && button == Button::Y && down
 }
 
 /// Aplica el evento al pad salvo que active la salida; devuelve `true` en ese
-/// caso. Es el punto por el que entran los eventos normales del juego.
-fn apply_or_exit(pad: &mut Pad, chord: &mut ExitChord, button: Button, down: bool) -> bool {
-    let exit = chord.update(button, down);
-    if !exit {
+/// caso. Es el punto por el que entran los eventos normales del juego. El `Y`
+/// del acorde se descarta para que no quede pulsación residual en el core y se
+/// registra `M` como combinación consumida, igual que `M + cruceta`.
+fn apply_or_exit(
+    pad: &mut Pad,
+    menu_held: bool,
+    combo_used: &mut bool,
+    button: Button,
+    down: bool,
+) -> bool {
+    let exit = is_exit_chord(menu_held, button, down);
+    if exit {
+        *combo_used = true;
+    } else {
         pad.apply_event(button, down);
     }
     exit
@@ -173,6 +173,16 @@ struct Repeat {
     next: Instant,
 }
 
+/// Clave de la miniatura cacheada: ruta y tamaño exacto del visor.
+type PreviewKey = (PathBuf, u32, u32);
+
+/// La imagen y su clave se invalidan juntas. Si queda una sin la otra, la
+/// captura borrada se sigue dibujando en todos los slots vacíos.
+fn clear_preview(preview: &mut Option<CoverImage>, key: &mut Option<PreviewKey>) {
+    *preview = None;
+    *key = None;
+}
+
 struct Ui {
     menu: bool,
     selected: usize,
@@ -183,10 +193,17 @@ struct Ui {
     next_status: Instant,
     message: Option<String>,
     message_until: Instant,
+    settings_mode: bool,
+    settings_selected: usize,
     controls_mode: bool,
     controls_selected: usize,
     capturing: bool,
     controls: [(&'static str, String); 15],
+    /// Ruta/tamaño de la miniatura ya decodificada; evita decodificar en el render.
+    preview_key: Option<PreviewKey>,
+    preview: Option<CoverImage>,
+    /// Primer toque de X pendiente de confirmación (se cancela al navegar).
+    delete_armed: Option<Instant>,
     /// Pantalla de apagado: `Some(selected)` while it is visible.
     power_modal: Option<usize>,
 }
@@ -204,10 +221,15 @@ impl Ui {
             next_status: Instant::now() + STATUS_INTERVAL,
             message: None,
             message_until: Instant::now(),
+            settings_mode: false,
+            settings_selected: 0,
             controls_mode: false,
             controls_selected: 0,
             capturing: false,
             controls: controls_rows(&crate::input::DEFAULT_MAPPINGS.map(|m| m.logical)),
+            preview_key: None,
+            preview: None,
+            delete_armed: None,
             power_modal: None,
         };
         ui.status.volume = volume.min(MAX_VOLUME);
@@ -231,6 +253,12 @@ impl Ui {
     fn set_message(&mut self, text: impl Into<String>, now: Instant) {
         self.message = Some(text.into());
         self.message_until = now + MESSAGE_TTL;
+    }
+
+    /// Se llama al borrar o guardar un slot para que el próximo frame no
+    /// reutilice una captura que ya no corresponde al estado seleccionado.
+    fn invalidate_preview(&mut self) {
+        clear_preview(&mut self.preview, &mut self.preview_key);
     }
 }
 
@@ -296,6 +324,8 @@ pub fn run(
     let width = presenter.as_ref().map(FbdevPresenter::width).unwrap_or(720);
     let height = presenter.as_ref().map(FbdevPresenter::height).unwrap_or(480);
     let layout = Layout::new(width, height);
+    // Puntos del visor: `Start.ttf`, sin tocar la fuente del resto del UI.
+    let dot_text = TextRenderer::start_font().ok();
     let mut game_frame = start_gfx::Framebuffer::new(width, height);
     let t0 = Instant::now();
     let mut gpu = crate::gpu::Gpu::open().ok();
@@ -341,7 +371,6 @@ pub fn run(
     // adjusts an OSD level and consumes the press.
     let mut menu_held = pad.hotkeys().menu;
     let mut menu_combo_used = false;
-    let mut exit_chord = ExitChord::default();
     write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
     eprintln!(
         "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
@@ -477,20 +506,14 @@ pub fn run(
                 continue;
             }
 
-            // `Select + Y` sale del juego como `[Y] EXIT`, sin dejar que ese Y
-            // se cuele en la máscara del core. M sigue siendo modificador y sus
-            // combinaciones no se ven afectadas.
-            let exit = if menu_held {
-                exit_chord.track(*button, *down);
-                pad.apply_event(*button, *down);
-                false
-            } else {
-                apply_or_exit(&mut pad, &mut exit_chord, *button, *down)
-            };
+            // `M + Y` sale del juego como `[Y] EXIT`, sin dejar que ese Y se
+            // cuele en la máscara del core. El resto de combinaciones con M
+            // (D-pad, menú) siguen funcionando igual.
+            let exit = apply_or_exit(&mut pad, menu_held, &mut menu_combo_used, *button, *down);
             if exit {
                 pad.clear();
                 core.set_input(0, ButtonMask::default());
-                eprintln!("start-player: Select+Y exit chord; saving resume.state and .sav");
+                eprintln!("start-player: M+Y exit chord; saving resume.state and .sav");
                 voluntary_quit = true;
                 break 'main;
             }
@@ -547,6 +570,16 @@ pub fn run(
                     } else if matches!(button, Button::Menu) {
                         ui.capturing = false;
                     }
+                } else if ui.controls_mode {
+                    if handle_controls_action(*button, &mut ui, &mut pad, now, &sdcard_root, &system_tag)? {
+                        voluntary_quit = true;
+                        break 'main;
+                    }
+                } else if ui.settings_mode {
+                    if handle_settings_action(*button, &mut ui, &mut pad, now)? {
+                        voluntary_quit = true;
+                        break 'main;
+                    }
                 } else if handle_menu_action(*button, &mut ui, &mut core, &store, &mut pad, now, &sdcard_root, &system_tag)? {
                     voluntary_quit = true;
                     break 'main;
@@ -590,11 +623,18 @@ pub fn run(
                 active.next = now + REPEAT_NEXT;
                 if menu_held {
                     apply_menu_combo(&mut ui, active.button, now, &launch.userdata);
-                } else if ui.menu && !ui.capturing
-                    && handle_menu_action(active.button, &mut ui, &mut core, &store, &mut pad, now, &sdcard_root, &system_tag)?
-                {
-                    voluntary_quit = true;
-                    break 'main;
+                } else if ui.menu && !ui.capturing {
+                    let quit = if ui.controls_mode {
+                        handle_controls_action(active.button, &mut ui, &mut pad, now, &sdcard_root, &system_tag)?
+                    } else if ui.settings_mode {
+                        handle_settings_action(active.button, &mut ui, &mut pad, now)?
+                    } else {
+                        handle_menu_action(active.button, &mut ui, &mut core, &store, &mut pad, now, &sdcard_root, &system_tag)?
+                    };
+                    if quit {
+                        voluntary_quit = true;
+                        break 'main;
+                    }
                 }
             }
         }
@@ -617,6 +657,7 @@ pub fn run(
                 if let Some(g) = &mut gpu { g.close(); gpu = None; }
             }
             ui.menu = !ui.menu;
+            ui.settings_mode = false;
             ui.controls_mode = false;
             ui.capturing = false;
             pad.clear();
@@ -684,14 +725,45 @@ pub fn run(
             let mut frame = game_frame.clone();
             let message = ui.message.as_deref();
             let controls_view: Vec<(&str, &str)> = ui.controls.iter().map(|(l,v)| (*l, v.as_str())).collect();
+            // Decodificación fuera del render: sólo cambia al mover el cursor
+            // entre Save/Load, al cambiar de slot o al guardar un estado.
+            let preview_w = state_view_inner_width(&system_tag) as u32;
+            let preview_h = start_core::STATE_VIEW_INNER_HEIGHT as u32;
+            let slot_occupied = store.state_path(ui.slot).is_file();
+            let want_preview = if matches!(ui.selected, 0 | 1)
+                && !ui.settings_mode
+                && !ui.controls_mode
+                && slot_occupied
+            {
+                Some((store.thumb_path(ui.slot), preview_w, preview_h))
+            } else {
+                None
+            };
+            if ui.preview_key != want_preview {
+                ui.preview = want_preview
+                    .as_ref()
+                    .and_then(|(path, w, h)| decode_scaled_png(path, *w, *h));
+                ui.preview_key = want_preview;
+            }
             let menu = InGameMenu {
                 title: &launch.game,
+                system: &system_tag,
                 selected: ui.selected,
                 slot: ui.slot,
-                save_exists: store.state_path(ui.slot).is_file(),
-                load_exists: store.state_path(ui.slot).is_file(),
+                preview: ui.preview.as_ref(),
+                slot_occupied,
+                delete_armed: delete_confirm_active(ui.delete_armed, now),
+                dot_text: dot_text.as_ref(),
                 status: ui.status,
+                battery_percentage: UserSettings::load(&launch.userdata)
+                    .map(|settings| settings.battery_percentage)
+                    .unwrap_or_default(),
+                clock: UserSettings::load(&launch.userdata)
+                    .map(|settings| settings.clock)
+                    .unwrap_or_default(),
                 message,
+                settings_mode: ui.settings_mode,
+                settings_selected: ui.settings_selected,
                 controls_mode: ui.controls_mode,
                 controls: &controls_view,
                 controls_selected: ui.controls_selected,
@@ -884,6 +956,39 @@ fn apply_menu_combo(ui: &mut Ui, button: Button, now: Instant, userdata: &Path) 
     ui.osd.show(kind, value, now);
 }
 
+/// Navegación circular de los 8 slots del visor: 1→8 y 8→1.
+fn step_slot(slot: u8, direction: i32) -> u8 {
+    let current = i32::from(slot.clamp(1, 8));
+    (current - 1 + direction).rem_euclid(8) as u8 + 1
+}
+
+/// La etiqueta `[X] CONFIRM` sólo es válida durante la ventana de 2 s.
+fn delete_confirm_active(armed: Option<Instant>, now: Instant) -> bool {
+    armed.is_some_and(|at| now.saturating_duration_since(at) < DELETE_CONFIRM_WINDOW)
+}
+
+/// Primer toque de X arma el borrado; el segundo dentro de la ventana lo ejecuta.
+/// Devuelve `true` sólo cuando se han eliminado el `.state` y su miniatura.
+fn confirm_slot_delete(
+    store: &Store,
+    slot: u8,
+    armed: &mut Option<Instant>,
+    now: Instant,
+) -> std::io::Result<bool> {
+    if !store.state_path(slot).is_file() {
+        *armed = None;
+        return Ok(false);
+    }
+    if delete_confirm_active(*armed, now) {
+        store.delete_slot(slot)?;
+        *armed = None;
+        Ok(true)
+    } else {
+        *armed = Some(now);
+        Ok(false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_menu_action(
     button: Button,
@@ -898,28 +1003,53 @@ fn handle_menu_action(
     if ui.controls_mode {
         return handle_controls_action(button, ui, pad, now, sdcard, system);
     }
+    if ui.settings_mode {
+        return handle_settings_action(button, ui, pad, now);
+    }
     let slots = IN_GAME_ITEMS.len();
     match button {
-        Button::Up => { ui.selected = ui.selected.saturating_sub(1); }
-        Button::Down => { ui.selected = (ui.selected + 1).min(slots - 1); }
-        Button::Left if ui.selected == 1 || ui.selected == 2 => { ui.slot = if ui.slot == 0 { 9 } else { ui.slot - 1 }; }
-        Button::Right if ui.selected == 1 || ui.selected == 2 => { ui.slot = if ui.slot >= 9 { 0 } else { ui.slot + 1 }; }
-        Button::B | Button::Menu => { ui.menu = false; }
-        Button::Y => { return Ok(true); } // Quit desde botón físico Y (menú principal)
-        Button::A => match ui.selected {
-            0 => { ui.menu = false; }
-            1 => {
-                if let Err(e) = crate::emu::save_slot(core, store, ui.slot) { ui.set_message(format!("Error: {e}"), now); }
-                else { ui.set_message(format!("Guardado en slot {}", ui.slot), now); }
+        // Cualquier cambio de fila o de slot cancela la confirmación pendiente.
+        Button::Up => { ui.selected = ui.selected.saturating_sub(1); ui.delete_armed = None; }
+        Button::Down => { ui.selected = (ui.selected + 1).min(slots - 1); ui.delete_armed = None; }
+        Button::Left if matches!(ui.selected, 0 | 1) => { ui.slot = step_slot(ui.slot, -1); ui.delete_armed = None; }
+        Button::Right if matches!(ui.selected, 0 | 1) => { ui.slot = step_slot(ui.slot, 1); ui.delete_armed = None; }
+        Button::B | Button::Menu => { ui.menu = false; ui.delete_armed = None; }
+        Button::Y => { ui.delete_armed = None; return Ok(true); } // Quit desde botón físico Y
+        Button::X if matches!(ui.selected, 0 | 1) => {
+            match confirm_slot_delete(store, ui.slot, &mut ui.delete_armed, now) {
+                Ok(true) => {
+                    ui.invalidate_preview();
+                    ui.set_message(format!("Slot {} eliminado", ui.slot), now);
+                }
+                Ok(false) if ui.delete_armed.is_some() => {
+                    ui.set_message("Pulsa X de nuevo para confirmar", now);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    ui.delete_armed = None;
+                    ui.set_message(format!("Error: {e}"), now);
+                }
             }
-            2 => {
+        }
+        Button::A => {
+            ui.delete_armed = None;
+            match ui.selected {
+            0 => {
+                if let Err(e) = crate::emu::save_slot(core, store, ui.slot) {
+                    ui.set_message(format!("Error: {e}"), now);
+                } else {
+                    ui.invalidate_preview();
+                    ui.set_message(format!("Guardado en slot {}", ui.slot), now);
+                }
+            }
+            1 => {
                 if store.state_path(ui.slot).is_file() {
                     if load_slot(core, store, ui.slot) { core.audio_sink().ring().clear(); ui.menu = false; }
                     else { ui.set_message("Slot incompatible", now); }
                 } else { ui.set_message("Slot vacío", now); }
             }
-            3 => { ui.controls_mode = true; ui.controls_selected = 0; ui.capturing = false; refresh_controls(ui, pad); }
-            4 => {
+            2 => { ui.settings_mode = true; ui.settings_selected = 0; }
+            3 => {
                 core.reset();
                 core.audio_sink().ring().clear();
                 if let Err(e) = store.delete_slot(0) {
@@ -931,7 +1061,8 @@ fn handle_menu_action(
                 ui.menu = false;
                 ui.set_message("Reiniciado", now);
             }
-            _ => {}
+                _ => {}
+            }
         },
         Button::VolumeUp | Button::VolumeDown => {
             let next = if button == Button::VolumeUp { (ui.status.volume + 1).min(MAX_VOLUME) } else { ui.status.volume.saturating_sub(1) };
@@ -942,6 +1073,40 @@ fn handle_menu_action(
         _ => {}
     }
     let _ = (sdcard, system);
+    Ok(false)
+}
+
+/// Subpantalla `Settings`. Sólo `Controls` cambia de pantalla; el resto de
+/// entradas quedan como espacios reservados y no tocan audio, Pacer ni guardados.
+fn handle_settings_action(
+    button: Button,
+    ui: &mut Ui,
+    pad: &mut Pad,
+    now: Instant,
+) -> PlayerResult<bool> {
+    match button {
+        Button::Up => { ui.settings_selected = ui.settings_selected.saturating_sub(1); }
+        Button::Down => { ui.settings_selected = (ui.settings_selected + 1).min(SETTINGS_ITEMS.len() - 1); }
+        Button::B | Button::Menu => { ui.settings_mode = false; }
+        Button::A => {
+            if ui.settings_selected == 4 {
+                ui.settings_mode = false;
+                ui.controls_mode = true;
+                ui.controls_selected = 0;
+                ui.capturing = false;
+                refresh_controls(ui, pad);
+                ui.set_message("Controls", now);
+            }
+        }
+        Button::Y => { return Ok(true); }
+        Button::VolumeUp | Button::VolumeDown => {
+            let next = if button == Button::VolumeUp { (ui.status.volume + 1).min(MAX_VOLUME) } else { ui.status.volume.saturating_sub(1) };
+            let _ = set_system_volume(next);
+            pad.set_volume(next);
+            ui.status.volume = next;
+        }
+        _ => {}
+    }
     Ok(false)
 }
 
@@ -956,7 +1121,11 @@ fn handle_controls_action(
     match button {
         Button::Up => { ui.controls_selected = ui.controls_selected.saturating_sub(1); }
         Button::Down => { ui.controls_selected = (ui.controls_selected + 1).min(ui.controls.len() - 1); }
-        Button::B | Button::Menu => { ui.controls_mode = false; ui.capturing = false; }
+        Button::B | Button::Menu => {
+            ui.controls_mode = false;
+            ui.capturing = false;
+            ui.settings_mode = true;
+        }
         Button::A => {
             if ui.controls_selected == 14 {
                 let defaults = crate::input::DEFAULT_MAPPINGS.map(|m| m.logical);
@@ -991,34 +1160,121 @@ mod tests {
     }
 
     #[test]
-    fn select_plus_y_exits_without_leaving_y_in_the_game_mask() {
-        let mut chord = ExitChord::default();
+    fn m_plus_y_exits_without_leaving_y_in_the_game_mask() {
         let mut pad = Pad::empty();
+        let mut combo_used = false;
 
-        // Y solo es un botón normal del juego, en cualquier sistema.
-        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Y, true));
+        // Y solo es un botón normal del juego cuando M no está pulsado.
+        assert!(!apply_or_exit(&mut pad, false, &mut combo_used, Button::Y, true));
         assert!(pad.mask().has(ButtonMask::Y));
-        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Y, false));
+        assert!(!apply_or_exit(&mut pad, false, &mut combo_used, Button::Y, false));
         assert!(!pad.mask().has(ButtonMask::Y));
+        assert!(!combo_used);
 
-        // Select sostenido + Y dispara la salida y NO entrega Y al core.
-        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Select, true));
-        assert!(apply_or_exit(&mut pad, &mut chord, Button::Y, true));
+        // M sostenido + otros botones siguen llegando al core con normalidad.
+        assert!(!apply_or_exit(&mut pad, true, &mut combo_used, Button::A, true));
+        assert!(pad.mask().has(ButtonMask::A));
+        assert!(!combo_used);
+
+        // M sostenido + Y dispara la salida, consume M y NO entrega Y al core.
+        assert!(apply_or_exit(&mut pad, true, &mut combo_used, Button::Y, true));
         assert!(!pad.mask().has(ButtonMask::Y), "the chord Y must not reach the game");
-        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Y, false));
-
-        // Tras soltar Select, Y vuelve a ser un botón de juego normal.
-        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Select, false));
-        assert!(!apply_or_exit(&mut pad, &mut chord, Button::Y, true));
-        assert!(pad.mask().has(ButtonMask::Y));
+        assert!(combo_used, "M+Y must consume the M modifier");
     }
 
     #[test]
-    fn chord_tracking_is_system_agnostic() {
+    fn state_slots_wrap_from_1_to_8_in_both_directions() {
+        assert_eq!(step_slot(1, -1), 8);
+        assert_eq!(step_slot(8, 1), 1);
+        assert_eq!(step_slot(4, 1), 5);
+        assert_eq!(step_slot(4, -1), 3);
+        assert_eq!(step_slot(0, 1), 2);
+        assert_eq!(step_slot(9, -1), 7);
+    }
+
+    #[test]
+    fn exit_chord_is_system_agnostic() {
         for tag in ["GBA", "GB", "GBC", "NES", "SNES", "SG", "PS", "ARCADE"] {
-            let mut chord = ExitChord::default();
-            assert!(!chord.update(Button::Select, true), "{tag}");
-            assert!(chord.update(Button::Y, true), "{tag}");
+            assert!(is_exit_chord(true, Button::Y, true), "{tag}");
+            assert!(!is_exit_chord(false, Button::Y, true), "{tag}");
+            assert!(!is_exit_chord(true, Button::A, true), "{tag}");
         }
+    }
+
+    #[test]
+    fn invalidating_preview_clears_both_image_and_key() {
+        let mut preview = Some(CoverImage {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+        });
+        let mut key = Some((PathBuf::from("slot.thumb.png"), 2, 2));
+
+        clear_preview(&mut preview, &mut key);
+
+        assert!(preview.is_none(), "the stale image must be dropped");
+        assert!(key.is_none(), "the stale cache key must be dropped");
+    }
+
+    fn delete_test_store(name: &str) -> (std::path::PathBuf, Store) {
+        let root = std::env::temp_dir().join(format!("start-ui-delete-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root, "GBA", "Game");
+        (root, store)
+    }
+
+    #[test]
+    fn slot_delete_needs_two_presses_and_removes_state_and_png() {
+        let (root, store) = delete_test_store("two-press");
+        store.save_state(1, b"state").unwrap();
+        std::fs::write(store.thumb_path(1), b"png").unwrap();
+        let t0 = Instant::now();
+        let mut armed = None;
+
+        // Primer toque:arma, pero no toca los archivos.
+        assert!(!confirm_slot_delete(&store, 1, &mut armed, t0).unwrap());
+        assert!(armed.is_some());
+        assert!(store.state_path(1).is_file());
+        assert!(store.thumb_path(1).is_file());
+        assert!(delete_confirm_active(armed, t0 + Duration::from_millis(1999)));
+
+        // Segundo toque dentro de la ventana: borra .state y .png.
+        assert!(confirm_slot_delete(&store, 1, &mut armed, t0 + Duration::from_millis(200)).unwrap());
+        assert!(armed.is_none());
+        assert!(!store.state_path(1).is_file(), ".state must be gone");
+        assert!(!store.thumb_path(1).is_file(), ".png must be gone");
+        assert!(!delete_confirm_active(armed, t0 + Duration::from_millis(300)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slot_delete_confirmation_expires_after_two_seconds() {
+        let (root, store) = delete_test_store("expiry");
+        store.save_state(2, b"state").unwrap();
+        let t0 = Instant::now();
+        let mut armed = None;
+
+        confirm_slot_delete(&store, 2, &mut armed, t0).unwrap();
+        assert!(!delete_confirm_active(armed, t0 + DELETE_CONFIRM_WINDOW));
+
+        // Un toque tardío rearma; no borra. El siguiente sí.
+        let t1 = t0 + DELETE_CONFIRM_WINDOW;
+        assert!(!confirm_slot_delete(&store, 2, &mut armed, t1).unwrap());
+        assert!(store.state_path(2).is_file(), "expired confirmation must not delete");
+        assert!(delete_confirm_active(armed, t1));
+        assert!(confirm_slot_delete(&store, 2, &mut armed, t1 + Duration::from_millis(1)).unwrap());
+        assert!(!store.state_path(2).is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_slot_never_arms_delete() {
+        let (root, store) = delete_test_store("empty");
+        let now = Instant::now();
+        let mut armed = Some(now);
+        assert!(!confirm_slot_delete(&store, 3, &mut armed, now).unwrap());
+        assert!(armed.is_none(), "an empty slot must not show [X] DELETE");
+        assert!(!delete_confirm_active(armed, now));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

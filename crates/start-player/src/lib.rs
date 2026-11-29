@@ -28,7 +28,9 @@ pub use error::{PlayerError, PlayerResult};
 pub use ffi::Api;
 pub use host::{default_dirs, LibretroCore};
 pub use input::{retro_mask, Hotkeys, Pad, PadButton};
-pub use persist::{atomic_write, png_rgb, safe_name, Store, SAVE_EXT, THUMB_H, THUMB_W};
+pub use persist::{
+    atomic_write, png_rgb, safe_name, Store, LEGACY_THUMB_H, LEGACY_THUMB_W, SAVE_EXT,
+};
 pub use session::{run, Launch};
 
 /// Comprueba `resume.state` (slot 0) usando la misma ruta canónica que el player.

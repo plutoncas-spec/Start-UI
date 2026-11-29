@@ -356,6 +356,15 @@ impl TextRenderer {
         )))
     }
 
+    /// Fuente TTF `Start.ttf` del UI. Se usa sólo donde la especificación lo
+    /// pide (puntos del visor de estados) para no alterar el resto de pantallas.
+    pub fn start_font() -> Result<Self, TextError> {
+        Self::from_bytes(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/fonts/Start.ttf"
+        )))
+    }
+
     pub fn line_height(&self, style: TextStyle) -> i32 {
         self.atlases[style.index()].line_height
     }
@@ -931,6 +940,15 @@ mod tests {
         assert!(text.measure(TextStyle::Body, "Start-UI") > 20);
         assert!(text.line_height(TextStyle::Title) >= 20);
         assert_eq!(text.measure(TextStyle::Body, ""), 0);
+    }
+
+    #[test]
+    fn start_font_loads_for_the_state_view_dots() {
+        let text = TextRenderer::start_font().unwrap();
+        assert!(text.glyph_ink(TextStyle::Body, '.').width > 0);
+        assert!(text.glyph_ink(TextStyle::List, '.').width > 0);
+        assert_eq!(text.line_height(TextStyle::Body), 16);
+        assert_eq!(text.line_height(TextStyle::List), 24);
     }
 
     #[test]

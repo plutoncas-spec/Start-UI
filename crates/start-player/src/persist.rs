@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use start_core::SRAM_EXT;
+use start_core::{state_thumb_size, SRAM_EXT};
 
 use crate::video::thumbnail_rgb;
 
@@ -20,8 +20,10 @@ pub const LEGACY_SRAM_EXT: &str = "srm";
 pub const LEGACY_SAVE_EXT: &str = "sav";
 pub const STATE_EXT: &str = "state";
 pub const MAX_SLOTS: u8 = 9;
-pub const THUMB_W: u32 = 96;
-pub const THUMB_H: u32 = 64;
+/// Miniaturas antiguas fijas a 3:2; ya no se escriben, pero se siguen
+/// reconociendo para mostrarlas ajustadas hasta que el slot se vuelva a guardar.
+pub const LEGACY_THUMB_W: u32 = 96;
+pub const LEGACY_THUMB_H: u32 = 64;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -392,7 +394,8 @@ impl Store {
             .join(format!("{}.{}{}", self.stem, STATE_EXT, suffix))
     }
 
-    fn thumb_path(&self, slot: u8) -> PathBuf {
+    /// Miniatura asociada a un `.state`; se usa para el visor del Menú In-Game.
+    pub fn thumb_path(&self, slot: u8) -> PathBuf {
         self.state_path(slot).with_extension("thumb.png")
     }
 
@@ -412,7 +415,11 @@ impl Store {
         atomic_write(&self.state_path(slot), state)
     }
 
-    /// Guarda el estado y una miniatura PNG del frame actual.
+    /// Guarda el estado y una miniatura PNG del último frame limpio del core.
+    ///
+    /// El PNG se escribe directamente al tamaño interior del visor del sistema,
+    /// usando el aspecto nativo de la consola: así el visor hace blit 1:1, sin
+    /// estirar ni aplicar un segundo escalado `nearest`.
     pub fn save_state_with_thumb(
         &self,
         slot: u8,
@@ -422,11 +429,12 @@ impl Store {
         height: u32,
     ) -> io::Result<()> {
         self.save_state(slot, state)?;
-        let rgb = thumbnail_rgb(frame, width, height, THUMB_W, THUMB_H);
+        let (thumb_w, thumb_h) = state_thumb_size(&self.system);
+        let rgb = thumbnail_rgb(frame, width, height, thumb_w, thumb_h);
         if !rgb.is_empty() {
             atomic_write(
                 &self.thumb_path(slot),
-                &png_rgb(THUMB_W, THUMB_H, &rgb),
+                &png_rgb(thumb_w, thumb_h, &rgb),
             )?;
         }
         Ok(())
@@ -704,8 +712,10 @@ mod tests {
         let png = store.load_thumb(1).unwrap();
         assert_eq!(&png[..8], &PNG_SIGNATURE);
         assert_eq!(&png[12..16], b"IHDR");
-        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), THUMB_W);
-        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), THUMB_H);
+        let (thumb_w, thumb_h) = state_thumb_size("SNES");
+        assert_ne!((thumb_w, thumb_h), (LEGACY_THUMB_W, LEGACY_THUMB_H));
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), thumb_w);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), thumb_h);
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
         fs::remove_dir_all(root).unwrap();
     }

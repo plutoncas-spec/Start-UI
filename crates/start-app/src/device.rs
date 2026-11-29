@@ -24,6 +24,7 @@ pub fn run(
         Box::new(LinuxHal::new()),
         backend,
     );
+    session.apply_startup_screen();
 
     let mut presenter = Some(FbdevPresenter::open()?);
     {
@@ -107,8 +108,12 @@ pub fn run(
                     if let Some(p) = presenter.as_mut() {
                         p.clear_all_black();
                     }
+                    // El modificador M pertenece al juego mientras éste corre:
+                    // no heredamos su estado al entrar ni al volver.
+                    session.reset_menu_modifier();
                     match start_player::run(launch, &session.text, &mut presenter, &mut input, Some(ui_frame)) {
                         Ok(()) => {
+                            session.reset_menu_modifier();
                             if let Some(p) = presenter.as_mut() { p.resync(); }
                             session.resync();
                             session.draw(Instant::now());
@@ -117,6 +122,7 @@ pub fn run(
                             continue;
                         }
                         Err(error) => {
+                            session.reset_menu_modifier();
                             if let Some(p) = presenter.as_mut() { p.resync(); }
                             log::error!("start-player failed: {error}");
                             let _ = std::fs::write("/tmp/start-player.log", format!("{error}\n"));

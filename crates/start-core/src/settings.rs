@@ -19,6 +19,84 @@ pub const COLOR_TEMPERATURE_NEUTRAL: u8 = 50;
 pub const TZ_MIN: i8 = -12;
 pub const TZ_MAX: i8 = 14;
 
+/// Pantalla que se muestra al arrancar Start-UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupScreen {
+    #[default]
+    Systems,
+    #[serde(rename = "recent")]
+    RecentGames,
+}
+
+impl StartupScreen {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Systems => "Systems",
+            Self::RecentGames => "Recent Games",
+        }
+    }
+
+    /// Alterna entre las dos únicas opciones de `Customize`.
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Systems => Self::RecentGames,
+            Self::RecentGames => Self::Systems,
+        }
+    }
+}
+
+/// Visibilidad del porcentaje numérico junto al icono de la batería.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatteryPercentage {
+    /// Sólo el icono, sin hueco reservado a su derecha.
+    #[default]
+    Hidden,
+    Shown,
+}
+
+impl BatteryPercentage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hidden => "Hidden",
+            Self::Shown => "Shown",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Hidden => Self::Shown,
+            Self::Shown => Self::Hidden,
+        }
+    }
+}
+
+/// Visibilidad del reloj en la barra de estado superior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClockVisibility {
+    #[default]
+    Shown,
+    Hidden,
+}
+
+impl ClockVisibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shown => "Shown",
+            Self::Hidden => "Hidden",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Shown => Self::Hidden,
+            Self::Hidden => Self::Shown,
+        }
+    }
+}
+
 /// Values that must survive a reboot. Time itself is stored in the system RTC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +112,15 @@ pub struct UserSettings {
     /// field stays optional until `clamped()` resolves a representative zone.
     #[serde(default)]
     pub timezone: Option<String>,
+    /// Pantalla inicial elegida en `Customize`; ausente en archivos antiguos.
+    #[serde(default)]
+    pub startup_screen: StartupScreen,
+    /// Mostrar u ocultar el porcentaje de batería; ausente en archivos antiguos.
+    #[serde(default)]
+    pub battery_percentage: BatteryPercentage,
+    /// Mostrar u ocultar el reloj; ausente en archivos antiguos.
+    #[serde(default)]
+    pub clock: ClockVisibility,
 }
 
 impl Default for UserSettings {
@@ -46,6 +133,9 @@ impl Default for UserSettings {
             color_temperature: COLOR_TEMPERATURE_NEUTRAL,
             tz_offset: 0,
             timezone: None,
+            startup_screen: StartupScreen::Systems,
+            battery_percentage: BatteryPercentage::Hidden,
+            clock: ClockVisibility::Shown,
         }
     }
 }
@@ -102,6 +192,9 @@ impl UserSettings {
                 color_temperature: COLOR_TEMPERATURE_NEUTRAL,
                 tz_offset: 0,
                 timezone: None,
+                startup_screen: StartupScreen::Systems,
+                battery_percentage: BatteryPercentage::Hidden,
+                clock: ClockVisibility::Shown,
             }
             .clamped(),
         )
@@ -301,10 +394,25 @@ mod tests {
             color_temperature: 80,
             tz_offset: -5,
             timezone: None,
+            startup_screen: StartupScreen::RecentGames,
+            battery_percentage: BatteryPercentage::Shown,
+            clock: ClockVisibility::Hidden,
         }
         .clamped();
         settings.save(dir.path()).unwrap();
         assert_eq!(UserSettings::load(dir.path()), Some(settings.clone()));
+        assert_eq!(
+            UserSettings::load(dir.path()).unwrap().startup_screen,
+            StartupScreen::RecentGames
+        );
+        assert_eq!(
+            UserSettings::load(dir.path()).unwrap().battery_percentage,
+            BatteryPercentage::Shown
+        );
+        assert_eq!(
+            UserSettings::load(dir.path()).unwrap().clock,
+            ClockVisibility::Hidden
+        );
         assert!(UserSettings::load(dir.path()).unwrap().bluetooth);
         assert_eq!(settings.timezone(), timezone_by_offset(-5));
 
@@ -321,6 +429,20 @@ mod tests {
         assert_eq!(corrupt.color_temperature, COLOR_TEMPERATURE_MAX);
         assert_eq!(corrupt.tz_offset, TZ_MAX);
         assert_eq!(UserSettings::load(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn legacy_settings_default_the_battery_percentage_to_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(UserSettings::FILE),
+            "brightness = 7\nvolume = 12\n",
+        )
+        .unwrap();
+        let loaded = UserSettings::load(dir.path()).unwrap();
+        assert_eq!(loaded.battery_percentage, BatteryPercentage::Hidden);
+        assert_eq!(loaded.clock, ClockVisibility::Shown);
+        assert_eq!(loaded.startup_screen, StartupScreen::Systems);
     }
 
     #[test]

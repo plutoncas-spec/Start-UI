@@ -111,7 +111,7 @@ struct Decoded {
 }
 
 /// Carátula RGBA decodificada 1:1 (sin escalado), cacheada por ruta.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CoverImage {
     pub width: u32,
     pub height: u32,
@@ -182,6 +182,50 @@ fn decode_rgba(path: &Path) -> Option<CoverImage> {
         height,
         rgba: rgba.into_raw(),
     })
+}
+
+/// Decodifica una miniatura PNG y la ajusta al visor con vecino más cercano.
+///
+/// Las miniaturas nuevas ya se guardan al tamaño exacto del visor y se devuelven
+/// 1:1. Las antiguas (96×64, 3:2) se ajustan conservando su aspecto sobre negro,
+/// nunca se estiran: así siguen siendo legibles hasta que el slot se regrabe.
+pub fn decode_scaled_png(path: &Path, width: u32, height: u32) -> Option<CoverImage> {
+    let image = decode_rgba(path)?;
+    if image.width == width && image.height == height {
+        return Some(image);
+    }
+    let rgba = fit_nearest(
+        &image.rgba,
+        image.width as usize,
+        image.height as usize,
+        width as usize,
+        height as usize,
+    );
+    Some(CoverImage { width, height, rgba })
+}
+
+/// Escala `nearest` conservando el aspecto y centrando sobre negro opaco.
+/// Se usa para miniaturas heredadas; las nuevas ya tienen el aspecto del visor.
+fn fit_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw.saturating_mul(dh).saturating_mul(4)];
+    for px in out.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return out;
+    }
+    let scale = (dw as f64 / sw as f64).min(dh as f64 / sh as f64);
+    let nw = ((sw as f64 * scale).round().max(1.0) as usize).min(dw);
+    let nh = ((sh as f64 * scale).round().max(1.0) as usize).min(dh);
+    let scaled = scale_nearest(src, sw, sh, nw, nh);
+    let ox = (dw - nw) / 2;
+    let oy = (dh - nh) / 2;
+    for y in 0..nh {
+        let from = y * nw * 4;
+        let to = ((y + oy) * dw + ox) * 4;
+        out[to..to + nw * 4].copy_from_slice(&scaled[from..from + nw * 4]);
+    }
+    out
 }
 
 /// Integer nearest-neighbour: each destination pixel samples exactly one
@@ -325,5 +369,24 @@ mod tests {
             Color::rgb(9, 8, 12).0,
             "the menu reuses the same general wallpaper"
         );
+    }
+
+    #[test]
+    fn legacy_three_two_thumb_is_letterboxed_not_stretched() {
+        // 96×64 legacy source into a square target: aspect must win over
+        // filling the rectangle, so the first rows stay opaque black.
+        let src: Vec<u8> = [220u8, 10, 30, 255]
+            .into_iter()
+            .cycle()
+            .take(96 * 64 * 4)
+            .collect();
+        let out = fit_nearest(&src, 96, 64, 40, 40);
+        assert_eq!(out.len(), 40 * 40 * 4);
+        assert_eq!(&out[..4], &[0, 0, 0, 255]);
+        let scaled_h = ((64.0f64 * 40.0 / 96.0).round().max(1.0) as usize).min(40);
+        let top = (40 - scaled_h) / 2;
+        assert!(top > 0);
+        let first_content_y = top * 40 * 4;
+        assert_eq!(&out[first_content_y..first_content_y + 4], &[220, 10, 30, 255]);
     }
 }

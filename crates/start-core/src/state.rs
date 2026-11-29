@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Catalog, Game, System};
 use crate::input::Action;
 use crate::osd::Osd;
-use crate::settings::ClockSettings;
+use crate::settings::{BatteryPercentage, ClockSettings, ClockVisibility, StartupScreen};
 use crate::status::PlatformSnapshot;
 
 pub const MENU_ITEMS: usize = 4;
-pub const MENU_RECENT_GAMES: usize = 0;
+pub const MENU_CUSTOMIZE: usize = 0;
 pub const MENU_SETTINGS: usize = 1;
 pub const MENU_WIFI: usize = 2;
 pub const MENU_BLUETOOTH: usize = 3;
@@ -24,6 +24,7 @@ pub enum Route {
     Systems,
     Games,
     RecentGames,
+    Customize,
     Settings,
     About,
     Clock,
@@ -71,6 +72,12 @@ pub enum Effect {
     Wifi(bool),
     Bluetooth(bool),
     SetClock(ClockSettings),
+    /// Persistir la pantalla de arranque elegida en `Customize`.
+    StartupScreen(StartupScreen),
+    /// Persistir la visibilidad del porcentaje de batería elegida en `Customize`.
+    BatteryPercentage(BatteryPercentage),
+    /// Persistir la visibilidad del reloj elegida en `Customize`.
+    Clock(ClockVisibility),
     Route(Route),
     /// Retrocede un nivel en la pila de navegación.
     Back,
@@ -264,6 +271,13 @@ pub struct AppState {
     pub recent_scroll: usize,
     pub recent_page: usize,
     pub recent_games: Vec<RecentGame>,
+    /// Valor mostrado/editado en `Customize` y aplicado en el próximo arranque.
+    pub startup_screen: StartupScreen,
+    /// Fila activa de `Customize` (0 = Startup Screen, 1 = Battery Percentage,
+    /// 2 = Clock).
+    pub customize_sel: usize,
+    pub battery_percentage: BatteryPercentage,
+    pub clock: ClockVisibility,
     pub wifi: WifiUiState,
     pub status: PlatformSnapshot,
     pub osd: Osd,
@@ -297,6 +311,10 @@ impl AppState {
             recent_scroll: 0,
             recent_page: 1,
             recent_games: Vec::new(),
+            startup_screen: StartupScreen::Systems,
+            customize_sel: 0,
+            battery_percentage: BatteryPercentage::Hidden,
+            clock: ClockVisibility::Shown,
             wifi: WifiUiState::default(),
             status,
             osd: Osd::default(),
@@ -372,6 +390,37 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Aplica la pantalla inicial persistida desde una raíz limpia. `RecentGames`
+    /// apila `Systems` para que `B` vuelva directamente a la pantalla principal.
+    pub fn apply_startup_screen(&mut self, screen: StartupScreen) {
+        self.startup_screen = screen;
+        self.customize_sel = 0;
+        self.route = Route::Systems;
+        self.nav_stack.clear();
+        self.overlay = Overlay::None;
+        self.power_modal = None;
+        self.menu_sel = 0;
+        self.recent_sel = 0;
+        self.recent_scroll = 0;
+        self.reset_marquee();
+        if screen == StartupScreen::RecentGames {
+            self.apply_effect(Effect::Route(Route::RecentGames));
+        }
+        self.dirty = true;
+    }
+
+    /// Aplica las tres preferencias persistidas de `Customize` antes del primer frame.
+    pub fn apply_customize_settings(
+        &mut self,
+        screen: StartupScreen,
+        battery_percentage: BatteryPercentage,
+        clock: ClockVisibility,
+    ) {
+        self.battery_percentage = battery_percentage;
+        self.clock = clock;
+        self.apply_startup_screen(screen);
+    }
+
     pub fn is_root(&self) -> bool {
         self.route == Route::Systems
     }
@@ -442,7 +491,7 @@ impl AppState {
     /// to the screen that opened it.
     pub fn navigation(&self) -> Navigation {
         Navigation {
-            route: if matches!(self.route, Route::Settings | Route::About | Route::Clock | Route::RecentGames | Route::Wifi | Route::WifiPassword) {
+            route: if matches!(self.route, Route::Settings | Route::About | Route::Clock | Route::RecentGames | Route::Customize | Route::Wifi | Route::WifiPassword) {
                 self.settings_return
             } else {
                 self.route
@@ -498,6 +547,7 @@ impl AppState {
             Route::Systems => self.handle_systems(action, catalog, now),
             Route::Games => self.handle_games(action, catalog),
             Route::RecentGames => self.handle_recent(action),
+            Route::Customize => self.handle_customize(action),
             Route::Wifi => self.handle_wifi(action),
             Route::WifiPassword => self.handle_wifi_password(action),
             Route::WifiInfo => self.handle_wifi_info(action),
@@ -536,7 +586,7 @@ impl AppState {
             Effect::Route(route) => {
                 self.push_nav_unique();
                 self.overlay = Overlay::None;
-                self.settings_return = if matches!(route, Route::Settings | Route::About | Route::Clock) {
+                self.settings_return = if matches!(route, Route::Settings | Route::About | Route::Clock | Route::Customize) {
                     match self.nav_stack.last().map(|f| f.route) {
                         Some(Route::Settings) => self.settings_return,
                         Some(r) => r,
@@ -546,7 +596,7 @@ impl AppState {
                     self.route
                 };
                 if route == Route::Menu {
-                    self.menu_sel = MENU_RECENT_GAMES;
+                    self.menu_sel = MENU_CUSTOMIZE;
                 }
                 self.route = route;
                 Effect::Route(route)
@@ -566,7 +616,7 @@ impl AppState {
                 Effect::None
             }
             Action::Confirm => match self.menu_sel {
-                MENU_RECENT_GAMES => Effect::Route(Route::RecentGames),
+                MENU_CUSTOMIZE => Effect::Route(Route::Customize),
                 MENU_SETTINGS => Effect::Route(Route::Settings),
                 MENU_WIFI => Effect::Wifi(self.status.wifi != Some(true)),
                 MENU_BLUETOOTH => Effect::Bluetooth(self.status.bluetooth != Some(true)),
@@ -685,6 +735,39 @@ impl AppState {
                     Effect::None
                 }
             }
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
+    /// `Customize` tiene tres filas: arriba/abajo eligen la fila y
+    /// izquierda/derecha/A alternan su valor.
+    fn handle_customize(&mut self, action: Action) -> Effect {
+        match action {
+            Action::Up => {
+                self.customize_sel = (self.customize_sel + 2) % 3;
+                Effect::None
+            }
+            Action::Down => {
+                self.customize_sel = (self.customize_sel + 1) % 3;
+                Effect::None
+            }
+            Action::Left | Action::Right | Action::Confirm => match self.customize_sel {
+                0 => {
+                    self.startup_screen = self.startup_screen.toggle();
+                    Effect::StartupScreen(self.startup_screen)
+                }
+                1 => {
+                    self.battery_percentage = self.battery_percentage.toggle();
+                    Effect::BatteryPercentage(self.battery_percentage)
+                }
+                _ => {
+                    self.clock = self.clock.toggle();
+                    Effect::Clock(self.clock)
+                }
+            },
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -1090,7 +1173,7 @@ mod tests {
     #[test]
     fn menu_offers_recent_settings_and_two_switches() {
         assert_eq!(MENU_ITEMS, 4);
-        assert_eq!(MENU_RECENT_GAMES, 0);
+        assert_eq!(MENU_CUSTOMIZE, 0);
         assert_eq!(MENU_SETTINGS, 1);
         assert_eq!(MENU_WIFI, 2);
         assert_eq!(MENU_BLUETOOTH, 3);
@@ -1127,9 +1210,91 @@ mod tests {
         // Wrapping keeps the four-option cursor inside the menu.
         state.menu_sel = MENU_BLUETOOTH;
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_RECENT_GAMES);
-        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Route(Route::RecentGames));
+        assert_eq!(state.menu_sel, MENU_CUSTOMIZE);
+        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Route(Route::Customize));
+        assert_eq!(state.route, Route::Customize);
+    }
+
+    #[test]
+    fn customize_toggles_all_rows_and_back_returns_to_menu() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+
+        state.handle(Action::Menu, &catalog, now);
+        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Route(Route::Customize));
+        assert_eq!(state.route, Route::Customize);
+        assert_eq!(state.startup_screen, StartupScreen::Systems);
+
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::StartupScreen(StartupScreen::RecentGames)
+        );
+        assert_eq!(state.startup_screen, StartupScreen::RecentGames);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::StartupScreen(StartupScreen::Systems)
+        );
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::StartupScreen(StartupScreen::RecentGames)
+        );
+
+        // Segunda fila: Hidden -> Shown con Izquierda/Derecha/A.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 1);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::BatteryPercentage(BatteryPercentage::Shown)
+        );
+        assert_eq!(state.battery_percentage, BatteryPercentage::Shown);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::BatteryPercentage(BatteryPercentage::Hidden)
+        );
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::BatteryPercentage(BatteryPercentage::Shown)
+        );
+        // Tercera fila: Shown -> Hidden con Izquierda/Derecha/A.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 2);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Clock(ClockVisibility::Hidden)
+        );
+        assert_eq!(state.clock, ClockVisibility::Hidden);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::Clock(ClockVisibility::Shown)
+        );
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::Clock(ClockVisibility::Hidden)
+        );
+        state.handle(Action::Up, &catalog, now);
+        assert_eq!(state.customize_sel, 1);
+        state.handle(Action::Up, &catalog, now);
+        assert_eq!(state.customize_sel, 0);
+
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
+        assert_eq!(state.route, Route::Menu);
+    }
+
+    #[test]
+    fn startup_screen_recent_starts_there_and_back_returns_to_systems() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.apply_startup_screen(StartupScreen::RecentGames);
         assert_eq!(state.route, Route::RecentGames);
+        assert_eq!(state.nav_stack.last().unwrap().route, Route::Systems);
+        assert_eq!(state.recent_sel, 0);
+        assert_eq!(state.recent_scroll, 0);
+
+        assert_eq!(
+            state.handle(Action::Back, &Catalog::default(), Instant::now()),
+            Effect::Back
+        );
+        assert_eq!(state.route, Route::Systems);
     }
 
     #[test]

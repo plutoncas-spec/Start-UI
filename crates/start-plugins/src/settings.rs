@@ -5,7 +5,9 @@ use start_gfx::{Framebuffer, Rect, TextRenderer};
 use start_ui::theme;
 
 use crate::registry::{Module, ModuleCtx};
-use crate::rows::{block_y, draw_label, draw_value, StackBuf, ROW_HEIGHT};
+use crate::rows::{
+    block_y, draw_adjustable_value, draw_label, draw_value, StackBuf, ROW_HEIGHT,
+};
 
 pub const SETTINGS_ITEMS: usize = 5;
 const LABELS: [&str; SETTINGS_ITEMS] = ["Wi-Fi", "Brightness", "Volume", "Clock", "About"];
@@ -108,7 +110,14 @@ impl Module for SettingsModule {
             // Misma regla que el Menu: foco blanco; sin foco, Wi-Fi ON violeta
             // y el resto gris estándar.
             draw_label(fb, text, area, y, label, selected, active);
-            draw_value(fb, text, area, y, value, theme::focus_color(selected, active), selected);
+            let color = theme::focus_color(selected, active);
+            // Wi-Fi, Brightness y Volume se ajustan con Izquierda/Derecha;
+            // Clock y About son saltos de pantalla, no valores ajustables.
+            if matches!(index, WIFI | BRIGHTNESS | VOLUME) {
+                draw_adjustable_value(fb, text, area, y, value, color, selected);
+            } else {
+                draw_value(fb, text, area, y, value, color, selected);
+            }
             y += ROW_HEIGHT;
         }
     }
@@ -192,6 +201,61 @@ mod tests {
             (area.x..area.right()).all(|x| px(x, first_y + ROW_HEIGHT - 5) == 0),
             "settings rows must not draw separator bars"
         );
+    }
+
+    #[test]
+    fn adjustable_settings_rows_use_the_shared_selector() {
+        let cfg = Config::default();
+        let paths = cfg.resolved();
+        let catalog = Catalog::default();
+        let state = AppState::new(PlatformSnapshot::mock());
+        let area = Rect::new(16, 60, 688, 360);
+        let text = TextRenderer::embedded().unwrap();
+        let mut module = SettingsModule::new();
+        module.sel = 1; // Brightness con foco, Volume sin foco.
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        module.draw(&ctx(&state, &catalog, &paths), &mut fb, &text, area);
+
+        let style = TextStyle::Body;
+        let scale = (text.glyph_ink(style, 'a').height / 5).max(1);
+        let height = 5 * scale;
+        let width = (height * 1155 + 500) / 1000;
+        let gap = 4 * scale;
+        let right = area.right() - 8;
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        let selector_left = |_row: usize, value: &str| {
+            let value_w = text.measure(style, value);
+            right - width - gap - value_w - gap - width
+        };
+        let row_y = |row: usize| block_y(area, SETTINGS_ITEMS) + 4 + row as i32 * ROW_HEIGHT;
+        let has_color = |x0: i32, x1: i32, y: i32, color: Color| {
+            (x0..x1).any(|x| (y..y + height).any(|py| px(x, py) == color.0))
+        };
+
+        let brightness = format!("{}/10", state.status.brightness);
+        let x = selector_left(BRIGHTNESS, &brightness);
+        assert!(
+            has_color(x, x + width, row_y(BRIGHTNESS), Color::WHITE),
+            "the focused Brightness row has a white ◀"
+        );
+
+        let volume = format!("{}/20", state.status.volume);
+        let x = selector_left(VOLUME, &volume);
+        assert!(
+            has_color(x, x + width, row_y(VOLUME), theme::MUTED),
+            "the idle Volume row has a muted ◀"
+        );
+
+        // Clock y About no cambian su valor con Izquierda/Derecha.
+        for (row, value) in [(CLOCK, "12:00"), (ABOUT, "")] {
+            let x = selector_left(row, value);
+            assert!(
+                !has_color(x, x + width, row_y(row), Color::WHITE)
+                    && !has_color(x, x + width, row_y(row), theme::MUTED),
+                "non-adjustable rows must not draw the selector"
+            );
+        }
     }
 
     #[test]

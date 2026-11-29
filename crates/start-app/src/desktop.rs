@@ -58,6 +58,9 @@ pub fn run(
             session.state.restore(nav, &session.catalog);
         }
     }
+    // `Session::new` ya lo aplicó; el `sim_state` del escritorio puede haber
+    // sobrescrito la ruta, así que se vuelve a aplicar después de restaurar.
+    session.apply_startup_screen();
     let mut app = App {
         session,
         window: None,
@@ -94,6 +97,7 @@ impl App {
     }
 
     fn start_launch(&mut self, request: LaunchRequest, now: Instant) {
+        self.session.reset_menu_modifier();
         self.session.draw(now);
         self.present();
         if let Some(presenter) = &self.presenter {
@@ -131,6 +135,7 @@ impl App {
         match status {
             Ok(Some(status)) => {
                 let job = self.launch.take().expect("launch job exists");
+                self.session.reset_menu_modifier();
                 if let Some(presenter) = &self.presenter {
                     presenter.set_visible(true);
                     presenter.focus();
@@ -144,6 +149,7 @@ impl App {
             Err(error) => {
                 log::error!("waiting for the child failed: {error}");
                 let job = self.launch.take();
+                self.session.reset_menu_modifier();
                 if let Some(presenter) = &self.presenter {
                     presenter.set_visible(true);
                     presenter.focus();

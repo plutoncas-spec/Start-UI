@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use start_core::{
     Action, AppState, Button, Catalog, Config, Effect, Navigation, OsdKind, Repeat,
-    ResolvedPaths, Route, UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, VOLUME_MAX,
+    BatteryPercentage, ClockVisibility, ResolvedPaths, Route, StartupScreen, UserSettings, BRIGHTNESS_MAX,
+    COLOR_TEMPERATURE_MAX,
+    VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
@@ -70,6 +72,10 @@ pub struct Session {
     /// M is a modifier: a short press opens Menu, M+D-pad adjusts OSD levels.
     pub menu_held: bool,
     pub menu_combo_used: bool,
+    /// Only an M press registered *inside Start-UI* arms Menu on release. It
+    /// prevents a stale release after returning from a game (e.g. `M + Y`
+    /// exit) from opening the menu.
+    pub menu_armed_in_ui: bool,
     next_status: Instant,
     wifi_retry_at: Option<Instant>,
     wifi_retries: u8,
@@ -102,7 +108,7 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         Route::Settings => Some("settings"),
         Route::About => Some("about"),
         Route::Clock => Some("clock"),
-        Route::Systems | Route::Games | Route::RecentGames | Route::Wifi | Route::WifiPassword | Route::WifiInfo | Route::Menu => None,
+        Route::Systems | Route::Games | Route::RecentGames | Route::Customize | Route::Wifi | Route::WifiPassword | Route::WifiInfo | Route::Menu => None,
     }
 }
 
@@ -148,6 +154,9 @@ impl Session {
                 color_temperature: state.status.color_temperature,
                 tz_offset: state.status.tz_offset,
                 timezone: Some(state.status.timezone.to_string()),
+                startup_screen: StartupScreen::Systems,
+                battery_percentage: BatteryPercentage::Hidden,
+                clock: ClockVisibility::Shown,
             }
         };
         state.demo = catalog.demo;
@@ -161,6 +170,11 @@ impl Session {
             );
             state.restore(nav, &catalog);
         }
+        state.apply_customize_settings(
+            settings.startup_screen,
+            settings.battery_percentage,
+            settings.clock,
+        );
         let fb = Framebuffer::new(config.ui.width, config.ui.height);
         let layout = Layout::new(fb.width(), fb.height());
         let backdrops = Backdrops::load(&paths.sdcard, fb.width(), fb.height());
@@ -199,11 +213,21 @@ impl Session {
             power_modal_triggered: false,
             menu_held: false,
             menu_combo_used: false,
+            menu_armed_in_ui: false,
             next_status: Instant::now() + Duration::from_secs(1),
             wifi_retry_at: None,
             wifi_retries: 0,
             wifi_job: None,
         }
+    }
+
+    /// Resetea el modificador `M` al entrar/salir de un juego. Sin este
+    /// reinicio, un soltar de `M` pendiente tras `M + Y` abriría el menú.
+    pub fn reset_menu_modifier(&mut self) {
+        self.menu_held = false;
+        self.menu_combo_used = false;
+        self.menu_armed_in_ui = false;
+        self.repeat.clear();
     }
 
     #[allow(dead_code)]
@@ -345,6 +369,7 @@ impl Session {
             self.select_held = false;
             self.menu_held = false;
             self.menu_combo_used = false;
+            self.menu_armed_in_ui = false;
             self.repeat.clear();
             return Outcome::None;
         }
@@ -365,15 +390,19 @@ impl Session {
                     if !self.menu_held {
                         self.menu_held = true;
                         self.menu_combo_used = false;
+                        // Solo una pulsación vista aquí puede abrir el menú.
+                        self.menu_armed_in_ui = true;
                         self.repeat.clear();
                     }
                     continue;
                 }
+                let armed = self.menu_armed_in_ui;
                 let combo = self.menu_combo_used;
                 self.menu_held = false;
                 self.menu_combo_used = false;
+                self.menu_armed_in_ui = false;
                 self.repeat.clear();
-                if !combo {
+                if armed && !combo {
                     outcome = self.dispatch(Action::Menu, now);
                     if !matches!(outcome, Outcome::None) {
                         break;
@@ -509,6 +538,14 @@ impl Session {
                 self.state.dirty = true;
             }
             return Outcome::None;
+        }
+        // Y en Systems: acceso directo a Recent Games. Se reinicia el cursor
+        // como al abrirlo desde Menu y se apila Systems para que B vuelva ahí.
+        if button == Button::Y && self.state.route == Route::Systems {
+            self.state.recent_sel = 0;
+            self.state.recent_scroll = 0;
+            let effect = self.state.apply_effect(Effect::Route(Route::RecentGames));
+            return self.apply_effect(effect, now);
         }
         // Select es modificador global (no abre Menu/Settings).
         if button == Button::Select {
@@ -767,6 +804,17 @@ impl Session {
         self.state.dirty = true;
     }
 
+    /// Reaplica las preferencias de `Customize` guardadas. Lo llaman ambos
+    /// backends para que el escritorio pueda hacerlo también después de
+    /// restaurar su `sim_state`.
+    pub fn apply_startup_screen(&mut self) {
+        self.state.apply_customize_settings(
+            self.settings.startup_screen,
+            self.settings.battery_percentage,
+            self.settings.clock,
+        );
+    }
+
     fn dispatch(&mut self, action: Action, now: Instant) -> Outcome {
         // Physical volume keys are a system function: they work over every
         // route and every module before its own key handling runs.
@@ -849,6 +897,27 @@ impl Session {
             }
             Effect::ColorTemperature(value) => {
                 self.apply_color_temperature(value);
+                Outcome::None
+            }
+            Effect::StartupScreen(screen) => {
+                self.state.startup_screen = screen;
+                self.settings.startup_screen = screen;
+                self.save_settings();
+                self.state.dirty = true;
+                Outcome::None
+            }
+            Effect::BatteryPercentage(value) => {
+                self.state.battery_percentage = value;
+                self.settings.battery_percentage = value;
+                self.save_settings();
+                self.state.dirty = true;
+                Outcome::None
+            }
+            Effect::Clock(value) => {
+                self.state.clock = value;
+                self.settings.clock = value;
+                self.save_settings();
+                self.state.dirty = true;
                 Outcome::None
             }
             Effect::Wifi(on) => {
@@ -1258,7 +1327,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use start_core::{Catalog, Config, UserSettings, MENU_BLUETOOTH, MENU_WIFI};
+    use start_core::{BatteryPercentage, Catalog, Config, StartupScreen, UserSettings, MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_WIFI};
     use start_gfx::TextRenderer;
     use start_platform::MockHal;
 
@@ -1344,6 +1413,145 @@ mod tests {
     }
 
     #[test]
+    fn y_opens_recent_games_from_systems_and_b_returns_to_systems() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.state.recent_sel = 4;
+        session.state.recent_scroll = 3;
+
+        session.dispatch_press(Button::Y, now);
+        assert_eq!(session.state.route, Route::RecentGames);
+        assert_eq!(session.state.recent_sel, 0);
+        assert_eq!(session.state.recent_scroll, 0);
+        assert_eq!(session.state.nav_stack.last().unwrap().route, Route::Systems);
+
+        session.dispatch_press(Button::B, now);
+        assert_eq!(session.state.route, Route::Systems);
+        assert!(session.state.nav_stack.is_empty());
+    }
+
+    #[test]
+    fn b_from_customize_returns_to_menu() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        session.dispatch(Action::Menu, now);
+        assert_eq!(session.state.route, Route::Menu);
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(session.state.route, Route::Customize);
+        assert_eq!(session.state.nav_stack.last().unwrap().route, Route::Menu);
+
+        session.dispatch_press(Button::B, now);
+        assert_eq!(session.state.route, Route::Menu);
+    }
+
+    #[test]
+    fn customize_persists_the_startup_screen_change() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        session.dispatch(Action::Menu, now);
+        assert_eq!(session.state.menu_sel, MENU_CUSTOMIZE);
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(session.state.route, Route::Customize);
+        assert_eq!(session.state.startup_screen, StartupScreen::Systems);
+
+        session.dispatch(Action::Right, now);
+        assert_eq!(session.settings.startup_screen, StartupScreen::RecentGames);
+        let saved = UserSettings::load(&session.paths.userdata).unwrap();
+        assert_eq!(saved.startup_screen, StartupScreen::RecentGames);
+        let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
+        assert!(raw.contains("startup_screen = \"recent\""), "{raw}");
+
+        session.dispatch(Action::Left, now);
+        assert_eq!(
+            UserSettings::load(&session.paths.userdata).unwrap().startup_screen,
+            StartupScreen::Systems
+        );
+    }
+
+    #[test]
+    fn customize_persists_the_battery_percentage_change() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        session.dispatch(Action::Menu, now);
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(session.state.route, Route::Customize);
+        assert_eq!(session.state.battery_percentage, BatteryPercentage::Hidden);
+
+        session.dispatch(Action::Down, now);
+        session.dispatch(Action::Right, now);
+        assert_eq!(session.settings.battery_percentage, BatteryPercentage::Shown);
+        let saved = UserSettings::load(&session.paths.userdata).unwrap();
+        assert_eq!(saved.battery_percentage, BatteryPercentage::Shown);
+        let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
+        assert!(raw.contains("battery_percentage = \"shown\""), "{raw}");
+
+        session.dispatch(Action::Left, now);
+        assert_eq!(
+            UserSettings::load(&session.paths.userdata)
+                .unwrap()
+                .battery_percentage,
+            BatteryPercentage::Hidden
+        );
+    }
+
+    #[test]
+    fn customize_persists_the_clock_change() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        session.dispatch(Action::Menu, now);
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(session.state.route, Route::Customize);
+        assert_eq!(session.state.clock, ClockVisibility::Shown);
+
+        session.dispatch(Action::Down, now);
+        session.dispatch(Action::Down, now);
+        session.dispatch(Action::Right, now);
+        assert_eq!(session.settings.clock, ClockVisibility::Hidden);
+        let saved = UserSettings::load(&session.paths.userdata).unwrap();
+        assert_eq!(saved.clock, ClockVisibility::Hidden);
+        let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
+        assert!(raw.contains("clock = \"hidden\""), "{raw}");
+
+        session.dispatch(Action::Left, now);
+        assert_eq!(
+            UserSettings::load(&session.paths.userdata).unwrap().clock,
+            ClockVisibility::Shown
+        );
+    }
+
+    #[test]
+    fn saved_recent_startup_boots_into_recent_games() {
+        let (dir, mut session) = session();
+        let now = Instant::now();
+        session.dispatch(Action::Menu, now);
+        session.dispatch(Action::Confirm, now);
+        session.dispatch(Action::Right, now);
+        assert_eq!(session.settings.startup_screen, StartupScreen::RecentGames);
+
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let booted = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(MockHal::new()),
+            "test",
+        );
+        assert_eq!(booted.state.route, Route::RecentGames);
+        assert_eq!(booted.state.nav_stack.last().unwrap().route, Route::Systems);
+
+        let mut booted = booted;
+        booted.dispatch_press(Button::B, now);
+        assert_eq!(booted.state.route, Route::Systems);
+    }
+
+    #[test]
     fn menu_key_opens_on_release_but_mdpad_consumes_it_as_a_combo() {
         let (_dir, mut short) = session();
         let now = Instant::now();
@@ -1408,6 +1616,35 @@ mod tests {
                 .color_temperature,
             55
         );
+    }
+
+    #[test]
+    fn stale_menu_release_after_game_exit_never_opens_the_menu() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        let home = session.state.route;
+
+        // M+Y dentro del juego consume M; el launcher limpia el estado al volver.
+        session.menu_held = true;
+        session.menu_combo_used = true;
+        session.menu_armed_in_ui = true;
+        session.reset_menu_modifier();
+        assert!(!session.menu_held);
+        assert!(!session.menu_combo_used);
+        assert!(!session.menu_armed_in_ui);
+
+        // Un soltar rezagado de M se ignora aunque no haya combinación marcada.
+        session.input.push((Button::Menu, false));
+        assert!(matches!(session.handle_input(now), Outcome::None));
+        assert_eq!(session.state.route, home);
+
+        // Una pulsación nueva de M dentro de Start-UI sí arma el menú.
+        session.input.push((Button::Menu, true));
+        assert!(matches!(session.handle_input(now), Outcome::None));
+        assert!(session.menu_armed_in_ui);
+        session.input.push((Button::Menu, false));
+        session.handle_input(now);
+        assert_eq!(session.state.route, Route::Menu);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use std::fmt::{self, Write};
 
 use start_gfx::{Color, Framebuffer, Rect, TextRenderer, TextStyle};
+use start_ui::render::draw_adjustable_value as render_adjustable_value;
 use start_ui::theme;
 
 /// One 16 px line plus comfortable breathing room.
@@ -125,6 +126,30 @@ pub fn draw_value(
     }
 }
 
+/// Same right-aligned 16 px value, but wrapped in the shared `◀ valor ▶`
+/// selector used by every row that Left/Right can adjust.
+pub fn draw_adjustable_value(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    area: Rect,
+    y: i32,
+    value: &str,
+    color: Color,
+    selected: bool,
+) {
+    render_adjustable_value(
+        fb,
+        text,
+        TextStyle::Body,
+        area.right() - 8,
+        y + 4,
+        (area.w / 2).max(80),
+        value,
+        selected,
+        color,
+    );
+}
+
 /// A crisp 16 px label on the left and its muted value on the right.
 pub fn draw_key_value(
     fb: &mut Framebuffer,
@@ -137,4 +162,26 @@ pub fn draw_key_value(
 ) {
     draw_label(fb, text, area, y, label, selected, false);
     draw_value(fb, text, area, y, value, theme::focus_color(selected, false), selected);
+}
+
+/// Etiqueta y valor con selector para una fila ajustable con Izquierda/Derecha.
+pub fn draw_adjustable_key_value(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    area: Rect,
+    y: i32,
+    label: &str,
+    value: &str,
+    selected: bool,
+) {
+    draw_label(fb, text, area, y, label, selected, false);
+    draw_adjustable_value(
+        fb,
+        text,
+        area,
+        y,
+        value,
+        theme::focus_color(selected, false),
+        selected,
+    );
 }

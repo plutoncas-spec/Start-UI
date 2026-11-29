@@ -7,7 +7,7 @@ use start_core::{
 use start_gfx::{Framebuffer, Rect, TextRenderer};
 
 use crate::registry::{Module, ModuleCtx};
-use crate::rows::{block_y, draw_key_value, StackBuf, ROW_HEIGHT};
+use crate::rows::{block_y, draw_adjustable_key_value, StackBuf, ROW_HEIGHT};
 
 pub const CLOCK_ITEMS: usize = 6;
 const LABELS: [&str; CLOCK_ITEMS] = ["Year", "Month", "Day", "Hour", "Minute", "Timezone"];
@@ -169,7 +169,8 @@ impl Module for ClockModule {
                     value.as_str()
                 }
             };
-            draw_key_value(fb, text, area, y, label, value, index == self.sel);
+            // Las seis filas del reloj se ajustan con Izquierda/Derecha.
+            draw_adjustable_key_value(fb, text, area, y, label, value, index == self.sel);
             y += ROW_HEIGHT;
         }
     }
@@ -185,7 +186,7 @@ fn wrap(value: u8, min: u8, max: u8, delta: i8) -> u8 {
 mod tests {
     use super::*;
     use start_core::{AppState, Catalog, Config, PlatformSnapshot, Route, TZ_MAX, TZ_MIN};
-    use start_gfx::TextStyle;
+    use start_gfx::{Color, TextStyle};
     use start_ui::theme;
 
     fn ctx<'a>(
@@ -336,5 +337,53 @@ mod tests {
             Effect::Back
         );
         const { assert!(TZ_MAX == 14 && TZ_MIN == -12) };
+    }
+
+    #[test]
+    fn clock_rows_use_the_shared_adjustable_selector() {
+        let cfg = Config::default();
+        let paths = cfg.resolved();
+        let catalog = Catalog::default();
+        let state = AppState::new(PlatformSnapshot::mock());
+        let mut module = ClockModule::new();
+        module.enter(&ctx(&state, &catalog, &paths));
+
+        let area = Rect::new(16, 60, 688, 360);
+        let text = TextRenderer::embedded().unwrap();
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        module.draw(&ctx(&state, &catalog, &paths), &mut fb, &text, area);
+
+        let style = TextStyle::Body;
+        let scale = (text.glyph_ink(style, 'a').height / 5).max(1);
+        let height = 5 * scale;
+        let width = (height * 1155 + 500) / 1000;
+        let gap = 4 * scale;
+        let right = area.right() - 8;
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        let has_color = |x0: i32, color: Color, y: i32| {
+            (x0..x0 + width).any(|x| (y..y + height).any(|py| px(x, py) == color.0))
+        };
+        let mut y = block_y(area, CLOCK_ITEMS) + 4;
+        for (index, value) in [
+            format!("{:04}", module.clock.year),
+            format!("{:02}", module.clock.month),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value_w = text.measure(style, &value);
+            let left_x = right - width - gap - value_w - gap - width;
+            let color = if index == 0 {
+                Color::WHITE
+            } else {
+                theme::MUTED
+            };
+            assert!(
+                has_color(left_x, color, y),
+                "clock row {index} must draw the shared ◀ selector"
+            );
+            y += ROW_HEIGHT;
+        }
     }
 }
