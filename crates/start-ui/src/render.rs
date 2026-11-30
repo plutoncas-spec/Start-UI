@@ -1098,8 +1098,11 @@ pub(crate) const HEADER_SIDE_MARGIN: i32 = 16;
 /// Y de la línea de texto de la cabecera.
 pub(crate) const HEADER_LINE_Y: i32 = 8;
 
-/// Clean gap between the clock and the battery silhouette in the header.
-const CLOCK_BATTERY_GAP: i32 = 12;
+/// Uniform gap between visible elements of the status cluster, measured
+/// between their white pixels.
+const STATUS_GAP: i32 = 20;
+/// Right margin reserved for the cluster inside the 240 px status cell.
+const STATUS_RIGHT_MARGIN: i32 = 20;
 /// Compact 18x10 cell body at 2 px per cell: three 8 px digits plus 6 px of
 /// margin on each side. Its height is the same as the `1 GAMES` counter.
 const BATTERY_BODY_WIDTH: i32 = 36;
@@ -1225,7 +1228,7 @@ fn clock_ink_bounds(text: &TextRenderer, time: &str) -> (i32, i32) {
 
 /// Posiciones de la casilla derecha calculadas de derecha a izquierda. `cursor`
 /// es siempre el borde izquierdo de la tinta pintada del elemento anterior, de
-/// modo que todos los huecos son exactamente `CLOCK_BATTERY_GAP`.
+/// modo que todos los huecos son exactamente `STATUS_GAP`.
 #[derive(Debug, Clone, Copy)]
 struct StatusGeometry {
     body_x: i32,
@@ -1242,8 +1245,10 @@ fn status_geometry(
     clock: ClockVisibility,
 ) -> StatusGeometry {
     let slots = StatusSlots::new(status, clock);
-    let right = width - HEADER_SIDE_MARGIN;
-    let body_x = right - TEXT_OUTLINE_PX - BATTERY_BODY_WIDTH;
+    // La batería queda anclada al borde derecho de la casilla de 240 px con
+    // `STATUS_RIGHT_MARGIN` de blanco; el resto se apila hacia la izquierda.
+    let white_right = width - STATUS_RIGHT_MARGIN - 1;
+    let body_x = white_right - (BATTERY_BODY_WIDTH - 1);
     // La batería pinta su terminal blanco desde `body_x - BATTERY_TERMINAL_WIDTH`.
     let mut cursor = body_x - BATTERY_TERMINAL_WIDTH;
 
@@ -1251,7 +1256,7 @@ fn status_geometry(
     let clock_x = if slots.clock {
         status_time(status, &mut time);
         let (ink_left, ink_right) = clock_ink_bounds(text, time.as_str());
-        let x = cursor - CLOCK_BATTERY_GAP - ink_right;
+        let x = cursor - STATUS_GAP - ink_right;
         cursor = x + ink_left;
         Some(x)
     } else {
@@ -1265,7 +1270,7 @@ fn status_geometry(
     let mut clip_inset = TEXT_OUTLINE_PX;
     let wifi_x = if slots.wifi {
         let fill = wifi_fill_ink();
-        let x = cursor - CLOCK_BATTERY_GAP - fill.right - 1;
+        let x = cursor - STATUS_GAP - fill.right - 1;
         cursor = x + fill.left;
         clip_inset = fill.left - wifi_ink().left + TEXT_OUTLINE_PX;
         Some(x)
@@ -1275,7 +1280,7 @@ fn status_geometry(
 
     let bluetooth_x = if slots.bluetooth {
         let fill = bluetooth_fill_ink();
-        let x = cursor - CLOCK_BATTERY_GAP - fill.right - 1;
+        let x = cursor - STATUS_GAP - fill.right - 1;
         cursor = x + fill.left;
         clip_inset = fill.left - bluetooth_ink().left + TEXT_OUTLINE_PX;
         Some(x)
@@ -1435,6 +1440,171 @@ fn draw_status(
 /// casing distinct from the charge. The level drains left to right: the empty
 /// half grows from the inner left edge while the remaining charge stays flush
 /// against the inner right edge. The optional 8 px integer stays pure black.
+/// Forma de celdas compartida por la batería de la cabecera y la barra del OSD.
+/// El terminal sólo existe en la batería; el OSD usa una caja sin él.
+#[derive(Debug, Clone, Copy)]
+struct BatteryShape {
+    cols: i32,
+    rows: i32,
+    terminal_cols: i32,
+    terminal_start: i32,
+    terminal_end: i32,
+}
+
+impl BatteryShape {
+    fn new(body_w: i32, body_h: i32, terminal_w: i32, terminal_h: i32) -> Self {
+        let cols = body_w / GAMES_BADGE_BLOCK;
+        let rows = body_h / GAMES_BADGE_BLOCK;
+        let terminal_cols = terminal_w / GAMES_BADGE_BLOCK;
+        let terminal_rows = terminal_h / GAMES_BADGE_BLOCK;
+        let terminal_start = (rows - terminal_rows) / 2;
+        Self {
+            cols,
+            rows,
+            terminal_cols,
+            terminal_start,
+            terminal_end: terminal_start + terminal_rows,
+        }
+    }
+
+    fn body_filled(self, row: i32, col: i32) -> bool {
+        (0..self.rows).contains(&row)
+            && (0..self.cols).contains(&col)
+            && !((row == 0 || row == self.rows - 1)
+                && (col == 0 || col == self.cols - 1))
+    }
+
+    fn terminal_filled(self, row: i32, col: i32) -> bool {
+        (self.terminal_start..self.terminal_end).contains(&row)
+            && (-self.terminal_cols..0).contains(&col)
+    }
+
+    fn filled(self, row: i32, col: i32) -> bool {
+        self.body_filled(row, col) || self.terminal_filled(row, col)
+    }
+
+    fn frame(self, row: i32, col: i32) -> bool {
+        self.body_filled(row, col)
+            && (!self.body_filled(row - 1, col)
+                || !self.body_filled(row + 1, col)
+                || !self.body_filled(row, col - 1)
+                || !self.body_filled(row, col + 1))
+    }
+
+    fn gap(self, row: i32, col: i32) -> bool {
+        self.body_filled(row, col)
+            && !self.frame(row, col)
+            && (self.frame(row - 1, col)
+                || self.frame(row + 1, col)
+                || self.frame(row, col - 1)
+                || self.frame(row, col + 1))
+    }
+
+    fn core(self, row: i32, col: i32) -> bool {
+        self.body_filled(row, col) && !self.frame(row, col) && !self.gap(row, col)
+    }
+}
+
+/// Dirección en la que avanza el nivel dentro de la caja.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatteryFill {
+    /// El OSD crece desde el borde izquierdo interior, como antes.
+    LeftToRight,
+    /// La batería crece desde el borde derecho interior.
+    RightToLeft,
+}
+
+/// Carcasa, pozo y nivel con la geometría exacta de la batería. El color de
+/// nivel y el del pozo se pasan como parámetros para que el OSD no herede el
+/// verde/rojo de la batería; la dirección del nivel también es configurable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_battery_body(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    body_w: i32,
+    body_h: i32,
+    terminal_w: i32,
+    terminal_h: i32,
+    percent: Option<u8>,
+    level_color: Color,
+    empty_color: Color,
+    fill: BatteryFill,
+) {
+    let shape = BatteryShape::new(body_w, body_h, terminal_w, terminal_h);
+    let block = GAMES_BADGE_BLOCK;
+    let cell = |row: i32, col: i32| Rect::new(x + col * block, y + row * block, block, block);
+
+    // Un solo contorno al 50 % para el cuerpo stepped y el terminal.
+    for row in -1..=shape.rows {
+        for col in -shape.terminal_cols - 1..=shape.cols {
+            if shape.filled(row, col) {
+                continue;
+            }
+            let touches = (-1..=1).any(|dr| {
+                (-1..=1).any(|dc| (dr != 0 || dc != 0) && shape.filled(row + dr, col + dc))
+            });
+            if touches {
+                fb.fill_rect_alpha(cell(row, col), Color::BLACK, 128);
+            }
+        }
+    }
+
+    for row in 0..shape.rows {
+        for col in 0..shape.cols {
+            if shape.body_filled(row, col) {
+                fb.fill_rect(cell(row, col), theme::SELECTED);
+            }
+        }
+    }
+    for row in shape.terminal_start..shape.terminal_end {
+        for col in -shape.terminal_cols..0 {
+            fb.fill_rect(cell(row, col), theme::SELECTED);
+        }
+    }
+
+    for row in 0..shape.rows {
+        for col in 0..shape.cols {
+            if shape.gap(row, col) {
+                fb.fill_rect(cell(row, col), Color::BLACK);
+            }
+        }
+    }
+
+    let core_cols = (0..shape.cols)
+        .filter(|&col| (0..shape.rows).any(|row| shape.core(row, col)))
+        .count() as i32;
+    let filled_cells = match percent {
+        Some(0) | None => 0,
+        Some(value) => ((value as i32 * core_cols + 50) / 100).clamp(1, core_cols),
+    };
+    let filled_cols = (filled_cells * core_cols + core_cols / 2)
+        .checked_div(core_cols)
+        .unwrap_or(0);
+    let is_filled = |col_index: i32| match fill {
+        BatteryFill::LeftToRight => col_index < filled_cols,
+        BatteryFill::RightToLeft => col_index >= core_cols - filled_cols,
+    };
+
+    let mut col_index = 0;
+    for col in 0..shape.cols {
+        if !(0..shape.rows).any(|row| shape.core(row, col)) {
+            continue;
+        }
+        let color = if is_filled(col_index) {
+            level_color
+        } else {
+            empty_color
+        };
+        for row in 0..shape.rows {
+            if shape.core(row, col) {
+                fb.fill_rect(cell(row, col), color);
+            }
+        }
+        col_index += 1;
+    }
+}
+
 fn draw_battery(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -1446,108 +1616,6 @@ fn draw_battery(
 ) {
     let body_w = BATTERY_BODY_WIDTH;
     let body_h = battery_body_height(text);
-    let cols = body_w / GAMES_BADGE_BLOCK;
-    let rows = body_h / GAMES_BADGE_BLOCK;
-    let terminal_cols = BATTERY_TERMINAL_WIDTH / GAMES_BADGE_BLOCK;
-    let terminal_rows = BATTERY_TERMINAL_HEIGHT / GAMES_BADGE_BLOCK;
-    let terminal_start = (rows - terminal_rows) / 2;
-    let terminal_end = terminal_start + terminal_rows;
-
-    let body_filled = |row: i32, col: i32| {
-        (0..rows).contains(&row)
-            && (0..cols).contains(&col)
-            && !((row == 0 || row == rows - 1) && (col == 0 || col == cols - 1))
-    };
-    let terminal_filled = |row: i32, col: i32| {
-        (terminal_start..terminal_end).contains(&row) && (-terminal_cols..0).contains(&col)
-    };
-    let filled = |row: i32, col: i32| body_filled(row, col) || terminal_filled(row, col);
-
-    // One silhouette for the stepped body and the terminal together: every
-    // empty cell touching either shape becomes the 2 px outline (50% alpha).
-    for row in -1..=rows {
-        for col in -terminal_cols - 1..=cols {
-            if filled(row, col) {
-                continue;
-            }
-            let touches = (-1..=1)
-                .any(|dr| (-1..=1).any(|dc| (dr != 0 || dc != 0) && filled(row + dr, col + dc)));
-            if touches {
-                fb.fill_rect_alpha(
-                    Rect::new(
-                        x + col * GAMES_BADGE_BLOCK,
-                        y + row * GAMES_BADGE_BLOCK,
-                        GAMES_BADGE_BLOCK,
-                        GAMES_BADGE_BLOCK,
-                    ),
-                    Color::rgb(0, 0, 0),
-                    128,
-                );
-            }
-        }
-    }
-
-    let mut block = |row: i32, col: i32, color: Color| {
-        fb.fill_rect(
-            Rect::new(
-                x + col * GAMES_BADGE_BLOCK,
-                y + row * GAMES_BADGE_BLOCK,
-                GAMES_BADGE_BLOCK,
-                GAMES_BADGE_BLOCK,
-            ),
-            color,
-        );
-    };
-
-    // Continuous white casing follows the stepped contour.
-    for row in 0..rows {
-        for col in 0..cols {
-            if body_filled(row, col) {
-                block(row, col, theme::SELECTED);
-            }
-        }
-    }
-    for row in terminal_start..terminal_end {
-        for col in -terminal_cols..0 {
-            block(row, col, theme::SELECTED);
-        }
-    }
-
-    // Classify the body one cell in from the edge as the black separation gap;
-    // everything deeper is the flat well holding the level and black label.
-    let frame = |row: i32, col: i32| {
-        body_filled(row, col)
-            && (!body_filled(row - 1, col)
-                || !body_filled(row + 1, col)
-                || !body_filled(row, col - 1)
-                || !body_filled(row, col + 1))
-    };
-    let gap = |row: i32, col: i32| {
-        body_filled(row, col)
-            && !frame(row, col)
-            && (frame(row - 1, col)
-                || frame(row + 1, col)
-                || frame(row, col - 1)
-                || frame(row, col + 1))
-    };
-    let core = |row: i32, col: i32| body_filled(row, col) && !frame(row, col) && !gap(row, col);
-
-    for row in 0..rows {
-        for col in 0..cols {
-            if gap(row, col) {
-                block(row, col, Color::BLACK);
-            }
-        }
-    }
-
-    let core_cols = (0..cols)
-        .filter(|&col| (0..rows).any(|row| core(row, col)))
-        .count();
-    let core_cells = core_cols;
-    let filled_cells = match percent {
-        Some(0) | None => 0,
-        Some(value) => ((value as usize * core_cells + 50) / 100).clamp(1, core_cells),
-    };
     let level_color = if charging {
         BATTERY_CHARGING
     } else if percent.is_some_and(|value| value < 20) {
@@ -1555,30 +1623,19 @@ fn draw_battery(
     } else {
         theme::SELECTED
     };
-    // Cada columna del pozo tiene el mismo número de celdas, así que el
-    // porcentaje se traduce en columnas enteras. Las columnas cargadas son las
-    // más a la derecha: el vacío crece desde el borde izquierdo interior.
-    let filled_cols = (filled_cells * core_cols + core_cells / 2)
-        .checked_div(core_cells)
-        .unwrap_or(0);
-    let first_filled = core_cols.saturating_sub(filled_cols) as i32;
-    let mut col_index = 0;
-    for col in 0..cols {
-        if !(0..rows).any(|row| core(row, col)) {
-            continue;
-        }
-        let color = if col_index >= first_filled {
-            level_color
-        } else {
-            theme::DIM
-        };
-        for row in 0..rows {
-            if core(row, col) {
-                block(row, col, color);
-            }
-        }
-        col_index += 1;
-    }
+    draw_battery_body(
+        fb,
+        x,
+        y,
+        body_w,
+        body_h,
+        BATTERY_TERMINAL_WIDTH,
+        BATTERY_TERMINAL_HEIGHT,
+        percent,
+        level_color,
+        theme::DIM,
+        BatteryFill::RightToLeft,
+    );
 
     if percentage == BatteryPercentage::Shown {
         let mut pct = StackBuf::<8>::new();
@@ -2670,8 +2727,10 @@ fn stroke_rect(fb: &mut Framebuffer, rect: Rect, color: Color) {
 mod tests {
     use super::*;
     use crate::osd::{
-        icon_scale, osd_rect, OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_BATTERY_GAP, OSD_GAP,
-        OSD_ICON_BOX, OSD_ICON_SLOT, OSD_PAD,
+        icon_scale, osd_bar_silhouette_height, osd_bar_silhouette_width, osd_icon_box,
+        osd_icon_silhouette, osd_rect, osd_reference_icon_silhouette, osd_widest_icon_silhouette,
+        OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_BATTERY_GAP, OSD_GAP, OSD_ICON_SCALE, OSD_PAD_X,
+        OSD_PAD_Y,
     };
     use start_core::{OsdKind, WifiRadioState, MENU_CUSTOMIZE};
     use start_gfx::{
@@ -2721,7 +2780,7 @@ mod tests {
         let mut merged: Vec<(i32, i32)> = Vec::new();
         for (left, right) in groups {
             if let Some(last) = merged.last_mut() {
-                if left - last.1 - 1 < CLOCK_BATTERY_GAP {
+                if left - last.1 - 1 < STATUS_GAP {
                     last.1 = right;
                     continue;
                 }
@@ -2737,11 +2796,16 @@ mod tests {
         for pair in groups.windows(2) {
             assert_eq!(
                 pair[1].0 - pair[0].1 - 1,
-                CLOCK_BATTERY_GAP,
+                STATUS_GAP,
                 "uneven gaps: {groups:?}"
             );
         }
         groups
+    }
+
+    fn assert_exact_status_groups(fb: &Framebuffer, expected: &[(i32, i32)]) {
+        let groups = assert_status_gaps(fb, expected.len());
+        assert_eq!(groups.as_slice(), expected);
     }
 
     fn draw(
@@ -3120,15 +3184,20 @@ mod tests {
         draw(&mut fb, &text, &state, &catalog, &layout);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
-        let right = layout.width - 16;
-        let body_x = right - TEXT_OUTLINE_PX - BATTERY_BODY_WIDTH;
-        let cluster_left = body_x - BATTERY_TERMINAL_WIDTH - TEXT_OUTLINE_PX;
-        assert_eq!(cluster_left, right - battery_cluster_width());
-        assert!((10..=12).contains(&CLOCK_BATTERY_GAP));
+        let right = layout.width - STATUS_RIGHT_MARGIN;
+        let body_x = right - BATTERY_BODY_WIDTH;
+        let battery_left = body_x - BATTERY_TERMINAL_WIDTH;
+        assert_eq!(STATUS_GAP, 20);
+        assert_eq!(
+            right + TEXT_OUTLINE_PX - battery_cluster_width(),
+            battery_left - TEXT_OUTLINE_PX
+        );
 
         let time = format!("{:02}:{:02}", state.status.hour, state.status.minute);
-        let time_w = text.measure(TextStyle::Body, &time);
-        let time_x = cluster_left - CLOCK_BATTERY_GAP - time_w;
+        let geom = status_geometry(&text, layout.width, &state.status, state.clock);
+        let (ink_left, ink_right) = clock_ink_bounds(&text, &time);
+        let time_x = geom.clock_x.unwrap() + ink_left;
+        let time_w = ink_right - ink_left;
         let has_white_clock = (time_x..time_x + time_w).any(|xx| {
             (8..8 + text.line_height(TextStyle::Body)).any(|yy| px(xx, yy) == theme::SELECTED.0)
         });
@@ -3145,12 +3214,12 @@ mod tests {
             theme::SELECTED.0,
             "the stepped battery body reaches the standard right margin"
         );
-        for xx in (cluster_left - 8)..cluster_left {
+        for xx in (battery_left - 8)..battery_left {
             for yy in 0..(body_y + body_h) {
                 assert_eq!(px(xx, yy), Color::BLACK.0, "keep the gap clean");
             }
         }
-        for xx in right..layout.width {
+        for xx in (right + TEXT_OUTLINE_PX + 1)..layout.width {
             for yy in 0..(body_y + body_h + TEXT_OUTLINE_PX) {
                 assert_eq!(px(xx, yy), Color::BLACK.0, "no percentage outside");
             }
@@ -3195,16 +3264,15 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
         );
-        // Orden: [BT] GAP [Wi-Fi] GAP [Reloj] GAP [Batería]. El GAP se mide
-        // entre píxeles blancos, no entre las cajas de 24 px de los mapas.
+        // Orden: [BT] GAP [Wi-Fi] GAP [Reloj] GAP [Batería], con 20 px de
+        // blanco a cada lado y entre elementos dentro de la casilla 480..720.
         let groups = assert_status_gaps(&fb, 4);
-        let (bt_l, _) = groups[0];
+        let expected = [(500, 510), (531, 545), (566, 641), (662, 699)];
+        assert_eq!(groups.as_slice(), &expected);
         let (wifi_l, _) = groups[1];
+        assert_eq!(width - 1 - groups[3].1, STATUS_RIGHT_MARGIN);
         let title_clip = status_left_x(&text, width, &status, ClockVisibility::Shown);
-        assert!(
-            title_clip < bt_l && bt_l - title_clip <= 3,
-            "the title must be clipped before the BT silhouette: clip={title_clip}, ink={bt_l}"
-        );
+        assert_eq!(title_clip, 497, "clip before the first painted BT pixel");
         // Col 9 de ICON_WIFI_24 es interior; col 4 es sombra; col 0 está vacío.
         assert_eq!(pixel_at(&fb, wifi_l + 4, icon_y + 4), theme::SELECTED);
         assert_eq!(
@@ -3239,7 +3307,8 @@ mod tests {
             "header icons must not add a pill, border or background"
         );
 
-        // Al ocultar elementos, los visibles conservan el mismo GAP.
+        // Al ocultar elementos, los visibles se corren a la derecha con GAP 20:
+        // no se reparte de nuevo la casilla.
         fb.clear(Color::BLACK);
         draw_status(
             &mut fb,
@@ -3248,7 +3317,7 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
         );
-        assert_status_gaps(&fb, 3);
+        assert_exact_status_groups(&fb, &[(596, 606), (627, 641), (662, 699)]);
 
         let mut wifi_off = status;
         wifi_off.wifi = Some(false);
@@ -3261,7 +3330,7 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
         );
-        assert_status_gaps(&fb, 3);
+        assert_exact_status_groups(&fb, &[(535, 545), (566, 641), (662, 699)]);
 
         let mut bt_off = status;
         bt_off.bluetooth = Some(false);
@@ -3273,7 +3342,7 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
         );
-        assert_status_gaps(&fb, 3);
+        assert_exact_status_groups(&fb, &[(531, 545), (566, 641), (662, 699)]);
 
         let mut radios_off = status;
         radios_off.wifi = Some(false);
@@ -3287,13 +3356,35 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
         );
-        let remaining = assert_status_gaps(&fb, 2);
-        assert!(
-            (0..remaining[0].0)
-                .all(|x| (0..40).all(|y| pixel_at(&fb, x, y) == Color::BLACK)),
-            "inactive radios must not leave any ink behind"
-        );
+        assert_exact_status_groups(&fb, &[(566, 641), (662, 699)]);
 
+        // Sólo Bluetooth + batería.
+        let mut bt_only = radios_off;
+        bt_only.bluetooth = Some(true);
+        fb.clear(Color::BLACK);
+        draw_status(
+            &mut fb,
+            &text,
+            &bt_only,
+            BatteryPercentage::Hidden,
+            ClockVisibility::Hidden,
+        );
+        assert_exact_status_groups(&fb, &[(631, 641), (662, 699)]);
+
+        // Sólo Wi-Fi + batería.
+        let mut wifi_only = status;
+        wifi_only.bluetooth = Some(false);
+        fb.clear(Color::BLACK);
+        draw_status(
+            &mut fb,
+            &text,
+            &wifi_only,
+            BatteryPercentage::Hidden,
+            ClockVisibility::Hidden,
+        );
+        assert_exact_status_groups(&fb, &[(627, 641), (662, 699)]);
+
+        // Sólo la batería: se queda anclada al margen derecho de la casilla.
         fb.clear(Color::BLACK);
         draw_status(
             &mut fb,
@@ -3302,7 +3393,7 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
         );
-        assert_status_gaps(&fb, 1);
+        assert_exact_status_groups(&fb, &[(662, 699)]);
     }
 
     #[test]
@@ -3563,8 +3654,8 @@ mod tests {
         );
         assert!(
             has_ink(
-                layout.width - HEADER_SIDE_MARGIN - 4,
-                layout.width - HEADER_SIDE_MARGIN
+                layout.width - STATUS_RIGHT_MARGIN - 4,
+                layout.width - STATUS_RIGHT_MARGIN
             ),
             "the battery must stay flush with the shared right margin"
         );
@@ -3849,11 +3940,14 @@ mod tests {
 
         // El icono OSD, en cambio, hereda la sombra interior del texto con foco.
         let rect = osd_rect(&layout);
-        let bar_y = rect.y + (rect.h - OSD_BAR_HEIGHT) / 2;
-        let icon_x = rect.x + OSD_PAD;
-        let icon_y = bar_y + (OSD_BAR_HEIGHT - OSD_ICON_BOX) / 2;
+        let wide = osd_widest_icon_silhouette();
+        let tall = osd_reference_icon_silhouette();
+        let icon_x = rect.x + OSD_PAD_X - wide.left;
+        let icon_y = rect.y + OSD_PAD_Y - tall.top;
         assert_eq!(
-            fb.pixels()[((icon_y + 10) * 720 + icon_x + 3) as usize],
+            fb.pixels()[((icon_y + 10 * OSD_ICON_SCALE as i32) * 720
+                + icon_x
+                + 3 * OSD_ICON_SCALE as i32) as usize],
             BADGE_INNER_SHADOW.0,
             "the OSD icon must reuse the selected-text inner shadow"
         );
@@ -3897,8 +3991,16 @@ mod tests {
         let y = rect.y;
         let rect_w = rect.w;
         let rect_h = rect.h;
+        let wide = osd_widest_icon_silhouette();
+        let tall = osd_reference_icon_silhouette();
         assert_eq!(rect.right(), layout.width - HEADER_SIDE_MARGIN);
         assert_eq!(y, battery_bottom_y(&text) + OSD_BATTERY_GAP);
+        assert_eq!(
+            rect.w,
+            OSD_PAD_X + wide.width() + OSD_GAP + osd_bar_silhouette_width() + OSD_PAD_X
+        );
+        assert_eq!(rect.h, OSD_PAD_Y + tall.height() + OSD_PAD_Y);
+        assert_eq!((x, y, rect_w, rect_h), (565, 48, 139, 52));
 
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
@@ -3907,20 +4009,42 @@ mod tests {
             (x..x + rect_w).any(|px| fb.pixels()[(py * 720 + px) as usize] != Color::BLACK.0)
         });
         assert!(inside, "the OSD must be drawn inside its floating panel");
-        let outside = (0..layout.height).any(|py| {
-            (0..layout.width).any(|px| {
-                let panel =
-                    (x - 2..x + rect_w + 2).contains(&px) && (y - 2..y + rect_h + 2).contains(&py);
-                !panel && fb.pixels()[(py * 720 + px) as usize] != Color::BLACK.0
-            })
-        });
-        assert!(!outside, "the OSD must not spill outside the floating panel");
 
-        // Icon box and bar are fixed, so switching mode cannot move the frame.
+        // El panel enmarca las siluetas reales con 5 px a los lados y 2 px
+        // arriba y abajo: brillo manda el hueco y temperatura la altura.
+        let icon_x = x + OSD_PAD_X - wide.left;
+        let icon_y = y + OSD_PAD_Y - tall.top;
+        let wide_left = icon_x + wide.left;
+        let wide_right = icon_x + wide.right;
+        let tall_top = icon_y + tall.top;
+        let tall_bottom = icon_y + tall.bottom;
+        let bar_silhouette_x = wide_right + 1 + OSD_GAP;
+        let bar_silhouette_y = tall_top + (tall.height() - osd_bar_silhouette_height()) / 2;
+        let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
+        let bar_y = bar_silhouette_y + TEXT_OUTLINE_PX;
+        let bar_silhouette_right = bar_silhouette_x + osd_bar_silhouette_width() - 1;
+        assert_eq!(wide_left, x + OSD_PAD_X);
+        assert_eq!(tall_top, y + OSD_PAD_Y);
+        assert_eq!(tall_bottom, y + OSD_PAD_Y + tall.height() - 1);
+        assert_eq!(bar_silhouette_x - wide_right - 1, OSD_GAP);
+        assert_eq!(x + rect_w - 1 - bar_silhouette_right, OSD_PAD_X);
+        assert_eq!((icon_x, icon_y), (570, 50));
+        assert_eq!((bar_x, bar_y), (625, 62));
+
+        // Icono y barra son fijos, así que cambiar de modo no mueve el marco.
         let mut other = Framebuffer::new(720, 480);
         other.clear(Color::BLACK);
         draw_osd(&mut other, &layout, OsdKind::ColorTemperature, 0);
-        for py in y..y + OSD_PAD {
+        for py in y..y + rect_h {
+            for px in x..wide_left {
+                assert_eq!(
+                    fb.pixels()[(py * 720 + px) as usize],
+                    other.pixels()[(py * 720 + px) as usize],
+                    "the OSD panel must not move with the mode"
+                );
+            }
+        }
+        for py in y..tall_top {
             for px in x..x + rect_w {
                 assert_eq!(
                     fb.pixels()[(py * 720 + px) as usize],
@@ -3929,16 +4053,25 @@ mod tests {
                 );
             }
         }
-        // El icono visible es 8*scale (24 px), con hueco reservado de 12*scale (36 px).
-        assert_eq!(OSD_ICON_BOX, 24);
-        assert_eq!(OSD_ICON_SLOT, 36);
+        for py in tall_bottom + 1..y + rect_h {
+            for px in x..x + rect_w {
+                assert_eq!(
+                    fb.pixels()[(py * 720 + px) as usize],
+                    other.pixels()[(py * 720 + px) as usize],
+                    "the OSD panel must not move with the mode"
+                );
+            }
+        }
+        assert_eq!(OSD_ICON_SCALE, 2);
+        assert_eq!(osd_icon_box(), 48);
+        assert_eq!((wide.left, wide.right, wide.width()), (0, 47, 48));
+        assert_eq!((tall.top, tall.bottom, tall.height()), (0, 47, 48));
+        assert_eq!((tall.left, tall.right, tall.width()), (6, 37, 32));
 
         // La barra no se mueve al cambiar de icono (mismo valor en los tres modos).
         let mut third = Framebuffer::new(720, 480);
         third.clear(Color::BLACK);
         draw_osd(&mut third, &layout, OsdKind::Brightness, 100);
-        let bar_x = x + OSD_PAD + OSD_ICON_SLOT + OSD_GAP;
-        let bar_y = y + (rect_h - OSD_BAR_HEIGHT) / 2;
         for py in bar_y..bar_y + OSD_BAR_HEIGHT {
             for px in bar_x..bar_x + OSD_BAR_WIDTH {
                 assert_eq!(
@@ -3950,6 +4083,43 @@ mod tests {
         }
         assert_eq!(OSD_BAR_WIDTH, 72);
         assert_eq!(OSD_BAR_HEIGHT, 24);
+    }
+
+    #[test]
+    fn osd_gap_is_measured_from_the_widest_icon_silhouette() {
+        let layout = Layout::new(720, 480);
+        let rect = osd_rect(&layout);
+        let wide = osd_widest_icon_silhouette();
+        let tall = osd_reference_icon_silhouette();
+        let icon_x = rect.x + OSD_PAD_X - wide.left;
+        let icon_y = rect.y + OSD_PAD_Y - tall.top;
+        let bar_silhouette_x = icon_x + wide.right + 1 + OSD_GAP;
+
+        for (kind, bitmap) in [
+            (OsdKind::Volume, &ICON_VOLUME_24),
+            (OsdKind::Brightness, &ICON_BRIGHTNESS_24),
+            (OsdKind::ColorTemperature, &ICON_COLOR_TEMP_24),
+        ] {
+            let silhouette = osd_icon_silhouette(bitmap);
+            let left = icon_x + silhouette.left;
+            let right = icon_x + silhouette.right;
+            assert!(
+                left >= rect.x + OSD_PAD_X,
+                "{kind:?} must stay inside the left margin"
+            );
+            assert!(
+                right <= icon_x + wide.right,
+                "{kind:?} must not outgrow the brightest icon"
+            );
+            assert!(
+                bar_silhouette_x - right > OSD_GAP,
+                "{kind:?} must keep at least 5 px from the bar"
+            );
+        }
+
+        assert_eq!(bar_silhouette_x - (icon_x + wide.right) - 1, OSD_GAP);
+        assert_eq!(icon_y + tall.top, rect.y + OSD_PAD_Y);
+        assert_eq!(icon_y + tall.bottom, rect.y + rect.h - OSD_PAD_Y - 1);
     }
 
     #[test]
@@ -3968,10 +4138,10 @@ mod tests {
         osd.clear(Color::WHITE);
         draw_osd(&mut osd, &layout, OsdKind::Volume, 100);
         let rect = osd_rect(&layout);
-        // Hueco entre el hueco del icono y la barra: relleno puro del panel.
-        let gap_x = rect.x + OSD_PAD + OSD_ICON_SLOT + OSD_GAP / 2;
-        let gap_y = rect.y + rect.h / 2;
-        let panel_pixel = osd.pixels()[(gap_y * 720 + gap_x) as usize];
+        // Relleno puro del panel, sobre la barra y lejos de los chaflanes.
+        let panel_x = rect.x + OSD_PAD_X / 2;
+        let panel_y = rect.y + OSD_PAD_Y / 2;
+        let panel_pixel = osd.pixels()[(panel_y * 720 + panel_x) as usize];
 
         assert_eq!(
             panel_pixel, bar_pixel,
@@ -3988,10 +4158,11 @@ mod tests {
         ];
         let layout = Layout::new(720, 480);
         let rect = osd_rect(&layout);
-        let bar_y = rect.y + (rect.h - OSD_BAR_HEIGHT) / 2;
-        let icon_x = rect.x + OSD_PAD;
-        let icon_y = bar_y + (OSD_BAR_HEIGHT - OSD_ICON_BOX) / 2;
-        let scale = icon_scale() as i32;
+        let wide = osd_widest_icon_silhouette();
+        let tall = osd_reference_icon_silhouette();
+        let icon_x = rect.x + OSD_PAD_X - wide.left;
+        let icon_y = rect.y + OSD_PAD_Y - tall.top;
+        let scale = OSD_ICON_SCALE as i32;
 
         for (kind, bitmap) in cases {
             assert_eq!(bitmap.len(), 24, "bitmaps must be native 24x24");
@@ -4060,6 +4231,67 @@ mod tests {
                 .count();
             assert_eq!(inked, active * scale as usize * scale as usize);
         }
+    }
+
+    #[test]
+    fn osd_bar_fills_left_to_right_while_battery_fills_right_to_left() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let rect = osd_rect(&layout);
+        let wide = osd_widest_icon_silhouette();
+        let tall = osd_reference_icon_silhouette();
+        let bar_silhouette_x = rect.x + OSD_PAD_X + wide.width() + OSD_GAP;
+        let bar_silhouette_y =
+            rect.y + OSD_PAD_Y + (tall.height() - osd_bar_silhouette_height()) / 2;
+        let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
+        let bar_y = bar_silhouette_y + TEXT_OUTLINE_PX;
+        let sample_y = bar_y + 5 * GAMES_BADGE_BLOCK + 1;
+        let left_core = bar_x + 2 * GAMES_BADGE_BLOCK + 1;
+        let right_core = bar_x + 33 * GAMES_BADGE_BLOCK + 1;
+
+        let mut osd = Framebuffer::new(720, 480);
+        osd.clear(Color::BLACK);
+        draw_osd(&mut osd, &layout, OsdKind::Volume, 25);
+        assert_eq!(
+            osd.pixels()[(sample_y * 720 + left_core) as usize],
+            theme::SELECTED.0,
+            "the OSD level must grow from the left edge"
+        );
+        assert_eq!(
+            osd.pixels()[(sample_y * 720 + right_core) as usize],
+            theme::DIM.0,
+            "the OSD level must leave the right side empty"
+        );
+
+        let bx = 100;
+        let by = 8;
+        let mut battery = Framebuffer::new(720, 480);
+        battery.clear(Color::BLACK);
+        draw_battery(
+            &mut battery,
+            &text,
+            bx,
+            by,
+            Some(25),
+            false,
+            BatteryPercentage::Hidden,
+        );
+        // El pozo de la batería tiene 18 columnas de celda; las dos primeras y
+        // las dos últimas son contorno/separación, así que la última columna
+        // útil es la 15.
+        let battery_left = bx + 2 * GAMES_BADGE_BLOCK + 1;
+        let battery_right = bx + 15 * GAMES_BADGE_BLOCK + 1;
+        let battery_y = by + 5 * GAMES_BADGE_BLOCK + 1;
+        assert_eq!(
+            battery.pixels()[(battery_y * 720 + battery_left) as usize],
+            theme::DIM.0,
+            "the battery must keep filling from the right edge"
+        );
+        assert_eq!(
+            battery.pixels()[(battery_y * 720 + battery_right) as usize],
+            theme::SELECTED.0,
+            "the battery must keep filling from the right edge"
+        );
     }
 
     #[test]
