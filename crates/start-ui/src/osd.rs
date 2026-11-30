@@ -15,8 +15,8 @@ use start_gfx::{
 
 use crate::{
     render::{
-        battery_bottom_y, draw_battery_body, draw_chamfered_panel, BatteryFill, HEADER_SIDE_MARGIN,
-        IN_GAME_BAR_BG_ALPHA,
+        battery_bottom_y, draw_battery_body, draw_chamfered_panel, BatteryFill, BatteryOutline,
+        HEADER_SIDE_MARGIN, IN_GAME_BAR_BG_ALPHA,
     },
     theme,
 };
@@ -90,13 +90,14 @@ pub(crate) fn osd_reference_icon_silhouette() -> IconInk {
     osd_icon_silhouette(&ICON_COLOR_TEMP_24)
 }
 
-/// Ancho total de la silueta de la barra: el cuerpo más el contorno de 2 px
-/// que dibuja `draw_battery_body()` a cada lado.
+/// Ancho reservado de la barra para el layout: el cuerpo más los 2 px de
+/// contorno con que se calibró el panel. El contorno dibujado es de 4 px y se
+/// extiende 2 px hacia los márgenes sin mover el relleno.
 pub(crate) fn osd_bar_silhouette_width() -> i32 {
     OSD_BAR_WIDTH + 2 * TEXT_OUTLINE_PX
 }
 
-/// Alto total de la silueta de la barra, con el mismo contorno de 2 px.
+/// Alto reservado de la barra para centrarla, con el mismo contorno de 2 px.
 pub(crate) fn osd_bar_silhouette_height() -> i32 {
     OSD_BAR_HEIGHT + 2 * TEXT_OUTLINE_PX
 }
@@ -123,9 +124,9 @@ fn draw_osd_icon(
     draw_icon_24(fb, x, y, bitmap, color, OSD_ICON_SCALE);
 }
 
-/// Barra con la geometría exacta del cuerpo de la batería: mismo contorno,
-/// pozo y columnas, sin terminal ni colores de estado. El nivel avanza de
-/// izquierda a derecha, como en el OSD histórico.
+/// Barra con la geometría del cuerpo de la batería, pero con el contorno de los
+/// iconos a ×2. Pozo y columnas siguen intactos; el nivel avanza de izquierda a
+/// derecha, como en el OSD histórico.
 fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u8) {
     draw_battery_body(
         fb,
@@ -139,6 +140,7 @@ fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u
         theme::SELECTED,
         theme::DIM,
         BatteryFill::LeftToRight,
+        BatteryOutline::IconLike,
     );
 }
 

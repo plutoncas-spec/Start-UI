@@ -7,7 +7,7 @@ use start_core::OsdKind;
 use start_gfx::{
     icon_ink,
     icons::{ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_VOLUME_24},
-    Color, Framebuffer,
+    Color, Framebuffer, INNER_SHADOW,
 };
 use start_ui::{draw_osd, Layout};
 
@@ -20,7 +20,10 @@ const PAD_Y: i32 = 2;
 const GAP: i32 = 5;
 const BAR_W: i32 = 72;
 const BAR_H: i32 = 24;
+/// Contorno reservado en el cálculo de posiciones; el dibujado es el de los
+/// iconos a ×2 y se come 2 px de cada margen sin mover el relleno.
 const BAR_OUTLINE: i32 = 2;
+const DRAWN_BAR_OUTLINE: i32 = ICON_OUTLINE;
 const BAR_SILHOUETTE_W: i32 = BAR_W + 2 * BAR_OUTLINE;
 const BAR_SILHOUETTE_H: i32 = BAR_H + 2 * BAR_OUTLINE;
 const ICON_SCALE: i32 = 2;
@@ -179,6 +182,13 @@ fn in_game_osd_icon_and_bar_keep_their_approved_dimensions() {
     );
     assert_eq!(x + rect_w - 1 - bar_silhouette_right, PAD_X);
 
+    let drawn_x = bar_x - DRAWN_BAR_OUTLINE;
+    let drawn_right = bar_x + BAR_W - 1 + DRAWN_BAR_OUTLINE;
+    let grown = DRAWN_BAR_OUTLINE - BAR_OUTLINE;
+    assert_eq!(DRAWN_BAR_OUTLINE, 4);
+    assert_eq!(drawn_x - bright_right - 1, GAP - grown);
+    assert_eq!(x + rect_w - 1 - drawn_right, PAD_X - grown);
+
     let mut fb = Framebuffer::new(layout.width as u32, layout.height as u32);
     fb.clear(Color::BLACK);
     draw_osd(&mut fb, &layout, OsdKind::Volume, 100);
@@ -186,6 +196,34 @@ fn in_game_osd_icon_and_bar_keep_their_approved_dimensions() {
         fb.pixels().iter().all(|px| px >> 24 == 0),
         "OSD must never write an alpha byte into the framebuffer"
     );
+}
+
+#[test]
+fn in_game_osd_bar_frame_uses_the_icon_inner_shadow() {
+    let layout = Layout::new(720, 480);
+    let (_, _, _, _, bar_x, bar_y) = panel(&layout);
+    let mut fb = Framebuffer::new(layout.width as u32, layout.height as u32);
+    fb.clear(Color::BLACK);
+    draw_osd(&mut fb, &layout, OsdKind::Volume, 100);
+
+    let at = |px: i32, py: i32| Color(fb.pixels()[(py * layout.width + px) as usize]);
+    let mid_x = bar_x + 10 * 2 + 1;
+    let mid_y = bar_y + 5 * 2 + 1;
+    assert_eq!(at(bar_x + 1, mid_y), INNER_SHADOW, "left frame edge");
+    assert_eq!(
+        at(bar_x + 2 + 1, mid_y),
+        Color::WHITE,
+        "inner frame stays 4 px"
+    );
+    assert_eq!(at(mid_x, bar_y + 23), INNER_SHADOW, "bottom frame edge");
+    assert_eq!(at(mid_x, bar_y + 1), Color::WHITE, "top frame stays white");
+    assert_eq!(
+        at(bar_x + 34 * 2 + 1, mid_y),
+        Color::WHITE,
+        "right frame stays white"
+    );
+    assert_eq!(at(mid_x, bar_y + 4 + 1), Color::BLACK, "well unchanged");
+    assert_eq!(at(mid_x, mid_y), Color::WHITE, "level unchanged");
 }
 
 #[test]
@@ -198,6 +236,6 @@ fn in_game_osd_level_grows_from_the_left() {
 
     let sample_y = bar_y + 5 * 2 + 1;
     let at = |col: i32| Color(fb.pixels()[(sample_y * layout.width + col) as usize]);
-    assert_eq!(at(bar_x + 2 * 2 + 1), Color::WHITE);
-    assert_ne!(at(bar_x + 33 * 2 + 1), Color::WHITE);
+    assert_eq!(at(bar_x + 3 * 2 + 1), Color::WHITE);
+    assert_ne!(at(bar_x + 32 * 2 + 1), Color::WHITE);
 }

@@ -1446,13 +1446,14 @@ fn draw_status(
 struct BatteryShape {
     cols: i32,
     rows: i32,
+    frame_cells: i32,
     terminal_cols: i32,
     terminal_start: i32,
     terminal_end: i32,
 }
 
 impl BatteryShape {
-    fn new(body_w: i32, body_h: i32, terminal_w: i32, terminal_h: i32) -> Self {
+    fn new(body_w: i32, body_h: i32, terminal_w: i32, terminal_h: i32, frame_cells: i32) -> Self {
         let cols = body_w / GAMES_BADGE_BLOCK;
         let rows = body_h / GAMES_BADGE_BLOCK;
         let terminal_cols = terminal_w / GAMES_BADGE_BLOCK;
@@ -1461,6 +1462,7 @@ impl BatteryShape {
         Self {
             cols,
             rows,
+            frame_cells,
             terminal_cols,
             terminal_start,
             terminal_end: terminal_start + terminal_rows,
@@ -1485,10 +1487,10 @@ impl BatteryShape {
 
     fn frame(self, row: i32, col: i32) -> bool {
         self.body_filled(row, col)
-            && (!self.body_filled(row - 1, col)
-                || !self.body_filled(row + 1, col)
-                || !self.body_filled(row, col - 1)
-                || !self.body_filled(row, col + 1))
+            && (row < self.frame_cells
+                || row >= self.rows - self.frame_cells
+                || col < self.frame_cells
+                || col >= self.cols - self.frame_cells)
     }
 
     fn gap(self, row: i32, col: i32) -> bool {
@@ -1514,6 +1516,29 @@ pub(crate) enum BatteryFill {
     RightToLeft,
 }
 
+/// Grosor del contorno en celdas de 2 px. La cabecera conserva el de 1 celda;
+/// el OSD usa el mismo que los iconos a ×2 (4 px = 2 celdas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatteryOutline {
+    Header,
+    IconLike,
+}
+
+impl BatteryOutline {
+    fn cells(self) -> i32 {
+        match self {
+            Self::Header => 1,
+            Self::IconLike => 2,
+        }
+    }
+
+    /// El OSD aplica al marco blanco la misma sombra interior que los iconos;
+    /// la batería de la cabecera conserva su marco liso.
+    fn inner_shadow(self) -> bool {
+        matches!(self, Self::IconLike)
+    }
+}
+
 /// Carcasa, pozo y nivel con la geometría exacta de la batería. El color de
 /// nivel y el del pozo se pasan como parámetros para que el OSD no herede el
 /// verde/rojo de la batería; la dirección del nivel también es configurable.
@@ -1530,22 +1555,28 @@ pub(crate) fn draw_battery_body(
     level_color: Color,
     empty_color: Color,
     fill: BatteryFill,
+    outline: BatteryOutline,
 ) {
-    let shape = BatteryShape::new(body_w, body_h, terminal_w, terminal_h);
+    // El marco blanco tiene el mismo grosor que el contorno: 1 celda en la
+    // cabecera y 2 celdas (4 px) en el OSD, como los trazos de los iconos a ×2.
+    let shape = BatteryShape::new(body_w, body_h, terminal_w, terminal_h, outline.cells());
     let block = GAMES_BADGE_BLOCK;
     let cell = |row: i32, col: i32| Rect::new(x + col * block, y + row * block, block, block);
 
-    // Un solo contorno al 50 % para el cuerpo stepped y el terminal.
-    for row in -1..=shape.rows {
-        for col in -shape.terminal_cols - 1..=shape.cols {
+    // Contorno al 50 % para el cuerpo stepped y el terminal. El OSD usa el
+    // mismo grosor que los iconos; la cabecera conserva el suyo.
+    let radius = outline.cells();
+    for row in -radius..=shape.rows + radius - 1 {
+        for col in -shape.terminal_cols - radius..=shape.cols + radius - 1 {
             if shape.filled(row, col) {
                 continue;
             }
-            let touches = (-1..=1).any(|dr| {
-                (-1..=1).any(|dc| (dr != 0 || dc != 0) && shape.filled(row + dr, col + dc))
+            let touches = (-radius..=radius).any(|dr| {
+                (-radius..=radius)
+                    .any(|dc| (dr != 0 || dc != 0) && shape.filled(row + dr, col + dc))
             });
             if touches {
-                fb.fill_rect_alpha(cell(row, col), Color::BLACK, 128);
+                fb.fill_rect_alpha(cell(row, col), Color::BLACK, TEXT_OUTLINE_ALPHA);
             }
         }
     }
@@ -1557,6 +1588,26 @@ pub(crate) fn draw_battery_body(
             }
         }
     }
+
+    // Sombra interior de los iconos y del texto seleccionado sobre el marco
+    // blanco: borde izquierdo e inferior de la silueta completa. La regla usa
+    // `filled`, igual que `inner_shadow()` en `start-gfx`, y no toca el pozo ni
+    // el nivel; la cabecera se dibuja sin esta sombra.
+    if outline.inner_shadow() {
+        for row in 0..shape.rows {
+            for col in 0..shape.cols {
+                if !shape.frame(row, col) {
+                    continue;
+                }
+                let has_left = shape.filled(row, col - 1);
+                let has_down = shape.filled(row + 1, col);
+                if !has_left || !has_down {
+                    fb.fill_rect(cell(row, col), INNER_SHADOW);
+                }
+            }
+        }
+    }
+
     for row in shape.terminal_start..shape.terminal_end {
         for col in -shape.terminal_cols..0 {
             fb.fill_rect(cell(row, col), theme::SELECTED);
@@ -1635,6 +1686,7 @@ fn draw_battery(
         level_color,
         theme::DIM,
         BatteryFill::RightToLeft,
+        BatteryOutline::Header,
     );
 
     if percentage == BatteryPercentage::Shown {
@@ -2728,7 +2780,8 @@ mod tests {
     use super::*;
     use crate::osd::{
         icon_scale, osd_bar_silhouette_height, osd_bar_silhouette_width, osd_icon_box,
-        osd_icon_silhouette, osd_rect, osd_reference_icon_silhouette, osd_widest_icon_silhouette,
+        osd_icon_outline, osd_icon_silhouette, osd_rect, osd_reference_icon_silhouette,
+        osd_widest_icon_silhouette,
         OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_BATTERY_GAP, OSD_GAP, OSD_ICON_SCALE, OSD_PAD_X,
         OSD_PAD_Y,
     };
@@ -4031,6 +4084,27 @@ mod tests {
         assert_eq!((icon_x, icon_y), (570, 50));
         assert_eq!((bar_x, bar_y), (625, 62));
 
+        // El contorno dibujado usa el grosor de los iconos a ×2 (4 px) y se
+        // come 2 px de los márgenes reservados; el cuerpo no se mueve.
+        let drawn_outline = osd_icon_outline();
+        let drawn_bar_x = bar_x - drawn_outline;
+        let drawn_bar_right = bar_x + OSD_BAR_WIDTH - 1 + drawn_outline;
+        let grown = drawn_outline - TEXT_OUTLINE_PX;
+        assert_eq!(drawn_outline, 4);
+        assert_eq!(drawn_bar_x - wide_right - 1, OSD_GAP - grown);
+        assert_eq!(x + rect_w - 1 - drawn_bar_right, OSD_PAD_X - grown);
+
+        // Sobre fondo blanco el contraste del contorno sí es medible: el panel
+        // queda gris oscuro y el contorno, negro al 50 % sobre ese gris.
+        let mut white = Framebuffer::new(720, 480);
+        white.clear(Color::WHITE);
+        draw_osd(&mut white, &layout, OsdKind::Volume, 100);
+        let panel_bg = Color(white.pixels()[(bar_y * 720 + x + 1) as usize]);
+        let outline_px = Color(white.pixels()[(bar_y * 720 + drawn_bar_x) as usize]);
+        let outside_px = Color(white.pixels()[(bar_y * 720 + drawn_bar_x - 1) as usize]);
+        assert_ne!(outline_px, panel_bg, "the bar outline must reach 4 px");
+        assert_eq!(outside_px, panel_bg, "the outline must stop at 4 px");
+
         // Icono y barra son fijos, así que cambiar de modo no mueve el marco.
         let mut other = Framebuffer::new(720, 480);
         other.clear(Color::BLACK);
@@ -4083,6 +4157,74 @@ mod tests {
         }
         assert_eq!(OSD_BAR_WIDTH, 72);
         assert_eq!(OSD_BAR_HEIGHT, 24);
+    }
+
+    #[test]
+    fn osd_bar_frame_has_the_icon_inner_shadow_and_the_header_does_not() {
+        let layout = Layout::new(720, 480);
+        let rect = osd_rect(&layout);
+        let wide = osd_widest_icon_silhouette();
+        let tall = osd_reference_icon_silhouette();
+        let icon_x = rect.x + OSD_PAD_X - wide.left;
+        let icon_y = rect.y + OSD_PAD_Y - tall.top;
+        let bar_x = icon_x + wide.right + 1 + OSD_GAP + TEXT_OUTLINE_PX;
+        let bar_y =
+            icon_y + tall.top + (tall.height() - osd_bar_silhouette_height()) / 2 + TEXT_OUTLINE_PX;
+
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_osd(&mut fb, &layout, OsdKind::Volume, 100);
+        let at = |fb: &Framebuffer, px: i32, py: i32| Color(fb.pixels()[(py * 720 + px) as usize]);
+        let block = GAMES_BADGE_BLOCK;
+        let rows = OSD_BAR_HEIGHT / block;
+        let cols = OSD_BAR_WIDTH / block;
+        let mid_y = bar_y + 5 * block + 1;
+        let mid_x = bar_x + 10 * block + 1;
+
+        // Misma regla que los iconos: sombra en el borde izquierdo e inferior
+        // de la silueta, calculada sobre toda la caja, no por celdas aisladas.
+        assert_eq!(at(&fb, bar_x + 1, mid_y), INNER_SHADOW);
+        assert_eq!(at(&fb, mid_x, bar_y + (rows - 1) * block + 1), INNER_SHADOW);
+        assert_eq!(at(&fb, mid_x, bar_y + 1), theme::SELECTED);
+        assert_eq!(
+            at(&fb, bar_x + (cols - 1) * block + 1, mid_y),
+            theme::SELECTED
+        );
+
+        // Marco de 4 px (2 celdas): la sombra cubre la celda exterior y la
+        // interior sigue blanca, igual que el trazo de los iconos a ×2.
+        assert_eq!(at(&fb, bar_x + block + 1, mid_y), theme::SELECTED);
+        assert_eq!(at(&fb, mid_x, bar_y + block + 1), theme::SELECTED);
+
+        // El pozo y el nivel conservan sus colores; la sombra no los alcanza.
+        assert_eq!(at(&fb, mid_x, bar_y + 2 * block + 1), Color::BLACK);
+        assert_eq!(at(&fb, mid_x, mid_y), theme::SELECTED);
+
+        // La batería de la cabecera sigue con el marco liso.
+        let draw = |outline| {
+            let mut target = Framebuffer::new(720, 480);
+            target.clear(Color::BLACK);
+            draw_battery_body(
+                &mut target,
+                100,
+                100,
+                OSD_BAR_WIDTH,
+                OSD_BAR_HEIGHT,
+                0,
+                0,
+                Some(100),
+                theme::SELECTED,
+                theme::DIM,
+                BatteryFill::LeftToRight,
+                outline,
+            );
+            target
+        };
+        let header = draw(BatteryOutline::Header);
+        let icon_like = draw(BatteryOutline::IconLike);
+        let sample = (101, 100 + 5 * block + 1);
+        assert_eq!(at(&header, sample.0, sample.1), theme::SELECTED);
+        assert_eq!(at(&icon_like, sample.0, sample.1), INNER_SHADOW);
     }
 
     #[test]
@@ -4246,8 +4388,8 @@ mod tests {
         let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
         let bar_y = bar_silhouette_y + TEXT_OUTLINE_PX;
         let sample_y = bar_y + 5 * GAMES_BADGE_BLOCK + 1;
-        let left_core = bar_x + 2 * GAMES_BADGE_BLOCK + 1;
-        let right_core = bar_x + 33 * GAMES_BADGE_BLOCK + 1;
+        let left_core = bar_x + 3 * GAMES_BADGE_BLOCK + 1;
+        let right_core = bar_x + 32 * GAMES_BADGE_BLOCK + 1;
 
         let mut osd = Framebuffer::new(720, 480);
         osd.clear(Color::BLACK);
