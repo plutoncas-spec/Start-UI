@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -66,75 +66,192 @@ use start_core::{
     PlatformSnapshot, PowerChoice, ScreenTimeout, UserSettings, BRIGHTNESS_MAX, POWER_HOLD,
 };
 use start_gfx::TextRenderer;
-use start_platform::device::{EvdevInput, FbdevPresenter};
+use start_platform::device::{EvdevInput, FbdevPresenter, HardwareCaps};
 use start_platform::governor::{self, CpuMode};
 use start_platform::system::{self, PowerAction};
 use start_platform::{set_system_volume, Hal, LinuxHal};
 use start_ui::{
     decode_scaled_png, draw_osd, render_in_game, render_power_screen, CoverImage, InGameMenu,
-    Layout, IN_GAME_ITEMS, POWER_ITEMS, SETTINGS_ITEMS,
+    Layout, CHEATS_EMPTY_LABEL, IN_GAME_ITEMS, POWER_ITEMS, SETTINGS_ITEMS, SHADERS_EMPTY_LABEL,
+    VALUE_OFF, VALUE_ON,
 };
 
+use crate::combo::{ComboEngine, ShortcutAction, ShortcutValues, SHORTCUT_ITEMS};
 use crate::core::ButtonMask;
-use crate::emu::{load_slot, save_resume};
+use crate::emu::{load_slot, save_resume, save_slot};
 use crate::host::{default_dirs, LibretroCore};
-use crate::input::{Pad, MAX_VOLUME};
-use crate::persist::Store;
+use crate::input::{button_name, ControlValues, Pad, MAX_VOLUME, MAPPING_SLOTS};
+use crate::options::{
+    discover_shaders, load_shader, next_value, shader_roots, visible_rows, Cheat, CheatFile,
+    CheatState, ConfigSource, FrontendValues, InGameOptionsState, OptionRowKind, OptionsConfig,
+    OptionsScreen, SaveChangesAction, ShaderEntry, ShaderPreset, ShaderState,
+    FRONTEND_ITEMS, FRONTEND_LABELS, MAX_SHADER_PASSES, SAVE_CHANGES_ITEMS,
+};
+use crate::persist::{png_rgb, Store};
 use crate::{PlayerResult, RetroCore};
 
-fn controls_rows(mappings: &[start_core::input::Button; 14]) -> [(&'static str, String); 15] {
-    use crate::input::{button_name, DEFAULT_MAPPINGS};
-    let labels = [
-        "A",
-        "B",
-        "X",
-        "Y",
-        "L1",
-        "R1",
-        "L2",
-        "R2",
-        "Start",
-        "Select",
-        "Up",
-        "Down",
-        "Left",
-        "Right",
-        "Reset Defaults",
-    ];
-    let logicals = [
-        start_core::input::Button::A,
-        start_core::input::Button::B,
-        start_core::input::Button::X,
-        start_core::input::Button::Y,
-        start_core::input::Button::L1,
-        start_core::input::Button::R1,
-        start_core::input::Button::L2,
-        start_core::input::Button::R2,
-        start_core::input::Button::Start,
-        start_core::input::Button::Select,
-        start_core::input::Button::Up,
-        start_core::input::Button::Down,
-        start_core::input::Button::Left,
-        start_core::input::Button::Right,
-    ];
-    let mut out: [(&'static str, String); 15] = std::array::from_fn(|i| (labels[i], String::new()));
-    for (i, logical) in logicals.iter().enumerate() {
-        // find physical button that maps to this logical
-        let physical = DEFAULT_MAPPINGS
-            .iter()
-            .enumerate()
-            .find(|(j, _)| mappings[*j] == *logical)
-            .map(|(_, m)| m.physical)
-            .unwrap_or(*logical);
-        out[i].1 = button_name(physical).to_string();
+/// Filas de `Controls`, derivadas de las capacidades reales del hardware:
+/// las consolas sin sticks no muestran ni sus ejes ni `L3`/`R3`.
+fn controls_rows(controls: &ControlValues, caps: HardwareCaps) -> Vec<(&'static str, String)> {
+    use crate::input::default_mappings;
+    let defaults = default_mappings();
+    let visible = if caps.has_stick_buttons() {
+        MAPPING_SLOTS
+    } else {
+        14
+    };
+    let mut rows = Vec::with_capacity(visible + 4);
+    for (index, default) in defaults.iter().enumerate().take(visible) {
+        let mapping = controls.mappings[index];
+        let mut value = button_name(mapping.logical).to_owned();
+        if mapping.modifier {
+            value.push_str(" (M)");
+        }
+        if mapping.turbo {
+            value.push_str(" (Turbo)");
+        }
+        rows.push((button_name(default.physical), value));
     }
-    out[14].1 = String::new();
-    out
+    if caps.has_analog() {
+        rows.push(("Left Stick", if controls.left_stick { "On" } else { "Off" }.to_owned()));
+        rows.push(("Right Stick", if controls.right_stick { "On" } else { "Off" }.to_owned()));
+        rows.push(("Deadzone", controls.deadzone.to_string()));
+    } else {
+        rows.push((
+            "D-Pad as Left Stick",
+            if controls.dpad_as_left_stick { "On" } else { "Off" }.to_owned(),
+        ));
+    }
+    rows.push(("Reset Defaults", String::new()));
+    rows
 }
 
 fn refresh_controls(ui: &mut Ui, pad: &Pad) {
-    ui.controls = controls_rows(pad.mappings());
+    ui.controls = controls_rows(pad.controls(), pad.caps());
 }
+
+/// Los cheats RAM se reescriben inmediatamente antes de cada `retro_run`,
+/// también en los `retro_run` extra de Fast Forward.
+fn run_frame_with_cheats(core: &mut LibretroCore, cheats: &[Cheat], input: ButtonMask) {
+    core.apply_ram_cheats(cheats);
+    core.run_frame(input);
+}
+
+/// Filas de `Settings -> Cheats`. Sin `.cht` se muestra un único texto y
+/// ningún valor, para que no aparezca un `◀ Off ▶` engañoso.
+fn cheats_rows(cheats: &CheatFile) -> (Vec<String>, Vec<String>) {
+    if cheats.cheats.is_empty() {
+        return (vec![CHEATS_EMPTY_LABEL.to_owned()], Vec::new());
+    }
+    (
+        cheats
+            .cheats
+            .iter()
+            .enumerate()
+            .map(|(index, cheat)| {
+                if cheat.description.is_empty() {
+                    format!("Cheat {}", index + 1)
+                } else {
+                    cheat.description.clone()
+                }
+            })
+            .collect(),
+        cheats
+            .cheats
+            .iter()
+            .map(|cheat| if cheat.enabled { VALUE_ON } else { VALUE_OFF }.to_owned())
+            .collect(),
+    )
+}
+/// Filas de `Settings -> Shaders`: selección, número de pases, filtro, escala
+/// por pase y acceso a los parámetros `#pragma`.
+const SHADER_ITEMS: [&str; 7] = [
+    "Shader",
+    "Passes",
+    "Filter",
+    "Pass 1 Scale",
+    "Pass 2 Scale",
+    "Pass 3 Scale",
+    "Shader Parameters",
+];
+
+fn shaders_rows(ui: &Ui) -> (Vec<String>, Vec<String>) {
+    if ui.shader_entries.is_empty() {
+        return (vec![SHADERS_EMPTY_LABEL.to_owned()], Vec::new());
+    }
+    let file = if ui.shaders.file.is_empty() {
+        VALUE_OFF.to_owned()
+    } else {
+        ui.shader_entries
+            .iter()
+            .find(|entry| entry.id() == ui.shaders.file)
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| ui.shaders.file.clone())
+    };
+    let mut values = vec![
+        file,
+        ui.shaders.passes_label().to_owned(),
+        ui.shaders.filter.label().to_owned(),
+    ];
+    for index in 0..MAX_SHADER_PASSES {
+        values.push(format!("{}x", ui.shaders.scale(index)));
+    }
+    values.push(String::new()); // `Shader Parameters` es una categoría.
+    (
+        SHADER_ITEMS.iter().map(|item| (*item).to_owned()).collect(),
+        values,
+    )
+}
+
+/// Vuelve a leer los `.cfg`/`.glsl` disponibles y aplica el estado guardado.
+fn reload_shader_preset(ui: &mut Ui, sdcard: &Path, system_path: Option<&Path>) {
+    let roots = shader_roots(sdcard, system_path);
+    ui.shader_entries = discover_shaders(&roots);
+    let entry = ui
+        .shader_entries
+        .iter()
+        .find(|entry| entry.id() == ui.shaders.file);
+    ui.shader_preset = entry
+        .map(|entry| load_shader(entry, &roots))
+        .unwrap_or_default();
+    if ui.shaders.active() {
+        if ui.shader_preset.passes.is_empty() {
+            ui.shaders.passes = 0;
+        } else {
+            ui.shaders.passes = ui
+                .shaders
+                .passes
+                .min(ui.shader_preset.passes.len() as u8);
+            ui.shader_preset
+                .passes
+                .truncate(ui.shaders.passes as usize);
+        }
+    } else {
+        ui.shader_preset.passes.clear();
+    }
+    ui.shader_preset.apply_state(&ui.shaders);
+}
+
+/// Compila o retira la cadena en GPU. Sólo se llama cuando cambia la selección,
+/// el número de pases, el filtro o la escala; nunca dentro del bucle de frame.
+fn apply_shader_live(ui: &Ui, gpu: &mut Option<crate::gpu::Gpu>, reload: bool) {
+    let Some(g) = gpu.as_mut() else {
+        return;
+    };
+    if reload {
+        let preset = ui
+            .shaders
+            .active()
+            .then_some(&ui.shader_preset)
+            .filter(|preset| !preset.passes.is_empty());
+        if let Err(error) = g.set_shader(preset) {
+            eprintln!("start-player: shader setup failed: {error}");
+        }
+    } else {
+        g.update_shader_params(&ui.shader_preset);
+    }
+}
+
 /// Repetición simple: el primer paso tarda más que los siguientes.
 const REPEAT_FIRST: Duration = Duration::from_millis(300);
 const REPEAT_NEXT: Duration = Duration::from_millis(140);
@@ -146,6 +263,7 @@ const DELETE_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
 /// Atajo global `M` (Menú) sostenido + `Y`, igual en todos los sistemas: se lee
 /// de los botones físicos, así que no depende del core ni del remapeo. `M` ya es
 /// el modificador del bucle, por eso basta con consultar `menu_held`.
+#[cfg(test)]
 fn is_exit_chord(menu_held: bool, button: Button, down: bool) -> bool {
     menu_held && button == Button::Y && down
 }
@@ -154,6 +272,7 @@ fn is_exit_chord(menu_held: bool, button: Button, down: bool) -> bool {
 /// caso. Es el punto por el que entran los eventos normales del juego. El `Y`
 /// del acorde se descarta para que no quede pulsación residual en el core y se
 /// registra `M` como combinación consumida, igual que `M + cruceta`.
+#[cfg(test)]
 fn apply_or_exit(
     pad: &mut Pad,
     menu_held: bool,
@@ -222,6 +341,46 @@ struct Repeat {
     next: Instant,
 }
 
+/// Estado de la aceleración: `Toggle FF` conmuta, `Hold FF` sigue la pulsación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FfState {
+    enabled: bool,
+    hold: bool,
+    speed: u32,
+    audio: bool,
+}
+
+impl FfState {
+    fn new(max_ff_speed: u8, audio: bool) -> Self {
+        let speed = match max_ff_speed {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            3 => 4,
+            4 => 6,
+            _ => 8,
+        };
+        Self {
+            enabled: false,
+            hold: false,
+            speed,
+            audio,
+        }
+    }
+
+    fn active(self) -> bool {
+        self.enabled || self.hold
+    }
+
+    fn frames(self) -> u32 {
+        if self.active() {
+            self.speed
+        } else {
+            1
+        }
+    }
+}
+
 /// Clave de la miniatura cacheada: ruta y tamaño exacto del visor.
 type PreviewKey = (PathBuf, u32, u32);
 
@@ -259,7 +418,7 @@ struct Ui {
     controls_mode: bool,
     controls_selected: usize,
     capturing: bool,
-    controls: [(&'static str, String); 15],
+    controls: Vec<(&'static str, String)>,
     /// Ruta/tamaño de la miniatura ya decodificada; evita decodificar en el render.
     preview_key: Option<PreviewKey>,
     preview: Option<CoverImage>,
@@ -283,6 +442,16 @@ struct Ui {
     menu_backdrop: Vec<u32>,
     /// Preferencias leídas una sola vez al abrir el menú (no dos por frame).
     menu_prefs: Option<(BatteryPercentage, ClockVisibility, ScreenTimeout)>,
+    /// Navegación y valores del menú `Options` (Fases A/B).
+    pub(crate) options: InGameOptionsState,
+    pub(crate) frontend: FrontendValues,
+    pub(crate) shortcuts: ShortcutValues,
+    /// Trucos del `.cht` cargado y su estado activo (Fase F).
+    pub(crate) cheats: CheatFile,
+    /// Presets `.cfg`/`.glsl` descubiertos y estado elegido (Fase G).
+    pub(crate) shaders: ShaderState,
+    pub(crate) shader_entries: Vec<ShaderEntry>,
+    pub(crate) shader_preset: ShaderPreset,
 }
 
 impl Ui {
@@ -303,7 +472,7 @@ impl Ui {
             controls_mode: false,
             controls_selected: 0,
             capturing: false,
-            controls: controls_rows(&crate::input::DEFAULT_MAPPINGS.map(|m| m.logical)),
+            controls: controls_rows(&ControlValues::default(), HardwareCaps::default()),
             preview_key: None,
             preview: None,
             delete_armed: None,
@@ -316,6 +485,13 @@ impl Ui {
             last_input_at: Instant::now(),
             menu_backdrop: Vec::new(),
             menu_prefs: None,
+            options: InGameOptionsState::default(),
+            frontend: FrontendValues::default(),
+            shortcuts: ShortcutValues::default(),
+            cheats: CheatFile::default(),
+            shaders: ShaderState::default(),
+            shader_entries: Vec::new(),
+            shader_preset: ShaderPreset::default(),
         };
         ui.status.volume = volume.min(MAX_VOLUME);
         ui.status.color_temperature = color_temperature.min(100);
@@ -359,12 +535,14 @@ pub fn run(
     ui_frame: Option<start_gfx::Framebuffer>,
 ) -> PlayerResult<()> {
     let t_boot = Instant::now();
+    let caps = input.as_ref().map(|device| device.caps()).unwrap_or_default();
     TERM_REQUESTED.store(false, Ordering::Relaxed);
     install_term_handlers();
     let _cpu = CpuGovernor::performance();
     let sdcard = std::env::var_os("START_SD")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard"));
+    let system_path = std::env::var_os("SYSTEM_PATH").map(PathBuf::from);
     let (system_dir, save_dir) = default_dirs(&sdcard);
     let stem = launch
         .rom
@@ -384,12 +562,57 @@ pub fn run(
         Err(e) => eprintln!("start-player: legacy SRAM migration failed: {e}"),
     }
 
+    let core_tag = launch
+        .core
+        .file_stem()
+        .map(|s| s.to_string_lossy().replace("_libretro", ""))
+        .unwrap_or_else(|| launch.system.clone());
+    let options_ctx = OptionsContext {
+        userdata: launch.userdata.clone(),
+        system: launch.system.clone(),
+        core_tag: core_tag.clone(),
+        game_stem: stem.clone(),
+    };
+    let loaded = OptionsConfig::load(&launch.userdata, &launch.system, &core_tag, &stem);
+    // Fase F: el archivo `.cht` se lee en Rust puro y los estados guardados se
+    // aplican sólo si proceden exactamente del mismo archivo.
+    let mut cheats = CheatFile::discover(&sdcard, &launch.system, &stem).unwrap_or_default();
+    let cheat_defaults: Vec<bool> = cheats.cheats.iter().map(|cheat| cheat.enabled).collect();
+    let _ = loaded.0.cheats.apply_to(&mut cheats);
+
     let t0 = Instant::now();
-    let mut core = unsafe { LibretroCore::open(&launch.core, &system_dir, &save_dir)? };
+    // Los defaults del core y sus overrides guardados se siembran dentro de
+    // `open`, siempre antes de `retro_load_game`: GET_VARIABLE nunca ve null.
+    let mut core = unsafe {
+        LibretroCore::open(
+            &launch.core,
+            &system_dir,
+            &save_dir,
+            &loaded.0.core,
+            caps.has_analog(),
+        )?
+    };
+    // `retro_init` ya ocurrió dentro de `open`: seleccionar el tipo de puerto
+    // antes de `retro_load_game` para los cores que lo cachean en la carga.
+    core.apply_controller_devices();
     let t_core = t0.elapsed();
     let t0 = Instant::now();
     RetroCore::load(&mut core, &launch.rom)?;
     let t_rom = t0.elapsed();
+    // Los trucos clásicos se entregan al core con índices contiguos antes
+    // del primer `retro_run`, igual que hace RetroArch al cargar la ROM.
+    core.apply_legacy_cheats(&cheats.cheats);
+    if !cheats.cheats.is_empty() {
+        eprintln!(
+            "start-player: {} cheats from {}",
+            cheats.cheats.len(),
+            cheats
+                .path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        );
+    }
     let t0 = Instant::now();
     if let Some(sram) = store.load_sram() {
         match RetroCore::load_save_ram(&mut core, &sram) {
@@ -401,11 +624,11 @@ pub fn run(
         }
     }
     // Algunos cores necesitan un retro_run inicial para inicializar RAM/VRAM antes de unserialize.
-    core.run_frame(ButtonMask::default());
+    run_frame_with_cheats(&mut core, &cheats.cheats, ButtonMask::default());
     let resumed = load_slot(&mut core, &store, 0);
     // Tras unserialize el buffer de video puede seguir con el frame previo (ej. boot blanco mGBA).
     // Ejecutar siempre un frame para presentar estado real restaurado/arranque real.
-    core.run_frame(ButtonMask::default());
+    run_frame_with_cheats(&mut core, &cheats.cheats, ButtonMask::default());
     let t_state = t0.elapsed();
     let t0 = Instant::now();
     let _ = core.start_audio();
@@ -432,11 +655,30 @@ pub fn run(
         eprintln!("start-player: gpu unavailable, using fbdev cpu");
     }
 
+    // Capacidades físicas reales: el mismo binario sirve para una RG34XX sin
+    // sticks y para una RG35XX H / RG40XX con analógicos y L3/R3.
+    let mut controls = loaded.0.controls.clone();
+    if loaded.1 == ConfigSource::Defaults {
+        let migrated = ControlValues::from_legacy(Store::load_controls(&sdcard, &launch.system));
+        if !migrated.is_default() {
+            controls = migrated;
+        }
+    }
     let mut pad = Pad::empty();
     pad.sync_volume();
-    pad.set_mappings(Store::load_controls(&sdcard, &launch.system));
+    pad.set_caps(caps);
+    pad.set_controls(controls);
     let mut ui = Ui::new(pad.volume(), launch.color_temperature);
     refresh_controls(&mut ui, &pad);
+    ui.frontend = loaded.0.frontend;
+    ui.shortcuts = loaded.0.shortcuts.clone();
+    ui.cheats = cheats;
+    ui.shaders = loaded.0.shaders;
+    reload_shader_preset(&mut ui, &sdcard, system_path.as_deref());
+    ui.options.loaded_from = loaded.1;
+    apply_frontend_live(&ui.frontend, &mut gpu);
+    apply_shader_live(&ui, &mut gpu, true);
+    core.apply_controller_devices();
     if resumed {
         ui.set_message("Reanudado", Instant::now());
     }
@@ -466,10 +708,11 @@ pub fn run(
     let mut power_held_since: Option<Instant> = None;
     let mut power_modal_triggered = false;
     let mut power_return_menu = false;
-    // M is a modifier held across frames: short press opens Menu, M+D-pad
-    // adjusts an OSD level and consumes the press.
-    let mut menu_held = pad.hotkeys().menu;
-    let mut menu_combo_used = false;
+    // `M` es modificador: suelto abre el menú; con otro botón ejecuta un atajo.
+    let mut combos = ComboEngine::new(ui.shortcuts.clone());
+    // Un solo `swap` por ciclo del Pacer: FF ejecuta varios `retro_run` antes
+    // de presentar. `audio=false` por defecto evita saturar el ring de ALSA.
+    let mut ff = FfState::new(ui.frontend.max_ff_speed, ui.shortcuts.ff_audio);
     write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
     eprintln!(
         "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
@@ -486,7 +729,7 @@ pub fn run(
     // frame aún, ejecutar uno más antes de presentar.
     let (mut pixels, mut fw, mut fh) = RetroCore::video(&core);
     if pixels.is_empty() || fw == 0 || fh == 0 {
-        core.run_frame(ButtonMask::default());
+        run_frame_with_cheats(&mut core, &ui.cheats.cheats, ButtonMask::default());
         let (p, w, h) = RetroCore::video(&core);
         pixels = p;
         fw = w;
@@ -497,7 +740,7 @@ pub fn run(
         if let Some(g) = &mut gpu {
             g.present(pixels, fw, fh, aspect);
         } else {
-            crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+            crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
             game_frame.apply_color_temperature(ui.status.color_temperature);
             if let Some(device) = presenter.as_mut() {
                 device.present(&game_frame)?;
@@ -521,6 +764,7 @@ pub fn run(
         samples.clear();
         if let Some(device) = input.as_mut() {
             device.poll(&mut samples);
+            pad.set_analog_axes(device.analog_axes());
         } else {
             break;
         }
@@ -575,6 +819,7 @@ pub fn run(
         for (button, down) in &samples {
             let was_menu = pad.hotkeys().menu;
             let was_power = pad.hotkeys().power;
+            let menu_held = combos.modifier_held();
 
             // Pantalla de apagado: el juego queda pausado y sólo navegan
             // Up/Down, A y B. Power se absorbe para no reabrir ni cancelar.
@@ -609,6 +854,7 @@ pub fn run(
                             ui.power_countdown = None;
                             power_modal_triggered = false;
                             pad.clear();
+                            combos.clear();
                             repeat = None;
                             core.set_input(0, ButtonMask::default());
                             if !power_return_menu {
@@ -625,18 +871,16 @@ pub fn run(
             // M down only arms the modifier; Menu opens on M up if no combo ran.
             if *button == Button::Menu {
                 pad.apply_event(*button, *down);
+                combos.process(*button, *down);
                 if *down && !was_menu {
-                    menu_held = true;
-                    menu_combo_used = false;
                     if ui.controls_mode && ui.capturing {
                         ui.capturing = false;
                     }
                     pad.clear_directionals();
                     repeat = None;
                 } else if !*down && was_menu {
-                    let combo = menu_combo_used;
-                    menu_held = false;
-                    menu_combo_used = false;
+                    let combo = combos.menu_combo_used();
+                    combos.clear();
                     pad.clear_directionals();
                     repeat = None;
                     if !combo {
@@ -646,33 +890,45 @@ pub fn run(
                 continue;
             }
 
-            // M + D-pad: brillo con Arriba/Abajo, temperatura con Izq/Der.
-            // El D-pad no llega al core mientras M está sostenido.
-            if menu_held && button.is_directional() {
-                if *down {
-                    menu_combo_used = true;
-                    apply_menu_combo(&mut ui, *button, now, &launch.userdata);
+            // Cualquier combinación con M se consume aquí: ni llega al core ni
+            // abre el menú al soltar M. El motor decide la acción configurada.
+            if let Some((action, pressed)) = combos.process(*button, *down) {
+                pad.clear_button(*button);
+                let quit = apply_shortcut(
+                    action,
+                    pressed,
+                    *button,
+                    &mut ui,
+                    &mut pad,
+                    &mut core,
+                    &store,
+                    &mut gpu,
+                    &launch.userdata,
+                    &sdcard_root,
+                    &launch.system,
+                    &mut ff,
+                    now,
+                )?;
+                if pressed && action.is_repeatable() {
                     repeat = Some(Repeat {
                         button: *button,
                         next: now + REPEAT_FIRST,
                     });
-                } else if matches!(repeat, Some(Repeat { button: active, .. }) if active == *button)
-                {
+                } else if !pressed {
                     repeat = None;
+                }
+                if quit {
+                    pad.clear();
+                    core.set_input(0, ButtonMask::default());
+                    eprintln!("start-player: Save & Quit chord; saving resume.state and .sav");
+                    voluntary_quit = true;
+                    break 'main;
                 }
                 continue;
             }
 
-            // `M + Y` sale del juego como `[Y] EXIT`, sin dejar que ese Y se
-            // cuele en la máscara del core. El resto de combinaciones con M
-            // (D-pad, menú) siguen funcionando igual.
-            let exit = apply_or_exit(&mut pad, menu_held, &mut menu_combo_used, *button, *down);
-            if exit {
-                pad.clear();
-                core.set_input(0, ButtonMask::default());
-                eprintln!("start-player: M+Y exit chord; saving resume.state and .sav");
-                voluntary_quit = true;
-                break 'main;
+            if menu_held && combos.is_consumed(*button) {
+                continue;
             }
             if *button == Button::Power {
                 if *down && !was_power {
@@ -687,6 +943,9 @@ pub fn run(
                     power_modal_triggered = false;
                 }
             }
+            // Los botones que no son atajos siguen el camino histórico:
+            // llegan al core, ajustan volumen y alimentan la repetición.
+            pad.apply_event(*button, *down);
             if *down && is_repeatable(*button) {
                 repeat = Some(Repeat {
                     button: *button,
@@ -707,44 +966,29 @@ pub fn run(
                 );
             }
 
-            if ui.menu && !menu_held && *down {
+            if ui.menu && !combos.modifier_held() && *down {
                 if ui.controls_mode && ui.capturing {
                     if !matches!(
                         button,
                         Button::Menu | Button::Power | Button::VolumeUp | Button::VolumeDown
                     ) {
-                        let mut map = *pad.mappings();
-                        if ui.controls_selected < 14 {
-                            let logicals = [
-                                Button::A,
-                                Button::B,
-                                Button::X,
-                                Button::Y,
-                                Button::L1,
-                                Button::R1,
-                                Button::L2,
-                                Button::R2,
-                                Button::Start,
-                                Button::Select,
-                                Button::Up,
-                                Button::Down,
-                                Button::Left,
-                                Button::Right,
-                            ];
-                            let target_logical = logicals[ui.controls_selected];
-                            if let Some(phys_idx) = crate::input::DEFAULT_MAPPINGS
+                        let visible = pad.controls().visible_slots(pad.caps());
+                        if ui.controls_selected < visible {
+                            let mut controls = pad.controls().clone();
+                            let target_logical = controls.mappings[ui.controls_selected].logical;
+                            if let Some(phys_idx) = crate::input::default_mappings()
                                 .iter()
                                 .position(|m| m.physical == *button)
                             {
-                                let old_logical_of_pressed = map[phys_idx];
-                                for (j, slot) in map.iter_mut().enumerate() {
-                                    if *slot == target_logical && j != phys_idx {
-                                        *slot = old_logical_of_pressed;
+                                let old_logical_of_pressed = controls.mappings[phys_idx].logical;
+                                for (slot, mapping) in controls.mappings.iter_mut().enumerate() {
+                                    if slot != phys_idx && mapping.logical == target_logical {
+                                        mapping.logical = old_logical_of_pressed;
                                     }
                                 }
-                                map[phys_idx] = target_logical;
-                                pad.set_mappings(map);
-                                let _ = Store::save_controls(&sdcard_root, &system_tag, &map);
+                                controls.mappings[phys_idx].logical = target_logical;
+                                pad.set_controls(controls);
+                                ui.options.dirty = true;
                                 refresh_controls(&mut ui, &pad);
                                 ui.set_message("Mapped", now);
                             }
@@ -766,7 +1010,20 @@ pub fn run(
                         break 'main;
                     }
                 } else if ui.settings_mode {
-                    if handle_settings_action(*button, &mut ui, &mut pad, now)? {
+                    if handle_settings_action(
+                        *button,
+                        &mut ui,
+                        &mut pad,
+                        now,
+                        &options_ctx,
+                        &mut gpu,
+                        &mut core,
+                        &mut combos,
+                        &sdcard_root,
+                        system_path.as_deref(),
+                        &mut ff,
+                        &cheat_defaults,
+                    )? {
                         voluntary_quit = true;
                         break 'main;
                     }
@@ -779,6 +1036,11 @@ pub fn run(
                     now,
                     &sdcard_root,
                     &system_tag,
+                    &options_ctx,
+                    &mut gpu,
+                    &mut combos,
+                    &mut ff,
+                    &cheat_defaults,
                 )? {
                     voluntary_quit = true;
                     break 'main;
@@ -810,6 +1072,7 @@ pub fn run(
             write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
             core.set_input(0, ButtonMask::default());
             pad.clear();
+            combos.clear();
             repeat = None;
             core.stop_audio();
             if let Some(mut g) = gpu.take() {
@@ -908,8 +1171,16 @@ pub fn run(
         if let Some(active) = repeat.as_mut() {
             if now >= active.next {
                 active.next = now + REPEAT_NEXT;
-                if menu_held {
-                    apply_menu_combo(&mut ui, active.button, now, &launch.userdata);
+                if combos.modifier_held() && combos.is_consumed(active.button) {
+                    let action = combos.repeat_action(active.button);
+                    let fake = match action {
+                        ShortcutAction::BrightnessUp => Button::Up,
+                        ShortcutAction::BrightnessDown => Button::Down,
+                        ShortcutAction::TemperatureUp => Button::Right,
+                        ShortcutAction::TemperatureDown => Button::Left,
+                        _ => active.button,
+                    };
+                    apply_menu_combo(&mut ui, fake, now, &launch.userdata);
                 } else if ui.menu && !ui.capturing {
                     let quit = if ui.controls_mode {
                         handle_controls_action(
@@ -921,7 +1192,20 @@ pub fn run(
                             &system_tag,
                         )?
                     } else if ui.settings_mode {
-                        handle_settings_action(active.button, &mut ui, &mut pad, now)?
+                        handle_settings_action(
+                            active.button,
+                            &mut ui,
+                            &mut pad,
+                            now,
+                            &options_ctx,
+                            &mut gpu,
+                            &mut core,
+                            &mut combos,
+                            &sdcard_root,
+                            system_path.as_deref(),
+                            &mut ff,
+                            &cheat_defaults,
+                        )?
                     } else {
                         handle_menu_action(
                             active.button,
@@ -932,6 +1216,11 @@ pub fn run(
                             now,
                             &sdcard_root,
                             &system_tag,
+                            &options_ctx,
+                            &mut gpu,
+                            &mut combos,
+                            &mut ff,
+                            &cheat_defaults,
                         )?
                     };
                     if quit {
@@ -947,7 +1236,7 @@ pub fn run(
                 // Capturar frame del juego antes de que el menú UI tome fbdev.
                 let (pixels, fw, fh) = RetroCore::video(&core);
                 let aspect = RetroCore::geometry(&core).aspect_ratio;
-                crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
                 // Una sola copia del fondo limpio y una sola lectura de ajustes.
                 ui.menu_backdrop = game_frame.pixels().to_vec();
                 let prefs = UserSettings::load(&launch.userdata).unwrap_or_default();
@@ -970,9 +1259,11 @@ pub fn run(
             }
             ui.menu = !ui.menu;
             ui.settings_mode = false;
+            ui.options.leave();
             ui.controls_mode = false;
             ui.capturing = false;
             pad.clear();
+            combos.clear();
             core.set_input(0, ButtonMask::default());
             if !ui.menu {
                 // Reabrir GPU al volver al juego.
@@ -982,6 +1273,7 @@ pub fn run(
         }
 
         ui.refresh(now);
+        pad.tick_turbo(now);
         let pv = pad.volume();
         if pv != ui.status.volume {
             ui.status.volume = pv;
@@ -999,7 +1291,7 @@ pub fn run(
                     // Congelar el frame actual para dibujar el modal encima.
                     let (pixels, fw, fh) = RetroCore::video(&core);
                     let aspect = RetroCore::geometry(&core).aspect_ratio;
-                    crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                    crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
                     ui.menu_backdrop = game_frame.pixels().to_vec();
                     if let Some(mut g) = gpu.take() {
                         g.close();
@@ -1008,6 +1300,7 @@ pub fn run(
                 ui.power_modal = Some(0);
                 ui.power_countdown = countdown_for(PowerChoice::PowerOff, now);
                 pad.clear();
+                combos.clear();
                 repeat = None;
                 core.set_input(0, ButtonMask::default());
                 eprintln!("start-player: power held for 1.5s; opening power screen");
@@ -1065,7 +1358,7 @@ pub fn run(
                 ui.preview_key = want_preview;
             }
             let (battery_percentage, clock, _) = ui.menu_prefs.unwrap_or_default();
-            let menu = InGameMenu {
+            let mut menu = InGameMenu {
                 title: &launch.game,
                 system: &system_tag,
                 selected: ui.selected,
@@ -1084,7 +1377,146 @@ pub fn run(
                 controls: &controls_view,
                 controls_selected: ui.controls_selected,
                 capturing: ui.capturing,
+                options: None,
             };
+            // Las filas del core se derivan del modelo normalizado; la vista
+            // de render sigue siendo pura (sólo recibe slices prestados).
+            let emulator_rows = if ui.settings_mode
+                && ui.options.screen == OptionsScreen::Emulator
+            {
+                visible_rows(
+                    core.core_options(),
+                    core.core_categories(),
+                    ui.options.category.as_deref(),
+                )
+            } else {
+                Vec::new()
+            };
+            let shortcut_values: Vec<String> = (0..SHORTCUT_ITEMS.len())
+                .map(|index| ui.shortcuts.label(index))
+                .collect();
+            let (cheat_labels, cheat_values) = cheats_rows(&ui.cheats);
+            let (shader_labels, shader_values) = shaders_rows(&ui);
+            let param_rows = ui.shader_preset.parameter_rows();
+            let shader_param_labels: Vec<String> = param_rows
+                .iter()
+                .map(|(label, _, _)| label.clone())
+                .collect();
+            let shader_param_values: Vec<String> = param_rows
+                .iter()
+                .map(|(_, value, _)| value.clone())
+                .collect();
+            let cheat_detail = match &ui.cheats.path {
+                Some(path) => format!("Loaded: {}", path.display()),
+                None => format!(
+                    "Expected: {}",
+                    CheatFile::expected_path(
+                        &sdcard_root,
+                        &options_ctx.system,
+                        &options_ctx.game_stem,
+                    )
+                    .display()
+                ),
+            };
+            let labels: Vec<&str> = match ui.options.screen {
+                OptionsScreen::Cheats => cheat_labels.iter().map(String::as_str).collect(),
+                OptionsScreen::Shaders => shader_labels.iter().map(String::as_str).collect(),
+                OptionsScreen::ShaderParameters => {
+                    shader_param_labels.iter().map(String::as_str).collect()
+                }
+                OptionsScreen::Frontend => FRONTEND_ITEMS.to_vec(),
+                OptionsScreen::Shortcuts => SHORTCUT_ITEMS.to_vec(),
+                OptionsScreen::SaveChanges => SAVE_CHANGES_ITEMS.to_vec(),
+                OptionsScreen::Emulator if emulator_rows.is_empty() => {
+                    vec!["This core has no options."]
+                }
+                OptionsScreen::Emulator => {
+                    emulator_rows.iter().map(|row| row.label.as_str()).collect()
+                }
+                _ => Vec::new(),
+            };
+            let values: Vec<&str> = match ui.options.screen {
+                OptionsScreen::Cheats => cheat_values.iter().map(String::as_str).collect(),
+                OptionsScreen::Shaders => shader_values.iter().map(String::as_str).collect(),
+                OptionsScreen::ShaderParameters => {
+                    shader_param_values.iter().map(String::as_str).collect()
+                }
+                OptionsScreen::Frontend => (0..FRONTEND_ITEMS.len())
+                    .map(|i| ui.frontend.label(i))
+                    .collect(),
+                OptionsScreen::Shortcuts => shortcut_values.iter().map(String::as_str).collect(),
+                OptionsScreen::Emulator => emulator_rows
+                    .iter()
+                    .map(|row| {
+                        if row.kind == OptionRowKind::Value {
+                            row.value.as_str()
+                        } else {
+                            ""
+                        }
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let kinds: Vec<start_ui::InGameOptionRowKind> = match ui.options.screen {
+                OptionsScreen::Emulator if emulator_rows.is_empty() => {
+                    vec![start_ui::InGameOptionRowKind::Text]
+                }
+                OptionsScreen::Emulator => emulator_rows
+                    .iter()
+                    .map(|row| match row.kind {
+                        OptionRowKind::Value => start_ui::InGameOptionRowKind::Value,
+                        OptionRowKind::Category => start_ui::InGameOptionRowKind::Category,
+                    })
+                    .collect(),
+                OptionsScreen::Shaders if ui.shader_entries.is_empty() => {
+                    vec![start_ui::InGameOptionRowKind::Text]
+                }
+                OptionsScreen::Shaders => (0..SHADER_ITEMS.len())
+                    .map(|index| {
+                        if index == SHADER_ITEMS.len() - 1 {
+                            start_ui::InGameOptionRowKind::Category
+                        } else {
+                            start_ui::InGameOptionRowKind::Value
+                        }
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let detail = if ui.options.screen == OptionsScreen::Cheats {
+                cheat_detail.as_str()
+            } else if ui.options.screen == OptionsScreen::ShaderParameters {
+                "Left / Right to adjust · B to go back"
+            } else {
+                ui.options.loaded_from.description()
+            };
+            let confirmation = ui.options.confirmation.as_deref();
+            let options_view = if ui.settings_mode
+                && matches!(
+                    ui.options.screen,
+                    OptionsScreen::Frontend
+                    | OptionsScreen::Emulator
+                    | OptionsScreen::Shaders
+                    | OptionsScreen::ShaderParameters
+                    | OptionsScreen::Shortcuts
+                    | OptionsScreen::Cheats
+                    | OptionsScreen::SaveChanges
+                )
+            {
+                Some(start_ui::InGameOptionsView {
+                    screen: ui.options.screen.as_str(),
+                    labels: &labels,
+                    values: &values,
+                    selected: ui.options.selected,
+                    detail,
+                    confirmation,
+                    kinds: &kinds,
+                    now,
+                    marquee_started: ui.options.marquee_started,
+                })
+            } else {
+                None
+            };
+            menu.options = options_view.as_ref();
             render_in_game(&mut game_frame, text, &menu, &layout);
             if let Some((kind, value)) = ui.osd.visible(now) {
                 draw_osd(&mut game_frame, &layout, kind, value);
@@ -1099,11 +1531,24 @@ pub fn run(
             // Pacer adaptativo (slot-style) gobierna cadencia; swap_took indica bloqueo real.
             pacer.wait();
             let t0 = Instant::now();
-            core.set_input(0, pad.mask());
-            core.run_frame(pad.mask());
+            let axes = pad.analog_axes();
+            core.set_analog(0, 0, axes[0][0], axes[0][1]);
+            core.set_analog(0, 1, axes[1][0], axes[1][1]);
+            // FF ejecuta varios retro_run por ciclo del Pacer, pero la imagen
+            // se present una sola vez. No se toca `Pacer` ni `audio.rs`.
+            for _ in 0..ff.frames() {
+                core.set_input(0, pad.mask());
+                run_frame_with_cheats(&mut core, &ui.cheats.cheats, pad.mask());
+            }
             let t1 = Instant::now();
             let dt_scale = (pacer.period().as_secs_f64() / nominal_secs).clamp(0.98, 1.02);
-            core.pump_audio(pad.volume(), dt_scale);
+            if !ff.active() || ff.audio {
+                core.pump_audio(pad.volume(), dt_scale);
+            } else {
+                // Se descartan las muestras generadas por los `retro_run`
+                // extra sin tocar `audio.rs`: FF sin audio es el default.
+                let _ = core.take_audio();
+            }
             let t2 = Instant::now();
             let (pixels, fw, fh) = RetroCore::video(&core);
             let aspect = RetroCore::geometry(&core).aspect_ratio;
@@ -1115,20 +1560,21 @@ pub fn run(
                 if let Some((kind, value)) = osd {
                     // Mientras el OSD está visible se compone en CPU sobre el
                     // frame ya escalado; el shader GPU aplica después el tinte.
-                    crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                    crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
                     draw_osd(&mut game_frame, &layout, kind, value);
                     let screen_aspect = game_frame.width() as f32 / game_frame.height() as f32;
-                    g.present(
+                    g.present_with_active_shader(
                         game_frame.pixels(),
                         game_frame.width(),
                         game_frame.height(),
                         screen_aspect,
+                        1.0,
                     );
                 } else {
-                    g.present(pixels, fw, fh, aspect);
+                    g.present_with_active_shader(pixels, fw, fh, aspect, 1.0);
                 }
             } else {
-                crate::video::blit_nearest(pixels, fw, fh, aspect, &mut game_frame);
+                crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
                 if let Some((kind, value)) = osd {
                     draw_osd(&mut game_frame, &layout, kind, value);
                 }
@@ -1236,6 +1682,171 @@ pub fn run(
     Ok(())
 }
 
+/// Contexto inmutable para las acciones de `Options` dentro del bucle.
+struct OptionsContext {
+    userdata: PathBuf,
+    system: String,
+    core_tag: String,
+    game_stem: String,
+}
+
+/// Captura PNG del frame actual del core. Codificador propio en `persist.rs`:
+/// ni `screenshot` de NextUI ni procesos externos.
+fn save_screenshot(
+    core: &impl RetroCore,
+    sdcard: &Path,
+    system: &str,
+    now: Instant,
+) -> std::io::Result<PathBuf> {
+    let (pixels, width, height) = RetroCore::video(core);
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for pixel in pixels {
+        rgb.push((*pixel >> 16) as u8);
+        rgb.push((*pixel >> 8) as u8);
+        rgb.push(*pixel as u8);
+    }
+    let png = png_rgb(width, height, &rgb);
+    let dir = sdcard.join(".system/h700/screenshots");
+    std::fs::create_dir_all(&dir)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::from_secs(now.elapsed().as_secs()))
+        .as_millis();
+    let path = dir.join(format!("{}-{stamp}.png", crate::persist::safe_name(system)));
+    crate::persist::atomic_write(&path, &png)?;
+    Ok(path)
+}
+
+/// Ejecuta un atajo `M + botón`. Devuelve `true` cuando hay que salir del juego
+/// guardando el estado, como hacía históricamente `M + Y`.
+#[allow(clippy::too_many_arguments)]
+fn apply_shortcut(
+    action: ShortcutAction,
+    pressed: bool,
+    button: Button,
+    ui: &mut Ui,
+    pad: &mut Pad,
+    core: &mut LibretroCore,
+    store: &Store,
+    gpu: &mut Option<crate::gpu::Gpu>,
+    userdata: &Path,
+    sdcard: &Path,
+    system: &str,
+    ff: &mut FfState,
+    now: Instant,
+) -> PlayerResult<bool> {
+    if !pressed && action != ShortcutAction::HoldFf {
+        return Ok(false);
+    }
+    match action {
+        ShortcutAction::BrightnessUp | ShortcutAction::BrightnessDown => {
+            let direction = if action == ShortcutAction::BrightnessUp {
+                Button::Up
+            } else {
+                Button::Down
+            };
+            apply_menu_combo(ui, direction, now, userdata);
+        }
+        ShortcutAction::TemperatureUp | ShortcutAction::TemperatureDown => {
+            let direction = if action == ShortcutAction::TemperatureUp {
+                Button::Right
+            } else {
+                Button::Left
+            };
+            apply_menu_combo(ui, direction, now, userdata);
+        }
+        ShortcutAction::SaveState => {
+            match save_slot(core, store, ui.slot.max(1)) {
+                Ok(()) => {
+                    ui.invalidate_preview();
+                    ui.set_message(format!("Saved slot {}", ui.slot), now);
+                }
+                Err(error) => ui.set_message(format!("Save failed: {error}"), now),
+            }
+        }
+        ShortcutAction::LoadState => {
+            if load_slot(core, store, ui.slot.max(1)) {
+                ui.invalidate_preview();
+                ui.set_message(format!("Loaded slot {}", ui.slot), now);
+            } else {
+                ui.set_message("No state", now);
+            }
+        }
+        ShortcutAction::ResetGame => {
+            // El siguiente ciclo del Pacer ejecuta y presenta el frame reseteado.
+            RetroCore::reset(core);
+            ui.invalidate_preview();
+            ui.set_message("Reset", now);
+        }
+        ShortcutAction::SaveAndQuit => {
+            if let Err(error) = save_resume(core, store) {
+                eprintln!("start-player: Save & Quit failed: {error}");
+            }
+            let _ = (sdcard, system);
+            return Ok(true);
+        }
+        ShortcutAction::CycleScaling | ShortcutAction::CycleEffect => {
+            let index = if action == ShortcutAction::CycleScaling { 0 } else { 2 };
+            let next = (ui.frontend.raw(index) + 1) % FRONTEND_LABELS[index].len();
+            ui.frontend.set(index, next);
+            ui.options.dirty = true;
+            apply_frontend_live(&ui.frontend, gpu);
+            ui.set_message(FRONTEND_LABELS[index][next], now);
+        }
+        ShortcutAction::ToggleFf => {
+            if pressed {
+                ff.enabled = !ff.enabled;
+                ff.hold = false;
+                ff.audio = ui.shortcuts.ff_audio;
+                ui.set_message(if ff.enabled { "FF on" } else { "FF off" }, now);
+            }
+        }
+        ShortcutAction::HoldFf => {
+            ff.hold = pressed;
+            ff.audio = ui.shortcuts.ff_audio;
+            if pressed {
+                ui.set_message("FF hold", now);
+            }
+        }
+        ShortcutAction::Screenshot => {
+            if pressed {
+                match save_screenshot(core, sdcard, system, now) {
+                    Ok(path) => ui.set_message(
+                        format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                        now,
+                    ),
+                    Err(error) => ui.set_message(format!("Screenshot failed: {error}"), now),
+                }
+            }
+        }
+        ShortcutAction::None => {
+            let _ = (button, pad);
+        }
+    }
+    Ok(false)
+}
+
+/// Aplica en tiempo real las opciones seguras de `Frontend`.
+/// El camino por defecto es el histórico: `Aspect` + `Sharp`, sin tocar
+/// `Pacer`, `audio.rs` ni el bucle de `retro_run`.
+fn apply_frontend_live(values: &FrontendValues, gpu: &mut Option<crate::gpu::Gpu>) {
+    if let Some(g) = gpu.as_mut() {
+        g.set_frontend_options(
+            values.screen_sharpness == 1,
+            values.screen_scaling,
+            values.screen_effect,
+        );
+    }
+    let mode = match values.cpu_speed {
+        0 => CpuMode::Auto,
+        2 => CpuMode::Powersave,
+        _ => CpuMode::Performance,
+    };
+    if let Err(error) = governor::apply(mode) {
+        eprintln!("start-player: cannot apply frontend CPU speed {mode:?}: {error}");
+    }
+}
+
 fn is_repeatable(button: Button) -> bool {
     matches!(
         button,
@@ -1330,12 +1941,19 @@ fn handle_menu_action(
     now: Instant,
     sdcard: &std::path::Path,
     system: &str,
+    options_ctx: &OptionsContext,
+    gpu: &mut Option<crate::gpu::Gpu>,
+    combos: &mut ComboEngine,
+    ff: &mut FfState,
+    cheat_defaults: &[bool],
 ) -> PlayerResult<bool> {
     if ui.controls_mode {
         return handle_controls_action(button, ui, pad, now, sdcard, system);
     }
     if ui.settings_mode {
-        return handle_settings_action(button, ui, pad, now);
+        return handle_settings_action(
+            button, ui, pad, now, options_ctx, gpu, core, combos, sdcard, None, ff, cheat_defaults,
+        );
     }
     let slots = IN_GAME_ITEMS.len();
     match button {
@@ -1443,24 +2061,359 @@ fn handle_menu_action(
 
 /// Subpantalla `Settings`. Sólo `Controls` cambia de pantalla; el resto de
 /// entradas quedan como espacios reservados y no tocan audio, Pacer ni guardados.
+/// Mueve una opción del core al siguiente valor válido. Devuelve `true` si
+/// cambió, para marcar `dirty` y activar `GET_VARIABLE_UPDATE`.
+fn step_core_option(core: &mut LibretroCore, key: &str, delta: i32) -> bool {
+    let next = core
+        .core_options()
+        .iter()
+        .find(|option| option.key == key)
+        .and_then(|option| next_value(option, delta))
+        .map(str::to_owned);
+    match next {
+        Some(value) => {
+            core.set_option(key, &value);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Subpantalla `Emulator`: categorías V2, filas visibles y selector compartido.
+fn handle_emulator_action(
+    button: Button,
+    ui: &mut Ui,
+    pad: &mut Pad,
+    core: &mut LibretroCore,
+) -> PlayerResult<bool> {
+    let rows = visible_rows(
+        core.core_options(),
+        core.core_categories(),
+        ui.options.category.as_deref(),
+    );
+    match button {
+        Button::Up => ui.options.move_selection(true, rows.len()),
+        Button::Down => ui.options.move_selection(false, rows.len()),
+        Button::B | Button::Menu => {
+            if ui.options.category.is_some() {
+                ui.options.leave_category();
+            } else {
+                ui.options.enter(OptionsScreen::Settings);
+            }
+        }
+        Button::Y => return Ok(true),
+        Button::VolumeUp | Button::VolumeDown => adjust_volume(button, ui, pad),
+        Button::A => {
+            if let Some(row) = rows.get(ui.options.selected) {
+                if row.kind == OptionRowKind::Category {
+                    ui.options.enter_category(&row.key);
+                } else if step_core_option(core, &row.key, 1) {
+                    ui.options.dirty = true;
+                }
+            }
+        }
+        Button::Left | Button::Right => {
+            if let Some(row) = rows.get(ui.options.selected) {
+                if row.kind == OptionRowKind::Value {
+                    let delta = if button == Button::Left { -1 } else { 1 };
+                    if step_core_option(core, &row.key, delta) {
+                        ui.options.dirty = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_settings_action(
     button: Button,
     ui: &mut Ui,
     pad: &mut Pad,
     now: Instant,
+    ctx: &OptionsContext,
+    gpu: &mut Option<crate::gpu::Gpu>,
+    core: &mut LibretroCore,
+    combos: &mut ComboEngine,
+    sdcard: &Path,
+    system_path: Option<&Path>,
+    ff: &mut FfState,
+    cheat_defaults: &[bool],
 ) -> PlayerResult<bool> {
+    if ui.options.screen == OptionsScreen::Emulator {
+        return handle_emulator_action(button, ui, pad, core);
+    }
+    if ui.options.screen != OptionsScreen::Settings {
+        let len = match ui.options.screen {
+            OptionsScreen::Cheats => ui.cheats.cheats.len().max(1),
+            OptionsScreen::Frontend => FRONTEND_ITEMS.len(),
+            OptionsScreen::Shortcuts => SHORTCUT_ITEMS.len(),
+            OptionsScreen::SaveChanges => SAVE_CHANGES_ITEMS.len(),
+            OptionsScreen::Shaders if !ui.shader_entries.is_empty() => SHADER_ITEMS.len(),
+            OptionsScreen::ShaderParameters => ui.shader_preset.parameter_rows().len().max(1),
+            _ => 1,
+        };
+        match button {
+            Button::Up => ui.options.move_selection(true, len),
+            Button::Down => ui.options.move_selection(false, len),
+            Button::B | Button::Menu => {
+                let back = if ui.options.screen == OptionsScreen::ShaderParameters {
+                    OptionsScreen::Shaders
+                } else {
+                    OptionsScreen::Settings
+                };
+                ui.options.enter(back);
+                ui.settings_mode = true;
+            }
+            Button::Y => return Ok(true),
+            Button::VolumeUp | Button::VolumeDown => adjust_volume(button, ui, pad),
+            Button::A if ui.options.screen == OptionsScreen::SaveChanges => {
+                let action = match ui.options.selected {
+                    0 => SaveChangesAction::SaveForConsole,
+                    1 => SaveChangesAction::SaveForGame,
+                    _ => SaveChangesAction::RestoreDefaults,
+                };
+                let config = OptionsConfig {
+                    frontend: ui.frontend,
+                    core: core.core_option_map(),
+                    shaders: ui
+                        .shader_preset
+                        .capture_state(&ui.shaders.file, &ui.shaders),
+                    cheats: CheatState::from_file(&ui.cheats),
+                    controls: pad.controls().clone(),
+                    shortcuts: ui.shortcuts.clone(),
+                    save_changes: crate::options::SaveChangesState {
+                        last_action: action.label().to_owned(),
+                    },
+                };
+                let result = match action {
+                    SaveChangesAction::SaveForConsole => config.save_for_console(
+                        &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
+                    ),
+                    SaveChangesAction::SaveForGame => config.save_atomic(
+                        &OptionsConfig::game_path(
+                            &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
+                        ),
+                    ),
+                    SaveChangesAction::RestoreDefaults => {
+                        let removed = OptionsConfig::restore_active(
+                            &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
+                            ui.options.loaded_from,
+                        );
+                        if removed.is_ok() {
+                            ui.frontend = FrontendValues::default();
+                            ui.shortcuts = ShortcutValues::default();
+                            combos.set_values(ui.shortcuts.clone());
+                            ff.enabled = false;
+                            ff.hold = false;
+                            ff.audio = ui.shortcuts.ff_audio;
+                            pad.reset_mappings();
+                            for (cheat, enabled) in
+                                ui.cheats.cheats.iter_mut().zip(cheat_defaults)
+                            {
+                                cheat.enabled = *enabled;
+                            }
+                            core.apply_legacy_cheats(&ui.cheats.cheats);
+                            refresh_controls(ui, pad);
+                            // Re-siembra los defaults del núcleo y activa
+                            // GET_VARIABLE_UPDATE para que el core los lea.
+                            core.restore_core_defaults();
+                            ui.shaders = crate::options::ShaderState::default();
+                            reload_shader_preset(ui, sdcard, system_path);
+                            ui.options.loaded_from = ConfigSource::Defaults;
+                            ui.options.dirty = false;
+                            apply_frontend_live(&ui.frontend, gpu);
+                            apply_shader_live(ui, gpu, true);
+                        }
+                        removed
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        if action != SaveChangesAction::RestoreDefaults {
+                            ui.options.dirty = false;
+                            ui.options.loaded_from = if action == SaveChangesAction::SaveForConsole {
+                                ConfigSource::Console
+                            } else {
+                                ConfigSource::Game
+                            };
+                        }
+                        ui.options.confirmation = Some(action.confirmation().to_owned());
+                    }
+                    Err(error) => ui.options.confirmation = Some(format!("Error: {error}")),
+                }
+            }
+            Button::Left | Button::Right if ui.options.screen == OptionsScreen::Frontend => {
+                let index = ui.options.selected.min(FRONTEND_ITEMS.len() - 1);
+                let current = ui.frontend.raw(index);
+                let delta = if button == Button::Left { -1 } else { 1 };
+                let next = ui.options.step_value(delta, FRONTEND_LABELS[index].len(), current);
+                ui.frontend.set(index, next);
+                apply_frontend_live(&ui.frontend, gpu);
+            }
+            Button::A | Button::Left | Button::Right
+                if ui.options.screen == OptionsScreen::Cheats =>
+            {
+                let count = ui.cheats.cheats.len();
+                if count > 0 {
+                    let index = ui.options.selected.min(count - 1);
+                    let enabled = match button {
+                        Button::Left => false,
+                        Button::Right => true,
+                        _ => !ui.cheats.cheats[index].enabled,
+                    };
+                    ui.cheats.cheats[index].enabled = enabled;
+                    // Los trucos clásicos se reenvían ya; los RAM se
+                    // reescriben antes del próximo `retro_run`.
+                    core.apply_legacy_cheats(&ui.cheats.cheats);
+                    ui.options.dirty = true;
+                    ui.set_message(
+                        format!(
+                            "{}: {}",
+                            cheats_rows(&ui.cheats).0[index],
+                            if enabled { VALUE_ON } else { VALUE_OFF }
+                        ),
+                        now,
+                    );
+                }
+            }
+            Button::A | Button::Left | Button::Right if ui.options.screen == OptionsScreen::Shaders => {
+                let index = ui.options.selected.min(SHADER_ITEMS.len() - 1);
+                let delta = if button == Button::Left { -1 } else { 1 };
+                match index {
+                    0 => {
+                        let count = ui.shader_entries.len();
+                        if count > 0 {
+                            let current = ui
+                                .shader_entries
+                                .iter()
+                                .position(|entry| entry.id() == ui.shaders.file)
+                                .map(|position| position as i32)
+                                .unwrap_or(-1);
+                            let next = (current + delta).rem_euclid(count as i32) as usize;
+                            let id = ui.shader_entries[next].id();
+                            ui.shaders.select(&id);
+                            reload_shader_preset(ui, sdcard, system_path);
+                            apply_shader_live(ui, gpu, true);
+                            ui.options.dirty = true;
+                        }
+                    }
+                    1 => {
+                        let passes = match delta {
+                            -1 => ui.shaders.passes.saturating_sub(1),
+                            _ => (ui.shaders.passes + 1).min(MAX_SHADER_PASSES as u8),
+                        };
+                        if passes != ui.shaders.passes {
+                            ui.shaders.set_passes(passes);
+                            reload_shader_preset(ui, sdcard, system_path);
+                            apply_shader_live(ui, gpu, true);
+                            ui.options.dirty = true;
+                        }
+                    }
+                    2 => {
+                        ui.shaders.cycle_filter(delta);
+                        reload_shader_preset(ui, sdcard, system_path);
+                        apply_shader_live(ui, gpu, true);
+                        ui.options.dirty = true;
+                    }
+                    3..=5 => {
+                        ui.shaders.cycle_scale(index - 3, delta);
+                        reload_shader_preset(ui, sdcard, system_path);
+                        apply_shader_live(ui, gpu, true);
+                        ui.options.dirty = true;
+                    }
+                    6 => {
+                        ui.options.enter(OptionsScreen::ShaderParameters);
+                        ui.settings_selected = 2;
+                    }
+                    _ => {}
+                }
+            }
+            Button::A | Button::Left | Button::Right
+                if ui.options.screen == OptionsScreen::ShaderParameters =>
+            {
+                let delta = if button == Button::Left { -1 } else { 1 };
+                let label = ui.shader_preset.parameter_rows();
+                if !label.is_empty() {
+                    let index = ui.options.selected.min(label.len() - 1);
+                    let (text, _, param) = &label[index];
+                    let mut updated = param.clone();
+                    updated.step(delta);
+                    let key = crate::options::shader_preset::ShaderPass::param_key(index, &updated.name);
+                    ui.shaders.params.insert(key, updated.value);
+                    ui.shader_preset.apply_state(&ui.shaders);
+                    apply_shader_live(ui, gpu, false);
+                    ui.options.dirty = true;
+                    ui.set_message(
+                        format!("{text}: {}", crate::options::display_value(updated.value)),
+                        now,
+                    );
+                }
+            }
+            Button::A | Button::Left | Button::Right
+                if ui.options.screen == OptionsScreen::Shortcuts =>
+            {
+                let index = ui.options.selected.min(SHORTCUT_ITEMS.len() - 1);
+                let delta = match button {
+                    Button::Left => -1,
+                    Button::Right | Button::A => 1,
+                    _ => 0,
+                };
+                ui.shortcuts.cycle(index, delta);
+                combos.set_values(ui.shortcuts.clone());
+                ui.options.dirty = true;
+            }
+            _ => {}
+        }
+        return Ok(false);
+    }
+
     match button {
-        Button::Up => {
-            ui.settings_selected = ui.settings_selected.saturating_sub(1);
-        }
-        Button::Down => {
-            ui.settings_selected = (ui.settings_selected + 1).min(SETTINGS_ITEMS.len() - 1);
-        }
+        Button::Up => ui.settings_selected = ui.settings_selected.saturating_sub(1),
+        Button::Down => ui.settings_selected = (ui.settings_selected + 1).min(SETTINGS_ITEMS.len() - 1),
         Button::B | Button::Menu => {
             ui.settings_mode = false;
+            ui.options.leave();
         }
-        Button::A => {
-            if ui.settings_selected == 4 {
+        Button::A => match ui.settings_selected {
+            0 => {
+                ui.options.enter(OptionsScreen::Frontend);
+                ui.settings_selected = 0;
+            }
+            2 => {
+                reload_shader_preset(ui, sdcard, system_path);
+                ui.options.enter(OptionsScreen::Shaders);
+                ui.options.loaded_from = OptionsConfig::load(
+                    &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
+                )
+                .1;
+                ui.settings_selected = 2;
+            }
+            1 => {
+                core.refresh_option_display();
+                ui.options.enter(OptionsScreen::Emulator);
+                ui.options.loaded_from = OptionsConfig::load(
+                    &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
+                )
+                .1;
+                ui.settings_selected = 1;
+            }
+            3 => {
+                ui.options.enter(OptionsScreen::Cheats);
+                ui.options.loaded_from = OptionsConfig::load(
+                    &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
+                )
+                .1;
+                ui.settings_selected = 3;
+            }
+            5 => {
+                ui.options.enter(OptionsScreen::Shortcuts);
+                ui.shortcuts = combos.values().clone();
+                ui.settings_selected = 5;
+            }
+            4 => {
                 ui.settings_mode = false;
                 ui.controls_mode = true;
                 ui.controls_selected = 0;
@@ -1468,33 +2421,61 @@ fn handle_settings_action(
                 refresh_controls(ui, pad);
                 ui.set_message("Controls", now);
             }
-        }
-        Button::Y => {
-            return Ok(true);
-        }
-        Button::VolumeUp | Button::VolumeDown => {
-            let next = if button == Button::VolumeUp {
-                (ui.status.volume + 1).min(MAX_VOLUME)
-            } else {
-                ui.status.volume.saturating_sub(1)
-            };
-            let _ = set_system_volume(next);
-            pad.set_volume(next);
-            ui.status.volume = next;
-        }
+            6 => {
+                ui.options.enter(OptionsScreen::SaveChanges);
+                ui.options.loaded_from = OptionsConfig::load(
+                    &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
+                )
+                .1;
+                ui.settings_selected = 6;
+            }
+            _ => {}
+        },
+        Button::Y => return Ok(true),
+        Button::VolumeUp | Button::VolumeDown => adjust_volume(button, ui, pad),
         _ => {}
     }
     Ok(false)
 }
 
+fn adjust_volume(button: Button, ui: &mut Ui, pad: &mut Pad) {
+    let next = if button == Button::VolumeUp {
+        (ui.status.volume + 1).min(MAX_VOLUME)
+    } else {
+        ui.status.volume.saturating_sub(1)
+    };
+    let _ = set_system_volume(next);
+    pad.set_volume(next);
+    ui.status.volume = next;
+}
+
+/// Alterna las opciones no-mapeado de la subpantalla `Controls`.
+fn cycle_control_option(controls: &mut ControlValues, label: &str, delta: i32) -> bool {
+    let toggle = |value: &mut bool| {
+        *value = !*value;
+    };
+    match label {
+        "D-Pad as Left Stick" => toggle(&mut controls.dpad_as_left_stick),
+        "Left Stick" => toggle(&mut controls.left_stick),
+        "Right Stick" => toggle(&mut controls.right_stick),
+        "Deadzone" => {
+            controls.deadzone = ((i32::from(controls.deadzone) + delta).rem_euclid(9)) as u8;
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_controls_action(
     button: Button,
     ui: &mut Ui,
     pad: &mut Pad,
     now: Instant,
-    sdcard: &std::path::Path,
-    system: &str,
+    _sdcard: &std::path::Path,
+    _system: &str,
 ) -> PlayerResult<bool> {
+    let visible = pad.controls().visible_slots(pad.caps());
     match button {
         Button::Up => {
             ui.controls_selected = ui.controls_selected.saturating_sub(1);
@@ -1508,15 +2489,55 @@ fn handle_controls_action(
             ui.settings_mode = true;
         }
         Button::A => {
-            if ui.controls_selected == 14 {
-                let defaults = crate::input::DEFAULT_MAPPINGS.map(|m| m.logical);
-                pad.set_mappings(defaults);
-                let _ = Store::save_controls(sdcard, system, &defaults);
-                refresh_controls(ui, pad);
-                ui.set_message("Defaults restored", now);
-                ui.capturing = false;
+            if ui.controls_selected >= ui.controls.len() {
+                return Ok(false);
+            }
+            if ui.controls_selected >= visible {
+                if ui.controls[ui.controls_selected].0 == "Reset Defaults" {
+                    pad.reset_mappings();
+                    ui.options.dirty = true;
+                    refresh_controls(ui, pad);
+                    ui.set_message("Defaults restored", now);
+                } else {
+                    let label = ui.controls[ui.controls_selected].0;
+                    let mut controls = pad.controls().clone();
+                    if cycle_control_option(&mut controls, label, 1) {
+                        pad.set_controls(controls);
+                        ui.options.dirty = true;
+                        refresh_controls(ui, pad);
+                    }
+                }
             } else {
                 ui.capturing = true;
+                ui.set_message("A=Map  L/R=Modifier  X=Turbo", now);
+            }
+        }
+        Button::Left | Button::Right => {
+            if ui.controls_selected < visible {
+                let mut controls = pad.controls().clone();
+                let mapping = &mut controls.mappings[ui.controls_selected];
+                mapping.modifier = !mapping.modifier;
+                pad.set_controls(controls);
+                ui.options.dirty = true;
+                refresh_controls(ui, pad);
+            } else if let Some((label, _)) = ui.controls.get(ui.controls_selected) {
+                let delta = if button == Button::Left { -1 } else { 1 };
+                let mut controls = pad.controls().clone();
+                if cycle_control_option(&mut controls, label, delta) {
+                    pad.set_controls(controls);
+                    ui.options.dirty = true;
+                    refresh_controls(ui, pad);
+                }
+            }
+        }
+        Button::X => {
+            if ui.controls_selected < visible {
+                let mut controls = pad.controls().clone();
+                let mapping = &mut controls.mappings[ui.controls_selected];
+                mapping.turbo = !mapping.turbo;
+                pad.set_controls(controls);
+                ui.options.dirty = true;
+                refresh_controls(ui, pad);
             }
         }
         Button::VolumeUp | Button::VolumeDown => {
@@ -1759,4 +2780,85 @@ mod tests {
         assert!(!delete_confirm_active(armed, now));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn controls_rows_follow_detected_analog_hardware() {
+        let plain = controls_rows(&ControlValues::default(), HardwareCaps::default());
+        assert!(plain.iter().any(|(label, _)| *label == "D-Pad as Left Stick"));
+        assert_eq!(plain.last().map(|(label, _)| *label), Some("Reset Defaults"));
+        assert!(!plain.iter().any(|(label, _)| *label == "L3" || *label == "R3"));
+        assert!(!plain.iter().any(|(label, _)| *label == "Deadzone"));
+
+        let caps = HardwareCaps {
+            left_stick: true,
+            right_stick: true,
+            l3: true,
+            r3: true,
+        };
+        let analog = controls_rows(&ControlValues::default(), caps);
+        assert!(analog.iter().any(|(label, _)| *label == "L3"));
+        assert!(analog.iter().any(|(label, _)| *label == "R3"));
+        assert!(analog.iter().any(|(label, _)| *label == "Deadzone"));
+        assert!(!analog.iter().any(|(label, _)| *label == "D-Pad as Left Stick"));
+    }
+
+    #[test]
+    fn fast_forward_multiplies_runs_without_touching_the_pacer() {
+        let ff = FfState::new(3, false);
+        assert_eq!(ff.frames(), 1);
+        assert!(!ff.audio);
+        assert_eq!(FfState::new(0, false).speed, 1);
+        assert_eq!(FfState::new(5, false).speed, 8);
+        let ff = FfState {
+            enabled: true,
+            hold: false,
+            speed: 6,
+            audio: false,
+        };
+        assert!(ff.active());
+        assert_eq!(ff.frames(), 6);
+        let ff = FfState {
+            enabled: false,
+            hold: true,
+            speed: 4,
+            audio: false,
+        };
+        assert_eq!(ff.frames(), 4);
+    }
+
+
+    #[test]
+    fn cheats_rows_cover_empty_and_loaded_states() {
+        let (labels, values) = cheats_rows(&CheatFile::default());
+        assert_eq!(labels, vec![CHEATS_EMPTY_LABEL.to_owned()]);
+        assert!(values.is_empty());
+
+        let file = CheatFile {
+            cheats: vec![Cheat {
+                description: "Infinite lives".to_owned(),
+                enabled: true,
+                ..Cheat::default()
+            }],
+            path: None,
+        };
+        let (labels, values) = cheats_rows(&file);
+        assert_eq!(labels, vec!["Infinite lives".to_owned()]);
+        assert_eq!(values, vec![VALUE_ON.to_owned()]);
+    }
+
+    #[test]
+    fn controls_rows_show_stick_buttons_without_analog_axes() {
+        let caps = HardwareCaps {
+            left_stick: false,
+            right_stick: false,
+            l3: true,
+            r3: true,
+        };
+        let rows = controls_rows(&ControlValues::default(), caps);
+        assert!(rows.iter().any(|(label, _)| *label == "L3"));
+        assert!(rows.iter().any(|(label, _)| *label == "R3"));
+        assert!(!rows.iter().any(|(label, _)| *label == "Deadzone"));
+        assert!(!rows.iter().any(|(label, _)| *label == "Left Stick"));
+    }
+
 }

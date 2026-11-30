@@ -60,6 +60,8 @@ impl ButtonMask {
     pub const R: Self = Self(1 << 11);
     pub const L2: Self = Self(1 << 12);
     pub const R2: Self = Self(1 << 13);
+    pub const L3: Self = Self(1 << 14);
+    pub const R3: Self = Self(1 << 15);
 
     /// Unión de dos máscaras.
     pub const fn with(self, other: Self) -> Self {

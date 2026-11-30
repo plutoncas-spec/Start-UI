@@ -22,6 +22,12 @@ use start_platform::LinuxHal;
 type AppResult = Result<(), Box<dyn Error>>;
 
 fn main() {
+    // `udhcpc -s <this binary>` re-execs us with `bound`/`renew`/`deconfig`
+    // and exports the lease in the environment. Dispatch before touching the
+    // logger, config, framebuffer or window system: no shell script involved.
+    if start_platform::netlink::handle_dhcp_hook() {
+        return;
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(error) = run() {
         eprintln!("start-ui: {error}");

@@ -1,11 +1,14 @@
 //! Entrada `evdev` exclusiva del player, construida sobre el lector de Start-UI.
 //!
-//! La tabla de códigos de la RG34XX vive en `start-platform`; aquí sólo se
-//! traduce `start_core::Button` a `RETRO_DEVICE_JOYPAD` y se gestionan los
-//! botones de sistema (Menú, VOL+, VOL-, Power).
+//! La tabla de códigos de la RG34XX vive en `start-platform`; aquí se traduce
+//! `start_core::Button` a `RETRO_DEVICE_JOYPAD`, se gestionan los botones de
+//! sistema (Menú, VOL+, VOL-, Power), los 16 mapeos y los ejes analógicos.
 
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 use start_core::input::Button;
-use start_platform::device::evdev::EvdevInput;
+use start_platform::device::{evdev::EvdevInput, HardwareCaps};
 
 use crate::core::ButtonMask;
 
@@ -14,6 +17,9 @@ pub use start_core::input::Button as PadButton;
 /// Volumen del sistema H700, 0..20, igual que `start_platform::Hal`.
 pub const DEFAULT_VOLUME: u8 = 12;
 pub const MAX_VOLUME: u8 = 20;
+
+/// Número de botones mapeados: los 14 históricos más `L3`/`R3`.
+pub const MAPPING_SLOTS: usize = 16;
 
 /// Eventos de sistema que no pertenecen al pad libretro.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,6 +57,8 @@ pub fn retro_mask_for(physical: Button, logical: Button) -> ButtonMask {
             Button::R1 => ButtonMask::R,
             Button::L2 => ButtonMask::L2,
             Button::R2 => ButtonMask::R2,
+            Button::L3 => ButtonMask::L3,
+            Button::R3 => ButtonMask::R3,
             Button::Select => ButtonMask::SELECT,
             Button::Start => ButtonMask::START,
             Button::Menu | Button::VolumeUp | Button::VolumeDown | Button::Power => {
@@ -74,6 +82,8 @@ pub fn button_name(button: Button) -> &'static str {
         Button::R1 => "R1",
         Button::L2 => "L2",
         Button::R2 => "R2",
+        Button::L3 => "L3",
+        Button::R3 => "R3",
         Button::Start => "Start",
         Button::Select => "Select",
         Button::Menu => "Menu",
@@ -83,71 +93,114 @@ pub fn button_name(button: Button) -> &'static str {
     }
 }
 
-/// Pad libretro con estado propio, sin depender del bucle del menú.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Un botón físico puede enviar un ID lógico distinto, exigir `M` pulsado
+/// (`modifier`) y repetirse automáticamente mientras se mantiene (`turbo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mapping {
     pub physical: Button,
     pub logical: Button,
+    #[serde(default)]
+    pub modifier: bool,
+    #[serde(default)]
+    pub turbo: bool,
 }
 
+impl Mapping {
+    pub const fn plain(physical: Button, logical: Button) -> Self {
+        Self {
+            physical,
+            logical,
+            modifier: false,
+            turbo: false,
+        }
+    }
+}
+
+/// Los 14 mapeos históricos, exactamente como hasta ahora.
 pub const DEFAULT_MAPPINGS: [Mapping; 14] = [
-    Mapping {
-        physical: Button::A,
-        logical: Button::A,
-    },
-    Mapping {
-        physical: Button::B,
-        logical: Button::B,
-    },
-    Mapping {
-        physical: Button::X,
-        logical: Button::X,
-    },
-    Mapping {
-        physical: Button::Y,
-        logical: Button::Y,
-    },
-    Mapping {
-        physical: Button::L1,
-        logical: Button::L1,
-    },
-    Mapping {
-        physical: Button::R1,
-        logical: Button::R1,
-    },
-    Mapping {
-        physical: Button::L2,
-        logical: Button::L2,
-    },
-    Mapping {
-        physical: Button::R2,
-        logical: Button::R2,
-    },
-    Mapping {
-        physical: Button::Start,
-        logical: Button::Start,
-    },
-    Mapping {
-        physical: Button::Select,
-        logical: Button::Select,
-    },
-    Mapping {
-        physical: Button::Up,
-        logical: Button::Up,
-    },
-    Mapping {
-        physical: Button::Down,
-        logical: Button::Down,
-    },
-    Mapping {
-        physical: Button::Left,
-        logical: Button::Left,
-    },
-    Mapping {
-        physical: Button::Right,
-        logical: Button::Right,
-    },
+    Mapping::plain(Button::A, Button::A),
+    Mapping::plain(Button::B, Button::B),
+    Mapping::plain(Button::X, Button::X),
+    Mapping::plain(Button::Y, Button::Y),
+    Mapping::plain(Button::L1, Button::L1),
+    Mapping::plain(Button::R1, Button::R1),
+    Mapping::plain(Button::L2, Button::L2),
+    Mapping::plain(Button::R2, Button::R2),
+    Mapping::plain(Button::Start, Button::Start),
+    Mapping::plain(Button::Select, Button::Select),
+    Mapping::plain(Button::Up, Button::Up),
+    Mapping::plain(Button::Down, Button::Down),
+    Mapping::plain(Button::Left, Button::Left),
+    Mapping::plain(Button::Right, Button::Right),
 ];
+
+/// Los mismos 14 más los dos clicks de stick, que sólo se muestran en hardware
+/// que realmente los expone.
+pub const fn default_mappings() -> [Mapping; MAPPING_SLOTS] {
+    let mut out = [Mapping::plain(Button::A, Button::A); MAPPING_SLOTS];
+    let mut i = 0;
+    while i < DEFAULT_MAPPINGS.len() {
+        out[i] = DEFAULT_MAPPINGS[i];
+        i += 1;
+    }
+    out[14] = Mapping::plain(Button::L3, Button::L3);
+    out[15] = Mapping::plain(Button::R3, Button::R3);
+    out
+}
+
+/// Configuración de mandos persistida dentro de `OptionsConfig`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlValues {
+    pub mappings: [Mapping; MAPPING_SLOTS],
+    /// En consolas con analógicos, el stick izquierdo se entrega al core.
+    pub left_stick: bool,
+    /// En consolas con analógicos, el stick derecho se entrega al core.
+    pub right_stick: bool,
+    /// Sólo para consolas sin sticks: la cruceta alimenta el stick izquierdo.
+    pub dpad_as_left_stick: bool,
+    /// 0 = sin zona muerta; los demás valores descartan `n * 512` de radio.
+    pub deadzone: u8,
+}
+
+impl Default for ControlValues {
+    fn default() -> Self {
+        Self {
+            mappings: default_mappings(),
+            left_stick: true,
+            right_stick: true,
+            dpad_as_left_stick: false,
+            deadzone: 0,
+        }
+    }
+}
+
+impl ControlValues {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Migración del archivo histórico `.system/h700/controls/<system>.toml`.
+    pub fn from_legacy(legacy: [Button; 14]) -> Self {
+        let mut values = Self::default();
+        for (slot, logical) in legacy.into_iter().enumerate() {
+            values.mappings[slot].logical = logical;
+        }
+        values
+    }
+
+    pub fn logicals(&self) -> [Button; MAPPING_SLOTS] {
+        self.mappings.map(|mapping| mapping.logical)
+    }
+
+    pub fn visible_slots(&self, caps: HardwareCaps) -> usize {
+        if caps.has_stick_buttons() {
+            MAPPING_SLOTS
+        } else {
+            14
+        }
+    }
+}
 
 fn read_system_volume() -> Result<u8, String> {
     // Native ALSA mixer read; no `amixer` subprocess and no text parsing.
@@ -156,13 +209,22 @@ fn read_system_volume() -> Result<u8, String> {
         .ok_or_else(|| "lineout volume is not available".to_string())
 }
 
+/// Período del turbo por botón (30 Hz); sincronizado con el bucle de juego.
+const TURBO_PERIOD: Duration = Duration::from_millis(33);
+
+/// Pad libretro con estado propio, sin depender del bucle del menú.
 pub struct Pad {
     devices: EvdevInput,
     samples: Vec<(Button, bool)>,
+    base: ButtonMask,
     mask: ButtonMask,
     hotkeys: Hotkeys,
     volume: u8,
-    mappings: [Button; 14],
+    controls: ControlValues,
+    axes: [[i16; 2]; 2],
+    modifier_held: bool,
+    turbo_on: bool,
+    turbo_next: Instant,
 }
 
 impl Pad {
@@ -180,14 +242,22 @@ impl Pad {
     }
 
     fn from_devices(devices: EvdevInput) -> Self {
+        let caps = devices.caps();
+        let axes = devices.analog_axes();
         let mut pad = Self {
             devices,
             samples: Vec::new(),
+            base: ButtonMask::default(),
             mask: ButtonMask::default(),
             hotkeys: Hotkeys::default(),
             volume: DEFAULT_VOLUME,
-            mappings: DEFAULT_MAPPINGS.map(|m| m.logical),
+            controls: ControlValues::default(),
+            axes,
+            modifier_held: false,
+            turbo_on: true,
+            turbo_next: Instant::now() + TURBO_PERIOD,
         };
+        pad.set_caps(caps);
         for button in pad.devices.pressed_keys() {
             pad.apply(button, true);
         }
@@ -201,27 +271,112 @@ impl Pad {
     }
 
     fn mapping_index(physical: Button) -> Option<usize> {
-        DEFAULT_MAPPINGS.iter().position(|m| m.physical == physical)
+        default_mappings().iter().position(|m| m.physical == physical)
     }
 
-    pub fn mappings(&self) -> &[Button; 14] {
-        &self.mappings
+    pub fn controls(&self) -> &ControlValues {
+        &self.controls
     }
 
-    pub fn set_mappings(&mut self, mappings: [Button; 14]) {
-        self.mappings = mappings;
-        self.mask = ButtonMask::default();
+    pub fn set_controls(&mut self, controls: ControlValues) {
+        self.controls = controls;
+        self.recompute();
     }
 
     pub fn reset_mappings(&mut self) {
-        self.mappings = DEFAULT_MAPPINGS.map(|m| m.logical);
-        self.mask = ButtonMask::default();
+        self.controls = ControlValues::default();
+        self.base = ButtonMask::default();
+        self.recompute();
     }
 
     pub fn logical_for(&self, physical: Button) -> Button {
         Self::mapping_index(physical)
-            .map(|idx| self.mappings[idx])
+            .map(|idx| self.controls.mappings[idx].logical)
             .unwrap_or(physical)
+    }
+
+    /// Capacidades detectadas por `EVIOCGBIT` en `start-platform`.
+    pub fn caps(&self) -> HardwareCaps {
+        self.devices.caps()
+    }
+
+    pub fn set_caps(&mut self, caps: HardwareCaps) {
+        self.devices.set_caps(caps);
+    }
+
+    /// Copia de los ejes leídos del `evdev` prestado por `start-app`.
+    pub fn set_analog_axes(&mut self, axes: [[i16; 2]; 2]) {
+        self.axes = axes;
+    }
+
+    /// Ejes ya filtrados por zona muerta y por `D-Pad as Left Stick`.
+    pub fn analog_axes(&self) -> [[i16; 2]; 2] {
+        let mut axes = self.axes;
+        if !self.controls.left_stick {
+            axes[0] = [0, 0];
+        }
+        if !self.controls.right_stick {
+            axes[1] = [0, 0];
+        }
+        if self.controls.dpad_as_left_stick && !self.devices.caps().left_stick {
+            let mut x = 0;
+            let mut y = 0;
+            if self.base.has(ButtonMask::LEFT) {
+                x = -0x7fff;
+            }
+            if self.base.has(ButtonMask::RIGHT) {
+                x = 0x7fff;
+            }
+            if self.base.has(ButtonMask::UP) {
+                y = -0x7fff;
+            }
+            if self.base.has(ButtonMask::DOWN) {
+                y = 0x7fff;
+            }
+            axes[0] = [x, y];
+        }
+        let cut = i32::from(self.controls.deadzone.min(8)) * 512;
+        for stick in &mut axes {
+            for axis in stick {
+                let value = i32::from(*axis);
+                *axis = if value.abs() <= cut { 0 } else { *axis };
+            }
+        }
+        axes
+    }
+
+    /// Actualiza el modificador `M` sin reenviar eventos al core.
+    pub fn set_modifier(&mut self, held: bool) {
+        self.modifier_held = held;
+        self.recompute();
+    }
+
+    /// Alterna la fase del turbo. Llamado una vez por ciclo del `Pacer`, sin
+    /// hilos ni temporizadores externos.
+    pub fn tick_turbo(&mut self, now: Instant) {
+        if now < self.turbo_next {
+            return;
+        }
+        self.turbo_next = now + TURBO_PERIOD;
+        self.turbo_on = !self.turbo_on;
+        self.recompute();
+    }
+
+    fn recompute(&mut self) {
+        let mut mask = self.base;
+        for (physical, mapping) in default_mappings().iter().zip(self.controls.mappings.iter()) {
+            let bit = retro_mask_for(physical.physical, mapping.logical);
+            if bit == ButtonMask::default() {
+                continue;
+            }
+            if !self.base.has(bit) {
+                continue;
+            }
+            if (mapping.modifier && !self.modifier_held) || (mapping.turbo && !self.turbo_on) {
+                mask = ButtonMask(mask.0 & !bit.0);
+            }
+        }
+        self.mask = mask;
     }
 
     fn apply(&mut self, button: Button, down: bool) {
@@ -229,6 +384,7 @@ impl Pad {
             Button::Menu => {
                 self.hotkeys.menu_toggle = down && !self.hotkeys.menu;
                 self.hotkeys.menu = down;
+                self.modifier_held = down;
             }
             Button::VolumeUp => {
                 self.hotkeys.volume_up = down;
@@ -247,12 +403,13 @@ impl Pad {
                 let logical = self.logical_for(other);
                 let bit = retro_mask_for(other, logical);
                 if down {
-                    self.mask = self.mask.with(bit);
+                    self.base = self.base.with(bit);
                 } else {
-                    self.mask = ButtonMask(self.mask.0 & !bit.0);
+                    self.base = ButtonMask(self.base.0 & !bit.0);
                 }
             }
         }
+        self.recompute();
     }
 
     fn adjust_volume(&mut self, delta: i8) {
@@ -297,13 +454,27 @@ impl Pad {
         self.apply(button, down);
     }
 
+    /// Quita de la máscara los botones que un atajo acaba de consumir.
+    pub fn clear_bits(&mut self, bits: ButtonMask) {
+        self.base = ButtonMask(self.base.0 & !bits.0);
+        self.recompute();
+    }
+
+    /// Quita el botón físico pulsado junto a `M`, usando su ID lógico real
+    /// aunque el usuario haya remapeado ese botón.
+    pub fn clear_button(&mut self, physical: Button) {
+        let logical = self.logical_for(physical);
+        self.clear_bits(retro_mask_for(physical, logical));
+    }
+
     /// Quita las direcciones de la máscara cuando `M` pasa a ser modificador.
     /// Así el core no sigue moviéndose si el D-pad ya estaba pulsado.
     pub fn clear_directionals(&mut self) {
         for button in [Button::Up, Button::Down, Button::Left, Button::Right] {
             let bit = retro_mask_for(button, self.logical_for(button));
-            self.mask = ButtonMask(self.mask.0 & !bit.0);
+            self.base = ButtonMask(self.base.0 & !bit.0);
         }
+        self.recompute();
     }
 
     /// Máscara actual de `RETRO_DEVICE_JOYPAD` para el puerto 0.
@@ -321,6 +492,7 @@ impl Pad {
 
     /// Limpieza al abrir/cerrar el menú in-game: evita botones sostenidos.
     pub fn clear(&mut self) {
+        self.base = ButtonMask::default();
         self.mask = ButtonMask::default();
         self.hotkeys = Hotkeys::default();
         self.samples.clear();
@@ -342,6 +514,8 @@ mod tests {
         assert_eq!(retro_mask(Button::R1), ButtonMask::R);
         assert_eq!(retro_mask(Button::L2), ButtonMask::L2);
         assert_eq!(retro_mask(Button::R2), ButtonMask::R2);
+        assert_eq!(retro_mask(Button::L3), ButtonMask::L3);
+        assert_eq!(retro_mask(Button::R3), ButtonMask::R3);
         assert_eq!(retro_mask(Button::Select), ButtonMask::SELECT);
         assert_eq!(retro_mask(Button::Start), ButtonMask::START);
         assert_eq!(retro_mask(Button::Menu), ButtonMask::default());
@@ -379,4 +553,79 @@ mod tests {
         pad.apply(Button::A, false);
         assert_eq!(pad.mask(), ButtonMask::START);
     }
+
+    #[test]
+    fn first_fourteen_defaults_are_unchanged() {
+        let defaults = default_mappings();
+        for (index, expected) in DEFAULT_MAPPINGS.iter().enumerate() {
+            assert_eq!(defaults[index].physical, expected.physical);
+            assert_eq!(defaults[index].logical, expected.logical);
+            assert!(!defaults[index].modifier);
+            assert!(!defaults[index].turbo);
+        }
+        assert_eq!(defaults[14].logical, Button::L3);
+        assert_eq!(defaults[15].logical, Button::R3);
+    }
+
+    #[test]
+    fn modifier_mapping_only_reaches_the_core_with_m_held() {
+        let mut controls = ControlValues::default();
+        controls.mappings[0].modifier = true;
+        let mut pad = Pad::empty();
+        pad.set_controls(controls);
+        pad.apply_event(Button::A, true);
+        assert_eq!(pad.mask(), ButtonMask::default());
+        pad.apply_event(Button::Menu, true);
+        assert_eq!(pad.mask(), ButtonMask::A);
+        pad.apply_event(Button::Menu, false);
+        assert_eq!(pad.mask(), ButtonMask::default());
+    }
+
+    #[test]
+    fn turbo_mapping_folds_at_every_pacer_tick() {
+        let mut controls = ControlValues::default();
+        controls.mappings[0].turbo = true;
+        let mut pad = Pad::empty();
+        pad.set_controls(controls);
+        pad.apply_event(Button::A, true);
+        assert_eq!(pad.mask(), ButtonMask::A);
+        let now = Instant::now();
+        pad.tick_turbo(now + TURBO_PERIOD);
+        assert_eq!(pad.mask(), ButtonMask::default());
+        pad.tick_turbo(now + TURBO_PERIOD * 2);
+        assert_eq!(pad.mask(), ButtonMask::A);
+    }
+
+    #[test]
+    fn dpad_can_feed_the_left_analog_stick() {
+        let mut pad = Pad::empty();
+        pad.apply_event(Button::Left, true);
+        assert_eq!(pad.analog_axes()[0], [0, 0]);
+        let mut controls = pad.controls().clone();
+        controls.dpad_as_left_stick = true;
+        pad.set_controls(controls);
+        assert_eq!(pad.analog_axes()[0], [-0x7fff, 0]);
+    }
+
+    #[test]
+    fn l3_r3_slots_use_their_remapped_logical_buttons() {
+        use start_core::input::Button;
+
+        let mut pad = Pad::empty();
+        let mut controls = ControlValues::default();
+        controls.mappings[14].logical = Button::X;
+        controls.mappings[15].logical = Button::Y;
+        pad.set_controls(controls);
+
+        pad.apply_event(Button::L3, true);
+        assert!(pad.mask().has(retro_mask(Button::X)));
+        assert!(!pad.mask().has(retro_mask(Button::L3)));
+        pad.apply_event(Button::R3, true);
+        assert!(pad.mask().has(retro_mask(Button::Y)));
+        assert!(!pad.mask().has(retro_mask(Button::R3)));
+
+        pad.clear_button(Button::L3);
+        assert!(!pad.mask().has(retro_mask(Button::X)));
+    }
+
 }

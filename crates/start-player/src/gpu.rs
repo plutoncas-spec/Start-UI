@@ -1,10 +1,13 @@
 //! Renderizado GPU (EGL + GLES2) para el frame del core en H700.
 //! Usa libloading para evitar dependencia C directa. Fallback: fbdev CPU.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CString};
+use std::fs;
 use std::ptr;
 
 use libloading::Library;
+
+use crate::options::shader_preset::{ShaderParam, ShaderPreset, MAX_SHADER_PASSES};
 
 type Ptr = *mut c_void;
 type EGLint = i32;
@@ -55,9 +58,44 @@ const GL_COMPILE_STATUS: GLenum = 0x8B81;
 const GL_LINK_STATUS: GLenum = 0x8B82;
 const GL_ARRAY_BUFFER: GLenum = 0x8892;
 const GL_STATIC_DRAW: GLenum = 0x88E4;
+const GL_FRAMEBUFFER: GLenum = 0x8D40;
+const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
+const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
+const GL_LINEAR: GLint = 0x2601;
+/// Límite de textura intermedia en el Mali del H700.
+const MAX_SHADER_TEXTURE: u32 = 2048;
 
 #[repr(C)]
 struct FbdevWindow { width: u16, height: u16 }
+
+/// Programa GLES2 de un pase. Todas las ubicaciones y valores se resuelven al
+/// seleccionar el shader: dentro del bucle de frame sólo se suben uniformes.
+struct ShaderProgram {
+    program: GLuint,
+    output_size: GLint,
+    texture_size: GLint,
+    input_size: GLint,
+    frame_count: GLint,
+    frame_count_int: bool,
+    bright: GLint,
+    temp: GLint,
+    /// `(nombre, ubicación, valor actual)` de cada `#pragma parameter`.
+    params: Vec<(String, GLint, f32)>,
+    a_pos: GLint,
+    a_uv: GLint,
+    scale: u32,
+}
+
+/// Cadena aislada con FBOs propias (hasta 3 pases). El pase final pinta
+/// directamente en el framebuffer de la ventana.
+struct ShaderChain {
+    passes: Vec<ShaderProgram>,
+    fbos: Vec<GLuint>,
+    textures: Vec<GLuint>,
+    /// Tamaño ya asignado de cada FBO; evita reallocaciones por frame.
+    sizes: Vec<(u32, u32)>,
+    frame_count: u32,
+}
 
 #[allow(dead_code)]
 pub struct Gpu {
@@ -79,9 +117,16 @@ pub struct Gpu {
     u_bright: GLint,
     u_phosphor: GLint,
     u_temp: GLint,
+    u_effect: GLint,
     /// -1.0 = warm, 0.0 = neutral, 1.0 = cool.
     temp: f32,
+    /// Modo de escalado elegido en `Frontend` (1 = Aspect, el histórico).
+    front_scaling: u8,
+    /// Screen Effect: 0 None, 1 Line, 2 Grid.
+    front_effect: u8,
     vbo: GLuint,
+    /// `None` = camino histórico exacto, sin coste extra por frame.
+    shader: Option<ShaderChain>,
     // EGL
     egl_get_display: unsafe extern "C" fn(Ptr) -> Ptr,
     egl_initialize: unsafe extern "C" fn(Ptr, *mut EGLint, *mut EGLint) -> EGLBoolean,
@@ -121,12 +166,21 @@ pub struct Gpu {
     gl_vertex_attrib_pointer: unsafe extern "C" fn(GLuint, GLint, GLenum, u8, GLsizei, *const c_void),
     gl_uniform1i: unsafe extern "C" fn(GLint, GLint),
     gl_uniform1f: unsafe extern "C" fn(GLint, GLfloat),
+    gl_uniform2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
+    gl_uniform_matrix4fv: Option<unsafe extern "C" fn(GLint, GLsizei, u8, *const GLfloat)>,
     gl_active_texture: unsafe extern "C" fn(GLenum),
     gl_draw_arrays: unsafe extern "C" fn(GLenum, GLint, GLsizei),
     gl_delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint),
     gl_delete_buffers: unsafe extern "C" fn(GLsizei, *const GLuint),
     gl_pixel_storei: unsafe extern "C" fn(GLenum, GLint),
     gl_finish: Option<unsafe extern "C" fn()>,
+    gl_delete_program: Option<unsafe extern "C" fn(GLuint)>,
+    // FBO para cadenas de shaders (GLES2 los incluye en el core).
+    gl_gen_framebuffers: Option<unsafe extern "C" fn(GLsizei, *mut GLuint)>,
+    gl_bind_framebuffer: Option<unsafe extern "C" fn(GLenum, GLuint)>,
+    gl_framebuffer_texture_2d: Option<unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint, GLint)>,
+    gl_check_framebuffer_status: Option<unsafe extern "C" fn(GLenum) -> GLenum>,
+    gl_delete_framebuffers: Option<unsafe extern "C" fn(GLsizei, *const GLuint)>,
 }
 
 unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
@@ -212,12 +266,20 @@ impl Gpu {
             let gl_vertex_attrib_pointer: unsafe extern "C" fn(GLuint, GLint, GLenum, u8, GLsizei, *const c_void) = gs!(b"glVertexAttribPointer\0");
             let gl_uniform1i: unsafe extern "C" fn(GLint, GLint) = gs!(b"glUniform1i\0");
             let gl_uniform1f: unsafe extern "C" fn(GLint, GLfloat) = gs!(b"glUniform1f\0");
+            let gl_uniform2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat) = gs!(b"glUniform2f\0");
+            let gl_uniform_matrix4fv: Option<unsafe extern "C" fn(GLint, GLsizei, u8, *const GLfloat)> = sym(&gles, b"glUniformMatrix4fv\0").ok();
             let gl_active_texture: unsafe extern "C" fn(GLenum) = gs!(b"glActiveTexture\0");
             let gl_draw_arrays: unsafe extern "C" fn(GLenum, GLint, GLsizei) = gs!(b"glDrawArrays\0");
             let gl_delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint) = gs!(b"glDeleteTextures\0");
             let gl_delete_buffers: unsafe extern "C" fn(GLsizei, *const GLuint) = gs!(b"glDeleteBuffers\0");
             let gl_pixel_storei: unsafe extern "C" fn(GLenum, GLint) = gs!(b"glPixelStorei\0");
             let gl_finish: Option<unsafe extern "C" fn()> = sym::<unsafe extern "C" fn()>(&gles, b"glFinish\0").ok();
+            let gl_delete_program: Option<unsafe extern "C" fn(GLuint)> = sym(&gles, b"glDeleteProgram\0").ok();
+            let gl_gen_framebuffers: Option<unsafe extern "C" fn(GLsizei, *mut GLuint)> = sym(&gles, b"glGenFramebuffers\0").ok();
+            let gl_bind_framebuffer: Option<unsafe extern "C" fn(GLenum, GLuint)> = sym(&gles, b"glBindFramebuffer\0").ok();
+            let gl_framebuffer_texture_2d: Option<unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint, GLint)> = sym(&gles, b"glFramebufferTexture2D\0").ok();
+            let gl_check_framebuffer_status: Option<unsafe extern "C" fn(GLenum) -> GLenum> = sym(&gles, b"glCheckFramebufferStatus\0").ok();
+            let gl_delete_framebuffers: Option<unsafe extern "C" fn(GLsizei, *const GLuint)> = sym(&gles, b"glDeleteFramebuffers\0").ok();
 
             gl_viewport(0, 0, w, h);
             gl_clear_color(0.0, 0.0, 0.0, 1.0);
@@ -237,16 +299,17 @@ impl Gpu {
             gl_tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA as GLint, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero_tex.as_ptr().cast());
 
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
-            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uBright;uniform float uPhosphor;uniform float uTemp;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=vec3(c.b,c.g,c.r);rgb=mix(rgb,vec3(1.0),clamp(uPhosphor,0.0,1.0))*uBright;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);rgb.r*=1.0+0.18*warm-0.12*cool;rgb.g*=1.0-0.05*abs(uTemp);rgb.b*=1.0-0.18*warm+0.15*cool;gl_FragColor=vec4(clamp(rgb,0.0,1.0),c.a);}\0";
+            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uBright;uniform float uPhosphor;uniform float uTemp;uniform float uEffect;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=vec3(c.b,c.g,c.r);rgb=mix(rgb,vec3(1.0),clamp(uPhosphor,0.0,1.0))*uBright;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);rgb.r*=1.0+0.18*warm-0.12*cool;rgb.g*=1.0-0.05*abs(uTemp);rgb.b*=1.0-0.18*warm+0.15*cool;if(uEffect>0.5){float l=step(0.5,fract(vUv.y*240.0));rgb*=mix(1.0,0.80,l);}if(uEffect>1.5){float g=step(0.5,fract(vUv.x*320.0));rgb*=mix(1.0,0.80,g);}gl_FragColor=vec4(clamp(rgb,0.0,1.0),c.a);}\0";
             let prog = make_prog(gl_create_shader, gl_shader_source, gl_compile_shader, gl_get_shaderiv, gl_create_program, gl_attach_shader, gl_link_program, gl_get_programiv, vs_src, fs_src)?;
             gl_use_program(prog);
-            let a_pos_name = b"aPos\0"; let a_uv_name = b"aUv\0"; let u_tex_name = b"uTex\0"; let u_bright_name = b"uBright\0"; let u_phosphor_name = b"uPhosphor\0"; let u_temp_name = b"uTemp\0";
+            let a_pos_name = b"aPos\0"; let a_uv_name = b"aUv\0"; let u_tex_name = b"uTex\0"; let u_bright_name = b"uBright\0"; let u_phosphor_name = b"uPhosphor\0"; let u_temp_name = b"uTemp\0"; let u_effect_name = b"uEffect\0";
             let a_pos = gl_get_attrib_location(prog, a_pos_name.as_ptr().cast());
             let a_uv = gl_get_attrib_location(prog, a_uv_name.as_ptr().cast());
             let u_tex = gl_get_uniform_location(prog, u_tex_name.as_ptr().cast());
             let u_bright = gl_get_uniform_location(prog, u_bright_name.as_ptr().cast());
             let u_phosphor = gl_get_uniform_location(prog, u_phosphor_name.as_ptr().cast());
             let u_temp = gl_get_uniform_location(prog, u_temp_name.as_ptr().cast());
+            let u_effect = gl_get_uniform_location(prog, u_effect_name.as_ptr().cast());
             let mut vbo = 0u32;
             gl_gen_buffers(1, &mut vbo);
             gl_bind_buffer(GL_ARRAY_BUFFER, vbo);
@@ -261,6 +324,7 @@ impl Gpu {
             gl_uniform1f(u_bright, 1.0);
             gl_uniform1f(u_phosphor, 0.0);
             gl_uniform1f(u_temp, 0.0);
+            gl_uniform1f(u_effect, 0.0);
             gl_active_texture(GL_TEXTURE0);
             gl_bind_texture(GL_TEXTURE_2D, tex);
             gl_pixel_storei(0x0CF5 /*UNPACK_ALIGNMENT*/, 1);
@@ -268,9 +332,10 @@ impl Gpu {
             eprintln!("start-player: GPU EGL OK {}x{}", w, h);
             Ok(Gpu {
                 _egl: egl, _gles: gles, display, surface, context, win, w: w as u32, h: h as u32,
-                tex, tex_w: 0, tex_h: 0, prog, a_pos, a_uv, u_tex, u_bright, u_phosphor, u_temp, temp: 0.0, vbo,
+                tex, tex_w: 0, tex_h: 0, prog, a_pos, a_uv, u_tex, u_bright, u_phosphor, u_temp, u_effect, temp: 0.0, front_scaling: 1, front_effect: 0, vbo, shader: None,
                 egl_get_display, egl_initialize, egl_bind_api, egl_choose_config, egl_create_window_surface, egl_create_context, egl_make_current, egl_swap_buffers, egl_swap_interval, egl_query_surface, egl_terminate,
-                gl_viewport, gl_clear_color, gl_clear, gl_gen_textures, gl_bind_texture, gl_tex_parameteri, gl_tex_image_2d, gl_tex_sub_image_2d, gl_create_shader, gl_shader_source, gl_compile_shader, gl_get_shaderiv, gl_create_program, gl_attach_shader, gl_link_program, gl_get_programiv, gl_use_program, gl_get_attrib_location, gl_get_uniform_location, gl_gen_buffers, gl_bind_buffer, gl_buffer_data, gl_enable_vertex_attrib_array, gl_vertex_attrib_pointer, gl_uniform1i, gl_uniform1f, gl_active_texture, gl_draw_arrays, gl_delete_textures, gl_delete_buffers, gl_pixel_storei, gl_finish,
+                gl_viewport, gl_clear_color, gl_clear, gl_gen_textures, gl_bind_texture, gl_tex_parameteri, gl_tex_image_2d, gl_tex_sub_image_2d, gl_create_shader, gl_shader_source, gl_compile_shader, gl_get_shaderiv, gl_create_program, gl_attach_shader, gl_link_program, gl_get_programiv, gl_use_program, gl_get_attrib_location, gl_get_uniform_location, gl_gen_buffers, gl_bind_buffer, gl_buffer_data, gl_enable_vertex_attrib_array, gl_vertex_attrib_pointer, gl_uniform1i, gl_uniform1f, gl_uniform2f, gl_uniform_matrix4fv, gl_active_texture, gl_draw_arrays, gl_delete_textures, gl_delete_buffers, gl_pixel_storei, gl_finish,
+                gl_delete_program, gl_gen_framebuffers, gl_bind_framebuffer, gl_framebuffer_texture_2d, gl_check_framebuffer_status, gl_delete_framebuffers,
             })
         }
     }
@@ -280,9 +345,344 @@ impl Gpu {
         self.temp = (percent.min(100) as f32 - 50.0) / 50.0;
     }
 
+    /// Opciones seguras de `Frontend` (Fase B). `smooth == false` y
+    /// `scaling == 1` (Aspect) reproducen exactamente el camino histórico.
+    /// Sólo cambia el estado del filtro y del rectángulo; el `glFinish` y el
+    /// `eglSwapBuffers` de `present_scaled_bright_phosphor` siguen intactos.
+    pub fn set_frontend_options(&mut self, smooth: bool, scaling: u8, effect: u8) {
+        let filter = if smooth { 0x2601 /* GL_LINEAR */ } else { GL_NEAREST };
+        unsafe {
+            (self.gl_bind_texture)(GL_TEXTURE_2D, self.tex);
+            (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        }
+        self.front_scaling = scaling;
+        self.front_effect = effect.min(2);
+        unsafe {
+            (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
+        }
+    }
+
+    /// Instala o retira la cadena de shaders. Con `None` se libera todo y el
+    /// `present_scaled_bright_phosphor` histórico queda exactamente igual.
+    pub fn set_shader(&mut self, preset: Option<&ShaderPreset>) -> Result<(), String> {
+        self.clear_shader();
+        let Some(preset) = preset else {
+            return Ok(());
+        };
+        if preset.passes.is_empty() || preset.passes.len() > MAX_SHADER_PASSES {
+            return Ok(());
+        }
+
+        let gen_fb = self.gl_gen_framebuffers.ok_or("glGenFramebuffers unavailable")?;
+        let bind_fb = self.gl_bind_framebuffer.ok_or("glBindFramebuffer unavailable")?;
+        let attach_fb = self.gl_framebuffer_texture_2d.ok_or("glFramebufferTexture2D unavailable")?;
+        let _check_fb = self.gl_check_framebuffer_status.ok_or("glCheckFramebufferStatus unavailable")?;
+        let mut runtime = ShaderChain {
+            passes: Vec::new(),
+            fbos: Vec::new(),
+            textures: Vec::new(),
+            sizes: Vec::new(),
+            frame_count: 0,
+        };
+        let result = unsafe { (|| -> Result<(), String> {
+            for (index, pass) in preset.passes.iter().enumerate() {
+                let source = fs::read_to_string(&pass.path)
+                    .map_err(|error| format!("{}: {error}", pass.path))?;
+                let (vertex, fragment, samplers) = build_sources(&source, &pass.params);
+                let vs = CString::new(vertex).map_err(|error| format!("shader source: {error}"))?;
+                let fs = CString::new(fragment).map_err(|error| format!("shader source: {error}"))?;
+                let program = make_prog(
+                    self.gl_create_shader,
+                    self.gl_shader_source,
+                    self.gl_compile_shader,
+                    self.gl_get_shaderiv,
+                    self.gl_create_program,
+                    self.gl_attach_shader,
+                    self.gl_link_program,
+                    self.gl_get_programiv,
+                    vs.as_bytes(),
+                    fs.as_bytes(),
+                )?;
+                let sampler_locs: Vec<GLint> = samplers
+                    .iter()
+                    .map(|name| uniform(self.gl_get_uniform_location, program, name))
+                    .filter(|location| *location >= 0)
+                    .collect();
+                let mut params = Vec::new();
+                for param in &pass.params {
+                    params.push((
+                        param.name.clone(),
+                        uniform(self.gl_get_uniform_location, program, &param.name),
+                        param.value,
+                    ));
+                }
+                let a_pos = attrib(self.gl_get_attrib_location, program, &["aPosition", "aPos", "VertexCoord"]);
+                let a_uv = attrib(self.gl_get_attrib_location, program, &["aTexCoord", "aUv", "TexCoord"]);
+                for location in &sampler_locs {
+                    (self.gl_use_program)(program);
+                    (self.gl_uniform1i)(*location, 0);
+                }
+                let mvp_matrix = uniform(self.gl_get_uniform_location, program, "MVPMatrix");
+                if mvp_matrix >= 0 {
+                    if let Some(set_matrix) = self.gl_uniform_matrix4fv {
+                        let identity: [GLfloat; 16] = [
+                            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                            0.0, 0.0, 1.0,
+                        ];
+                        set_matrix(mvp_matrix, 1, GL_FALSE, identity.as_ptr());
+                    }
+                }
+                runtime.passes.push(ShaderProgram {
+                    program,
+                    output_size: uniform(self.gl_get_uniform_location, program, "OutputSize"),
+                    texture_size: uniform(self.gl_get_uniform_location, program, "TextureSize"),
+                    input_size: uniform(self.gl_get_uniform_location, program, "InputSize"),
+                    frame_count: uniform(self.gl_get_uniform_location, program, "FrameCount"),
+                    frame_count_int: is_int_uniform(&source, "FrameCount"),
+                    bright: uniform(self.gl_get_uniform_location, program, "uBright"),
+                    temp: uniform(self.gl_get_uniform_location, program, "uTemp"),
+                    params,
+                    a_pos,
+                    a_uv,
+                    scale: pass.scale.max(1),
+                });
+                if index + 1 < preset.passes.len() {
+                    let mut texture = 0;
+                    (self.gl_gen_textures)(1, &mut texture);
+                    (self.gl_bind_texture)(GL_TEXTURE_2D, texture);
+                    let filter = match preset.passes[index + 1].filter {
+                        crate::options::ShaderFilter::Nearest => GL_NEAREST,
+                        crate::options::ShaderFilter::Linear => GL_LINEAR,
+                    };
+                    (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                    (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                    (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    (self.gl_tex_image_2d)(GL_TEXTURE_2D, 0, GL_RGBA as GLint, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptr::null());
+                    let mut fbo = 0;
+                    gen_fb(1, &mut fbo);
+                    bind_fb(GL_FRAMEBUFFER, fbo);
+                    attach_fb(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+                    bind_fb(GL_FRAMEBUFFER, 0);
+                    runtime.textures.push(texture);
+                    runtime.fbos.push(fbo);
+                    runtime.sizes.push((0, 0));
+                }
+            }
+            (self.gl_use_program)(self.prog);
+            Ok(())
+        })() };
+        if result.is_err() {
+            self.free_runtime(&runtime);
+        } else {
+            self.shader = Some(runtime);
+        }
+        result
+    }
+
+    /// Retira la cadena y vuelve al único pase histórico.
+    pub fn clear_shader(&mut self) {
+        if let Some(runtime) = self.shader.take() {
+            self.free_runtime(&runtime);
+        }
+        if let Some(bind_fb) = self.gl_bind_framebuffer {
+            unsafe { bind_fb(GL_FRAMEBUFFER, 0) };
+        }
+    }
+
+    /// Actualiza los uniformes de los `#pragma parameter` sin recompilar.
+    pub fn update_shader_params(&mut self, preset: &ShaderPreset) {
+        let Some(runtime) = self.shader.as_mut() else {
+            return;
+        };
+        unsafe {
+            for (index, pass) in preset.passes.iter().enumerate().take(runtime.passes.len()) {
+                let program = &mut runtime.passes[index];
+                (self.gl_use_program)(program.program);
+                for param in &pass.params {
+                    if let Some((_, location, value)) = program
+                        .params
+                        .iter_mut()
+                        .find(|(name, _, _)| name == &param.name)
+                    {
+                        *value = param.value;
+                        if *location >= 0 {
+                            (self.gl_uniform1f)(*location, param.value);
+                        }
+                    }
+                }
+            }
+            (self.gl_use_program)(self.prog);
+        }
+    }
+
+    fn free_runtime(&self, runtime: &ShaderChain) {
+        unsafe {
+            if let Some(delete_program) = self.gl_delete_program {
+                for pass in &runtime.passes {
+                    delete_program(pass.program);
+                }
+            }
+            if let Some(delete_fb) = self.gl_delete_framebuffers {
+                if !runtime.fbos.is_empty() {
+                    delete_fb(runtime.fbos.len() as GLsizei, runtime.fbos.as_ptr());
+                }
+            }
+            if !runtime.textures.is_empty() {
+                (self.gl_delete_textures)(runtime.textures.len() as GLsizei, runtime.textures.as_ptr());
+            }
+        }
+        let _ = GL_FRAMEBUFFER_COMPLETE;
+        let _ = MAX_SHADER_TEXTURE;
+    }
+
+    /// Pasa alterno: encadena FBOs con su filtro/escala y pinta el resultado en
+    /// el rectángulo ya calculado por `frontend_rect`. No toca Pacer ni audio.
+    #[allow(clippy::too_many_arguments)]
+    fn present_with_shader(
+        &mut self,
+        src: &[u32],
+        sw: u32,
+        sh: u32,
+        dst_x: f32,
+        dst_y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        brightness: f32,
+    ) {
+        let Some(runtime) = self.shader.as_mut() else {
+            return;
+        };
+        if sw == 0 || sh == 0 || src.len() < sw as usize * sh as usize {
+            return;
+        }
+        let bind_fb = self.gl_bind_framebuffer.expect("FBO available when shader is set");
+        let attach_fb = self.gl_framebuffer_texture_2d.expect("FBO available when shader is set");
+        let check_fb = self.gl_check_framebuffer_status.expect("FBO available when shader is set");
+        unsafe {
+            (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
+            (self.gl_clear)(GL_COLOR_BUFFER_BIT);
+            (self.gl_bind_texture)(GL_TEXTURE_2D, self.tex);
+            if self.tex_w != sw || self.tex_h != sh {
+                (self.gl_tex_image_2d)(GL_TEXTURE_2D, 0, GL_RGBA as GLint, sw as GLsizei, sh as GLsizei, 0, GL_RGBA, GL_UNSIGNED_BYTE, src.as_ptr().cast());
+                self.tex_w = sw;
+                self.tex_h = sh;
+            } else {
+                (self.gl_tex_sub_image_2d)(GL_TEXTURE_2D, 0, 0, 0, sw as GLsizei, sh as GLsizei, GL_RGBA, GL_UNSIGNED_BYTE, src.as_ptr().cast());
+            }
+            let out_w = dst_w.max(1.0) as u32;
+            let out_h = dst_h.max(1.0) as u32;
+            let mut input = self.tex;
+            let mut input_w = sw;
+            let mut input_h = sh;
+            let last_index = runtime.passes.len() - 1;
+            for index in 0..=last_index {
+                let last = index == last_index;
+                let (target_w, target_h) = if last {
+                    (out_w, out_h)
+                } else {
+                    let scale = runtime.passes[index].scale.max(1);
+                    (
+                        (input_w.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
+                        (input_h.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
+                    )
+                };
+                if !last {
+                    let texture = runtime.textures[index];
+                    if runtime.sizes[index] != (target_w, target_h) {
+                        (self.gl_bind_texture)(GL_TEXTURE_2D, texture);
+                        (self.gl_tex_image_2d)(GL_TEXTURE_2D, 0, GL_RGBA as GLint, target_w as GLsizei, target_h as GLsizei, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptr::null());
+                        runtime.sizes[index] = (target_w, target_h);
+                    }
+                    bind_fb(GL_FRAMEBUFFER, runtime.fbos[index]);
+                    attach_fb(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+                    if check_fb(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                        bind_fb(GL_FRAMEBUFFER, 0);
+                        (self.gl_use_program)(self.prog);
+                        return;
+                    }
+                    (self.gl_viewport)(0, 0, target_w as GLint, target_h as GLint);
+                } else {
+                    bind_fb(GL_FRAMEBUFFER, 0);
+                    (self.gl_viewport)(dst_x as GLint, dst_y as GLint, dst_w as GLint, dst_h as GLint);
+                }
+                let program = &runtime.passes[index];
+                (self.gl_use_program)(program.program);
+                set_uniform2f(self.gl_uniform2f, program.output_size, out_w as f32, out_h as f32);
+                set_uniform2f(self.gl_uniform2f, program.texture_size, input_w as f32, input_h as f32);
+                set_uniform2f(self.gl_uniform2f, program.input_size, sw as f32, sh as f32);
+                if program.frame_count >= 0 {
+                    if program.frame_count_int {
+                        (self.gl_uniform1i)(program.frame_count, runtime.frame_count as GLint);
+                    } else {
+                        (self.gl_uniform1f)(program.frame_count, runtime.frame_count as f32);
+                    }
+                }
+                if program.bright >= 0 {
+                    (self.gl_uniform1f)(program.bright, brightness);
+                }
+                if program.temp >= 0 {
+                    (self.gl_uniform1f)(program.temp, self.temp);
+                }
+                for (_, location, value) in &program.params {
+                    if *location >= 0 {
+                        (self.gl_uniform1f)(*location, *value);
+                    }
+                }
+                (self.gl_active_texture)(GL_TEXTURE0);
+                (self.gl_bind_texture)(GL_TEXTURE_2D, input);
+                let verts: [f32; 16] = [-1., -1., 0., 1., 1., -1., 1., 1., -1., 1., 0., 0., 1., 1., 1., 0.];
+                (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+                (self.gl_buffer_data)(GL_ARRAY_BUFFER, (verts.len() * 4) as isize, verts.as_ptr().cast(), GL_STATIC_DRAW);
+                if program.a_pos >= 0 {
+                    (self.gl_enable_vertex_attrib_array)(program.a_pos as GLuint);
+                    (self.gl_vertex_attrib_pointer)(program.a_pos as GLuint, 2, GL_FLOAT, GL_FALSE, 16, ptr::null());
+                }
+                if program.a_uv >= 0 {
+                    (self.gl_enable_vertex_attrib_array)(program.a_uv as GLuint);
+                    (self.gl_vertex_attrib_pointer)(program.a_uv as GLuint, 2, GL_FLOAT, GL_FALSE, 16, 8usize as *const c_void);
+                }
+                (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                if !last {
+                    input = runtime.textures[index];
+                    input_w = target_w;
+                    input_h = target_h;
+                }
+            }
+            bind_fb(GL_FRAMEBUFFER, 0);
+            (self.gl_use_program)(self.prog);
+            (self.gl_uniform1f)(self.u_bright, 1.0);
+            (self.gl_uniform1f)(self.u_phosphor, 0.0);
+            runtime.frame_count = runtime.frame_count.wrapping_add(1);
+            if let Some(gl_finish) = self.gl_finish {
+                gl_finish();
+            }
+            (self.egl_swap_buffers)(self.display, self.surface);
+        }
+    }
+
     pub fn present(&mut self, src: &[u32], sw: u32, sh: u32, aspect: f32) {
-        let (x0, y0, rw, rh) = fit_rect(aspect, self.w, self.h);
+        let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, self.w, self.h);
         self.present_scaled(src, sw, sh, x0, y0, rw, rh);
+    }
+
+    /// Igual que `present`, pero usa la cadena de shaders activa. Sin cadena
+    /// ejecuta exactamente el camino histórico de una sola pasada.
+    pub fn present_with_active_shader(
+        &mut self,
+        src: &[u32],
+        sw: u32,
+        sh: u32,
+        aspect: f32,
+        brightness: f32,
+    ) {
+        let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, self.w, self.h);
+        if self.shader.is_some() {
+            self.present_with_shader(src, sw, sh, x0, y0, rw, rh, brightness);
+        } else {
+            self.present_scaled_bright(src, sw, sh, x0, y0, rw, rh, brightness);
+        }
     }
 
     /// Presenta textura con rectángulo destino explícito (coords píxel panel).
@@ -316,6 +716,7 @@ impl Gpu {
             (self.gl_uniform1f)(self.u_bright, brightness);
             (self.gl_uniform1f)(self.u_phosphor, phosphor);
             (self.gl_uniform1f)(self.u_temp, self.temp);
+            (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
             let fw = self.w as f32;
             let fh = self.h as f32;
             let l = (dst_x / fw) * 2.0 - 1.0;
@@ -338,6 +739,7 @@ impl Gpu {
     }
 
     pub fn close(&mut self) {
+        self.clear_shader();
         unsafe {
             (self.gl_delete_textures)(1, &self.tex);
             (self.gl_delete_buffers)(1, &self.vbo);
@@ -363,6 +765,21 @@ fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
     let y = ((out_h as f32 - h) * 0.5).round();
     (x, y, w, h)
 }
+
+/// Rectángulo según `Screen Scaling`. El valor 1 (Aspect, defecto) conserva
+/// exactamente el comportamiento histórico: respeta el aspecto declarado por
+/// el core. `Aspect Screen` fuerza el 4:3 del panel, `Fullscreen` lo ocupa
+/// todo y `Native` mantiene el aspecto del core sin forzar el panel.
+/// No se toca `glFinish`/swap.
+fn frontend_rect(scaling: u8, aspect: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
+    match scaling {
+        2 => fit_rect(4.0 / 3.0, out_w, out_h),
+        3 => (0.0, 0.0, out_w as f32, out_h as f32),
+        // 0 = Native, 1 = Aspect (por defecto): ambos usan el aspecto del core.
+        _ => fit_rect(aspect, out_w, out_h),
+    }
+}
+
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn make_prog(
@@ -392,4 +809,352 @@ unsafe fn make_prog(
     let mut ok = 0; get_programiv(p, GL_LINK_STATUS, &mut ok);
     if ok == 0 { return Err("program link".into()); }
     Ok(p)
+}
+
+fn uniform(
+    get: unsafe extern "C" fn(GLuint, *const c_char) -> GLint,
+    program: GLuint,
+    name: &str,
+) -> GLint {
+    let Ok(name) = CString::new(name) else {
+        return -1;
+    };
+    unsafe { get(program, name.as_ptr()) }
+}
+
+fn attrib(
+    get: unsafe extern "C" fn(GLuint, *const c_char) -> GLint,
+    program: GLuint,
+    names: &[&str],
+) -> GLint {
+    names
+        .iter()
+        .find_map(|name| {
+            let location = uniform(get, program, name);
+            (location >= 0).then_some(location)
+        })
+        .unwrap_or(-1)
+}
+
+fn set_uniform2f(
+    set: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
+    location: GLint,
+    x: f32,
+    y: f32,
+) {
+    if location >= 0 {
+        unsafe { set(location, x, y) };
+    }
+}
+
+/// Separa stages RetroArch (`#pragma stage` o `#ifdef VERTEX`) y construye un
+/// par vertex/fragment GLES2 con los uniformes que el `.glsl` no declare.
+fn build_sources(source: &str, params: &[ShaderParam]) -> (String, String, Vec<String>) {
+    let (raw_vertex, raw_fragment) = split_stages(source);
+    let vertex = if raw_vertex.trim().is_empty() {
+        default_vertex_source()
+    } else {
+        let mut out = builtin_uniforms(&raw_vertex, params);
+        out.push_str(&strip_version(&raw_vertex));
+        out
+    };
+    let (fragment, samplers) = prepare_fragment(&raw_fragment, params);
+    (vertex, fragment, samplers)
+}
+
+fn split_stages(source: &str) -> (String, String) {
+    let mut vertex = String::new();
+    let mut fragment = String::new();
+    // `None` = código común (sólo fragment); `Some(true)` = vertex.
+    let mut stage: Option<bool> = None;
+    // Profundidad de `#if` internos dentro de un stage RetroArch.
+    let mut depth = 0usize;
+    for line in source.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("#pragma") {
+            let rest = rest.trim_start();
+            if let Some(directive) = rest.strip_prefix("stage") {
+                stage = Some(directive.trim().starts_with("vertex"));
+                continue;
+            }
+            if rest.starts_with("parameter") || rest.starts_with("format") {
+                continue;
+            }
+        }
+        if lower.starts_with("#version") {
+            continue;
+        }
+        let stage_directive = depth == 0
+            && if stage.is_some() {
+                lower.starts_with("#else")
+                    || lower.starts_with("#elif")
+                    || lower.starts_with("#endif")
+            } else {
+                lower.starts_with("#ifdef vertex")
+                    || lower.starts_with("#if defined(vertex)")
+                    || lower.starts_with("#ifdef fragment")
+                    || lower.starts_with("#if defined(fragment)")
+            };
+        if stage_directive {
+            if lower.starts_with("#else") || lower.starts_with("#elif") {
+                stage = stage.map(|vertex| !vertex);
+                if lower.starts_with("#elif") {
+                    stage = Some(lower.contains("vertex"));
+                }
+            } else if lower.starts_with("#endif") {
+                stage = None;
+            } else {
+                stage = Some(lower.contains("vertex"));
+            }
+            continue;
+        }
+        if lower.starts_with("#if") || lower.starts_with("#ifdef") || lower.starts_with("#ifndef") {
+            depth += 1;
+        } else if lower.starts_with("#endif") && depth > 0 {
+            depth -= 1;
+        }
+        if stage == Some(true) {
+            vertex.push_str(line);
+            vertex.push('\n');
+        } else {
+            fragment.push_str(line);
+            fragment.push('\n');
+        }
+    }
+    (vertex, fragment)
+}
+
+/// `true` si el GLSL declara `FrameCount` como entero (RetroArch lo hace).
+fn is_int_uniform(source: &str, name: &str) -> bool {
+    source.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("uniform")
+            && has_word(line, "int")
+            && has_word(line, name)
+    })
+}
+
+fn default_vertex_source() -> String {
+    let mut source = String::from(
+        "attribute vec2 aPosition;attribute vec2 aTexCoord;varying vec2 vTexCoord;varying vec2 vUv;",
+    );
+    source.push_str(&builtin_uniforms("", &[]));
+    source.push_str(
+        "void main(){vTexCoord=aTexCoord;vUv=aTexCoord;gl_Position=vec4(aPosition,0.0,1.0);}\n",
+    );
+    source
+}
+
+fn builtin_uniforms(source: &str, params: &[ShaderParam]) -> String {
+    let mut header = String::new();
+    for (name, kind) in [
+        ("OutputSize", "vec2"),
+        ("TextureSize", "vec2"),
+        ("InputSize", "vec2"),
+        ("FrameCount", "float"),
+        ("uBright", "float"),
+        ("uTemp", "float"),
+    ] {
+        if !has_word(source, name) {
+            header.push_str(&format!("uniform {kind} {name};"));
+        }
+    }
+    for param in params {
+        if is_name(&param.name) && !has_word(source, &param.name) {
+            header.push_str(&format!("uniform float {};", param.name));
+        }
+    }
+    header
+}
+
+fn prepare_fragment(source: &str, params: &[ShaderParam]) -> (String, Vec<String>) {
+    let source = strip_version(source);
+    let mut samplers: Vec<String> = ["s0", "uTex", "tex", "tex0", "Texture", "texture"]
+        .iter()
+        .filter(|name| has_word(&source, name))
+        .map(|name| (*name).to_owned())
+        .collect();
+    if samplers.is_empty() {
+        samplers.push("s0".to_owned());
+    }
+    let mut header = String::from("precision mediump float;\n");
+    if !source
+        .lines()
+        .any(|line| line.trim().starts_with("#define PARAMETER_UNIFORM"))
+    {
+        header.push_str("#define PARAMETER_UNIFORM 1\n");
+    }
+    header.push_str(&builtin_uniforms(&source, params));
+    if !has_word(&source, "vTexCoord") && !has_word(&source, "vUv") {
+        header.push_str("varying vec2 vTexCoord;");
+    }
+    if !samplers.iter().any(|name| has_declaration(&source, name)) {
+        header.push_str("uniform sampler2D s0;");
+    }
+    let body = source
+        .replace("texture2D(", "startSample(")
+        .replace("COMPAT_TEXTURE(", "startSample(");
+    if body.contains("startSample(") {
+        header.push_str(
+            "vec4 startSample(sampler2D s,vec2 uv){vec4 c=texture2D(s,uv);return vec4(c.b,c.g,c.r,c.a);}",
+        );
+    }
+    (format!("{header}{body}\n"), samplers)
+}
+
+fn strip_version(source: &str) -> String {
+    source
+        .lines()
+        .filter(|line| !line.trim().to_ascii_lowercase().starts_with("#version"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn has_declaration(source: &str, name: &str) -> bool {
+    source.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("uniform")
+            && line.contains("sampler2D")
+            && has_word(line, name)
+    })
+}
+
+fn has_word(source: &str, name: &str) -> bool {
+    source.match_indices(name).any(|(index, _)| {
+        let before = source[..index].chars().next_back();
+        let after = source[index + name.len()..].chars().next();
+        let boundary = |c: Option<char>| {
+            !c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        boundary(before) && boundary(after)
+    })
+}
+
+fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontend_scaling_default_matches_the_historical_path() {
+        assert_eq!(frontend_rect(1, 4.0 / 3.0, 720, 480), fit_rect(4.0 / 3.0, 720, 480));
+        assert_eq!(frontend_rect(1, 1.0, 720, 480), fit_rect(1.0, 720, 480));
+        assert_eq!(frontend_rect(0, 1.0, 720, 480), fit_rect(1.0, 720, 480));
+        assert_eq!(frontend_rect(2, 1.0, 720, 480), fit_rect(4.0 / 3.0, 720, 480));
+        assert_eq!(frontend_rect(3, 1.0, 720, 480), (0.0, 0.0, 720.0, 480.0));
+    }
+
+    #[test]
+    fn glsl_sources_are_injected_without_duplicate_declarations() {
+        let source = r#"
+#pragma parameter glow "Glow" 0.5 0.0 1.0 0.1
+varying vec2 vTexCoord;
+uniform sampler2D s0;
+uniform vec2 OutputSize;
+void main(){ gl_FragColor = texture2D(s0, vTexCoord); }
+"#;
+        let param = ShaderParam {
+            name: "glow".into(),
+            label: "Glow".into(),
+            default: 0.5,
+            min: 0.0,
+            max: 1.0,
+            step: 0.1,
+            value: 0.5,
+        };
+        let (vertex, fragment, samplers) = build_sources(source, &[param]);
+        assert!(vertex.contains("attribute vec2 aPosition"));
+        assert!(vertex.contains("varying vec2 vTexCoord"));
+        assert!(vertex.contains("uniform vec2 TextureSize"));
+        assert_eq!(fragment.matches("uniform vec2 OutputSize;").count(), 1);
+        assert_eq!(fragment.matches("uniform sampler2D s0;").count(), 1);
+        assert!(fragment.contains("uniform float glow;"));
+        assert!(fragment.contains("uniform float uBright;"));
+        assert!(fragment.contains("uniform float FrameCount;"));
+        assert!(fragment.contains("startSample(s0, vTexCoord)"));
+        assert_eq!(samplers, vec!["s0".to_owned()]);
+    }
+
+    #[test]
+    fn vertex_and_fragment_stages_are_split() {
+        let source = r#"
+#pragma stage vertex
+attribute vec2 aPosition;
+attribute vec2 aTexCoord;
+varying vec2 vTexCoord;
+void main(){ vTexCoord=aTexCoord; gl_Position=vec4(aPosition,0.0,1.0); }
+#pragma stage fragment
+precision mediump float;
+varying vec2 vTexCoord;
+uniform sampler2D s0;
+void main(){ gl_FragColor=texture2D(s0,vTexCoord); }
+"#;
+        let (vertex, fragment, samplers) = build_sources(source, &[]);
+        assert!(vertex.contains("gl_Position=vec4(aPosition"));
+        assert!(!vertex.contains("gl_FragColor"));
+        assert!(fragment.contains("gl_FragColor"));
+        assert!(!fragment.contains("gl_Position"));
+        assert_eq!(samplers, vec!["s0".to_owned()]);
+    }
+
+    #[test]
+    fn retroarch_compatible_shaders_keep_their_stages_and_uniforms() {
+        let source = r#"
+#pragma parameter LEVEL "Level" 0.5 0.0 1.0 0.1
+#if defined(VERTEX)
+#if __VERSION__ >= 130
+#define COMPAT_ATTRIBUTE in
+#else
+#define COMPAT_ATTRIBUTE attribute
+#endif
+COMPAT_ATTRIBUTE vec4 VertexCoord;
+COMPAT_ATTRIBUTE vec2 TexCoord;
+varying vec2 vTexCoord;
+uniform mat4 MVPMatrix;
+uniform int FrameCount;
+void main(){ vTexCoord=TexCoord; gl_Position=MVPMatrix*VertexCoord; }
+#elif defined(FRAGMENT)
+precision mediump float;
+uniform sampler2D Texture;
+varying vec2 vTexCoord;
+uniform int FrameCount;
+#ifdef PARAMETER_UNIFORM
+uniform float LEVEL;
+#else
+#define LEVEL 1.0
+#endif
+void main(){ gl_FragColor = COMPAT_TEXTURE(Texture, vTexCoord) * LEVEL; }
+#endif
+"#;
+        let param = ShaderParam {
+            name: "LEVEL".into(),
+            label: "Level".into(),
+            default: 0.5,
+            min: 0.0,
+            max: 1.0,
+            step: 0.1,
+            value: 0.5,
+        };
+        let (vertex, fragment, samplers) = build_sources(source, &[param]);
+        assert!(vertex.contains("COMPAT_ATTRIBUTE vec4 VertexCoord"));
+        assert!(vertex.contains("gl_Position=MVPMatrix*VertexCoord"));
+        assert!(!vertex.contains("gl_FragColor"));
+        assert!(fragment.contains("gl_FragColor"));
+        assert!(!fragment.contains("gl_Position"));
+        assert!(!fragment.contains("#if defined(VERTEX)"));
+        assert!(!fragment.contains("#elif defined(FRAGMENT)"));
+        assert!(fragment.contains("startSample(Texture, vTexCoord)"));
+        assert!(fragment.contains("#define PARAMETER_UNIFORM 1"));
+        assert!(!fragment.contains("uniform float LEVEL;uniform float LEVEL;"));
+        assert_eq!(fragment.matches("uniform float LEVEL;").count(), 1);
+        assert!(is_int_uniform(source, "FrameCount"));
+        assert_eq!(samplers, vec!["Texture".to_owned()]);
+    }
 }

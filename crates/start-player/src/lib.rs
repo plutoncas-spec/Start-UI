@@ -6,6 +6,7 @@
 
 pub mod audio;
 pub mod autosave;
+pub mod combo;
 pub mod core;
 pub mod emu;
 pub mod error;
@@ -14,6 +15,7 @@ pub mod gpu;
 pub mod pacer;
 pub mod host;
 pub mod input;
+pub mod options;
 pub mod persist;
 pub mod session;
 pub mod transition;
@@ -23,11 +25,15 @@ pub use audio::{
     clamp_samples, drc_ratio, drc_target, resample_and_push, AudioError, Resampler, Ring, Sink,
     OUTPUT_HZ,
 };
+pub use combo::{ComboEngine, ShortcutAction, ShortcutValues, SHORTCUT_ITEMS};
 pub use core::{AvInfo, ButtonMask, CoreError, Geometry, PixelFormat, RetroCore};
 pub use error::{PlayerError, PlayerResult};
 pub use ffi::Api;
 pub use host::{default_dirs, LibretroCore};
-pub use input::{retro_mask, Hotkeys, Pad, PadButton};
+pub use input::{
+    default_mappings, retro_mask, ControlValues, Hotkeys, Mapping, Pad, PadButton,
+    DEFAULT_MAPPINGS, MAPPING_SLOTS,
+};
 pub use persist::{
     atomic_write, png_rgb, safe_name, Store, LEGACY_THUMB_H, LEGACY_THUMB_W, SAVE_EXT,
 };

@@ -1,19 +1,24 @@
 use std::fmt::{self, Write};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use start_core::{
-    state_view_inner_width, AppState, BatteryPercentage, Catalog, ClockVisibility, OsdKind,
+    state_view_inner_width, AppState, BatteryPercentage, Catalog, ClockVisibility,
     PlatformSnapshot, Route, CUSTOMIZE_ROWS, MENU_BLUETOOTH, MENU_ITEMS, MENU_WIFI,
     STATE_VIEW_BORDER, STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
 use start_gfx::{
-    Color, Framebuffer, Rect, TextRenderer, TextStyle, INNER_SHADOW, TEXT_OUTLINE_ALPHA,
+    draw_icon_24_styled, icon_fill_ink, icon_ink, Color, Framebuffer, IconInk, Rect, TextRenderer,
+    TextStyle, INNER_SHADOW, ICON_BLUETOOTH_24, ICON_LOCK_24, ICON_WIFI_24, TEXT_OUTLINE_ALPHA,
     TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
 use crate::layout::Layout;
+use crate::osd::{draw_icon, icon_box, icon_outline, icon_scale};
 use crate::theme;
+
+pub use crate::osd::draw_osd;
 
 /// One bottom-bar shortcut: a white pixel-art badge with a cut-out key letter
 /// and its small muted label.
@@ -65,12 +70,12 @@ const HINT_SIDE_MARGIN: i32 = 16;
 const HINT_CELLS: i32 = 4;
 /// RGBA exacto del fondo de la barra inferior de medallones del Menú In-Game:
 /// `Color::BLACK` con alfa 204. El rectángulo del OSD usa el mismo valor.
-const IN_GAME_BAR_BG_ALPHA: u8 = 204;
+pub(crate) const IN_GAME_BAR_BG_ALPHA: u8 = 204;
 /// The `N GAMES` counter is a 2 px-block rectangle with one chamfered corner
 /// block on each end, not an oval and not a plain text run.
 const GAMES_BADGE_PAD_X: i32 = 10;
 const GAMES_BADGE_PAD_Y: i32 = 6;
-const GAMES_BADGE_BLOCK: i32 = 2;
+pub(crate) const GAMES_BADGE_BLOCK: i32 = 2;
 
 /// El cursor triangular que precedía a las listas se eliminó por completo.
 /// Este símbolo permanece como no-op para que los módulos que aún lo importan
@@ -427,7 +432,7 @@ pub fn render(
     select_held: bool,
     now: Instant,
 ) {
-    render_shell(fb, text, state, catalog, layout, backdrops, select_held);
+    render_shell(fb, text, state, catalog, layout, backdrops, select_held, now);
     match state.route {
         Route::Menu => draw_menu_screen(fb, text, state, layout, now),
         Route::Systems => draw_systems_screen(fb, text, state, catalog, layout, now),
@@ -445,6 +450,7 @@ pub fn render(
 }
 
 /// Background, header and footer. Used by plugin screens that draw their own body.
+#[allow(clippy::too_many_arguments)]
 pub fn render_shell(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -453,9 +459,10 @@ pub fn render_shell(
     layout: &Layout,
     backdrops: &Backdrops,
     select_held: bool,
+    now: Instant,
 ) {
     backdrops.draw(fb);
-    draw_header(fb, text, state, catalog, layout);
+    draw_header(fb, text, state, catalog, layout, now);
     draw_footer(fb, text, state, catalog, layout, select_held);
 }
 
@@ -463,13 +470,15 @@ pub fn render_shell(
 /// draws over the previous screen.
 pub fn render_overlays(
     fb: &mut Framebuffer,
-    _text: &TextRenderer,
+    text: &TextRenderer,
     state: &AppState,
     layout: &Layout,
     now: Instant,
 ) {
-    // Toast flotante deshabilitado: no mostrar mensajes al entrar/salir de juegos.
-    if let Some((kind, value)) = state.osd.visible(now) {
+    // Wi-Fi progress/errors carry text; level adjustments keep the icon bar.
+    if let Some(message) = state.osd.message(now) {
+        draw_toast(fb, text, message, layout);
+    } else if let Some((kind, value)) = state.osd.visible(now) {
         draw_osd(fb, layout, kind, value);
     }
 }
@@ -610,7 +619,48 @@ pub struct InGameMenu<'a> {
     pub controls: &'a [(&'a str, &'a str)],
     pub controls_selected: usize,
     pub capturing: bool,
+    /// Datos opcionales de las subpantallas `Options`. Los constructores
+    /// históricos siguen compilando sin cambios.
+    pub options: Option<&'a InGameOptionsView<'a>>,
 }
+
+/// Tipo de fila de una subpantalla `Options`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InGameOptionRowKind {
+    #[default]
+    Value,
+    Category,
+    Text,
+}
+
+/// Vista de datos de `Frontend`/`Emulator`/`Shortcuts`/`Cheats`/`Save Changes`.
+/// El render no toca el estado: la sesión decide qué filas y valores se muestran.
+/// Las filas `Value` usan `◀ Off ▶`/`◀ On ▶` y el marquee compartido para
+/// descripciones largas, sin introducir nuevos estilos visuales.
+#[derive(Clone, Copy)]
+pub struct InGameOptionsView<'a> {
+    pub screen: &'a str,
+    pub labels: &'a [&'a str],
+    pub values: &'a [&'a str],
+    pub selected: usize,
+    /// Texto de estado/procedencia mostrado en el cuerpo de la subpantalla.
+    pub detail: &'a str,
+    /// Confirmación visible tras una acción de `Save Changes`.
+    pub confirmation: Option<&'a str>,
+    /// Clase de cada fila. Vacío = todas `Value` (o `Text` si no hay valor).
+    pub kinds: &'a [InGameOptionRowKind],
+    pub now: Instant,
+    pub marquee_started: Option<Instant>,
+}
+
+
+/// Texto de la fila única mostrada por `Settings -> Cheats` sin `.cht`.
+pub const CHEATS_EMPTY_LABEL: &str = "No cheat file loaded.";
+/// Texto mostrado por `Settings -> Shaders` cuando no hay `.cfg`/`.glsl`.
+pub const SHADERS_EMPTY_LABEL: &str = "No shaders available.";
+/// Valores compartidos por los interruptores de las subpantallas.
+pub const VALUE_OFF: &str = "Off";
+pub const VALUE_ON: &str = "On";
 
 /// Elementos del menú in-game, en el mismo orden que el selector de la sesión.
 pub const IN_GAME_ITEMS: [&str; 4] = ["Save State", "Load State", "Settings", "Reset"];
@@ -777,6 +827,91 @@ fn render_settings(
     }
 }
 
+/// Subpantallas `Options` (Fase A/B). Misma tipografía 2x y mismos medallones
+/// de cuatro casillas; el valor ajustable usa exactamente `◀ opción ▶`.
+fn render_options(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    view: &InGameOptionsView<'_>,
+    layout: &Layout,
+) {
+    let row_h = theme::GAME_ROW_HEIGHT;
+    let rows = view.labels.len().max(view.values.len()).max(1);
+    let line_h = text.line_height(TextStyle::Body);
+    let style = TextStyle::Body;
+    // Misma ventana de scroll que las listas largas: la selección siempre
+    // queda visible y el bloque se centra verticalmente.
+    let max_rows = (layout.height - BADGE_DIAMETER - 40) / row_h;
+    let max_rows = max_rows.clamp(1, rows as i32) as usize;
+    let start = view.selected.saturating_sub(max_rows - 1).min(rows - max_rows);
+    let end = (start + max_rows).min(rows);
+    let top = (layout.height - (end - start) as i32 * row_h) / 2;
+    let left = layout.list.x + 40;
+    let right = layout.list.right() - 40;
+    let label_w = (right - 24 - left).max(0);
+
+    for (visible, index) in (start..end).enumerate() {
+        let label = view.labels.get(index).copied().unwrap_or("");
+        let value = view.values.get(index).copied().unwrap_or("");
+        let kind = view
+            .kinds
+            .get(index)
+            .copied()
+            .unwrap_or(if value.is_empty() {
+                InGameOptionRowKind::Text
+            } else {
+                InGameOptionRowKind::Value
+            });
+        let y = top + visible as i32 * row_h + (row_h - line_h) / 2;
+        let selected = index == view.selected.min(rows - 1);
+        let color = if selected { theme::SELECTED } else { theme::MUTED };
+        match kind {
+            InGameOptionRowKind::Text => {
+                let x = layout.width / 2 - text.measure(style, label) / 2;
+                if selected {
+                    text.draw_selected(fb, style, x, y, label, color);
+                } else {
+                    text.draw(fb, style, x, y, label, color);
+                }
+            }
+            InGameOptionRowKind::Category => {
+                draw_list_text(
+                    fb, text, style, left, y, label_w, label, color, selected,
+                    view.now, view.marquee_started, left,
+                );
+                let arrow = ">";
+                let x = right - text.measure(style, arrow);
+                text.draw(fb, style, x, y, arrow, color);
+            }
+            InGameOptionRowKind::Value => {
+                draw_list_text(
+                    fb, text, style, left, y, label_w, label, color, selected,
+                    view.now, view.marquee_started, left,
+                );
+                draw_adjustable_value(
+                    fb, text, style, right, y, layout.width / 2, value, selected, color,
+                );
+            }
+        }
+    }
+
+    // Detalle/procedencia y confirmación: cuerpo de la subpantalla, no toast.
+    let footer_y = top + (end - start) as i32 * row_h + 4;
+    if footer_y + line_h * 2 < layout.height - BADGE_DIAMETER - 24 {
+        let detail = view.confirmation.unwrap_or(view.detail);
+        if !detail.is_empty() {
+            text.draw_centered(
+                fb,
+                style,
+                layout.width / 2,
+                footer_y,
+                detail,
+                theme::HEADER,
+            );
+        }
+    }
+}
+
 /// Compone el menú sobre una copia del último frame del core: velo Negro al
 /// 69 % (`RGBA(0,0,0,176)`), cabecera 2x blanca, lista principal 3x a la
 /// izquierda y los medallones de la barra inferior.
@@ -792,17 +927,11 @@ pub fn render_in_game(
 
     let x = 16;
     let y = 8;
-    let available = (status_left_x(
-        text,
-        layout.width,
-        menu.clock,
-        menu.status.wifi == Some(true),
-        menu.status.bluetooth == Some(true),
-    ) - x
-        - 8)
-    .max(0);
+    let available = (status_left_x(text, layout.width, &menu.status, menu.clock) - x - 8).max(0);
     let header = if menu.settings_mode {
-        "SETTINGS"
+        menu.options
+            .map(|view| view.screen)
+            .unwrap_or("SETTINGS")
     } else {
         menu.title
     };
@@ -810,7 +939,11 @@ pub fn render_in_game(
     draw_status(fb, text, &menu.status, menu.battery_percentage, menu.clock);
 
     if menu.settings_mode {
-        render_settings(fb, text, menu, layout);
+        if let Some(view) = menu.options {
+            render_options(fb, text, view, layout);
+        } else {
+            render_settings(fb, text, menu, layout);
+        }
     } else if menu.controls_mode {
         render_controls(fb, text, menu, layout);
     } else {
@@ -956,8 +1089,14 @@ fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
     }
 }
 
-/// Gap between the title and its item count in the header.
-const HEADER_COUNT_GAP: i32 = 12;
+/// Cabecera dividida en dos casillas invisibles: 480 px para el título y
+/// 240 px para el cluster de estado.
+pub(crate) const HEADER_TITLE_CELL: i32 = 480;
+pub(crate) const HEADER_STATUS_CELL: i32 = 240;
+/// Margen lateral compartido por la cabecera, la batería y el OSD flotante.
+pub(crate) const HEADER_SIDE_MARGIN: i32 = 16;
+/// Y de la línea de texto de la cabecera.
+pub(crate) const HEADER_LINE_Y: i32 = 8;
 
 /// Clean gap between the clock and the battery silhouette in the header.
 const CLOCK_BATTERY_GAP: i32 = 12;
@@ -999,20 +1138,17 @@ fn header_styles(state: &AppState) -> (TextStyle, TextStyle) {
     }
 }
 
-fn header_gap(_state: &AppState) -> i32 {
-    HEADER_COUNT_GAP
-}
-
-/// Only the bare system total, written into a stack buffer so drawing stays
-/// allocation-free. The games screen keeps its own counter under the header.
-fn header_count(state: &AppState, catalog: &Catalog, out: &mut StackBuf<12>) {
-    if state.route == Route::Systems {
-        let _ = write!(out, "{}", catalog.systems.len());
-    }
-}
-
 fn battery_body_height(text: &TextRenderer) -> i32 {
     text.line_height(TextStyle::Small) + 2 * GAMES_BADGE_PAD_Y
+}
+
+/// Borde inferior de la silueta negra de la batería en la cabecera. El OSD
+/// flotante se coloca exactamente 20 px por debajo de esta coordenada.
+pub(crate) fn battery_bottom_y(text: &TextRenderer) -> i32 {
+    let body_h = battery_body_height(text);
+    HEADER_LINE_Y + (text.line_height(TextStyle::Body) - body_h) / 2
+        + body_h
+        + TEXT_OUTLINE_PX
 }
 
 /// Full width of the battery cluster, including the terminal and the 2 px
@@ -1022,36 +1158,158 @@ fn battery_cluster_width() -> i32 {
     BATTERY_BODY_WIDTH + BATTERY_TERMINAL_WIDTH + 2 * TEXT_OUTLINE_PX
 }
 
-fn status_pill_width(text: &TextRenderer, label: &str) -> i32 {
-    let text_w = text.measure(TextStyle::Counter, label);
-    let pad = GAMES_BADGE_PAD_Y; // uniforme en 4 lados
-    ((text_w + 2 * pad) + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK
+/// Elementos visibles de la casilla derecha. Wi-Fi y Bluetooth se omiten por
+/// completo cuando están inactivos: no reservan hueco ni se atenúan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatusSlots {
+    clock: bool,
+    wifi: bool,
+    bluetooth: bool,
 }
 
-/// Leftmost pixel used by the right-hand status cluster, so long titles can be
-/// clipped with `...` before reaching it. Elements are stacked right-to-left
-/// with the same uniform `CLOCK_BATTERY_GAP` between every visible pair.
+impl StatusSlots {
+    fn new(status: &PlatformSnapshot, clock: ClockVisibility) -> Self {
+        Self {
+            clock: clock == ClockVisibility::Shown,
+            wifi: status.wifi == Some(true) || status.wifi_state.is_on(),
+            bluetooth: status.bluetooth == Some(true),
+        }
+    }
+}
+
+/// Tinta de cada icono de la cabecera, calculada una sola vez. El espaciado se
+/// mide desde estos límites y no desde la caja de 24×24 del bitmap.
+fn wifi_ink() -> IconInk {
+    static INK: OnceLock<IconInk> = OnceLock::new();
+    *INK.get_or_init(|| icon_ink(&ICON_WIFI_24))
+}
+
+fn bluetooth_ink() -> IconInk {
+    static INK: OnceLock<IconInk> = OnceLock::new();
+    *INK.get_or_init(|| icon_ink(&ICON_BLUETOOTH_24))
+}
+
+/// Blanco visible de cada icono tras la sombra interior. Es lo que se mide
+/// para separar elementos; la caja de `icon_ink()` sólo sirve para recortar.
+fn wifi_fill_ink() -> IconInk {
+    static INK: OnceLock<IconInk> = OnceLock::new();
+    *INK.get_or_init(|| icon_fill_ink(&ICON_WIFI_24))
+}
+
+fn bluetooth_fill_ink() -> IconInk {
+    static INK: OnceLock<IconInk> = OnceLock::new();
+    *INK.get_or_init(|| icon_fill_ink(&ICON_BLUETOOTH_24))
+}
+
+/// Texto del reloj que se va a pintar; la geometría y el dibujo deben usar el
+/// mismo para que la tinta medida coincida con la tinta visible.
+fn status_time(status: &PlatformSnapshot, out: &mut StackBuf<8>) {
+    if status.time_valid {
+        let _ = write!(out, "{:02}:{:02}", status.hour, status.minute);
+    } else {
+        let _ = write!(out, "--:--");
+    }
+}
+
+/// Bordes izquierdo/derecho de la tinta del reloj, relativos al origen de dibujo.
+/// `measure()` incluye los huecos laterales de la fuente; aquí se usan glifos.
+fn clock_ink_bounds(text: &TextRenderer, time: &str) -> (i32, i32) {
+    let first_ch = time.chars().next().unwrap_or('0');
+    let last_ch = time.chars().last().unwrap_or('0');
+    let last_at = time.len() - last_ch.len_utf8();
+    let first = text.glyph_ink(TextStyle::Body, first_ch);
+    let last = text.glyph_ink(TextStyle::Body, last_ch);
+    let pen = text.measure(TextStyle::Body, &time[..last_at]);
+    (first.offset_x, pen + last.offset_x + last.width)
+}
+
+/// Posiciones de la casilla derecha calculadas de derecha a izquierda. `cursor`
+/// es siempre el borde izquierdo de la tinta pintada del elemento anterior, de
+/// modo que todos los huecos son exactamente `CLOCK_BATTERY_GAP`.
+#[derive(Debug, Clone, Copy)]
+struct StatusGeometry {
+    body_x: i32,
+    clock_x: Option<i32>,
+    wifi_x: Option<i32>,
+    bluetooth_x: Option<i32>,
+    left: i32,
+}
+
+fn status_geometry(
+    text: &TextRenderer,
+    width: i32,
+    status: &PlatformSnapshot,
+    clock: ClockVisibility,
+) -> StatusGeometry {
+    let slots = StatusSlots::new(status, clock);
+    let right = width - HEADER_SIDE_MARGIN;
+    let body_x = right - TEXT_OUTLINE_PX - BATTERY_BODY_WIDTH;
+    // La batería pinta su terminal blanco desde `body_x - BATTERY_TERMINAL_WIDTH`.
+    let mut cursor = body_x - BATTERY_TERMINAL_WIDTH;
+
+    let mut time = StackBuf::<8>::new();
+    let clock_x = if slots.clock {
+        status_time(status, &mut time);
+        let (ink_left, ink_right) = clock_ink_bounds(text, time.as_str());
+        let x = cursor - CLOCK_BATTERY_GAP - ink_right;
+        cursor = x + ink_left;
+        Some(x)
+    } else {
+        None
+    };
+
+    // La tinta blanca es inclusiva (`left..=right`), mientras que el borde
+    // derecho del reloj es exclusivo (`offset + width`): hace falta el +1.
+    // `cursor` avanza hasta el primer blanco del elemento colocado, nunca hasta
+    // su columna de sombra interior.
+    let mut clip_inset = TEXT_OUTLINE_PX;
+    let wifi_x = if slots.wifi {
+        let fill = wifi_fill_ink();
+        let x = cursor - CLOCK_BATTERY_GAP - fill.right - 1;
+        cursor = x + fill.left;
+        clip_inset = fill.left - wifi_ink().left + TEXT_OUTLINE_PX;
+        Some(x)
+    } else {
+        None
+    };
+
+    let bluetooth_x = if slots.bluetooth {
+        let fill = bluetooth_fill_ink();
+        let x = cursor - CLOCK_BATTERY_GAP - fill.right - 1;
+        cursor = x + fill.left;
+        clip_inset = fill.left - bluetooth_ink().left + TEXT_OUTLINE_PX;
+        Some(x)
+    } else {
+        None
+    };
+
+    StatusGeometry {
+        body_x,
+        clock_x,
+        wifi_x,
+        bluetooth_x,
+        // El título se recorta antes del contorno/sombra del primer elemento.
+        left: cursor - clip_inset,
+    }
+}
+
+/// Extremo izquierdo real del cluster, usado para recortar el título delante de
+/// la casilla derecha.
 fn status_left_x(
     text: &TextRenderer,
     width: i32,
+    status: &PlatformSnapshot,
     clock: ClockVisibility,
-    wifi_connected: bool,
-    bluetooth_connected: bool,
 ) -> i32 {
-    let right = width - 16;
-    let body_x = right - TEXT_OUTLINE_PX - BATTERY_BODY_WIDTH;
-    let mut cursor = body_x - BATTERY_TERMINAL_WIDTH - TEXT_OUTLINE_PX;
-    if clock == ClockVisibility::Shown {
-        let time_w = text.measure(TextStyle::Body, "00:00");
-        cursor -= CLOCK_BATTERY_GAP + time_w;
-    }
-    if wifi_connected {
-        cursor -= CLOCK_BATTERY_GAP + status_pill_width(text, "Wi-Fi") + TEXT_OUTLINE_PX;
-    }
-    if bluetooth_connected {
-        cursor -= CLOCK_BATTERY_GAP + status_pill_width(text, "BT") + TEXT_OUTLINE_PX;
-    }
-    cursor
+    status_geometry(text, width, status, clock).left
+}
+
+/// Centra la caja del icono sobre la tinta visible del reloj, para que el
+/// relleno y el contorno queden a la misma altura que el texto de la cabecera.
+fn status_icon_y(text: &TextRenderer, line_y: i32) -> i32 {
+    let clock_ink = text.glyph_ink(TextStyle::Body, '0');
+    let ink_center = line_y + clock_ink.offset_y + clock_ink.height / 2;
+    (ink_center - icon_box() / 2).max(0)
 }
 
 fn draw_header(
@@ -1060,79 +1318,53 @@ fn draw_header(
     state: &AppState,
     catalog: &Catalog,
     layout: &Layout,
+    now: Instant,
 ) {
-    let x = 16;
-    let y = 8;
-    let (title_style, count_style) = header_styles(state);
-    let mut count = StackBuf::<12>::new();
-    header_count(state, catalog, &mut count);
-    let count = count.as_str();
-    let count_w = if count.is_empty() {
-        0
-    } else {
-        text.measure(count_style, count)
-    };
-    let gap = if count.is_empty() {
-        0
-    } else {
-        header_gap(state)
-    };
-    let badge_w = if state.demo { 58 } else { 0 };
-    // Reserve room for both the count and the title before truncating, so the
-    // whole cluster stays clear of the clock/battery block on the right.
-    let available = (status_left_x(
-        text,
-        layout.width,
-        state.clock,
-        state.status.wifi == Some(true),
-        state.status.bluetooth == Some(true),
-    ) - x
-        - 8
-        - badge_w
-        - gap
-        - count_w)
-        .max(0);
+    let x = HEADER_SIDE_MARGIN;
+    let y = HEADER_LINE_Y;
+    let title_style = header_styles(state).0;
     let title = header_title(state, catalog);
-    let pen = if title == "START-UI" {
+    let title_color = if state.route == Route::Customize {
+        Color::WHITE
+    } else {
+        theme::HEADER
+    };
+    // La casilla izquierda mide 480 px; nunca se invade la casilla derecha de
+    // 240 px aunque el cluster visible sea más estrecho de lo previsto.
+    let cell_w = (HEADER_TITLE_CELL - x)
+        .min(layout.width - HEADER_STATUS_CELL - x)
+        .min((status_left_x(text, layout.width, &state.status, state.clock) - x).max(0));
+    let full_w = text.measure(title_style, title);
+
+    if full_w > cell_w && title != "START-UI" {
+        // Mismo marquee que las listas: pausa, desplazamiento y recorte estricto.
+        draw_list_text(
+            fb,
+            text,
+            title_style,
+            x,
+            y,
+            cell_w,
+            title,
+            title_color,
+            true,
+            now,
+            state.marquee_started,
+            x,
+        );
+    } else if title == "START-UI" {
         let start_w = text.measure(title_style, "START");
         let dash_w = text.measure(title_style, "-");
         let ui_w = text.measure(title_style, "UI");
-        let full_w = start_w + dash_w + ui_w;
-        if available < full_w {
-            text.draw_truncated(fb, title_style, x, y, available, title, theme::HEADER)
+        if cell_w < start_w + dash_w + ui_w {
+            text.draw_truncated(fb, title_style, x, y, cell_w, title, theme::HEADER);
         } else {
             let p = text.draw(fb, title_style, x, y, "START", Color::rgb(255, 255, 255));
             let p = text.draw(fb, title_style, p, y, "-", theme::HEADER);
-            text.draw(fb, title_style, p, y, "UI", theme::HEADER_UI)
+            text.draw(fb, title_style, p, y, "UI", theme::HEADER_UI);
         }
     } else {
-        let title_color = if state.route == Route::Customize {
-            Color::WHITE
-        } else {
-            theme::HEADER
-        };
-        text.draw_truncated(fb, title_style, x, y, available, title, title_color)
-    };
-
-    let mut after_title = pen;
-    if !count.is_empty() {
-        let count_x = pen + gap;
-        let count_y = y + (text.line_height(title_style) - text.line_height(count_style)) / 2;
-        text.draw(fb, count_style, count_x, count_y, count, theme::DIM);
-        after_title = count_x + count_w;
-    }
-
-    if state.demo {
-        let badge = Rect::new(after_title + 12, y + 8, 46, 16);
-        stroke_rect(fb, badge, theme::ACCENT_DIM);
-        text.draw(
-            fb,
-            TextStyle::Small,
-            badge.x + 8,
-            badge.y + 2,
-            "DEMO",
-            theme::ACCENT,
-        );
+        text.draw_truncated(fb, title_style, x, y, cell_w, title, title_color);
     }
 
     draw_status(
@@ -1151,50 +1383,33 @@ fn draw_status(
     battery_percentage: BatteryPercentage,
     clock: ClockVisibility,
 ) {
-    let right = fb.width() as i32 - 16;
-    let line_y = 8;
+    let line_y = HEADER_LINE_Y;
+    let geom = status_geometry(text, fb.width() as i32, status, clock);
 
-    // Right-to-left stack: [batería] GAP [reloj] GAP [Wi-Fi] GAP [BT].
-    // Every visible element consumes the same gap, so hiding the clock closes
-    // its slot completely and shifts the pills flush against the battery.
-    let body_x = right - TEXT_OUTLINE_PX - BATTERY_BODY_WIDTH;
-    let mut cursor = body_x - BATTERY_TERMINAL_WIDTH - TEXT_OUTLINE_PX;
-
-    if clock == ClockVisibility::Shown {
+    // Right-to-left stack: [batería] GAP [reloj] GAP [Wi-Fi] GAP [BT]. Sólo los
+    // elementos visibles consumen el GAP, medido entre píxeles blancos reales.
+    if let Some(clock_x) = geom.clock_x {
         let mut time = StackBuf::<8>::new();
-        if status.time_valid {
-            let _ = write!(time, "{:02}:{:02}", status.hour, status.minute);
-        } else {
-            let _ = write!(time, "--:--");
-        }
-        let time_w = text.measure(TextStyle::Body, time.as_str());
-        cursor -= CLOCK_BATTERY_GAP + time_w;
+        status_time(status, &mut time);
         text.draw(
             fb,
             TextStyle::Body,
-            cursor,
+            clock_x,
             line_y,
             time.as_str(),
             theme::SELECTED,
         );
     }
 
-    // Centre the taller pill on the same 16 px text line as the clock.
-    let text_h = text.line_height(TextStyle::Counter);
-    let pad = GAMES_BADGE_PAD_Y;
-    let pill_h =
-        ((text_h + 2 * pad) + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let pill_y = line_y + (text.line_height(TextStyle::Body) - pill_h) / 2;
-
-    if status.wifi == Some(true) {
-        let wifi_right = cursor - CLOCK_BATTERY_GAP;
-        let rect = draw_status_pill(fb, text, wifi_right, pill_y, "Wi-Fi");
-        cursor = rect.x - TEXT_OUTLINE_PX;
+    // Sin cápsulas: los glifos visibles se dibujan directamente sobre la
+    // cabecera, siempre blancos con sombra interior y contorno, como el texto
+    // seleccionado y la batería. Los inactivos no se dibujan ni ocupan sitio.
+    let icon_y = status_icon_y(text, line_y);
+    if let Some(wifi_x) = geom.wifi_x {
+        draw_icon(fb, wifi_x, icon_y, &ICON_WIFI_24, theme::SELECTED);
     }
-
-    if status.bluetooth == Some(true) {
-        let bt_right = cursor - CLOCK_BATTERY_GAP;
-        let _rect = draw_status_pill(fb, text, bt_right, pill_y, "BT");
+    if let Some(bt_x) = geom.bluetooth_x {
+        draw_icon(fb, bt_x, icon_y, &ICON_BLUETOOTH_24, theme::SELECTED);
     }
 
     let body_h = battery_body_height(text);
@@ -1202,7 +1417,7 @@ fn draw_status(
     draw_battery(
         fb,
         text,
-        body_x,
+        geom.body_x,
         body_y,
         status.battery_percent,
         status.charging,
@@ -1695,7 +1910,14 @@ fn draw_customize_screen(
 /// Marco con un bloque de chaflán por esquina: contorno negro al 50 % y relleno
 /// negro con la alfa indicada (160 en el numerador `1 / N`, 204 en el OSD para
 /// igualar la barra inferior del Menú In-Game). Misma geometría en ambos.
-fn draw_chamfered_panel(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, fill_alpha: u8) {
+pub(crate) fn draw_chamfered_panel(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    fill_alpha: u8,
+) {
     let cols = w / GAMES_BADGE_BLOCK;
     let rows = h / GAMES_BADGE_BLOCK;
     let filled = |row: i32, col: i32| {
@@ -1777,184 +1999,6 @@ fn draw_status_pill(
 
 fn draw_games_counter(fb: &mut Framebuffer, text: &TextRenderer, right: i32, y: i32, label: &str) {
     let _ = draw_status_pill(fb, text, right, y, label);
-}
-
-// Glifos nativos 8x8 en la retícula de píxeles enteros de Start.ttf.
-// `#` = Color::WHITE, `.` = transparente. Se escalan por enteros sin AA.
-const OSD_ICON_VOLUME: [&str; 8] = [
-    "...#.#..", "..##..#.", "####.#.#", "####.#.#", "####.#.#", "####.#.#", "..##..#.", "...#.#..",
-];
-const OSD_ICON_BRIGHTNESS: [&str; 8] = [
-    "#..##..#", "........", "..####..", "#.####.#", "#.####.#", "..####..", "........", "#..##..#",
-];
-const OSD_ICON_TEMPERATURE: [&str; 8] = [
-    "...##...", "...##.#.", "...##...", "...##.#.", "..####..", ".######.", ".######.", "..####..",
-];
-
-/// Escala entera de los glifos: 1x = 8 px, 2x = 16 px, 3x = 24 px.
-/// El OSD completo usa 3x para igualar la altura del icono y de la barra.
-const OSD_ICON_SCALE: i32 = 3;
-const OSD_ICON_SIZE: i32 = 8;
-/// Caja fija del glifo; la barra nunca se desplaza al cambiar de icono.
-const OSD_ICON_BOX: i32 = OSD_ICON_SIZE * OSD_ICON_SCALE;
-/// Hueco reservado en el panel para el icono. Mantiene la barra en su
-/// coordenada histórica aunque el glifo pase de 12x12 a 8x8.
-const OSD_ICON_SLOT: i32 = 12 * OSD_ICON_SCALE;
-/// Separación fija icono->barra y margen perimetral del rectángulo OSD.
-const OSD_GAP: i32 = 8;
-const OSD_PAD: i32 = GAMES_BADGE_PAD_Y;
-/// El doble del cuerpo de la batería; a 3x la altura pasa de 20 a 24 px para
-/// quedar alineada con el icono de 24 px. Sin terminal derecho.
-const OSD_BAR_WIDTH: i32 = BATTERY_BODY_WIDTH * 2;
-const OSD_BAR_HEIGHT: i32 = 24;
-
-/// Icono pixelado con silueta negra al 50 %, alineado al borde izquierdo de su caja fija.
-/// `scale` es cualquier múltiplo entero; cada celda del bitmap ocupa `scale` px.
-fn draw_osd_icon(fb: &mut Framebuffer, x: i32, y: i32, rows: &[&str], scale: i32) {
-    let size = rows.len() as i32;
-    let filled = |row: i32, col: i32| -> bool {
-        (0..size).contains(&row)
-            && (0..size).contains(&col)
-            && rows[row as usize].as_bytes().get(col as usize) == Some(&b'#')
-    };
-    for row in -1..=size {
-        for col in -1..=size {
-            if filled(row, col) {
-                continue;
-            }
-            let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| filled(row + dr, col + dc)));
-            if touches {
-                fb.fill_rect_alpha(
-                    Rect::new(x + col * scale, y + row * scale, scale, scale),
-                    Color::BLACK,
-                    128,
-                );
-            }
-        }
-    }
-    for row in 0..size {
-        for col in 0..size {
-            if filled(row, col) {
-                fb.fill_rect(
-                    Rect::new(x + col * scale, y + row * scale, scale, scale),
-                    Color::WHITE,
-                );
-            }
-        }
-    }
-}
-
-/// Barra con el diseño del cuerpo de la batería (chaflán + contorno al 50 %),
-/// sin terminal derecho. El relleno es continuo y proporcional a 0..100 %.
-fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u8) {
-    let block = GAMES_BADGE_BLOCK;
-    let cols = w / block;
-    let rows = h / block;
-    let body_filled = |row: i32, col: i32| {
-        (0..rows).contains(&row)
-            && (0..cols).contains(&col)
-            && !((row == 0 || row == rows - 1) && (col == 0 || col == cols - 1))
-    };
-    let cell = |row: i32, col: i32| Rect::new(x + col * block, y + row * block, block, block);
-
-    // Mismo contorno de 2 px al 50 % que el cuerpo de la batería.
-    for row in -1..=rows {
-        for col in -1..=cols {
-            if body_filled(row, col) {
-                continue;
-            }
-            let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| body_filled(row + dr, col + dc)));
-            if touches {
-                fb.fill_rect_alpha(cell(row, col), Color::BLACK, 128);
-            }
-        }
-    }
-
-    // Carcasa blanca, separación negra y pozo gris: calcado de la batería.
-    for row in 0..rows {
-        for col in 0..cols {
-            if body_filled(row, col) {
-                fb.fill_rect(cell(row, col), theme::SELECTED);
-            }
-        }
-    }
-    let frame = |row: i32, col: i32| {
-        body_filled(row, col)
-            && (!body_filled(row - 1, col)
-                || !body_filled(row + 1, col)
-                || !body_filled(row, col - 1)
-                || !body_filled(row, col + 1))
-    };
-    let gap = |row: i32, col: i32| {
-        body_filled(row, col)
-            && !frame(row, col)
-            && (frame(row - 1, col)
-                || frame(row + 1, col)
-                || frame(row, col - 1)
-                || frame(row, col + 1))
-    };
-    let well = |row: i32, col: i32| body_filled(row, col) && !frame(row, col) && !gap(row, col);
-
-    for row in 0..rows {
-        for col in 0..cols {
-            if gap(row, col) {
-                fb.fill_rect(cell(row, col), Color::BLACK);
-            }
-        }
-    }
-
-    let mut cells = 0;
-    for row in 0..rows {
-        for col in 0..cols {
-            if well(row, col) {
-                cells += 1;
-            }
-        }
-    }
-    let filled = (percent.min(100) as i32 * cells + 50) / 100;
-    let mut seen = 0;
-    for col in 0..cols {
-        for row in 0..rows {
-            if !well(row, col) {
-                continue;
-            }
-            let color = if seen < filled {
-                theme::SELECTED
-            } else {
-                theme::DIM
-            };
-            fb.fill_rect(cell(row, col), color);
-            seen += 1;
-        }
-    }
-}
-
-/// OSD temporal centrado en pantalla: rectángulo del numerador, icono en caja
-/// fija y barra de nivel. Ni el marco ni la barra se mueven al cambiar de modo.
-pub fn draw_osd(fb: &mut Framebuffer, layout: &Layout, kind: OsdKind, value: u8) {
-    // El panel conserva su geometría histórica: el hueco del icono sigue siendo
-    // de 12*scale aunque el glifo visible ocupe sólo 8*scale.
-    let rect_w = OSD_PAD + OSD_ICON_SLOT + OSD_GAP + OSD_BAR_WIDTH + OSD_PAD;
-    let rect_h = OSD_PAD + OSD_ICON_SLOT + OSD_PAD;
-    let x = (layout.width - rect_w) / 2;
-    let y = (layout.height - rect_h) / 2;
-
-    // Mismo RGBA que el fondo de la barra de medallones del Menú In-Game.
-    draw_chamfered_panel(fb, x, y, rect_w, rect_h, IN_GAME_BAR_BG_ALPHA);
-
-    let icon_x = x + OSD_PAD;
-    let bar_x = icon_x + OSD_ICON_SLOT + OSD_GAP;
-    let bar_y = y + (rect_h - OSD_BAR_HEIGHT) / 2;
-    // El glifo queda centrado verticalmente con la barra continua de doble ancho.
-    let icon_y = bar_y + (OSD_BAR_HEIGHT - OSD_ICON_BOX) / 2;
-    let icon = match kind {
-        OsdKind::Volume => &OSD_ICON_VOLUME[..],
-        OsdKind::Brightness => &OSD_ICON_BRIGHTNESS[..],
-        OsdKind::ColorTemperature => &OSD_ICON_TEMPERATURE[..],
-    };
-    draw_osd_icon(fb, icon_x, icon_y, icon, OSD_ICON_SCALE);
-
-    draw_osd_bar(fb, bar_x, bar_y, OSD_BAR_WIDTH, OSD_BAR_HEIGHT, value);
 }
 
 /// Screen Recent Games: estética idéntica a Games, con fuente en state.recent_games.
@@ -2094,9 +2138,8 @@ fn draw_wifi_screen(
         let mut right = StackBuf::<32>::new();
         if net.connected {
             let _ = write!(right, "CONNECTED");
-        } else if net.secured {
-            let _ = write!(right, "LOCK {:>3}%", net.signal);
         } else {
+            // El porcentaje se conserva; "LOCK" se sustituye por el bitmap.
             let _ = write!(right, "{:>3}%", net.signal);
         }
         let right_w = text.measure(TextStyle::Body, right.as_str());
@@ -2110,7 +2153,26 @@ fn draw_wifi_screen(
             fg,
         );
 
-        let name_w = (right_draw_x - left_x - 12).max(40);
+        let content_x = if net.secured && !net.connected {
+            let lock_w = icon_box();
+            let lock_x = (right_draw_x - 8 - lock_w - icon_outline()).max(left_x + 40);
+            // Misma altura que Start.ttf, escalado entero y el color, sombra
+            // interior y contorno de la fila (con o sin foco).
+            draw_icon_24_styled(
+                fb,
+                lock_x,
+                text_y + (text.line_height(TextStyle::Body) - lock_w) / 2,
+                &ICON_LOCK_24,
+                fg,
+                icon_scale(),
+                selected,
+            );
+            lock_x
+        } else {
+            right_draw_x
+        };
+
+        let name_w = (content_x - left_x - 12).max(40);
         draw_list_text(
             fb,
             text,
@@ -2550,7 +2612,7 @@ fn draw_menu_screen(
         );
         let selected = index == state.menu_sel;
         let on = match index {
-            MENU_WIFI => state.status.wifi == Some(true),
+            MENU_WIFI => state.wifi_intent,
             MENU_BLUETOOTH => state.status.bluetooth == Some(true),
             _ => false,
         };
@@ -2578,10 +2640,20 @@ fn draw_menu_screen(
     }
 }
 
-#[allow(dead_code)]
+/// Floating status line used by Wi-Fi work (progress and failures). It is
+/// drawn last, over the current screen, and never moves the underlying list.
 fn draw_toast(fb: &mut Framebuffer, text: &TextRenderer, message: &str, layout: &Layout) {
-    let _ = (fb, text, message, layout);
-    // Toasts deshabilitados temporalmente en todo el UI.
+    if message.is_empty() {
+        return;
+    }
+    let style = TextStyle::Body;
+    let pad = theme::ROW_TEXT_PAD;
+    let panel_w = (text.measure(style, message) + 2 * pad).min(layout.width);
+    let panel_h = text.line_height(style) + 2 * pad;
+    let x = (layout.width - panel_w) / 2;
+    let y = layout.height / 2 - panel_h / 2;
+    draw_chamfered_panel(fb, x, y, panel_w, panel_h, 204);
+    text.draw(fb, style, x + pad, y + pad, message, theme::SELECTED);
 }
 
 fn stroke_rect(fb: &mut Framebuffer, rect: Rect, color: Color) {
@@ -2597,7 +2669,15 @@ fn stroke_rect(fb: &mut Framebuffer, rect: Rect, color: Color) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use start_core::MENU_CUSTOMIZE;
+    use crate::osd::{
+        icon_scale, osd_rect, OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_BATTERY_GAP, OSD_GAP,
+        OSD_ICON_BOX, OSD_ICON_SLOT, OSD_PAD,
+    };
+    use start_core::{OsdKind, WifiRadioState, MENU_CUSTOMIZE};
+    use start_gfx::{
+        draw_icon_24, ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_LOCK_24, ICON_VOLUME_24,
+        TEXT_SELECTED_SHADOW,
+    };
     use std::time::Duration;
 
     fn catalog_with_system(name: &str) -> Catalog {
@@ -2614,6 +2694,54 @@ mod tests {
                 .collect(),
         });
         catalog
+    }
+
+    /// Columnas con tinta blanca del cluster. Los glifos de una misma palabra
+    /// se fusionan cuando su separación es menor que el GAP del cluster, de modo
+    /// que cada grupo resultante corresponde a un elemento visible.
+    fn status_ink_groups(fb: &Framebuffer, y0: i32, y1: i32) -> Vec<(i32, i32)> {
+        let w = fb.width() as i32;
+        let mut groups = Vec::new();
+        let mut start: Option<i32> = None;
+        for x in 0..w {
+            let inked = (y0..y1)
+                .any(|y| Color(fb.pixels()[(y * w + x) as usize]) == theme::SELECTED);
+            match (start, inked) {
+                (None, true) => start = Some(x),
+                (Some(s), false) => {
+                    groups.push((s, x - 1));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = start {
+            groups.push((s, w - 1));
+        }
+        let mut merged: Vec<(i32, i32)> = Vec::new();
+        for (left, right) in groups {
+            if let Some(last) = merged.last_mut() {
+                if left - last.1 - 1 < CLOCK_BATTERY_GAP {
+                    last.1 = right;
+                    continue;
+                }
+            }
+            merged.push((left, right));
+        }
+        merged
+    }
+
+    fn assert_status_gaps(fb: &Framebuffer, expected: usize) -> Vec<(i32, i32)> {
+        let groups = status_ink_groups(fb, 0, 40);
+        assert_eq!(groups.len(), expected, "unexpected groups: {groups:?}");
+        for pair in groups.windows(2) {
+            assert_eq!(
+                pair[1].0 - pair[0].1 - 1,
+                CLOCK_BATTERY_GAP,
+                "uneven gaps: {groups:?}"
+            );
+        }
+        groups
     }
 
     fn draw(
@@ -2656,49 +2784,24 @@ mod tests {
     }
 
     #[test]
-    fn header_count_is_a_bare_dim_number() {
+    fn header_left_cell_contains_only_the_title() {
+        let text = TextRenderer::embedded().unwrap();
         let catalog = catalog_with_system("Game Boy Advance");
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
-        let mut count = StackBuf::<12>::new();
-        header_count(&state, &catalog, &mut count);
-        assert_eq!(count.as_str(), "1");
+        // Both extras are gone: neither the system count nor the DEMO badge.
+        state.demo = true;
+        let layout = Layout::new(720, 480);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
 
-        // The games screen keeps its counter under the header, not in the title.
-        state.route = Route::Games;
-        let mut count = StackBuf::<12>::new();
-        header_count(&state, &catalog, &mut count);
-        assert_eq!(count.as_str(), "");
-
-        state.route = Route::Systems;
-        state.route = Route::Menu;
-        let mut count = StackBuf::<12>::new();
-        header_count(&state, &catalog, &mut count);
-        assert_eq!(count.as_str(), "");
-    }
-
-    #[test]
-    fn header_count_reflects_only_visible_systems_with_games() {
-        // The scanner removes empty folders before building the catalog, so
-        // only systems that actually have ROMs reach the header counter.
-        let mut catalog = Catalog::default();
-        for (name, games) in [("Game Boy Advance", 2), ("Nintendo", 1)] {
-            let dir = std::path::PathBuf::from(name);
-            catalog.systems.push(start_core::System {
-                name: name.into(),
-                tag: "TAG".into(),
-                dir: dir.clone(),
-                games: (0..games)
-                    .map(|i| start_core::Game {
-                        name: format!("Game {i}"),
-                        path: dir.join(format!("game{i}.rom")),
-                    })
-                    .collect(),
-            });
-        }
-        let state = AppState::new(start_core::PlatformSnapshot::mock());
-        let mut count = StackBuf::<12>::new();
-        header_count(&state, &catalog, &mut count);
-        assert_eq!(count.as_str(), "2", "empty folders must not reach the UI");
+        let style = header_styles(&state).0;
+        let title_end = HEADER_SIDE_MARGIN + text.measure(style, "SYSTEMS") + 6;
+        let has_ink = (title_end..HEADER_TITLE_CELL).any(|x| {
+            (HEADER_LINE_Y..HEADER_LINE_Y + text.line_height(style))
+                .any(|y| fb.pixels()[(y * 720 + x) as usize] != Color::BLACK.0)
+        });
+        assert!(!has_ink, "no count or badge may share the title cell");
     }
 
     #[test]
@@ -2728,46 +2831,17 @@ mod tests {
     fn standard_headers_use_games_title_style_but_customize_uses_body() {
         let state = AppState::new(start_core::PlatformSnapshot::mock());
         assert_eq!(header_styles(&state), (TextStyle::Title, TextStyle::Body));
-        assert_eq!(header_gap(&state), HEADER_COUNT_GAP);
 
         let mut other = AppState::new(start_core::PlatformSnapshot::mock());
         other.route = Route::Games;
         assert_eq!(header_styles(&other), (TextStyle::Title, TextStyle::Body));
-        assert_eq!(header_gap(&other), HEADER_COUNT_GAP);
 
         other.route = Route::Systems;
         other.route = Route::Menu;
         assert_eq!(header_styles(&other), (TextStyle::Title, TextStyle::Body));
-        assert_eq!(header_gap(&other), HEADER_COUNT_GAP);
 
         other.route = Route::Customize;
         assert_eq!(header_styles(&other), (TextStyle::Body, TextStyle::Body));
-        assert_eq!(header_gap(&other), HEADER_COUNT_GAP);
-    }
-
-    #[test]
-    fn header_count_sits_beside_the_title_in_dim_gray() {
-        let text = TextRenderer::embedded().unwrap();
-        let catalog = catalog_with_system("Game Boy Advance");
-        let state = AppState::new(start_core::PlatformSnapshot::mock());
-        let layout = Layout::new(720, 480);
-        let mut fb = Framebuffer::new(720, 480);
-        fb.clear(Color::BLACK);
-        draw(&mut fb, &text, &state, &catalog, &layout);
-
-        let (title_style, count_style) = header_styles(&state);
-        let count_w = text.measure(count_style, "1");
-        let count_x = 16 + text.measure(title_style, "SYSTEMS") + header_gap(&state);
-        let count_y = 8 + (text.line_height(title_style) - text.line_height(count_style)) / 2;
-        let dim = theme::DIM.0;
-        let has_dim = (count_x..count_x + count_w).any(|x| {
-            (count_y..count_y + text.line_height(count_style))
-                .any(|y| fb.pixels()[(y * 720 + x) as usize] == dim)
-        });
-        assert!(
-            has_dim,
-            "the count must be drawn in dim gray next to the 16 px title"
-        );
     }
 
     #[test]
@@ -3084,41 +3158,33 @@ mod tests {
     }
 
     #[test]
-    fn status_cluster_stacks_clock_wifi_and_bluetooth_with_uniform_gap() {
+    fn status_cluster_ink_is_evenly_spaced_from_the_icons() {
         let text = TextRenderer::embedded().unwrap();
         let width = 720;
-        let right = width - 16;
-        let body_x = right - TEXT_OUTLINE_PX - BATTERY_BODY_WIDTH;
-        let cluster_left = body_x - BATTERY_TERMINAL_WIDTH - TEXT_OUTLINE_PX;
-        let time_w = text.measure(TextStyle::Body, "12:34");
-        let wifi_w = status_pill_width(&text, "Wi-Fi");
-        let bt_w = status_pill_width(&text, "BT");
+        let icon_y = status_icon_y(&text, HEADER_LINE_Y);
+        let pixel_at = |fb: &Framebuffer, x: i32, y: i32| {
+            Color(fb.pixels()[(y as usize * width as usize) + x as usize])
+        };
+
+        assert_eq!(icon_scale(), 1);
+        assert_eq!(wifi_ink(), IconInk { left: 4, top: 4, right: 19, bottom: 19 });
+        assert_eq!(
+            bluetooth_ink(),
+            IconInk { left: 4, top: 2, right: 15, bottom: 21 }
+        );
+        assert_eq!(wifi_fill_ink(), IconInk { left: 5, top: 4, right: 19, bottom: 18 });
+        assert_eq!(
+            bluetooth_fill_ink(),
+            IconInk { left: 5, top: 2, right: 15, bottom: 20 }
+        );
 
         let mut status = PlatformSnapshot::mock();
         status.wifi = Some(true);
+        status.wifi_state = WifiRadioState::Configured;
         status.bluetooth = Some(true);
         status.hour = 12;
         status.minute = 34;
         status.time_valid = true;
-
-        // Con reloj: [BT] GAP [Wi-Fi] GAP [Reloj] GAP [Batería].
-        let time_x_shown = cluster_left - CLOCK_BATTERY_GAP - time_w;
-        let wifi_right_shown = time_x_shown - CLOCK_BATTERY_GAP;
-        let bt_right_shown = wifi_right_shown - wifi_w - TEXT_OUTLINE_PX - CLOCK_BATTERY_GAP;
-
-        // Sin reloj: [BT] GAP [Wi-Fi] GAP [Batería]; los iconos se desplazan
-        // exactamente el ancho del reloj + un GAP hacia la derecha.
-        let wifi_right_hidden = cluster_left - CLOCK_BATTERY_GAP;
-        let bt_right_hidden = wifi_right_hidden - wifi_w - TEXT_OUTLINE_PX - CLOCK_BATTERY_GAP;
-        assert_eq!(
-            wifi_right_hidden - wifi_right_shown,
-            CLOCK_BATTERY_GAP + time_w
-        );
-        assert_eq!(bt_right_hidden - bt_right_shown, CLOCK_BATTERY_GAP + time_w);
-
-        let has_color = |fb: &Framebuffer, x0: i32, x1: i32, color: Color| {
-            (x0..x1).any(|x| (8..40).any(|y| fb.pixels()[(y * width + x) as usize] == color.0))
-        };
 
         let mut fb = Framebuffer::new(width as u32, 480);
         fb.clear(Color::BLACK);
@@ -3129,29 +3195,51 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
         );
+        // Orden: [BT] GAP [Wi-Fi] GAP [Reloj] GAP [Batería]. El GAP se mide
+        // entre píxeles blancos, no entre las cajas de 24 px de los mapas.
+        let groups = assert_status_gaps(&fb, 4);
+        let (bt_l, _) = groups[0];
+        let (wifi_l, _) = groups[1];
+        let title_clip = status_left_x(&text, width, &status, ClockVisibility::Shown);
         assert!(
-            has_color(&fb, time_x_shown, time_x_shown + time_w, theme::SELECTED),
-            "Shown must draw the white clock"
+            title_clip < bt_l && bt_l - title_clip <= 3,
+            "the title must be clipped before the BT silhouette: clip={title_clip}, ink={bt_l}"
         );
-        assert!(
-            has_color(
-                &fb,
-                wifi_right_shown - wifi_w,
-                wifi_right_shown,
-                theme::BADGE_LABEL
-            ),
-            "Wi-Fi pill must sit one GAP left of the clock"
+        // Col 9 de ICON_WIFI_24 es interior; col 4 es sombra; col 0 está vacío.
+        assert_eq!(pixel_at(&fb, wifi_l + 4, icon_y + 4), theme::SELECTED);
+        assert_eq!(
+            pixel_at(&fb, wifi_l - 1, icon_y + 4),
+            start_gfx::TEXT_SELECTED_SHADOW
         );
+        assert_eq!(pixel_at(&fb, wifi_l - 4, icon_y + 4), Color::BLACK);
+        // El Bluetooth conserva blanco y sombra interior dentro de su tinta.
+        let group_has = |group: (i32, i32), color: Color| {
+            (group.0..=group.1).any(|x| (0..24).any(|y| pixel_at(&fb, x, y) == color))
+        };
+        assert!(group_has(groups[0], theme::SELECTED));
+        assert!(group_has(groups[0], start_gfx::TEXT_SELECTED_SHADOW));
         assert!(
-            has_color(
-                &fb,
-                bt_right_shown - bt_w,
-                bt_right_shown,
-                theme::BADGE_LABEL
-            ),
-            "BT pill must sit one GAP left of Wi-Fi"
+            fb.pixels().iter().all(|px| px >> 24 == 0),
+            "status icons must never write an alpha byte"
         );
 
+        // Sin fondo: sobre blanco, una cápsula oscurecería el margen del icono.
+        let mut clean = Framebuffer::new(width as u32, 480);
+        clean.clear(Color::WHITE);
+        draw_status(
+            &mut clean,
+            &text,
+            &status,
+            BatteryPercentage::Hidden,
+            ClockVisibility::Shown,
+        );
+        assert_eq!(
+            pixel_at(&clean, wifi_l - 4, icon_y + 6),
+            Color::WHITE,
+            "header icons must not add a pill, border or background"
+        );
+
+        // Al ocultar elementos, los visibles conservan el mismo GAP.
         fb.clear(Color::BLACK);
         draw_status(
             &mut fb,
@@ -3160,28 +3248,61 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
         );
-        assert!(
-            !has_color(&fb, time_x_shown, time_x_shown + time_w, theme::SELECTED),
-            "Hidden must remove the clock entirely"
+        assert_status_gaps(&fb, 3);
+
+        let mut wifi_off = status;
+        wifi_off.wifi = Some(false);
+        wifi_off.wifi_state = WifiRadioState::Disabled;
+        fb.clear(Color::BLACK);
+        draw_status(
+            &mut fb,
+            &text,
+            &wifi_off,
+            BatteryPercentage::Hidden,
+            ClockVisibility::Shown,
         );
-        assert!(
-            has_color(
-                &fb,
-                wifi_right_hidden - wifi_w,
-                wifi_right_hidden,
-                theme::BADGE_LABEL
-            ),
-            "Wi-Fi must shift right by the clock width + GAP"
+        assert_status_gaps(&fb, 3);
+
+        let mut bt_off = status;
+        bt_off.bluetooth = Some(false);
+        fb.clear(Color::BLACK);
+        draw_status(
+            &mut fb,
+            &text,
+            &bt_off,
+            BatteryPercentage::Hidden,
+            ClockVisibility::Shown,
         );
-        assert!(
-            has_color(
-                &fb,
-                bt_right_hidden - bt_w,
-                bt_right_hidden,
-                theme::BADGE_LABEL
-            ),
-            "BT must shift right by the same amount and keep the GAP"
+        assert_status_gaps(&fb, 3);
+
+        let mut radios_off = status;
+        radios_off.wifi = Some(false);
+        radios_off.wifi_state = WifiRadioState::Disabled;
+        radios_off.bluetooth = None;
+        fb.clear(Color::BLACK);
+        draw_status(
+            &mut fb,
+            &text,
+            &radios_off,
+            BatteryPercentage::Hidden,
+            ClockVisibility::Shown,
         );
+        let remaining = assert_status_gaps(&fb, 2);
+        assert!(
+            (0..remaining[0].0)
+                .all(|x| (0..40).all(|y| pixel_at(&fb, x, y) == Color::BLACK)),
+            "inactive radios must not leave any ink behind"
+        );
+
+        fb.clear(Color::BLACK);
+        draw_status(
+            &mut fb,
+            &text,
+            &radios_off,
+            BatteryPercentage::Hidden,
+            ClockVisibility::Hidden,
+        );
+        assert_status_gaps(&fb, 1);
     }
 
     #[test]
@@ -3392,13 +3513,7 @@ mod tests {
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-        let status = status_left_x(
-            &text,
-            layout.width,
-            state.clock,
-            state.status.wifi == Some(true),
-            state.status.bluetooth == Some(true),
-        );
+        let status = status_left_x(&text, layout.width, &state.status, state.clock);
         assert!(
             status > 16,
             "the status cluster must leave room for a title"
@@ -3412,6 +3527,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn header_uses_two_invisible_cells_and_marquees_long_titles() {
+        assert_eq!(HEADER_TITLE_CELL + HEADER_STATUS_CELL, 720);
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system(
+            "Game Boy Advance with an extremely long system name that must scroll",
+        );
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Games;
+        state.marquee_started = Some(Instant::now() - Duration::from_secs(3));
+        let layout = Layout::new(720, 480);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+
+        let has_ink = |x0: i32, x1: i32| {
+            (x0..x1).any(|x| {
+                (HEADER_LINE_Y..HEADER_LINE_Y + text.line_height(TextStyle::Title))
+                    .any(|y| fb.pixels()[(y * 720 + x) as usize] != Color::BLACK.0)
+            })
+        };
+        assert!(
+            has_ink(HEADER_SIDE_MARGIN, HEADER_TITLE_CELL),
+            "the title must stay inside the 480 px cell"
+        );
+        assert!(
+            !has_ink(
+                HEADER_TITLE_CELL,
+                status_left_x(&text, layout.width, &state.status, state.clock)
+            ),
+            "no title ink may cross into the 240 px status cell"
+        );
+        assert!(
+            has_ink(
+                layout.width - HEADER_SIDE_MARGIN - 4,
+                layout.width - HEADER_SIDE_MARGIN
+            ),
+            "the battery must stay flush with the shared right margin"
+        );
     }
 
     #[test]
@@ -3660,7 +3816,7 @@ mod tests {
     }
 
     #[test]
-    fn hint_labels_and_osd_ignore_the_inner_shadow() {
+    fn hint_labels_ignore_the_inner_shadow_but_osd_icons_use_it() {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
         let mut fb = Framebuffer::new(720, 480);
@@ -3691,19 +3847,16 @@ mod tests {
             }
         }
 
-        let rect_w = OSD_PAD + OSD_ICON_SLOT + OSD_GAP + OSD_BAR_WIDTH + OSD_PAD;
-        let rect_h = OSD_PAD + OSD_ICON_SLOT + OSD_PAD;
-        let osd_x = (layout.width - rect_w) / 2;
-        let osd_y = (layout.height - rect_h) / 2;
-        for py in osd_y..osd_y + rect_h {
-            for px in osd_x..osd_x + rect_w {
-                assert_ne!(
-                    fb.pixels()[(py * 720 + px) as usize],
-                    BADGE_INNER_SHADOW.0,
-                    "OSD pixel {px},{py} must stay plain"
-                );
-            }
-        }
+        // El icono OSD, en cambio, hereda la sombra interior del texto con foco.
+        let rect = osd_rect(&layout);
+        let bar_y = rect.y + (rect.h - OSD_BAR_HEIGHT) / 2;
+        let icon_x = rect.x + OSD_PAD;
+        let icon_y = bar_y + (OSD_BAR_HEIGHT - OSD_ICON_BOX) / 2;
+        assert_eq!(
+            fb.pixels()[((icon_y + 10) * 720 + icon_x + 3) as usize],
+            BADGE_INNER_SHADOW.0,
+            "the OSD icon must reuse the selected-text inner shadow"
+        );
     }
 
     #[test]
@@ -3736,12 +3889,16 @@ mod tests {
     }
 
     #[test]
-    fn osd_is_centered_with_a_fixed_panel_and_bar() {
+    fn osd_hangs_20px_below_the_battery_and_shares_its_right_margin() {
+        let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
-        let rect_w = OSD_PAD + OSD_ICON_SLOT + OSD_GAP + OSD_BAR_WIDTH + OSD_PAD;
-        let rect_h = OSD_PAD + OSD_ICON_SLOT + OSD_PAD;
-        let x = (layout.width - rect_w) / 2;
-        let y = (layout.height - rect_h) / 2;
+        let rect = osd_rect(&layout);
+        let x = rect.x;
+        let y = rect.y;
+        let rect_w = rect.w;
+        let rect_h = rect.h;
+        assert_eq!(rect.right(), layout.width - HEADER_SIDE_MARGIN);
+        assert_eq!(y, battery_bottom_y(&text) + OSD_BATTERY_GAP);
 
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
@@ -3749,7 +3906,7 @@ mod tests {
         let inside = (y..y + rect_h).any(|py| {
             (x..x + rect_w).any(|px| fb.pixels()[(py * 720 + px) as usize] != Color::BLACK.0)
         });
-        assert!(inside, "the OSD must be drawn at the screen centre");
+        assert!(inside, "the OSD must be drawn inside its floating panel");
         let outside = (0..layout.height).any(|py| {
             (0..layout.width).any(|px| {
                 let panel =
@@ -3757,7 +3914,7 @@ mod tests {
                 !panel && fb.pixels()[(py * 720 + px) as usize] != Color::BLACK.0
             })
         });
-        assert!(!outside, "the OSD must not spill outside the centred panel");
+        assert!(!outside, "the OSD must not spill outside the floating panel");
 
         // Icon box and bar are fixed, so switching mode cannot move the frame.
         let mut other = Framebuffer::new(720, 480);
@@ -3810,63 +3967,56 @@ mod tests {
         let mut osd = Framebuffer::new(720, 480);
         osd.clear(Color::WHITE);
         draw_osd(&mut osd, &layout, OsdKind::Volume, 100);
-        let rect_w = OSD_PAD + OSD_ICON_SLOT + OSD_GAP + OSD_BAR_WIDTH + OSD_PAD;
-        let rect_h = OSD_PAD + OSD_ICON_SLOT + OSD_PAD;
-        let rx = (layout.width - rect_w) / 2;
-        let ry = (layout.height - rect_h) / 2;
+        let rect = osd_rect(&layout);
         // Hueco entre el hueco del icono y la barra: relleno puro del panel.
-        let gap_x = rx + OSD_PAD + OSD_ICON_SLOT + OSD_GAP / 2;
-        let gap_y = ry + rect_h / 2;
+        let gap_x = rect.x + OSD_PAD + OSD_ICON_SLOT + OSD_GAP / 2;
+        let gap_y = rect.y + rect.h / 2;
         let panel_pixel = osd.pixels()[(gap_y * 720 + gap_x) as usize];
 
         assert_eq!(
             panel_pixel, bar_pixel,
-            "the centred OSD rectangle must use the exact in-game footer RGBA"
+            "the floating OSD rectangle must use the exact in-game footer RGBA"
         );
     }
 
     #[test]
-    fn osd_icons_are_exact_native_8x8_bitmaps() {
-        let cases: [(OsdKind, &[&str]); 3] = [
-            (OsdKind::Volume, &OSD_ICON_VOLUME),
-            (OsdKind::Brightness, &OSD_ICON_BRIGHTNESS),
-            (OsdKind::ColorTemperature, &OSD_ICON_TEMPERATURE),
+    fn osd_icons_are_exact_native_24x24_bitmaps() {
+        let cases: [(OsdKind, &[u32; 24]); 3] = [
+            (OsdKind::Volume, &ICON_VOLUME_24),
+            (OsdKind::Brightness, &ICON_BRIGHTNESS_24),
+            (OsdKind::ColorTemperature, &ICON_COLOR_TEMP_24),
         ];
         let layout = Layout::new(720, 480);
-        let rect_h = OSD_PAD + OSD_ICON_SLOT + OSD_PAD;
-        let rect_x =
-            (layout.width - (OSD_PAD + OSD_ICON_SLOT + OSD_GAP + OSD_BAR_WIDTH + OSD_PAD)) / 2;
-        let rect_y = (layout.height - rect_h) / 2;
-        let bar_y = rect_y + (rect_h - OSD_BAR_HEIGHT) / 2;
-        let icon_x = rect_x + OSD_PAD;
+        let rect = osd_rect(&layout);
+        let bar_y = rect.y + (rect.h - OSD_BAR_HEIGHT) / 2;
+        let icon_x = rect.x + OSD_PAD;
         let icon_y = bar_y + (OSD_BAR_HEIGHT - OSD_ICON_BOX) / 2;
-        let scale = OSD_ICON_SCALE;
+        let scale = icon_scale() as i32;
 
-        for (kind, rows) in cases {
-            assert_eq!(rows.len(), 8, "bitmaps must be native 8x8");
+        for (kind, bitmap) in cases {
+            assert_eq!(bitmap.len(), 24, "bitmaps must be native 24x24");
             assert!(
-                rows.iter().all(|row| row.len() == 8),
-                "every row must be 8 cells wide"
+                bitmap.iter().all(|row| row >> 24 == 0),
+                "every row must be 24 pixels wide"
             );
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
             draw_osd(&mut fb, &layout, kind, 100);
-            for (row, line) in rows.iter().enumerate() {
-                for (col, cell) in line.bytes().enumerate() {
-                    let px = icon_x + col as i32 * scale + scale / 2;
-                    let py = icon_y + row as i32 * scale + scale / 2;
+            for (row, bits) in bitmap.iter().enumerate() {
+                for col in 0..24usize {
+                    let active = bits & (1u32 << (23 - col)) != 0;
+                    let px = icon_x + col as i32 * scale;
+                    let py = icon_y + row as i32 * scale;
                     let actual = fb.pixels()[(py * 720 + px) as usize];
-                    if cell == b'#' {
-                        assert_eq!(
-                            actual,
-                            Color::WHITE.0,
-                            "{kind:?} cell ({row},{col}) must be pure white"
+                    if active {
+                        assert!(
+                            actual == theme::SELECTED.0 || actual == TEXT_SELECTED_SHADOW.0,
+                            "{kind:?} pixel ({row},{col}) must be selected fill or its shadow"
                         );
                     } else {
-                        assert_ne!(
-                            actual,
-                            Color::WHITE.0,
-                            "{kind:?} cell ({row},{col}) must stay transparent"
+                        assert!(
+                            actual != theme::SELECTED.0 && actual != TEXT_SELECTED_SHADOW.0,
+                            "{kind:?} pixel ({row},{col}) must stay transparent"
                         );
                     }
                 }
@@ -3876,34 +4026,39 @@ mod tests {
         // Contorno negro al 50 % alrededor de los píxeles blancos.
         let mut outline = Framebuffer::new(64, 64);
         outline.clear(Color::WHITE);
-        draw_osd_icon(&mut outline, 8, 8, &OSD_ICON_VOLUME, scale);
-        let white = Color::WHITE;
-        let half_black = Color::rgb(
-            ((white.r() as u32 * 127 + 127) / 255) as u8,
-            ((white.g() as u32 * 127 + 127) / 255) as u8,
-            ((white.b() as u32 * 127 + 127) / 255) as u8,
-        )
-        .0;
+        draw_icon_24(&mut outline, 8, 8, &ICON_VOLUME_24, Color::WHITE, 1);
+        let first = (0..24usize)
+            .find_map(|row| {
+                (0..24usize)
+                    .find(|col| ICON_VOLUME_24[row] & (1u32 << (23 - col)) != 0)
+                    .map(|col| (col, row))
+            })
+            .unwrap();
+        let half_black = Color::rgba(0, 0, 0, 128).blend(Color::WHITE, 128).0;
         assert_eq!(
-            outline.pixels()[((8 + 1) * 64 + (8 + 2 * scale + 1)) as usize],
+            outline.pixels()[((8 + first.1 as i32 - 1) * 64 + 8 + first.0 as i32) as usize],
             half_black,
             "outline must be black at alpha 128 over a white backdrop"
         );
 
-        // Cualquier múltiplo entero escala la celda sin antialiasing.
-        for scale in [1, 2, 3] {
+        // Cualquier múltiplo entero escala el icono sin antialiasing.
+        for scale in [1u32, 2] {
             let mut fb = Framebuffer::new(64, 64);
             fb.clear(Color::BLACK);
-            draw_osd_icon(&mut fb, 8, 8, &OSD_ICON_VOLUME, scale);
-            let hashes = OSD_ICON_VOLUME
+            draw_icon_24(&mut fb, 8, 8, &ICON_VOLUME_24, Color::WHITE, scale);
+            let active = ICON_VOLUME_24
                 .iter()
-                .map(|row| row.bytes().filter(|b| *b == b'#').count())
+                .map(|row| row.count_ones() as usize)
                 .sum::<usize>();
-            let whites = (8..8 + 8 * scale)
-                .flat_map(|py| (8..8 + 8 * scale).map(move |px| (px, py)))
-                .filter(|(px, py)| fb.pixels()[*py as usize * 64 + *px as usize] == Color::WHITE.0)
+            let side = 24 * scale as i32;
+            let inked = (8..8 + side)
+                .flat_map(|py| (8..8 + side).map(move |px| (px, py)))
+                .filter(|(px, py)| {
+                    let value = fb.pixels()[*py as usize * 64 + *px as usize];
+                    value == theme::SELECTED.0 || value == TEXT_SELECTED_SHADOW.0
+                })
                 .count();
-            assert_eq!(whites, hashes * (scale as usize * scale as usize));
+            assert_eq!(inked, active * scale as usize * scale as usize);
         }
     }
 
@@ -4158,6 +4313,7 @@ mod tests {
             controls: &controls,
             controls_selected: 0,
             capturing: false,
+            options: None,
         };
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
@@ -4199,6 +4355,7 @@ mod tests {
             controls: NO_CONTROLS,
             controls_selected: 0,
             capturing: false,
+            options: None,
         }
     }
 
@@ -4219,6 +4376,25 @@ mod tests {
                 "Shortcuts",
                 "Save Changes",
             ]
+        );
+    }
+
+    #[test]
+    fn cheats_subscreen_reuses_the_approved_adjustable_values() {
+        assert_eq!(CHEATS_EMPTY_LABEL, "No cheat file loaded.");
+        assert_eq!((VALUE_OFF, VALUE_ON), ("Off", "On"));
+        let text = TextRenderer::embedded().unwrap();
+        let mut fb = Framebuffer::new(720, 480);
+        draw_adjustable_value(
+            &mut fb,
+            &text,
+            TextStyle::Body,
+            640,
+            40,
+            360,
+            VALUE_ON,
+            true,
+            theme::SELECTED,
         );
     }
 
@@ -4495,6 +4671,77 @@ mod tests {
             (x..x + BADGE_DIAMETER).any(|xx| {
                 (badge_y..badge_y + BADGE_DIAMETER)
                     .any(|yy| px(xx, yy) == Color::rgb(255, 255, 255).0)
+            })
+        };
+        assert!(!has_badge(0) && !has_badge(1));
+        assert!(has_badge(2), "B BACK must stay in cell 2");
+        assert!(has_badge(3), "A SELECT must stay in the rightmost cell");
+    }
+
+    #[test]
+    fn options_subscreen_reuses_adjustable_selector_and_four_cell_hints() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let labels: [&str; 1] = ["Screen Scaling"];
+        let values: [&str; 1] = ["Aspect"];
+        let kinds: [InGameOptionRowKind; 1] = [InGameOptionRowKind::Value];
+        let view = InGameOptionsView {
+            screen: "Frontend",
+            labels: &labels,
+            values: &values,
+            selected: 0,
+            detail: "Using defaults.",
+            confirmation: None,
+            kinds: &kinds,
+            now: Instant::now(),
+            marquee_started: None,
+        };
+        let mut menu = in_game_menu("Game", "GBA", 2);
+        menu.settings_mode = true;
+        menu.options = Some(&view);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        render_in_game(&mut fb, &text, &menu, &layout);
+        let px = |buf: &Framebuffer, x: i32, y: i32| buf.pixels()[(y * 720 + x) as usize];
+
+        // El triángulo izquierdo debe ser byte a byte el de draw_adjustable_value.
+        let style = TextStyle::Body;
+        let row_h = theme::GAME_ROW_HEIGHT;
+        let top = (layout.height - row_h) / 2;
+        let y = top + (row_h - text.line_height(style)) / 2;
+        let mut expected = Framebuffer::new(720, 480);
+        expected.clear(Color::BLACK);
+        let left_x = draw_adjustable_value(
+            &mut expected,
+            &text,
+            style,
+            layout.list.right() - 40,
+            y,
+            layout.width / 2,
+            "Aspect",
+            true,
+            theme::SELECTED,
+        );
+        let scale = selector_scale(&text, style);
+        let width = selector_triangle_width(5 * scale);
+        assert!(width > 0);
+        for x in left_x..left_x + width {
+            for yy in y..y + text.line_height(style) {
+                assert_eq!(
+                    px(&fb, x, yy),
+                    px(&expected, x, yy),
+                    "selector triangle at {x},{yy}"
+                );
+            }
+        }
+
+        // La barra inferior conserva la rejilla de 4 casillas de Settings.
+        let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
+        let has_badge = |slot: i32| {
+            let x = hint_cell_x(slot, &layout);
+            (x..x + BADGE_DIAMETER).any(|xx| {
+                (badge_y..badge_y + BADGE_DIAMETER)
+                    .any(|yy| px(&fb, xx, yy) == Color::rgb(255, 255, 255).0)
             })
         };
         assert!(!has_badge(0) && !has_badge(1));
@@ -4851,7 +5098,7 @@ mod tests {
             let text_y = row_y + (row_h - text.line_height(TextStyle::Title)) / 2;
             let left = layout.width / 2 - text.measure(TextStyle::Title, item) / 2;
             let on = match index {
-                MENU_WIFI => state.status.wifi == Some(true),
+                MENU_WIFI => state.wifi_intent,
                 MENU_BLUETOOTH => state.status.bluetooth == Some(true),
                 _ => false,
             };
@@ -5010,6 +5257,52 @@ mod tests {
             has_color(&idle_fb, theme::ACTIVE),
             "idle connected SSID is purple"
         );
+    }
+
+    #[test]
+    fn wifi_lock_bitmap_replaces_the_text_and_keeps_the_signal() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = Catalog::default();
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Wifi;
+        state.wifi.networks = vec![start_core::WifiNetwork {
+            ssid: "Home".into(),
+            signal: 80,
+            secured: true,
+            connected: false,
+        }];
+        state.wifi.sel = 0;
+
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+
+        let row_h = theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET;
+        let text_y = layout.list.y + (row_h - text.line_height(TextStyle::Body)) / 2;
+        let left_x = layout.list.x + theme::ROW_TEXT_PAD;
+        let right_x = layout.list.x + layout.list.w - theme::ROW_TEXT_PAD;
+        let pct = " 80%";
+        let right_draw_x = right_x - text.measure(TextStyle::Body, pct);
+        let lock_w = icon_box();
+        let lock_x = right_draw_x - 8 - lock_w - icon_outline();
+        let icon_y = text_y + (text.line_height(TextStyle::Body) - lock_w) / 2;
+        let px = |x: i32, y: i32| Color(fb.pixels()[(y * 720 + x) as usize]);
+
+        // Interior ink of ICON_LOCK_24 at (4,10), with the focused fill.
+        assert_ne!(ICON_LOCK_24[10] & (1u32 << (23 - 4)), 0);
+        assert_eq!(px(lock_x + 4, icon_y + 10), Color::WHITE);
+        // The old "LOCK" label is gone: no ink between the SSID and the glyph.
+        let name_end = left_x + text.measure(TextStyle::Body, "Home");
+        assert!((name_end + 8..lock_x - 4).all(|x| {
+            (text_y..text_y + text.line_height(TextStyle::Body))
+                .all(|y| px(x, y) == Color::BLACK)
+        }));
+        // The signal percentage is still drawn at the right edge.
+        assert!((right_draw_x..right_x).any(|x| {
+            (text_y..text_y + text.line_height(TextStyle::Body))
+                .any(|y| px(x, y) == Color::WHITE)
+        }));
     }
 
     #[test]
@@ -5321,4 +5614,169 @@ mod tests {
             "marquee must advance smoothly"
         );
     }
+
+    #[test]
+    fn emulator_subscreen_marks_categories_and_keeps_the_shared_selector() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let labels: [&str; 2] = ["Video", "Mode"];
+        let values: [&str; 2] = ["", "Fast"];
+        let kinds: [InGameOptionRowKind; 2] = [
+            InGameOptionRowKind::Category,
+            InGameOptionRowKind::Value,
+        ];
+        let view = InGameOptionsView {
+            screen: "Emulator",
+            labels: &labels,
+            values: &values,
+            selected: 1,
+            detail: "Using defaults.",
+            confirmation: None,
+            kinds: &kinds,
+            now: Instant::now(),
+            marquee_started: None,
+        };
+        let mut menu = in_game_menu("Game", "GBA", 2);
+        menu.settings_mode = true;
+        menu.options = Some(&view);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        render_in_game(&mut fb, &text, &menu, &layout);
+        let px = |buf: &Framebuffer, x: i32, y: i32| buf.pixels()[(y * 720 + x) as usize];
+
+        let style = TextStyle::Body;
+        let row_h = theme::GAME_ROW_HEIGHT;
+        let top = (layout.height - 2 * row_h) / 2;
+        let line_h = text.line_height(style);
+        let right = layout.list.right() - 40;
+
+        // La categoríano tiene valor pero conserva su indicador `>`.
+        let category_y = top + (row_h - line_h) / 2;
+        assert!((right - 24..right).any(|x| {
+            (category_y..category_y + line_h).any(|y| px(&fb, x, y) != Color::BLACK.0)
+        }));
+
+        // La fila de valor usa exactamente el selector compartido.
+        let value_y = top + row_h + (row_h - line_h) / 2;
+        let mut expected = Framebuffer::new(720, 480);
+        expected.clear(Color::BLACK);
+        let left_x = draw_adjustable_value(
+            &mut expected,
+            &text,
+            style,
+            right,
+            value_y,
+            layout.width / 2,
+            "Fast",
+            true,
+            theme::SELECTED,
+        );
+        let scale = selector_scale(&text, style);
+        let width = selector_triangle_width(5 * scale);
+        for x in left_x..left_x + width {
+            for y in value_y..value_y + line_h {
+                assert_eq!(px(&fb, x, y), px(&expected, x, y), "selector at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn emulator_subscreen_without_options_shows_clear_message() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let message = "This core has no options.";
+        let labels: [&str; 1] = [message];
+        let values: [&str; 1] = [""];
+        let kinds: [InGameOptionRowKind; 1] = [InGameOptionRowKind::Text];
+        let view = InGameOptionsView {
+            screen: "Emulator",
+            labels: &labels,
+            values: &values,
+            selected: 0,
+            detail: "",
+            confirmation: None,
+            kinds: &kinds,
+            now: Instant::now(),
+            marquee_started: None,
+        };
+        let mut menu = in_game_menu("Game", "GBA", 2);
+        menu.settings_mode = true;
+        menu.options = Some(&view);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        render_in_game(&mut fb, &text, &menu, &layout);
+
+        let style = TextStyle::Body;
+        let row_h = theme::GAME_ROW_HEIGHT;
+        let top = (layout.height - row_h) / 2;
+        let y = top + (row_h - text.line_height(style)) / 2;
+        let x = layout.width / 2 - text.measure(style, message) / 2;
+        let mut expected = Framebuffer::new(720, 480);
+        expected.clear(Color::BLACK);
+        text.draw_selected(&mut expected, style, x, y, message, theme::SELECTED);
+        let region = x..x + text.measure(style, message);
+        let rows = y..y + text.line_height(style);
+        assert!(region.clone().any(|xx| rows.clone().any(|yy| {
+            fb.pixels()[(yy * 720 + xx) as usize] != Color::BLACK.0
+        })));
+        for xx in region {
+            for yy in rows.clone() {
+                assert_eq!(
+                    fb.pixels()[(yy * 720 + xx) as usize],
+                    expected.pixels()[(yy * 720 + xx) as usize],
+                    "empty-state text at {xx},{yy}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn header_radios_are_visible_only_when_active() {
+        let mut status = PlatformSnapshot::mock();
+        status.wifi = Some(true);
+        status.wifi_state = WifiRadioState::Configured;
+        status.bluetooth = Some(true);
+        let slots = StatusSlots::new(&status, ClockVisibility::Shown);
+        assert_eq!(slots, StatusSlots { clock: true, wifi: true, bluetooth: true });
+
+        status.wifi = Some(false);
+        status.wifi_state = WifiRadioState::Disabled;
+        status.bluetooth = None;
+        let slots = StatusSlots::new(&status, ClockVisibility::Hidden);
+        assert_eq!(slots, StatusSlots { clock: false, wifi: false, bluetooth: false });
+
+        status.wifi = None;
+        status.wifi_state = WifiRadioState::Associated;
+        let slots = StatusSlots::new(&status, ClockVisibility::Shown);
+        assert!(slots.wifi, "an association alone makes the radio visible");
+
+        status.wifi_state = WifiRadioState::Enabled;
+        let slots = StatusSlots::new(&status, ClockVisibility::Shown);
+        assert!(slots.wifi, "a powered-on radio is visible even before IP");
+    }
+
+    #[test]
+    fn wifi_toast_draws_a_floating_text_panel() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let mut fb = Framebuffer::new(720, 480);
+        // Un fondo claro hace visible el panel negro alfa y comprueba que el
+        // toast se compone encima de la pantalla, sin borrar el resto.
+        fb.clear(Color::WHITE);
+        draw_toast(&mut fb, &text, "Enabling WiFi...", &layout);
+        let cx = (layout.width / 2) as usize;
+        let cy = (layout.height / 2) as usize;
+        let center = fb.pixels()[cy * layout.width as usize + cx];
+        assert_ne!(center, Color::WHITE.0, "the toast must darken the center");
+        assert!(
+            fb.pixels().contains(&theme::SELECTED.0),
+            "the message must be drawn in white ink"
+        );
+        assert_eq!(
+            fb.pixels()[0],
+            Color::WHITE.0,
+            "the rest of the screen stays untouched"
+        );
+    }
+
 }

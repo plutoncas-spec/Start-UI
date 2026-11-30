@@ -36,7 +36,7 @@ pub use state::{
     MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_ITEMS, MENU_SETTINGS, MENU_WIFI, WIFI_OSK_COLS,
     WIFI_OSK_ROWS,
 };
-pub use status::PlatformSnapshot;
+pub use status::{PlatformSnapshot, WifiRadioState};
 pub use systems::{
     state_thumb_size, state_view_aspect, state_view_inner_width, STATE_VIEW_BORDER,
     STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,

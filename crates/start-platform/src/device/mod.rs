@@ -3,7 +3,7 @@ pub mod evdev;
 pub mod fbdev;
 
 pub use console::Console;
-pub use evdev::EvdevInput;
+pub use evdev::{EvdevInput, HardwareCaps};
 pub use fbdev::FbdevPresenter;
 
 /// The request argument of `libc::ioctl` is `c_ulong` on glibc but `c_int` on

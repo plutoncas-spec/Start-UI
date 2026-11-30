@@ -1828,10 +1828,13 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libloading",
+ "serde",
  "start-core",
  "start-gfx",
  "start-platform",
  "start-ui",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

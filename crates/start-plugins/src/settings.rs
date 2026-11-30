@@ -318,4 +318,30 @@ mod tests {
             Effect::Back
         );
     }
+
+    #[test]
+    fn x_and_start_never_activate_an_a_row() {
+        let cfg = Config::default();
+        let paths = cfg.resolved();
+        let catalog = Catalog::default();
+        let state = AppState::new(PlatformSnapshot::mock());
+        let mut module = SettingsModule::new();
+
+        assert_eq!(
+            module.handle(Action::X, &ctx(&state, &catalog, &paths)),
+            Effect::None
+        );
+        assert_eq!(
+            module.handle(Action::Start, &ctx(&state, &catalog, &paths)),
+            Effect::None
+        );
+        assert_eq!(
+            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Wifi)
+        );
+        assert_eq!(
+            module.handle(Action::Start, &ctx(&state, &catalog, &paths)),
+            Effect::None
+        );
+    }
 }

@@ -8,7 +8,12 @@ license.workspace = true
 [dependencies]
 libloading = "0.8"
 libc = "0.2"
+serde.workspace = true
+toml.workspace = true
 start-core.workspace = true
 start-gfx.workspace = true
 start-ui.workspace = true
 start-platform = { workspace = true, features = ["device"] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -8,9 +8,16 @@ use crate::PlatformError;
 
 const EV_KEY: u16 = 1;
 const EV_ABS: u16 = 3;
+const ABS_X: u16 = 0;
+const ABS_Y: u16 = 1;
+const ABS_RX: u16 = 3;
+const ABS_RY: u16 = 4;
 const ABS_HAT0X: u16 = 0x10;
 const ABS_HAT0Y: u16 = 0x11;
+const ABS_CNT: usize = 0x40;
 const BTN_SOUTH: u16 = 0x130;
+const BTN_THUMBL: u16 = 0x13d;
+const BTN_THUMBR: u16 = 0x13e;
 /// Physical RG34XX volume keys, reported by the ANBERNIC-keys input device.
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
@@ -33,6 +40,55 @@ struct Device {
     anbernic: bool,
     hat_x: i32,
     hat_y: i32,
+    /// Rango físico de los cuatro ejes analógicos (`input_absinfo`).
+    abs_ranges: [(i32, i32); 4],
+}
+
+/// Capacidades físicas consultadas a `evdev` con `EVIOCGBIT`.
+///
+/// Se detectan en tiempo de ejecución: la misma imagen sirve para una RG34XX
+/// sin sticks y para una RG35XX H / RG40XX con ellos, sin perfiles por modelo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HardwareCaps {
+    pub left_stick: bool,
+    pub right_stick: bool,
+    pub l3: bool,
+    pub r3: bool,
+}
+
+impl HardwareCaps {
+    /// Traducción pura de los bits `EVIOCGBIT(EV_ABS)` y `EVIOCGBIT(EV_KEY)`.
+    pub fn from_bits(abs: &[u8], key: &[u8]) -> Self {
+        let axis = |code: u16| bit_set(abs, code);
+        Self {
+            left_stick: axis(ABS_X) && axis(ABS_Y),
+            right_stick: axis(ABS_RX) && axis(ABS_RY),
+            l3: bit_set(key, BTN_THUMBL),
+            r3: bit_set(key, BTN_THUMBR),
+        }
+    }
+
+    pub fn has_analog(&self) -> bool {
+        self.left_stick || self.right_stick
+    }
+
+    /// `L3`/`R3` existen en la mayoría de pads con sticks; si el kernel sólo
+    /// expone los botones sin ejes, se siguen mostrando sus filas.
+    pub fn has_stick_buttons(&self) -> bool {
+        self.l3 || self.r3 || self.has_analog()
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.left_stick |= other.left_stick;
+        self.right_stick |= other.right_stick;
+        self.l3 |= other.l3;
+        self.r3 |= other.r3;
+    }
+}
+
+fn bit_set(bits: &[u8], code: u16) -> bool {
+    let bit = code as usize;
+    bits.get(bit / 8).is_some_and(|byte| byte & (1u8 << (bit % 8)) != 0)
 }
 
 /// Raw evdev reader for the built-in H700 pad and external controllers.
@@ -41,6 +97,9 @@ struct Device {
 /// Linux gamepad codes. No SDL and no libudev are involved.
 pub struct EvdevInput {
     devices: Vec<Device>,
+    caps: HardwareCaps,
+    /// Ejes normalizados a `[-0x7fff, 0x7fff]`, agregados de todos los nodos.
+    axes: [[i16; 2]; 2],
 }
 
 impl EvdevInput {
@@ -48,11 +107,14 @@ impl EvdevInput {
     pub fn empty() -> Self {
         Self {
             devices: Vec::new(),
+            caps: HardwareCaps::default(),
+            axes: [[0; 2]; 2],
         }
     }
 
     pub fn open() -> Result<Self, PlatformError> {
         let mut devices = Vec::new();
+        let mut caps = HardwareCaps::default();
 
         for index in 0..32 {
             let path = format!("/dev/input/event{index}");
@@ -78,16 +140,35 @@ impl EvdevInput {
             }
 
             let anbernic = name.to_ascii_lowercase().contains("anbernic");
+            let abs_ranges = [
+                read_abs_range(fd, ABS_X),
+                read_abs_range(fd, ABS_Y),
+                read_abs_range(fd, ABS_RX),
+                read_abs_range(fd, ABS_RY),
+            ];
+            if let Some(detected) = detect_caps(fd) {
+                let mut usable = detected;
+                usable.left_stick &= valid_axis_range(abs_ranges[0])
+                    && valid_axis_range(abs_ranges[1]);
+                usable.right_stick &= valid_axis_range(abs_ranges[2])
+                    && valid_axis_range(abs_ranges[3]);
+                caps.merge(usable);
+            }
             devices.push(Device {
                 fd,
                 name,
                 anbernic,
                 hat_x: 0,
                 hat_y: 0,
+                abs_ranges,
             });
         }
 
-        Ok(Self { devices })
+        Ok(Self {
+            devices,
+            caps,
+            axes: [[0; 2]; 2],
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -96,6 +177,22 @@ impl EvdevInput {
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.devices.iter().map(|device| device.name.as_str())
+    }
+
+    /// Capacidades físicas detectadas vía `EVIOCGBIT`.
+    pub fn caps(&self) -> HardwareCaps {
+        self.caps
+    }
+
+    /// Últimos ejes analógicos leídos, en el orden `[left, right][x, y]`.
+    pub fn analog_axes(&self) -> [[i16; 2]; 2] {
+        self.axes
+    }
+
+    /// Sustituye las capacidades detectadas (en pruebas o en consolas sin
+    /// nodos `evdev` accesibles) sin reabrir los dispositivos.
+    pub fn set_caps(&mut self, caps: HardwareCaps) {
+        self.caps = caps;
     }
 
     /// Botones ya presionados al abrir (`EVIOCGKEY` más los ejes del pad).
@@ -164,6 +261,10 @@ impl EvdevInput {
         out.clear();
         let event_size = std::mem::size_of::<InputEvent>();
         let mut buffer = [0u8; 24 * 32];
+        // Conserva el último valor de cada eje: el kernel sólo emite eventos
+        // cuando el valor cambia, así que reiniciar a cero aquí congelaría los
+        // sticks en cuanto se dejasen de mover.
+        let mut axes = self.axes;
 
         for device in &mut self.devices {
             loop {
@@ -186,13 +287,14 @@ impl EvdevInput {
                             buffer.as_ptr().add(index * event_size) as *const InputEvent
                         )
                     };
-                    handle_event(device, event, out);
+                    handle_event(device, event, out, &mut axes);
                 }
                 if read < buffer.len() {
                     break;
                 }
             }
         }
+        self.axes = axes;
     }
 
     /// Descarta todos los eventos pendientes. Se usa justo después de un
@@ -213,7 +315,12 @@ impl Drop for EvdevInput {
     }
 }
 
-fn handle_event(device: &mut Device, event: InputEvent, out: &mut Vec<(Button, bool)>) {
+fn handle_event(
+    device: &mut Device,
+    event: InputEvent,
+    out: &mut Vec<(Button, bool)>,
+    axes: &mut [[i16; 2]; 2],
+) {
     match event.type_ {
         EV_KEY => {
             // 2 is autorepeat; the UI generates its own repeat.
@@ -229,6 +336,29 @@ fn handle_event(device: &mut Device, event: InputEvent, out: &mut Vec<(Button, b
             match event.code {
                 ABS_HAT0X => emit_axis(&mut device.hat_x, next, Button::Left, Button::Right, out),
                 ABS_HAT0Y => emit_axis(&mut device.hat_y, next, Button::Up, Button::Down, out),
+                code @ (ABS_X | ABS_Y | ABS_RX | ABS_RY) => {
+                    let index = match code {
+                        ABS_X | ABS_Y => 0,
+                        _ => 1,
+                    };
+                    let axis = match code {
+                        ABS_X | ABS_RX => 0,
+                        _ => 1,
+                    };
+                    let slot = match code {
+                        ABS_X => 0,
+                        ABS_Y => 1,
+                        ABS_RX => 2,
+                        _ => 3,
+                    };
+                    let (min, max) = device.abs_ranges[slot];
+                    if !valid_axis_range((min, max)) {
+                        return;
+                    }
+                    let value = normalize_axis(event.value, min, max);
+                    // El evento más reciente gana, incluido el centrado (0).
+                    axes[index][axis] = value;
+                }
                 _ => {}
             }
         }
@@ -267,6 +397,8 @@ pub fn map_key(anbernic: bool, code: u16) -> Option<Button> {
         KEY_VOLUMEDOWN => return Some(Button::VolumeDown),
         KEY_VOLUMEUP => return Some(Button::VolumeUp),
         KEY_POWER => return Some(Button::Power),
+        BTN_THUMBL => return Some(Button::L3),
+        BTN_THUMBR => return Some(Button::R3),
         _ => {}
     }
     if anbernic {
@@ -379,6 +511,57 @@ fn has_key(fd: RawFd, code: u16) -> bool {
     bits[bit / 8] & (1 << (bit % 8)) != 0
 }
 
+/// Un eje anunciado por `EVIOCGBIT` sin `EVIOCGABS` utilizable no es fiable.
+fn valid_axis_range(range: (i32, i32)) -> bool {
+    range.1 > range.0 + 1
+}
+
+/// Normaliza el valor crudo de un eje al rango libretro `[-0x7fff, 0x7fff]`.
+fn normalize_axis(value: i32, min: i32, max: i32) -> i16 {
+    let center = (min as i64 + max as i64) / 2;
+    let half = ((max as i64 - min as i64) / 2).max(1);
+    let scaled = (value as i64 - center) * 0x7fff / half;
+    scaled.clamp(-0x7fff, 0x7fff) as i16
+}
+
+fn read_abs_range(fd: RawFd, axis: u16) -> (i32, i32) {
+    let mut abs = [0u8; 24];
+    // SAFETY: EVIOCGABS writes a 24-byte `input_absinfo`.
+    let result = unsafe {
+        libc::ioctl(
+            fd,
+            eviocgabs(axis),
+            abs.as_mut_ptr().cast::<libc::c_void>(),
+        )
+    };
+    if result < 0 {
+        return (0, 0);
+    }
+    let read = |at: usize| i32::from_ne_bytes(abs[at..at + 4].try_into().unwrap_or([0; 4]));
+    (read(4), read(8))
+}
+
+fn detect_caps(fd: RawFd) -> Option<HardwareCaps> {
+    let mut abs = [0u8; ABS_CNT.div_ceil(8)];
+    let mut key = [0u8; KEY_MAX.div_ceil(8)];
+    // SAFETY: EVIOCGBIT never writes more than the requested length.
+    let ok_abs = unsafe {
+        libc::ioctl(
+            fd,
+            eviocgbit(EV_ABS, abs.len()),
+            abs.as_mut_ptr().cast::<libc::c_void>(),
+        )
+    } >= 0;
+    let ok_key = unsafe {
+        libc::ioctl(
+            fd,
+            eviocgbit(EV_KEY, key.len()),
+            key.as_mut_ptr().cast::<libc::c_void>(),
+        )
+    } >= 0;
+    (ok_abs && ok_key).then(|| HardwareCaps::from_bits(&abs, &key))
+}
+
 const fn ioc(direction: u32, kind: u32, number: u32, size: u32) -> IoctlRequest {
     ((direction << 30) | (size << 16) | (kind << 8) | number) as IoctlRequest
 }
@@ -457,4 +640,42 @@ mod tests {
         emit_axis(&mut value, 0, Button::Up, Button::Down, &mut out);
         assert_eq!(out, vec![(Button::Down, false)]);
     }
+
+    #[test]
+    fn hardware_caps_read_evdev_bitfields() {
+        let mut abs = [0u8; ABS_CNT.div_ceil(8)];
+        let mut key = [0u8; KEY_MAX.div_ceil(8)];
+        for code in [ABS_X, ABS_Y, BTN_THUMBL] {
+            let bit = code as usize;
+            if code == BTN_THUMBL {
+                key[bit / 8] |= 1 << (bit % 8);
+            } else {
+                abs[bit / 8] |= 1 << (bit % 8);
+            }
+        }
+        let caps = HardwareCaps::from_bits(&abs, &key);
+        assert!(caps.left_stick);
+        assert!(!caps.right_stick);
+        assert!(caps.l3);
+        assert!(!caps.r3);
+        assert!(caps.has_analog());
+        assert!(caps.has_stick_buttons());
+
+        let empty = HardwareCaps::from_bits(&[], &[]);
+        assert_eq!(empty, HardwareCaps::default());
+        assert!(!empty.has_analog());
+        assert!(!empty.has_stick_buttons());
+    }
+
+    #[test]
+    fn analog_axes_are_normalized_to_libretro_range() {
+        assert_eq!(normalize_axis(255, 0, 255), 0x7fff);
+        assert_eq!(normalize_axis(0, 0, 255), -0x7fff);
+        assert!(normalize_axis(128, 0, 255).abs() < 512);
+        assert!(normalize_axis(64, 0, 255) < 0);
+        assert!(valid_axis_range((0, 255)));
+        assert!(!valid_axis_range((0, 0)));
+        assert!(!valid_axis_range((5, 5)));
+    }
+
 }

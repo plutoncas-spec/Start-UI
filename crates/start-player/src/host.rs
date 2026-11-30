@@ -4,7 +4,7 @@
 //! en un `thread_local!` y se vincula sólo mientras se llama al core.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_uint, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -16,9 +16,13 @@ use libloading::Library;
 use crate::audio::{resample_and_push, Resampler, Sink, OUTPUT_HZ};
 use crate::core::{AvInfo, ButtonMask, CoreError, Geometry, PixelFormat, RetroCore};
 use crate::ffi::{
-    self, Api, AudioBufferStatusCallback, AudioBufferStatusFn, DiskControlInterface, GameGeometry,
-    GameInfo, LogCallback, RumbleInterface, SystemAvInfo, Variable,
+    self, Api, AudioBufferStatusCallback, AudioBufferStatusFn, CoreOptionDefinition,
+    CoreOptionDisplay, CoreOptionV2Category, CoreOptionV2Definition,
+    CoreOptionsIntl, CoreOptionsUpdateDisplayCallback, CoreOptionsUpdateDisplayCallbackFn,
+    CoreOptionsV2, CoreOptionsV2Intl, ControllerInfo, DiskControlInterface,
+    GameGeometry, GameInfo, LogCallback, RumbleInterface, SystemAvInfo, Variable,
 };
+use crate::options::{legacy_codes, Cheat, CoreCategory, CoreOption, CoreOptionTable};
 
 static LIVE: AtomicBool = AtomicBool::new(false);
 
@@ -134,7 +138,7 @@ fn pixel_rgb(format: PixelFormat, bytes: &[u8]) -> u32 {
 
 /// Estado que comparten los callbacks y el hilo que llama al core.
 pub struct Host {
-    _lib: Library,
+    _lib: Option<Library>,
     api: Api,
     video: Vec<u32>,
     video_size: (u32, u32),
@@ -143,18 +147,35 @@ pub struct Host {
     av: AvInfo,
     audio: Vec<i16>,
     inputs: [ButtonMask; 2],
+    /// `[port][index][axis]` en el rango libretro `[-0x7fff, 0x7fff]`.
+    analog: [[[i16; 2]; 2]; 2],
+    /// Tipos declarados por `SET_CONTROLLER_INFO` (descripción e id libretro).
+    controllers: Vec<(String, c_uint)>,
+    /// Capacidad física detectada por evdev; decide DualShock vs. joypad.
+    analog_available: bool,
     system_dir: CString,
     save_dir: CString,
-    options: HashMap<String, CString>,
-    declared: HashMap<String, Vec<String>>,
-    options_dirty: bool,
+    /// Estado puro de opciones V1/V2/legacy y punteros C estables para
+    /// `GET_VARIABLE`. La tabla decide defaults/overrides; el caché sólo expone
+    /// `CString` con dirección estable mientras el core lee la variable.
+    table: CoreOptionTable,
+    value_cache: HashMap<String, CString>,
+    legacy_core_options: bool,
+    update_display: Option<CoreOptionsUpdateDisplayCallbackFn>,
     rumble: RumbleInterface,
     disk: DiskControlInterface,
     audio_status: Option<AudioBufferStatusFn>,
 }
 
 impl Host {
-    fn new(lib: Library, api: Api, system: &Path, save: &Path) -> Result<Self, CoreError> {
+    fn new(
+        lib: Option<Library>,
+        api: Api,
+        system: &Path,
+        save: &Path,
+        saved: &BTreeMap<String, String>,
+        analog_available: bool,
+    ) -> Result<Self, CoreError> {
         let c_path = |p: &Path| {
             CString::new(p.to_string_lossy().as_bytes())
                 .map_err(|e| CoreError::Load(format!("path: {e}")))
@@ -169,15 +190,63 @@ impl Host {
             av: AvInfo::default(),
             audio: Vec::new(),
             inputs: [ButtonMask::default(); 2],
+            analog: [[[0; 2]; 2]; 2],
+            controllers: Vec::new(),
+            analog_available,
             system_dir: c_path(system)?,
             save_dir: c_path(save)?,
-            options: HashMap::new(),
-            declared: HashMap::new(),
-            options_dirty: false,
+            table: {
+                let mut table = CoreOptionTable::default();
+                table.apply_saved(saved);
+                table
+            },
+            value_cache: HashMap::new(),
+            legacy_core_options: false,
+            update_display: None,
             rumble: RumbleInterface::default(),
             disk: DiskControlInterface::default(),
             audio_status: None,
         })
+    }
+
+    /// Mantiene los `CString` alineados con la tabla pura de opciones.
+    fn sync_value_cache(&mut self) {
+        self.value_cache.clear();
+        for (key, value) in self.table.values() {
+            if let Ok(value) = CString::new(value.as_str()) {
+                self.value_cache.insert(key.clone(), value);
+            }
+        }
+    }
+
+    /// Cambia un valor y lo deja listo para `GET_VARIABLE` y `GET_VARIABLE_UPDATE`.
+    fn store_value(&mut self, key: &str, value: &str) -> bool {
+        let changed = self.table.set(key, value);
+        if let Ok(c_value) = CString::new(value) {
+            self.value_cache.insert(key.to_owned(), c_value);
+        }
+        changed
+    }
+
+    /// Siembra defaults y aplica encima los valores guardados. Se llama en el
+    /// momento de la declaración, siempre antes de `retro_load_game`.
+    fn apply_declaration(
+        &mut self,
+        options: Vec<CoreOption>,
+        categories: Option<Vec<CoreCategory>>,
+    ) {
+        self.table.declare(options, categories);
+        self.sync_value_cache();
+    }
+
+    fn set_display(&mut self, key: &str, visible: bool) {
+        self.table.set_display(key, visible);
+    }
+
+    fn invoke_update_display(&mut self) {
+        if let Some(callback) = self.update_display {
+            unsafe { callback() };
+        }
     }
 
     /// Copia el frame al buffer RGB del host, redimensionándolo a su tamaño real.
@@ -211,6 +280,145 @@ impl Host {
     }
 }
 
+
+unsafe fn cstr(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    CStr::from_ptr(ptr).to_str().ok().map(str::to_owned)
+}
+
+/// Consulta pura de un eje analógico: `[port][index][axis]`.
+fn analog_value(analog: &[[[i16; 2]; 2]; 2], port: c_uint, index: c_uint, id: c_uint) -> i16 {
+    analog
+        .get(port as usize)
+        .and_then(|sticks| sticks.get(index as usize))
+        .and_then(|stick| stick.get(id as usize))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// El puerto 0 es `DualShock`/analógico sólo si el hardware tiene sticks y el
+/// core declaró ese tipo; el puerto 1 sigue siendo un RetroPad estándar.
+fn choose_controller_ids(controllers: &[(String, c_uint)], analog_available: bool) -> (c_uint, c_uint) {
+    let analog = controllers.iter().find(|(desc, id)| {
+        id & ffi::DEVICE_BASE_MASK == ffi::DEVICE_ANALOG
+            || desc.to_ascii_lowercase().contains("dualshock")
+            || desc.to_ascii_lowercase().contains("dualsense")
+    });
+    let standard = controllers.iter().find(|(desc, id)| {
+        id & ffi::DEVICE_BASE_MASK == ffi::DEVICE_JOYPAD
+            || desc.eq_ignore_ascii_case("standard")
+            || desc.eq_ignore_ascii_case("retropad")
+    });
+    let analog_id = analog.map(|(_, id)| *id).unwrap_or(ffi::DEVICE_ANALOG);
+    let joypad_id = standard.map(|(_, id)| *id).unwrap_or(ffi::DEVICE_JOYPAD);
+    if analog_available {
+        (analog_id, joypad_id)
+    } else {
+        (joypad_id, joypad_id)
+    }
+}
+
+unsafe fn read_values(values: &[ffi::CoreOptionValue]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in values.iter().take(ffi::CORE_OPTION_VALUES_MAX) {
+        if entry.value.is_null() {
+            break;
+        }
+        if let Some(value) = cstr(entry.value) {
+            let label = cstr(entry.label).unwrap_or_else(|| value.clone());
+            out.push((value, label));
+        }
+    }
+    out
+}
+
+unsafe fn read_categories(ptr: *const CoreOptionV2Category) -> Vec<CoreCategory> {
+    let mut out = Vec::new();
+    if ptr.is_null() {
+        return out;
+    }
+    for index in 0..128 {
+        let entry = &*ptr.add(index);
+        let Some(key) = cstr(entry.key) else { break };
+        let desc = cstr(entry.desc).unwrap_or_else(|| key.clone());
+        out.push(CoreCategory { key, desc });
+    }
+    out
+}
+
+unsafe fn from_v1(def: &CoreOptionDefinition) -> Option<CoreOption> {
+    let key = cstr(def.key)?;
+    if key.is_empty() {
+        return None;
+    }
+    let desc = cstr(def.desc).unwrap_or_else(|| key.clone());
+    let default_value = cstr(def.default_value).unwrap_or_default();
+    Some(CoreOption::new(
+        key,
+        desc.clone(),
+        desc,
+        String::new(),
+        String::new(),
+        read_values(&def.values),
+        default_value,
+    ))
+}
+
+unsafe fn from_v2(def: &CoreOptionV2Definition, categories: &[CoreCategory]) -> Option<CoreOption> {
+    let key = cstr(def.key)?;
+    if key.is_empty() {
+        return None;
+    }
+    let desc = cstr(def.desc).unwrap_or_else(|| key.clone());
+    let category_key = cstr(def.category_key).unwrap_or_default();
+    let category_desc = categories
+        .iter()
+        .find(|c| c.key == category_key)
+        .map(|c| c.desc.clone())
+        .unwrap_or_default();
+    let label = if category_key.is_empty() {
+        desc.clone()
+    } else {
+        cstr(def.desc_categorized).unwrap_or_else(|| desc.clone())
+    };
+    let default_value = cstr(def.default_value).unwrap_or_default();
+    Some(CoreOption::new(
+        key,
+        label,
+        desc,
+        category_key,
+        category_desc,
+        read_values(&def.values),
+        default_value,
+    ))
+}
+
+unsafe fn read_v1_table(ptr: *const CoreOptionDefinition) -> Vec<CoreOption> {
+    let mut out = Vec::new();
+    if ptr.is_null() {
+        return out;
+    }
+    for index in 0..4096 {
+        let Some(option) = from_v1(&*ptr.add(index)) else { break };
+        out.push(option);
+    }
+    out
+}
+
+unsafe fn read_v2_table(ptr: *const CoreOptionV2Definition, categories: &[CoreCategory]) -> Vec<CoreOption> {
+    let mut out = Vec::new();
+    if ptr.is_null() {
+        return out;
+    }
+    for index in 0..4096 {
+        let Some(option) = from_v2(&*ptr.add(index), categories) else { break };
+        out.push(option);
+    }
+    out
+}
+
 unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
     if data.is_null() {
         return false;
@@ -219,6 +427,36 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         ffi::GET_CAN_DUPE => {
             *(data as *mut bool) = true;
             true
+        }
+        ffi::GET_INPUT_DEVICE_CAPABILITIES => with_host(|h| {
+            let analog = if h.analog_available {
+                1 << ffi::DEVICE_ANALOG
+            } else {
+                0
+            };
+            *(data as *mut c_uint) = (1 << ffi::DEVICE_JOYPAD) | analog;
+            true
+        })
+        .unwrap_or(false),
+        ffi::SET_CONTROLLER_INFO => {
+            let mut port = data as *const ControllerInfo;
+            let mut controllers = Vec::new();
+            for _ in 0..8 {
+                let info = &*port;
+                if info.num_types == 0 || info.types.is_null() {
+                    break;
+                }
+                for index in 0..info.num_types.min(16) {
+                    let entry = &*info.types.add(index as usize);
+                    let Some(desc) = cstr(entry.desc) else { continue };
+                    controllers.push((desc.to_owned(), entry.id));
+                }
+                if controllers.len() >= 64 {
+                    break;
+                }
+                port = port.add(1);
+            }
+            with_host(|h| h.controllers = controllers).is_some()
         }
         ffi::GET_SYSTEM_DIRECTORY | ffi::GET_SAVE_DIRECTORY => with_host(|h| {
             let dir = if cmd == ffi::GET_SYSTEM_DIRECTORY {
@@ -265,7 +503,7 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             let Ok(key) = CStr::from_ptr(var.key).to_str() else {
                 return false;
             };
-            with_host(|h| match h.options.get(key) {
+            with_host(|h| match h.value_cache.get(key) {
                 Some(value) => {
                     *(var.value as *mut *const c_char) = value.as_ptr();
                     true
@@ -279,45 +517,112 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         }
         ffi::SET_VARIABLES => {
             if data.is_null() {
-                return with_host(|h| h.declared.clear()).is_some();
+                return true;
             }
-            let mut declared = HashMap::new();
+            let mut options = Vec::new();
             let mut at = data as *const Variable;
             for _ in 0..4096 {
                 let var = &*at;
-                if var.key.is_null() {
-                    break;
-                }
-                let Ok(key) = CStr::from_ptr(var.key).to_str() else {
-                    break;
-                };
-                let values = if var.value.is_null() {
-                    Vec::new()
-                } else {
-                    CStr::from_ptr(var.value)
-                        .to_str()
-                        .ok()
-                        .and_then(|v| v.split_once(';'))
-                        .map(|(_, values)| {
-                            values
-                                .trim()
-                                .split('|')
-                                .map(|s| s.trim().to_owned())
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                declared.insert(key.to_owned(), values);
+                let Some(key) = cstr(var.key) else { break };
+                let raw = cstr(var.value).unwrap_or_default();
+                options.push(CoreOption::from_legacy(&key, &raw));
                 at = at.add(1);
             }
-            with_host(|h| h.declared = declared).is_some()
+            with_host(|h| h.apply_declaration(options, None)).is_some()
         }
         ffi::GET_VARIABLE_UPDATE => with_host(|h| {
-            *(data as *mut bool) = h.options_dirty;
-            h.options_dirty = false;
+            *(data as *mut bool) = h.table.take_update();
             true
         })
         .unwrap_or(false),
+        45 => {
+            // GET_CORE_OPTIONS_VERSION clásico: marca la ABI antigua para que
+            // 52..55 se interpreten como INTL/DISPLAY/CALLBACK.
+            with_host(|h| {
+                h.legacy_core_options = true;
+                *(data as *mut c_uint) = 2;
+            })
+            .is_some()
+        }
+        46 | 53 => {
+            // 46 = SET_CORE_OPTIONS clásico; 53 = el moderno. En ABI clásica,
+            // 53 es SET_CORE_OPTIONS_V2_INTL y se gestiona más abajo.
+            if with_host(|h| h.legacy_core_options).unwrap_or(false) && cmd == 53 {
+                let intl = &*(data as *const CoreOptionsV2Intl);
+                let v2 = if !intl.local.is_null() { intl.local } else { intl.us };
+                if v2.is_null() {
+                    return false;
+                }
+                let set = &*v2;
+                let categories = unsafe { read_categories(set.categories) };
+                let options = unsafe { read_v2_table(set.definitions, &categories) };
+                with_host(|h| h.apply_declaration(options, Some(categories))).is_some()
+            } else {
+                let options = unsafe { read_v1_table(data.cast::<CoreOptionDefinition>()) };
+                with_host(|h| h.apply_declaration(options, None)).is_some()
+            }
+        }
+        47 | 67 => {
+            let v2 = &*(data as *const CoreOptionsV2);
+            let categories = unsafe { read_categories(v2.categories) };
+            let options = unsafe { read_v2_table(v2.definitions, &categories) };
+            with_host(|h| h.apply_declaration(options, Some(categories))).is_some()
+        }
+        52 => {
+            if with_host(|h| h.legacy_core_options).unwrap_or(false) {
+                let intl = &*(data as *const CoreOptionsIntl);
+                let table = if !intl.local.is_null() { intl.local } else { intl.us };
+                let options = unsafe { read_v1_table(table) };
+                with_host(|h| h.apply_declaration(options, None)).is_some()
+            } else {
+                // GET_CORE_OPTIONS_VERSION moderno: los cores del SD card
+                // consultan éste antes de declarar V2.
+                with_host(|_| *(data as *mut c_uint) = 2).is_some()
+            }
+        }
+        54 => {
+            if with_host(|h| h.legacy_core_options).unwrap_or(false) {
+                let display = &*(data as *const CoreOptionDisplay);
+                let Some(key) = (unsafe { cstr(display.key) }) else { return false };
+                with_host(|h| {
+                    h.set_display(&key, display.visible);
+                })
+                .is_some()
+            } else {
+                let intl = &*(data as *const CoreOptionsIntl);
+                let table = if !intl.local.is_null() { intl.local } else { intl.us };
+                let options = unsafe { read_v1_table(table) };
+                with_host(|h| h.apply_declaration(options, None)).is_some()
+            }
+        }
+        55 => {
+            if with_host(|h| h.legacy_core_options).unwrap_or(false) {
+                let callback = ptr::read(data as *const CoreOptionsUpdateDisplayCallback);
+                with_host(|h| h.update_display = callback.callback).is_some()
+            } else {
+                let display = &*(data as *const CoreOptionDisplay);
+                let Some(key) = (unsafe { cstr(display.key) }) else { return false };
+                with_host(|h| {
+                    h.set_display(&key, display.visible);
+                })
+                .is_some()
+            }
+        }
+        68 => {
+            let intl = &*(data as *const CoreOptionsV2Intl);
+            let v2 = if !intl.local.is_null() { intl.local } else { intl.us };
+            if v2.is_null() {
+                return false;
+            }
+            let set = &*v2;
+            let categories = unsafe { read_categories(set.categories) };
+            let options = unsafe { read_v2_table(set.definitions, &categories) };
+            with_host(|h| h.apply_declaration(options, Some(categories))).is_some()
+        }
+        69 => {
+            let callback = ptr::read(data as *const CoreOptionsUpdateDisplayCallback);
+            with_host(|h| h.update_display = callback.callback).is_some()
+        }
         ffi::GET_RUMBLE_INTERFACE => {
             with_host(|h| ptr::write(data as *mut RumbleInterface, h.rumble)).is_some()
         }
@@ -374,7 +679,17 @@ unsafe extern "C" fn audio_batch(data: *const i16, frames: usize) -> usize {
 unsafe extern "C" fn input_poll() {}
 
 unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
-    if port >= 2 || device != ffi::DEVICE_JOYPAD || index != 0 {
+    if port >= 2 {
+        return 0;
+    }
+    let base = device & ffi::DEVICE_BASE_MASK;
+    if base == ffi::DEVICE_ANALOG {
+        if index > ffi::ANALOG_RIGHT || id > ffi::ANALOG_Y {
+            return 0;
+        }
+        return with_host(|h| analog_value(&h.analog, port, index, id)).unwrap_or(0);
+    }
+    if base != ffi::DEVICE_JOYPAD || index != 0 {
         return 0;
     }
     with_host(|h| {
@@ -412,18 +727,30 @@ impl LibretroCore {
     /// # Safety
     ///
     /// `path` debe ser un `.so` libretro compatible con la ABI de esta ABI.
-    pub unsafe fn open(path: &Path, system: &Path, save: &Path) -> Result<Self, CoreError> {
+    pub unsafe fn open(
+        path: &Path,
+        system: &Path,
+        save: &Path,
+        saved_options: &BTreeMap<String, String>,
+        analog_available: bool,
+    ) -> Result<Self, CoreError> {
         if LIVE.swap(true, Ordering::AcqRel) {
             return Err(CoreError::Busy);
         }
-        let result = Self::open_inner(path, system, save);
+        let result = Self::open_inner(path, system, save, saved_options, analog_available);
         if result.is_err() {
             LIVE.store(false, Ordering::Release);
         }
         result
     }
 
-    unsafe fn open_inner(path: &Path, system: &Path, save: &Path) -> Result<Self, CoreError> {
+    unsafe fn open_inner(
+        path: &Path,
+        system: &Path,
+        save: &Path,
+        saved_options: &BTreeMap<String, String>,
+        analog_available: bool,
+    ) -> Result<Self, CoreError> {
         let _ = std::fs::create_dir_all(save);
         let lib = Library::new(path).map_err(|e| CoreError::Load(e.to_string()))?;
         let api = Api::load(&lib)?;
@@ -431,7 +758,7 @@ impl LibretroCore {
         if version != ffi::API_VERSION {
             return Err(CoreError::Api(version));
         }
-        let mut host = Host::new(lib, api, system, save)?;
+        let mut host = Host::new(Some(lib), api, system, save, saved_options, analog_available)?;
         let _active = Active::new(&mut host as *mut Host);
         (host.api.set_environment)(environment);
         (host.api.set_video_refresh)(video_refresh);
@@ -482,28 +809,128 @@ impl LibretroCore {
     }
 
     pub fn set_option(&mut self, key: &str, value: &str) {
-        if !self.host.declared.is_empty() {
-            match self.host.declared.get(key) {
-                None => eprintln!("start-player: el core no declara la opción {key:?}"),
-                Some(values) if !values.is_empty() && !values.iter().any(|v| v == value) => {
-                    eprintln!("start-player: {key:?} admite {values:?}, no {value:?}")
-                }
-                Some(_) => {}
-            }
-        }
-        let Ok(value) = CString::new(value) else {
+        let valid = self
+            .host
+            .table
+            .options()
+            .iter()
+            .find(|o| o.key == key)
+            .map(|o| o.is_valid(value))
+            .unwrap_or(true);
+        if !valid {
+            eprintln!("start-player: opción {key:?} no admite {value:?}");
             return;
-        };
-        self.host.options.insert(key.to_owned(), value);
-        self.host.options_dirty = true;
+        }
+        self.host.store_value(key, value);
     }
 
-    pub fn options(&self) -> Vec<(String, String)> {
-        self.host
-            .options
-            .iter()
-            .filter_map(|(k, v)| Some((k.clone(), v.to_str().ok()?.to_owned())))
-            .collect()
+    /// Aplica un mapa completo de valores guardados y notifica el cambio.
+    pub fn apply_saved_options(&mut self, saved: &BTreeMap<String, String>) {
+        self.host.table.apply_saved(saved);
+        self.host.sync_value_cache();
+    }
+
+    /// Re-siembra los defaults del core y avisa de que las variables cambiaron.
+    pub fn restore_core_defaults(&mut self) {
+        self.host.table.restore_defaults();
+        self.host.sync_value_cache();
+    }
+
+    /// Llama al callback de visualización del core (si lo registró) para que
+    /// actualice `hidden`/etiquetas antes de construir la subpantalla.
+    pub fn refresh_option_display(&mut self) {
+        let _active = unsafe { Active::new(&mut self.host as *mut Host) };
+        self.host.invoke_update_display();
+    }
+
+    pub fn core_options(&self) -> &[CoreOption] {
+        self.host.table.options()
+    }
+
+    pub fn core_categories(&self) -> &[CoreCategory] {
+        self.host.table.categories()
+    }
+
+    pub fn core_option_map(&self) -> BTreeMap<String, String> {
+        self.host.table.map()
+    }
+
+    /// Ejes analógicos de un puerto; llamado por la sesión antes de `retro_run`.
+    pub fn set_analog(&mut self, port: u8, index: u8, x: i16, y: i16) {
+        if let Some(slot) = self.host.analog.get_mut(usize::from(port)) {
+            if let Some(stick) = slot.get_mut(usize::from(index)) {
+                *stick = [x, y];
+            }
+        }
+    }
+
+    /// Informa al host de si la consola tiene sticks físicos (evdev).
+    pub fn set_analog_available(&mut self, available: bool) {
+        self.host.analog_available = available;
+    }
+
+    /// Selecciona `DualShock` cuando el core lo declara y hay sticks reales.
+    /// En consolas sin analógicos se queda en el RetroPad estándar.
+    pub fn apply_controller_devices(&mut self) {
+        let (port0, port1) =
+            choose_controller_ids(&self.host.controllers, self.host.analog_available);
+        let set_port = self.host.api.set_controller_port_device;
+        let _active = unsafe { Active::new(&mut self.host as *mut Host) };
+        unsafe {
+            set_port(0, port0);
+            set_port(1, port1);
+        }
+    }
+
+    /// El core exporta los símbolos opcionales de cheats (Fase F).
+    pub fn supports_cheats(&self) -> bool {
+        self.host.api.cheat_reset.is_some() && self.host.api.cheat_set.is_some()
+    }
+
+    /// Reenvía los trucos clásicos con índices contiguos, igual que minarch.
+    /// Se usa al cargar el juego y al cambiar un truco, nunca por frame.
+    pub fn apply_legacy_cheats(&mut self, cheats: &[Cheat]) {
+        let (Some(reset), Some(set)) = (self.host.api.cheat_reset, self.host.api.cheat_set) else {
+            return;
+        };
+        let prepared: Vec<(u32, bool, CString)> = legacy_codes(cheats)
+            .into_iter()
+            .filter_map(|(index, enabled, code)| {
+                CString::new(code).ok().map(|c| (index, enabled, c))
+            })
+            .collect();
+        let _active = unsafe { Active::new(&mut self.host as *mut Host) };
+        unsafe {
+            reset();
+            for (index, enabled, code) in &prepared {
+                set(*index, *enabled, code.as_ptr());
+            }
+        }
+    }
+
+    /// Aplica los trucos RAM antes de cada `retro_run`. No asigna memoria en el
+    /// bucle de frame: escribe directamente sobre la RAM publicada por el core.
+    pub fn apply_ram_cheats(&mut self, cheats: &[Cheat]) {
+        if !cheats.iter().any(Cheat::is_ram_write) {
+            return;
+        }
+        let (Some(get_data), Some(get_size)) =
+            (self.host.api.get_memory_data, self.host.api.get_memory_size)
+        else {
+            return;
+        };
+        let _active = unsafe { Active::new(&mut self.host as *mut Host) };
+        unsafe {
+            let ptr = get_data(ffi::MEMORY_SYSTEM_RAM);
+            let len = get_size(ffi::MEMORY_SYSTEM_RAM);
+            if ptr.is_null() || len == 0 {
+                return;
+            }
+            let ram = slice::from_raw_parts_mut(ptr.cast::<u8>(), len);
+            for cheat in cheats {
+                cheat.write_into_ram(ram);
+            }
+        }
     }
 
     pub fn system_dir(&self) -> &str {
@@ -612,10 +1039,12 @@ impl RetroCore for LibretroCore {
     }
 
     fn save_ram(&mut self) -> Option<Vec<u8>> {
+        let (data, size) = (self.host.api.get_memory_data, self.host.api.get_memory_size);
+        let (data, size) = (data?, size?);
         let _active = unsafe { Active::new(&mut self.host as *mut Host) };
         unsafe {
-            let ptr = (self.host.api.get_memory_data)(ffi::MEMORY_SAVE_RAM);
-            let len = (self.host.api.get_memory_size)(ffi::MEMORY_SAVE_RAM);
+            let ptr = data(ffi::MEMORY_SAVE_RAM);
+            let len = size(ffi::MEMORY_SAVE_RAM);
             if ptr.is_null() || len == 0 {
                 None
             } else {
@@ -625,10 +1054,14 @@ impl RetroCore for LibretroCore {
     }
 
     fn load_save_ram(&mut self, data: &[u8]) -> Result<(), CoreError> {
+        let (get_data, get_size) = (self.host.api.get_memory_data, self.host.api.get_memory_size);
+        let (Some(get_data), Some(get_size)) = (get_data, get_size) else {
+            return Ok(());
+        };
         let _active = unsafe { Active::new(&mut self.host as *mut Host) };
         unsafe {
-            let ptr = (self.host.api.get_memory_data)(ffi::MEMORY_SAVE_RAM);
-            let len = (self.host.api.get_memory_size)(ffi::MEMORY_SAVE_RAM);
+            let ptr = get_data(ffi::MEMORY_SAVE_RAM);
+            let len = get_size(ffi::MEMORY_SAVE_RAM);
             if ptr.is_null() || len == 0 {
                 return Ok(());
             }
@@ -655,6 +1088,7 @@ impl Drop for LibretroCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffi::CoreOptionValue;
 
     #[test]
     fn xrgb8888_becomes_start_gfx_rgb() {
@@ -679,4 +1113,406 @@ mod tests {
         assert!(system.ends_with("Bios") || system.ends_with("bios"));
         assert_eq!(saves, root.join("Saves"));
     }
+
+    // Environment ABI de prueba: ninguna función se llama, sólo se entregan
+    // punteros válidos al `Host` sintético que exercita los callbacks.
+    unsafe extern "C" fn stub_void() {}
+    unsafe extern "C" fn stub_version() -> c_uint {
+        1
+    }
+    unsafe extern "C" fn stub_av(_: *mut crate::ffi::SystemAvInfo) {}
+    unsafe extern "C" fn stub_env(_: crate::ffi::EnvironmentFn) {}
+    unsafe extern "C" fn stub_video(_: crate::ffi::VideoRefreshFn) {}
+    unsafe extern "C" fn stub_sample(_: crate::ffi::AudioSampleFn) {}
+    unsafe extern "C" fn stub_batch(_: crate::ffi::AudioBatchFn) {}
+    unsafe extern "C" fn stub_poll(_: crate::ffi::InputPollFn) {}
+    unsafe extern "C" fn stub_state(_: crate::ffi::InputStateFn) {}
+    unsafe extern "C" fn stub_port(_: c_uint, _: c_uint) {}
+    unsafe extern "C" fn stub_load(_: *const crate::ffi::GameInfo) -> bool {
+        true
+    }
+    unsafe extern "C" fn stub_unload() {}
+    unsafe extern "C" fn stub_reset() {}
+    unsafe extern "C" fn stub_run() {}
+    unsafe extern "C" fn stub_size() -> usize {
+        0
+    }
+    unsafe extern "C" fn stub_serialize(_: *mut c_void, _: usize) -> bool {
+        true
+    }
+    unsafe extern "C" fn stub_unserialize(_: *const c_void, _: usize) -> bool {
+        true
+    }
+    unsafe extern "C" fn stub_memory(_: c_uint) -> *mut c_void {
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_memory_size(_: c_uint) -> usize {
+        0
+    }
+
+    fn stub_api() -> Api {
+        Api {
+            init: stub_void,
+            deinit: stub_void,
+            api_version: stub_version,
+            get_system_av_info: stub_av,
+            set_environment: stub_env,
+            set_video_refresh: stub_video,
+            set_audio_sample: stub_sample,
+            set_audio_sample_batch: stub_batch,
+            set_input_poll: stub_poll,
+            set_input_state: stub_state,
+            set_controller_port_device: stub_port,
+            load_game: stub_load,
+            unload_game: stub_unload,
+            reset: stub_reset,
+            run: stub_run,
+            serialize_size: stub_size,
+            serialize: stub_serialize,
+            unserialize: stub_unserialize,
+            get_memory_data: Some(stub_memory),
+            get_memory_size: Some(stub_memory_size),
+            cheat_reset: None,
+            cheat_set: None,
+        }
+    }
+
+    fn stub_host(saved: &BTreeMap<String, String>) -> Host {
+        Host::new(
+            None,
+            stub_api(),
+            Path::new("/tmp/system"),
+            Path::new("/tmp/saves"),
+            saved,
+            false,
+        )
+        .unwrap()
+    }
+
+    unsafe fn get_variable(_host: &Host, key: &CStr) -> Option<String> {
+        let mut out: *const c_char = ptr::null();
+        let mut var = Variable {
+            key: key.as_ptr(),
+            value: (&mut out as *mut *const c_char).cast::<c_char>(),
+        };
+        let ok = environment(
+            ffi::GET_VARIABLE,
+            (&mut var as *mut Variable).cast::<c_void>(),
+        );
+        if !ok || out.is_null() {
+            return None;
+        }
+        CStr::from_ptr(out).to_str().ok().map(str::to_owned)
+    }
+
+    unsafe fn variable_update(_host: &Host) -> bool {
+        let mut update = false;
+        environment(
+            ffi::GET_VARIABLE_UPDATE,
+            (&mut update as *mut bool).cast::<c_void>(),
+        );
+        update
+    }
+
+    #[test]
+    fn legacy_variables_are_seeded_before_load_and_get_variable_responds() {
+        let mut host = stub_host(&BTreeMap::new());
+        let _active = unsafe { Active::new(&mut host as *mut Host) };
+        unsafe { variable_update(&host) }; // consume la siembra inicial
+
+        let key = CString::new("mode").unwrap();
+        let raw = CString::new("Mode; fast|slow").unwrap();
+        let variables = [Variable {
+            key: key.as_ptr(),
+            value: raw.as_ptr(),
+        }];
+        assert!(unsafe {
+            environment(
+                ffi::SET_VARIABLES,
+                variables.as_ptr() as *mut c_void,
+            )
+        });
+        assert_eq!(unsafe { get_variable(&host, &key) }.as_deref(), Some("fast"));
+        assert!(unsafe { variable_update(&host) });
+        assert!(!unsafe { variable_update(&host) });
+    }
+
+    #[test]
+    fn v1_core_options_normalize_defaults_and_saved_overrides() {
+        let mut saved = BTreeMap::new();
+        saved.insert("mode".to_owned(), "slow".to_owned());
+        let mut host = stub_host(&saved);
+        let _active = unsafe { Active::new(&mut host as *mut Host) };
+        unsafe { variable_update(&host) };
+
+        let key = CString::new("mode").unwrap();
+        let desc = CString::new("Mode").unwrap();
+        let fast = CString::new("fast").unwrap();
+        let slow = CString::new("slow").unwrap();
+        let label_fast = CString::new("Fast").unwrap();
+        let label_slow = CString::new("Slow").unwrap();
+        let mut definition = CoreOptionDefinition {
+            key: key.as_ptr(),
+            desc: desc.as_ptr(),
+            default_value: fast.as_ptr(),
+            ..CoreOptionDefinition::default()
+        };
+        definition.values[0] = CoreOptionValue {
+            value: fast.as_ptr(),
+            label: label_fast.as_ptr(),
+        };
+        definition.values[1] = CoreOptionValue {
+            value: slow.as_ptr(),
+            label: label_slow.as_ptr(),
+        };
+        let definitions = [definition, CoreOptionDefinition::default()];
+
+        assert!(unsafe {
+            environment(
+                ffi::SET_CORE_OPTIONS,
+                definitions.as_ptr() as *mut c_void,
+            )
+        });
+        assert_eq!(unsafe { get_variable(&host, &key) }.as_deref(), Some("slow"));
+        assert_eq!(host.table.options()[0].label_for("fast"), "Fast");
+        assert_eq!(host.table.options()[0].label_for("slow"), "Slow");
+        assert!(unsafe { variable_update(&host) });
+    }
+
+    #[test]
+    fn v2_core_options_keep_categories_and_display_visibility() {
+        let mut host = stub_host(&BTreeMap::new());
+        let _active = unsafe { Active::new(&mut host as *mut Host) };
+        unsafe { variable_update(&host) };
+
+        // Los cores V2 modernos consultan la versión por 52 antes de declarar.
+        let mut version: c_uint = 0;
+        assert!(unsafe {
+            environment(
+                ffi::GET_CORE_OPTIONS_VERSION_MODERN,
+                (&mut version as *mut c_uint).cast::<c_void>(),
+            )
+        });
+        assert_eq!(version, 2);
+
+        let cat_key = CString::new("video").unwrap();
+        let cat_desc = CString::new("Video").unwrap();
+        let category = CoreOptionV2Category {
+            key: cat_key.as_ptr(),
+            desc: cat_desc.as_ptr(),
+            ..CoreOptionV2Category::default()
+        };
+        let mut categories = [category, CoreOptionV2Category::default()];
+
+        let key = CString::new("scale").unwrap();
+        let desc = CString::new("Scaling").unwrap();
+        let desc_cat = CString::new("Internal scaling").unwrap();
+        let one = CString::new("1x").unwrap();
+        let two = CString::new("2x").unwrap();
+        let mut definition = CoreOptionV2Definition {
+            key: key.as_ptr(),
+            desc: desc.as_ptr(),
+            desc_categorized: desc_cat.as_ptr(),
+            category_key: cat_key.as_ptr(),
+            default_value: one.as_ptr(),
+            ..CoreOptionV2Definition::default()
+        };
+        definition.values[0] = CoreOptionValue {
+            value: one.as_ptr(),
+            label: one.as_ptr(),
+        };
+        definition.values[1] = CoreOptionValue {
+            value: two.as_ptr(),
+            label: two.as_ptr(),
+        };
+        let mut definitions = [definition, CoreOptionV2Definition::default()];
+        let v2 = CoreOptionsV2 {
+            definitions: definitions.as_mut_ptr(),
+            categories: categories.as_mut_ptr(),
+        };
+
+        assert!(unsafe {
+            environment(
+                ffi::SET_CORE_OPTIONS_V2,
+                (&v2 as *const CoreOptionsV2).cast_mut().cast::<c_void>(),
+            )
+        });
+        assert_eq!(unsafe { get_variable(&host, &key) }.as_deref(), Some("1x"));
+        assert_eq!(host.table.options()[0].category_key, "video");
+        let rows = crate::options::visible_rows(host.table.options(), host.table.categories(), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, crate::options::OptionRowKind::Category);
+
+        let display = CoreOptionDisplay {
+            key: key.as_ptr(),
+            visible: false,
+        };
+        assert!(unsafe {
+            environment(
+                ffi::SET_CORE_OPTIONS_DISPLAY_MODERN,
+                (&display as *const CoreOptionDisplay)
+                    .cast_mut()
+                    .cast::<c_void>(),
+            )
+        });
+        assert!(host.table.options()[0].hidden);
+        assert_eq!(unsafe { get_variable(&host, &key) }.as_deref(), Some("1x"));
+        assert!(crate::options::visible_rows(
+            host.table.options(),
+            host.table.categories(),
+            Some("video"),
+        )
+        .is_empty());
+    }
+
+
+    #[test]
+    fn analog_state_uses_libretro_port_index_and_axis_order() {
+        let analog = [[[10, -20], [30, -40]], [[0, 0], [0, 0]]];
+        assert_eq!(analog_value(&analog, 0, 0, ffi::ANALOG_X), 10);
+        assert_eq!(analog_value(&analog, 0, 0, ffi::ANALOG_Y), -20);
+        assert_eq!(analog_value(&analog, 0, 1, ffi::ANALOG_X), 30);
+        assert_eq!(analog_value(&analog, 0, 1, ffi::ANALOG_Y), -40);
+        assert_eq!(analog_value(&analog, 1, 0, ffi::ANALOG_X), 0);
+        assert_eq!(analog_value(&analog, 9, 0, 0), 0);
+    }
+
+    #[test]
+    fn controller_devices_respect_hardware_capabilities() {
+        let controllers = vec![
+            ("Standard".to_owned(), ffi::DEVICE_JOYPAD),
+            ("DualShock 4".to_owned(), ffi::DEVICE_ANALOG),
+        ];
+        assert_eq!(
+            choose_controller_ids(&controllers, true),
+            (ffi::DEVICE_ANALOG, ffi::DEVICE_JOYPAD)
+        );
+        assert_eq!(
+            choose_controller_ids(&controllers, false),
+            (ffi::DEVICE_JOYPAD, ffi::DEVICE_JOYPAD)
+        );
+    }
+
+    thread_local! {
+        static CHEAT_CALLS: std::cell::RefCell<Vec<(u32, bool, String)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        static FAKE_RAM: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 64]);
+    }
+
+    unsafe extern "C" fn stub_cheat_reset() {
+        CHEAT_CALLS.with(|calls| calls.borrow_mut().clear());
+    }
+
+    unsafe extern "C" fn stub_cheat_set(index: c_uint, enabled: bool, code: *const c_char) {
+        let code = if code.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(code).to_string_lossy().into_owned()
+        };
+        CHEAT_CALLS.with(|calls| calls.borrow_mut().push((index, enabled, code)));
+    }
+
+    unsafe extern "C" fn fake_ram_data(id: c_uint) -> *mut c_void {
+        assert_eq!(id, ffi::MEMORY_SYSTEM_RAM);
+        FAKE_RAM.with(|ram| ram.borrow_mut().as_mut_ptr().cast())
+    }
+
+    unsafe extern "C" fn fake_ram_size(id: c_uint) -> usize {
+        assert_eq!(id, ffi::MEMORY_SYSTEM_RAM);
+        FAKE_RAM.with(|ram| ram.borrow().len())
+    }
+
+    fn stub_core(api: Api) -> LibretroCore {
+        LibretroCore {
+            host: Host::new(
+                None,
+                api,
+                Path::new("/tmp/system"),
+                Path::new("/tmp/saves"),
+                &BTreeMap::new(),
+                false,
+            )
+            .unwrap(),
+            loaded: false,
+            sink: Sink::new(),
+            resampler: None,
+        }
+    }
+
+    #[test]
+    fn missing_cheat_symbols_are_harmless() {
+        let mut core = stub_core(stub_api());
+        assert!(!core.supports_cheats());
+        core.apply_legacy_cheats(&[Cheat {
+            code: Some("AA".to_owned()),
+            enabled: true,
+            ..Cheat::default()
+        }]);
+        core.apply_ram_cheats(&[Cheat {
+            address: Some(0),
+            value: Some(1),
+            cheat_type: crate::options::CHEAT_TYPE_SET_TO_VALUE,
+            size: 8,
+            enabled: true,
+            ..Cheat::default()
+        }]);
+    }
+
+    #[test]
+    fn legacy_cheats_are_sent_with_contiguous_indices() {
+        let mut api = stub_api();
+        api.cheat_reset = Some(stub_cheat_reset);
+        api.cheat_set = Some(stub_cheat_set);
+        let mut core = stub_core(api);
+        assert!(core.supports_cheats());
+
+        core.apply_legacy_cheats(&[
+            Cheat {
+                code: Some("AA".to_owned()),
+                enabled: true,
+                ..Cheat::default()
+            },
+            Cheat {
+                address: Some(0x10),
+                value: Some(2),
+                cheat_type: crate::options::CHEAT_TYPE_SET_TO_VALUE,
+                size: 8,
+                enabled: true,
+                ..Cheat::default()
+            },
+            Cheat {
+                code: Some("BB".to_owned()),
+                enabled: false,
+                ..Cheat::default()
+            },
+        ]);
+        CHEAT_CALLS.with(|calls| {
+            assert_eq!(
+                *calls.borrow(),
+                vec![(0, true, "AA".to_owned()), (1, false, "BB".to_owned())]
+            );
+        });
+
+        core.apply_legacy_cheats(&[]);
+        CHEAT_CALLS.with(|calls| assert!(calls.borrow().is_empty()));
+    }
+
+    #[test]
+    fn core_ram_cheats_are_written_before_frames() {
+        let mut api = stub_api();
+        api.get_memory_data = Some(fake_ram_data);
+        api.get_memory_size = Some(fake_ram_size);
+        let mut core = stub_core(api);
+        core.apply_ram_cheats(&[Cheat {
+            address: Some(4),
+            value: Some(0x1234),
+            cheat_type: crate::options::CHEAT_TYPE_SET_TO_VALUE,
+            size: 16,
+            big_endian: true,
+            enabled: true,
+            ..Cheat::default()
+        }]);
+        FAKE_RAM.with(|ram| assert_eq!(&ram.borrow()[4..6], &[0x12, 0x34]));
+    }
+
 }

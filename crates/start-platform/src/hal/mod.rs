@@ -9,8 +9,10 @@ pub mod rfkill;
 pub mod wpa_ctrl;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
-use start_core::{ClockSettings, PlatformSnapshot, Timezone};
+use start_core::{ClockSettings, PlatformSnapshot, Timezone, WifiRadioState};
 
 pub use mock::MockHal;
 
@@ -19,9 +21,68 @@ pub use audio_ctl::{set_system_volume, system_volume};
 #[cfg(feature = "device")]
 pub use linux::LinuxHal;
 
+/// Latest Wi-Fi state published by the native monitor/worker. `snapshot()` is
+/// an atomic load, so the 1 Hz UI refresh never probes rfkill, netlink or the
+/// supplicant on the rendering thread.
+static WIFI_RADIO_STATE: AtomicU8 = AtomicU8::new(WifiRadioState::Disabled as u8);
+
+pub fn publish_wifi_radio_state(state: WifiRadioState) {
+    WIFI_RADIO_STATE.store(state as u8, Ordering::Release);
+}
+
+pub fn wifi_radio_state() -> WifiRadioState {
+    match WIFI_RADIO_STATE.load(Ordering::Acquire) {
+        1 => WifiRadioState::Enabled,
+        2 => WifiRadioState::Associated,
+        3 => WifiRadioState::Configured,
+        _ => WifiRadioState::Disabled,
+    }
+}
+
+/// A `Send` handle the UI worker uses to toggle Wi-Fi. It owns nothing tied to
+/// the frame loop: only a config path on device or a shared mock cell on the
+/// desktop. No shell scripts and no borrowed `Hal` cross the thread boundary.
+#[derive(Debug, Clone)]
+pub struct WifiControl(WifiControlInner);
+
+#[derive(Debug, Clone)]
+enum WifiControlInner {
+    #[cfg(feature = "device")]
+    Device { config: PathBuf },
+    Mock { wifi: Arc<Mutex<Option<bool>>> },
+}
+
+impl WifiControl {
+    #[cfg(feature = "device")]
+    pub(crate) fn device(config: PathBuf) -> Self {
+        Self(WifiControlInner::Device { config })
+    }
+
+    pub(crate) fn mock(wifi: Arc<Mutex<Option<bool>>>) -> Self {
+        Self(WifiControlInner::Mock { wifi })
+    }
+
+    /// Apply the requested state. Blocking calls live here, in the worker.
+    pub fn apply(&self, on: bool) -> Result<(), HalError> {
+        match &self.0 {
+            #[cfg(feature = "device")]
+            WifiControlInner::Device { config } => linux::apply_wifi(on, config),
+            WifiControlInner::Mock { wifi } => {
+                let mut guard = wifi
+                    .lock()
+                    .map_err(|_| HalError::Device("mock Wi-Fi lock poisoned".into()))?;
+                *guard = Some(on);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Small, synchronous hardware abstraction. Refreshed at most once per second.
 pub trait Hal {
     fn snapshot(&mut self) -> PlatformSnapshot;
+    /// Handle for asynchronous Wi-Fi toggles in the UI worker thread.
+    fn wifi_control(&self) -> WifiControl;
     fn set_brightness(&mut self, level: u8) -> Result<(), HalError>;
     fn set_volume(&mut self, level: u8) -> Result<(), HalError>;
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError>;

@@ -96,13 +96,21 @@ pub struct Session {
     wifi_retry_at: Option<Instant>,
     wifi_retries: u8,
     wifi_job: Option<WifiJob>,
+    /// The saved intent is reconciled once on the first tick, in the worker.
+    wifi_startup_pending: bool,
 }
 
 enum WifiJob {
     Scan(mpsc::Receiver<WifiJobMsg>),
     Connect(mpsc::Receiver<WifiJobMsg>),
+    Toggle(mpsc::Receiver<WifiJobMsg>),
+    Forget(mpsc::Receiver<WifiJobMsg>),
+    Info(mpsc::Receiver<WifiJobMsg>),
 }
 
+// Every variant is a completion message from a worker; the uniform `Done`
+// suffix documents that the receiver only ever sees finished jobs.
+#[allow(clippy::enum_variant_names)]
 enum WifiJobMsg {
     ScanDone {
         networks: Vec<start_core::WifiNetwork>,
@@ -112,7 +120,27 @@ enum WifiJobMsg {
         ssid: String,
         message: String,
     },
+    ToggleDone {
+        on: bool,
+        ok: bool,
+        message: String,
+    },
+    ForgetDone {
+        ssid: String,
+        ok: bool,
+        message: String,
+    },
+    InfoDone {
+        info: start_core::state::WifiInfo,
+    },
 }
+
+/// Exponential backoff for automatic reconciliation, capped at 30 s.
+fn wifi_backoff(retries: u8) -> Duration {
+    Duration::from_secs((1u64 << retries.min(5)).min(30))
+}
+
+const WIFI_MAX_RETRIES: u8 = 8;
 
 /// Module that owns the full-screen body of a route, if any.
 fn plugin_id(route: Route) -> Option<&'static str> {
@@ -155,9 +183,9 @@ impl Session {
             if let Err(error) = hal.set_volume(settings.volume) {
                 log::warn!("cannot restore volume: {error}");
             }
-            if let Err(error) = hal.set_wifi(settings.wifi) {
-                log::warn!("cannot restore Wi-Fi: {error}");
-            }
+            // Wi-Fi is reconciled by the worker on the first tick: rfkill,
+            // wlan0 and wpa_supplicant can take seconds and must never delay
+            // the first frame or the boot handoff.
             if let Err(error) = hal.set_bluetooth(settings.bluetooth) {
                 log::warn!("cannot restore Bluetooth: {error}");
             }
@@ -179,6 +207,8 @@ impl Session {
                 screen_timeout: ScreenTimeout::OneMin,
             }
         };
+        // The switch follows the persisted intent, not the lagging probe.
+        state.wifi_intent = settings.wifi;
         state.demo = catalog.demo;
         state.recent_games = AppState::load_recent(&paths.userdata);
         if let Some(nav) = Navigation::load(&paths.userdata) {
@@ -248,6 +278,7 @@ impl Session {
             wifi_retry_at: None,
             wifi_retries: 0,
             wifi_job: None,
+            wifi_startup_pending: true,
         }
     }
 
@@ -348,6 +379,7 @@ impl Session {
                 &self.layout,
                 &self.backdrops,
                 self.select_held,
+                now,
             );
             if let Some(module) = self.modules.get(module) {
                 let area = self.content_area();
@@ -723,21 +755,23 @@ impl Session {
             }
             self.next_status = now + Duration::from_secs(1);
 
-            // El H700 tarda en levantar wlan0; reintentar con backoff sin bloquear UI.
+            // Reconciliación simétrica: la intención guardada manda, y el
+            // estado real publicado por el worker dice si hace falta actuar.
             let wifi_busy = self.wifi_job.is_some()
                 || self.state.wifi.scanning()
                 || self.state.wifi.connecting();
-            let wifi_up = matches!(self.state.status.wifi, Some(true));
-            if self.settings.wifi && !wifi_up {
+            let real_on = snap.wifi_state.is_on();
+            if real_on != self.settings.wifi {
                 if !wifi_busy
-                    && self.wifi_retries < 8
+                    && self.wifi_retries < WIFI_MAX_RETRIES
                     && self.wifi_retry_at.is_none_or(|at| now >= at)
                 {
                     self.wifi_retries += 1;
-                    self.wifi_retry_at = Some(now + Duration::from_secs(5));
-                    self.apply_wifi(true);
+                    self.wifi_retry_at = Some(now + wifi_backoff(self.wifi_retries));
+                    // Force: the intent is already correct; this is a retry.
+                    self.start_wifi_job(self.settings.wifi, false, true);
                 }
-            } else if wifi_up || !self.settings.wifi {
+            } else {
                 self.wifi_retries = 0;
                 self.wifi_retry_at = None;
             }
@@ -756,6 +790,7 @@ impl Session {
             self.settings = saved;
         }
         self.state.screen_timeout = self.settings.screen_timeout;
+        self.state.wifi_intent = self.settings.wifi;
         self.state.status = self.hal.snapshot();
         // Neither value comes from the HAL: temperature is a renderer grade,
         // and brightness is owned by the persisted settings after a game.
@@ -773,6 +808,12 @@ impl Session {
 
     pub fn tick(&mut self, now: Instant) {
         self.state.tick(now);
+        if self.wifi_startup_pending && self.wifi_job.is_none() {
+            self.wifi_startup_pending = false;
+            // Force: the intent already equals the saved value. Quiet: boot
+            // reconciliation is not a user-visible toggle.
+            self.start_wifi_job(self.settings.wifi, false, true);
+        }
         self.poll_wifi_job();
         self.update_marquee(now);
     }
@@ -990,6 +1031,92 @@ impl Session {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.state.wifi.job = start_core::WifiJobState::Idle;
                     self.state.wifi.status = "Connection failed".into();
+                    self.state.dirty = true;
+                }
+            },
+            WifiJob::Toggle(rx) => match rx.try_recv() {
+                Ok(WifiJobMsg::ToggleDone { on, ok, message }) => {
+                    if ok {
+                        self.wifi_retries = 0;
+                        self.wifi_retry_at = None;
+                        // The worker published the authoritative state; the
+                        // snapshot is now an atomic read, so this is cheap.
+                        let mut snap = self.hal.snapshot();
+                        snap.color_temperature = self.settings.color_temperature;
+                        self.state.status = snap;
+                        let label = if on { "WiFi enabled" } else { "WiFi disabled" };
+                        self.state.osd.show_message(label, Instant::now());
+                        // Entering the network list while Wi-Fi was off starts
+                        // the radio first; scan once it is actually up.
+                        if on
+                            && self.state.route == Route::Wifi
+                            && self.state.wifi.networks.is_empty()
+                        {
+                            self.wifi_scan();
+                        }
+                    } else {
+                        log::warn!("cannot switch Wi-Fi to {on}: {message}");
+                        // Keep the saved intent: `refresh_status` retries with
+                        // backoff instead of silently swallowing the error.
+                        self.state.osd.show_message(
+                            format!("WiFi failed: {message}"),
+                            Instant::now(),
+                        );
+                    }
+                    self.state.dirty = true;
+                }
+                Ok(_) => {
+                    self.wifi_job = Some(WifiJob::Toggle(rx));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.wifi_job = Some(WifiJob::Toggle(rx));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.state.osd.show_message("WiFi failed: worker stopped", Instant::now());
+                    self.state.dirty = true;
+                }
+            },
+            WifiJob::Forget(rx) => match rx.try_recv() {
+                Ok(WifiJobMsg::ForgetDone { ssid, ok, message }) => {
+                    if ok {
+                        for net in &mut self.state.wifi.networks {
+                            if net.ssid == ssid {
+                                net.connected = false;
+                            }
+                        }
+                        self.state.wifi.status = "Network forgotten".into();
+                        self.state.dirty = true;
+                        self.wifi_scan();
+                    } else {
+                        log::warn!("cannot forget Wi-Fi network {ssid}: {message}");
+                        self.state.wifi.status = format!("Forget failed: {message}");
+                        self.state.dirty = true;
+                    }
+                }
+                Ok(_) => {
+                    self.wifi_job = Some(WifiJob::Forget(rx));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.wifi_job = Some(WifiJob::Forget(rx));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.state.wifi.status = "Forget failed".into();
+                    self.state.dirty = true;
+                }
+            },
+            WifiJob::Info(rx) => match rx.try_recv() {
+                Ok(WifiJobMsg::InfoDone { info }) => {
+                    self.state.wifi.info = info;
+                    self.state.dirty = true;
+                }
+                Ok(_) => {
+                    self.wifi_job = Some(WifiJob::Info(rx));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.wifi_job = Some(WifiJob::Info(rx));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // The screen already shows the last known values.
                     self.state.dirty = true;
                 }
             },
@@ -1239,18 +1366,55 @@ impl Session {
         self.state.dirty = true;
     }
 
+    /// User-visible toggle. The intent is persisted immediately; the slow
+    /// native work happens in `WifiJob` so the 60 FPS loop never waits for
+    /// rfkill, `wlan0`, `wpa_supplicant` or DHCP.
     fn apply_wifi(&mut self, on: bool) {
-        match self.hal.set_wifi(on) {
-            Ok(()) => {
-                self.state.status.wifi = Some(on);
-                self.settings.wifi = on;
-                self.wifi_retries = 0;
-                self.wifi_retry_at = None;
-                self.save_settings();
-            }
-            Err(error) => log::error!("cannot switch Wi-Fi: {error}"),
+        self.start_wifi_job(on, true, false);
+    }
+
+    fn start_wifi_job(&mut self, on: bool, announce: bool, force: bool) {
+        if self.wifi_job.is_some() {
+            return;
         }
+        // Repeated presses in the direction already requested are ignored:
+        // the intent, not the lagging radio, decides what "same" means.
+        if !force && self.settings.wifi == on {
+            return;
+        }
+        self.settings.wifi = on;
+        self.state.wifi_intent = on;
+        self.save_settings();
         self.state.dirty = true;
+        if announce {
+            let label = if on { "Enabling WiFi..." } else { "Disabling WiFi..." };
+            self.state.osd.show_message(label, Instant::now());
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.wifi_job = Some(WifiJob::Toggle(rx));
+        let control = self.hal.wifi_control();
+        let spawned = std::thread::Builder::new()
+            .name("start-ui-wifi-toggle".into())
+            .spawn(move || {
+                let result = control.apply(on);
+                let message = match &result {
+                    Ok(()) => String::new(),
+                    Err(error) => error.to_string(),
+                };
+                let _ = tx.send(WifiJobMsg::ToggleDone {
+                    on,
+                    ok: result.is_ok(),
+                    message,
+                });
+            });
+        if let Err(error) = spawned {
+            self.wifi_job = None;
+            log::warn!("cannot start Wi-Fi worker: {error}");
+            self.state
+                .osd
+                .show_message(format!("WiFi failed: {error}"), Instant::now());
+        }
     }
 
     fn apply_bluetooth(&mut self, on: bool) {
@@ -1373,14 +1537,14 @@ impl Session {
     }
 
     fn open_wifi_info(&mut self, net: &start_core::WifiNetwork) {
-        // IP, MAC and gateway come from RTM_GETADDR/GETLINK/GETROUTE; no
-        // `sh -lc "ip route ... | awk ..."`.
-        let info = netlink::interface_info(wpa_ctrl::IFACE).unwrap_or_default();
+        let net = net.clone();
+        // Open the screen immediately with the last known values. IP, MAC and
+        // gateway come from RTM_* and are fetched in the worker, never here.
         self.state.wifi.info = start_core::state::WifiInfo {
             ssid: net.ssid.clone(),
-            ip: info.ip,
-            mac: info.mac,
-            gateway: info.gateway,
+            ip: String::new(),
+            mac: String::new(),
+            gateway: String::new(),
             signal: net.signal,
             secured: net.secured,
         };
@@ -1388,26 +1552,48 @@ impl Session {
         self.state.overlay = start_core::Overlay::None;
         self.state.route = start_core::Route::WifiInfo;
         self.state.dirty = true;
+        if self.wifi_job.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.wifi_job = Some(WifiJob::Info(rx));
+        std::thread::spawn(move || {
+            let link = netlink::interface_info(wpa_ctrl::IFACE).unwrap_or_default();
+            // Netlink owns IP/MAC/gateway; the scan row owns SSID/signal.
+            let info = start_core::state::WifiInfo {
+                ssid: net.ssid.clone(),
+                ip: link.ip,
+                mac: link.mac,
+                gateway: link.gateway,
+                signal: net.signal,
+                secured: net.secured,
+            };
+            let _ = tx.send(WifiJobMsg::InfoDone { info });
+        });
     }
 
     fn wifi_forget(&mut self) {
         let ssid = self.state.wifi.info.ssid.clone();
-        if ssid.is_empty() {
+        if ssid.is_empty() || self.wifi_job.is_some() {
             return;
         }
-        if let Err(error) = wpa_ctrl::WpaCtrl::forget(&ssid) {
-            log::error!("cannot forget Wi-Fi network {ssid}: {error}");
-            return;
-        }
-        for n in &mut self.state.wifi.networks {
-            if n.ssid == ssid {
-                n.connected = false;
-            }
-        }
-        self.state.wifi.status = "Network forgotten".into();
-        let _ = self.state.pop_nav(); // back to wifi list
+        self.state.wifi.status = "Forgetting...".into();
+        let _ = self.state.pop_nav(); // back to the Wi-Fi list right away
         self.state.dirty = true;
-        self.wifi_scan();
+        let (tx, rx) = mpsc::channel();
+        self.wifi_job = Some(WifiJob::Forget(rx));
+        std::thread::spawn(move || {
+            let result = wpa_ctrl::WpaCtrl::forget(&ssid);
+            let message = match &result {
+                Ok(()) => String::new(),
+                Err(error) => error.to_string(),
+            };
+            let _ = tx.send(WifiJobMsg::ForgetDone {
+                ssid,
+                ok: result.is_ok(),
+                message,
+            });
+        });
     }
 
     fn wifi_connect_open(&mut self, ssid: &str) {
@@ -1570,7 +1756,7 @@ mod tests {
     use super::*;
     use start_core::{
         BatteryPercentage, Catalog, Config, StartupScreen, UserSettings, MENU_BLUETOOTH,
-        MENU_CUSTOMIZE, MENU_WIFI, POWER_HOLD, POWER_RELEASE_GUARD,
+        MENU_CUSTOMIZE, MENU_SETTINGS, MENU_WIFI, POWER_HOLD, POWER_RELEASE_GUARD,
     };
     use start_gfx::TextRenderer;
     use start_platform::MockHal;
@@ -1580,7 +1766,7 @@ mod tests {
         let mut config = Config::default();
         config.paths.userdata = dir.path().to_path_buf();
         let paths = config.resolved();
-        let session = Session::new(
+        let mut session = Session::new(
             config,
             paths,
             Catalog::default(),
@@ -1588,7 +1774,21 @@ mod tests {
             Box::new(MockHal::new()),
             "test",
         );
+        // Tests drive Wi-Fi explicitly; boot reconciliation is covered on its own.
+        session.wifi_startup_pending = false;
         (dir, session)
+    }
+
+    /// Drain the async `WifiJob` the same way a 60 FPS loop does.
+    fn settle_wifi(session: &mut Session, now: Instant) {
+        for _ in 0..20 {
+            session.tick(now);
+            if session.wifi_job.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("Wi-Fi worker did not finish");
     }
 
     #[test]
@@ -1643,6 +1843,8 @@ mod tests {
         session.dispatch(Action::Menu, now);
         session.state.menu_sel = MENU_WIFI;
         session.dispatch(Action::Left, now);
+        assert!(!session.state.wifi_intent, "intent is immediate");
+        settle_wifi(&mut session, now);
         assert_eq!(session.state.status.wifi, Some(false));
         assert_eq!(session.state.route, Route::Menu);
 
@@ -1926,6 +2128,8 @@ mod tests {
             zone: "America/Bogota",
         };
         session.apply_wifi(true);
+        assert!(session.state.wifi_intent);
+        settle_wifi(&mut session, now);
         assert_eq!(session.state.status.wifi, Some(true));
         session.apply_clock(clock);
         assert_eq!(session.state.status.hour, 6);
@@ -2162,5 +2366,178 @@ mod tests {
             session.poll_screen_timeout(t0 + Duration::from_secs(200)),
             Outcome::None
         ));
+    }
+
+    #[test]
+    fn wifi_off_uses_a_and_left_right_but_x_and_start_are_inert() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.dispatch(Action::Menu, now);
+        session.state.menu_sel = MENU_WIFI;
+        session.state.status.wifi = Some(true);
+        session.settings.wifi = true;
+        session.state.wifi_intent = true;
+
+        session.dispatch_press(Button::X, now);
+        assert_eq!(session.state.status.wifi, Some(true));
+        assert_eq!(session.state.route, Route::Menu);
+        session.dispatch_press(Button::Start, now);
+        assert_eq!(session.state.status.wifi, Some(true));
+        assert_eq!(session.state.route, Route::Menu);
+
+        session.dispatch_press(Button::A, now);
+        settle_wifi(&mut session, now);
+        assert_eq!(session.state.status.wifi, Some(false));
+        assert!(!session.settings.wifi);
+        assert!(!UserSettings::load(&session.paths.userdata).unwrap().wifi);
+
+        session.dispatch_press(Button::Right, now);
+        settle_wifi(&mut session, now);
+        assert_eq!(session.state.status.wifi, Some(true));
+        session.dispatch_press(Button::Left, now);
+        settle_wifi(&mut session, now);
+        assert_eq!(session.state.status.wifi, Some(false));
+        assert!(!UserSettings::load(&session.paths.userdata).unwrap().wifi);
+    }
+
+    #[test]
+    fn x_and_start_do_not_open_settings_rows() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.dispatch(Action::Menu, now);
+        session.state.menu_sel = MENU_SETTINGS;
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(session.state.route, Route::Settings);
+
+        session.dispatch_press(Button::X, now);
+        assert_eq!(session.state.route, Route::Settings);
+        session.dispatch_press(Button::Start, now);
+        assert_eq!(session.state.route, Route::Settings);
+
+        session.dispatch_press(Button::A, now);
+        assert_eq!(session.state.route, Route::Wifi);
+    }
+
+    #[test]
+    fn x_and_start_do_not_confirm_the_power_modal() {
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        session.state.power_modal = Some(0);
+        session.power_countdown = countdown_for(PowerChoice::PowerOff, t0);
+
+        session.input.push((Button::Start, true));
+        assert!(matches!(session.handle_input(t0), Outcome::None));
+        assert_eq!(session.state.power_modal, Some(0));
+
+        session.input.push((Button::X, true));
+        assert!(matches!(session.handle_input(t0), Outcome::None));
+        assert_eq!(session.state.power_modal, Some(0));
+
+        session.input.push((Button::A, true));
+        assert!(matches!(session.handle_input(t0), Outcome::PowerOff));
+    }
+
+    #[test]
+    fn wifi_retry_reconciles_both_directions_with_backoff() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.settings.wifi = true;
+        session.state.wifi_intent = true;
+        session.hal.set_wifi(false).unwrap();
+        session.next_status = now;
+
+        // Intention ON but hardware reports Disabled: schedule a retry ON.
+        session.refresh_status(now);
+        assert_eq!(session.wifi_retries, 1);
+        assert!(session.wifi_retry_at.is_some());
+        settle_wifi(&mut session, now);
+        assert_eq!(session.state.status.wifi, Some(true));
+        assert_eq!(session.wifi_retries, 0);
+        assert_eq!(session.wifi_retry_at, None);
+
+        // Now the saved intent is OFF while the radio is still up: the same
+        // code path must schedule a retry OFF, not silently leave it on.
+        session.settings.wifi = false;
+        session.state.wifi_intent = false;
+        session.next_status = now + Duration::from_secs(1);
+        let later = now + Duration::from_secs(2);
+        session.refresh_status(later);
+        assert_eq!(session.wifi_retries, 1);
+        settle_wifi(&mut session, later);
+        assert_eq!(session.state.status.wifi, Some(false));
+        assert_eq!(session.wifi_retries, 0);
+    }
+
+    #[test]
+    fn wifi_failure_keeps_the_intent_and_reports_it_in_the_osd() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.settings.wifi = true;
+        session.state.wifi_intent = true;
+        let (tx, rx) = mpsc::channel();
+        session.wifi_job = Some(WifiJob::Toggle(rx));
+        tx.send(WifiJobMsg::ToggleDone {
+            on: true,
+            ok: false,
+            message: "rfkill did not confirm".into(),
+        })
+        .unwrap();
+
+        session.tick(now);
+        assert!(session.settings.wifi, "the requested intent survives a failure");
+        assert!(session.state.wifi_intent);
+        assert!(session.wifi_job.is_none());
+        assert_eq!(
+            session.state.osd.message(now),
+            Some("WiFi failed: rfkill did not confirm")
+        );
+    }
+
+    #[test]
+    fn wifi_job_success_publishes_state_and_clears_the_backoff() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.hal.set_wifi(false).unwrap();
+        session.wifi_retries = 3;
+        session.wifi_retry_at = Some(now + Duration::from_secs(30));
+        let (tx, rx) = mpsc::channel();
+        session.wifi_job = Some(WifiJob::Toggle(rx));
+        tx.send(WifiJobMsg::ToggleDone {
+            on: false,
+            ok: true,
+            message: String::new(),
+        })
+        .unwrap();
+
+        session.tick(now);
+        assert_eq!(session.wifi_retries, 0);
+        assert_eq!(session.wifi_retry_at, None);
+        assert_eq!(session.state.status.wifi, Some(false));
+        assert_eq!(session.state.osd.message(now), Some("WiFi disabled"));
+    }
+
+    #[test]
+    fn wifi_startup_reconciles_in_the_worker_without_a_progress_toast() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.wifi_startup_pending = true;
+        session.settings.wifi = false;
+        session.state.wifi_intent = false;
+
+        session.tick(now);
+        assert!(!session.wifi_startup_pending);
+        assert_eq!(session.state.osd.message(now), None);
+        settle_wifi(&mut session, now);
+        assert_eq!(session.state.status.wifi, Some(false));
+    }
+
+    #[test]
+    fn repeating_an_already_requested_direction_does_not_start_a_job() {
+        let (_dir, mut session) = session();
+        session.settings.wifi = true;
+        session.state.wifi_intent = true;
+        session.apply_wifi(true);
+        assert!(session.wifi_job.is_none());
+        assert!(session.settings.wifi);
     }
 }

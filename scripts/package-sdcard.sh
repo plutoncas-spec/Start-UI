@@ -236,7 +236,7 @@ export SYSTEM_PATH=$SYS
 export USERDATA_PATH=$SYS/userdata
 export LD_LIBRARY_PATH=$SYS/lib:/usr/lib:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH:-}
 
-exec "$SYSTEM_PATH/bin/start-ui" --device
+exec "$SYSTEM_PATH/bin/start-ui" --device >>"$SD/logs/start-ui.log" 2>&1
 EOF
 chmod 0755 "$DIST/.system/h700/paks/MinUI.pak/launch.sh"
 sh -n "$DIST/.system/h700/paks/MinUI.pak/launch.sh"

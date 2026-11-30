@@ -70,6 +70,25 @@ pub fn blit_nearest(frame: &[u32], width: u32, height: u32, aspect: f32, dst: &m
     }
 }
 
+/// Variante con `Screen Scaling` de `Frontend`. El valor 1 (Aspect) y el 2
+/// (Aspect Screen) conservan el comportamiento histórico de `blit_nearest`.
+pub fn blit_frontend(
+    frame: &[u32],
+    width: u32,
+    height: u32,
+    aspect: f32,
+    scaling: u8,
+    dst: &mut Framebuffer,
+) {
+    let effective = match scaling {
+        2 => DEFAULT_ASPECT,
+        3 => dst.width() as f32 / dst.height() as f32,
+        // 0 = Native, 1 = Aspect (por defecto): conservan el aspecto del core.
+        _ => aspect,
+    };
+    blit_nearest(frame, width, height, effective, dst);
+}
+
 /// Reduce un frame `0x00RRGGBB` a RGB8 con muestreo más cercano.
 ///
 /// Se usa para la miniatura de los save states; no escala a 720×480.

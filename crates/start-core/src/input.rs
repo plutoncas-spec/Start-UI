@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 /// Logical buttons shared by every backend (keyboard, evdev, gamepad).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Button {
     Up,
     Down,
@@ -15,6 +17,10 @@ pub enum Button {
     R1,
     L2,
     R2,
+    /// Physical left stick click (`BTN_THUMBL`).
+    L3,
+    /// Physical right stick click (`BTN_THUMBR`).
+    R3,
     Start,
     Select,
     Menu,
@@ -34,8 +40,8 @@ impl Button {
             Button::B => Action::Back,
             Button::X => Action::X,
             Button::Y => Action::Y,
-            Button::L1 | Button::L2 => Action::L1,
-            Button::R1 | Button::R2 => Action::R1,
+            Button::L1 | Button::L2 | Button::L3 => Action::L1,
+            Button::R1 | Button::R2 | Button::R3 => Action::R1,
             Button::Start => Action::Start,
             Button::Select => Action::Select,
             Button::Menu => Action::Menu,

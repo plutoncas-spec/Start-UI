@@ -11,9 +11,13 @@ use std::path::Path;
 
 pub const DEVICE: &str = "/dev/rfkill";
 const EVENT_LEN: usize = 8;
-const TYPE_WLAN: u8 = 0;
-const TYPE_BLUETOOTH: u8 = 2;
-const OP_CHANGE: u8 = 2;
+// uAPI `enum rfkill_type`: ALL=0, WLAN=1, BLUETOOTH=2. Using ALL here used to
+// match neither `phy0` nor `phy1`, so a Wi-Fi block was silently skipped.
+pub const TYPE_WLAN: u8 = 1;
+pub const TYPE_BLUETOOTH: u8 = 2;
+pub const TYPE_ALL: u8 = 0;
+pub const OP_CHANGE: u8 = 2;
+pub const OP_CHANGE_ALL: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Radio {
@@ -47,14 +51,29 @@ pub struct RfkillEvent {
 }
 
 /// Encode the little-endian `struct rfkill_event` expected by the kernel.
-pub fn encode_event(index: u32, radio: Radio, soft: bool, hard: bool) -> [u8; EVENT_LEN] {
+fn encode_change(
+    index: u32,
+    radio_type: u8,
+    op: u8,
+    soft: bool,
+    hard: bool,
+) -> [u8; EVENT_LEN] {
     let mut bytes = [0_u8; EVENT_LEN];
     bytes[..4].copy_from_slice(&index.to_ne_bytes());
-    bytes[4] = radio.type_id();
-    bytes[5] = OP_CHANGE;
+    bytes[4] = radio_type;
+    bytes[5] = op;
     bytes[6] = u8::from(soft);
     bytes[7] = u8::from(hard);
     bytes
+}
+
+pub fn encode_event(index: u32, radio: Radio, soft: bool, hard: bool) -> [u8; EVENT_LEN] {
+    encode_change(index, radio.type_id(), OP_CHANGE, soft, hard)
+}
+
+/// Kernel fallback used when no per-index ADD event has been seen yet.
+fn encode_change_all(radio: Radio, soft: bool) -> [u8; EVENT_LEN] {
+    encode_change(0, radio.type_id(), OP_CHANGE_ALL, soft, false)
 }
 
 /// Decode one event read from `/dev/rfkill`.
@@ -175,27 +194,125 @@ pub fn blocked(radio: Radio) -> Option<bool> {
     blocked_from_events(&events().ok()?, radio)
 }
 
-/// Write a CHANGE event for every radio of this type. Returns `false` when the
-/// radio is absent (the caller can then fall back to another controller).
-pub fn set_blocked(radio: Radio, blocked: bool) -> io::Result<bool> {
-    let current = events()?;
+/// Collect every kernel index for one radio type; the H700 has two WLAN PHYs.
+fn indexes_for(events: &[RfkillEvent], radio: Radio) -> Vec<u32> {
     let mut indexes = Vec::new();
-    for event in &current {
-        if event.radio == radio && !indexes.contains(&event.index) {
+    for event in events.iter().filter(|event| event.radio == radio) {
+        if !indexes.contains(&event.index) {
             indexes.push(event.index);
         }
     }
-    let mut file = device()?;
-    for index in &indexes {
-        let bytes = encode_event(*index, radio, blocked, false);
-        file.write_all(&bytes)?;
+    indexes
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChangePlan {
+    PerRadio(Vec<u32>),
+    ChangeAll,
+}
+
+fn plan_for(events: &[RfkillEvent], radio: Radio) -> ChangePlan {
+    let indexes = indexes_for(events, radio);
+    if indexes.is_empty() {
+        ChangePlan::ChangeAll
+    } else {
+        ChangePlan::PerRadio(indexes)
     }
-    Ok(!indexes.is_empty())
+}
+
+/// Write CHANGE events for every known radio of this type, falling back to
+/// `RFKILL_OP_CHANGE_ALL` when no index has been observed. An unconfirmed
+/// write is an error: the UI must never publish a toggle the kernel rejected.
+pub fn set_blocked(radio: Radio, blocked: bool) -> io::Result<()> {
+    let plan = plan_for(&events()?, radio);
+    let mut file = device()?;
+    match &plan {
+        ChangePlan::PerRadio(indexes) => {
+            for index in indexes {
+                file.write_all(&encode_event(*index, radio, blocked, false))?;
+            }
+        }
+        ChangePlan::ChangeAll => {
+            file.write_all(&encode_change_all(radio, blocked))?;
+        }
+    }
+    file.flush()?;
+    let confirmed = blocked_from_events(&events()?, radio);
+    if confirmed != Some(blocked) {
+        return Err(io::Error::other(format!(
+            "rfkill {radio:?} did not confirm block={blocked}: {confirmed:?}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_type_ids_match_the_kernel_uapi() {
+        assert_eq!(TYPE_ALL, 0);
+        assert_eq!(TYPE_WLAN, 1);
+        assert_eq!(TYPE_BLUETOOTH, 2);
+        assert_eq!(OP_CHANGE, 2);
+        assert_eq!(OP_CHANGE_ALL, 3);
+        assert_eq!(Radio::Wlan.type_id(), 1);
+        assert_eq!(Radio::Bluetooth.type_id(), 2);
+        assert_eq!(Radio::from_id(0), None, "RFKILL_TYPE_ALL is not a radio");
+    }
+
+    #[test]
+    fn change_all_falls_back_when_no_index_was_observed() {
+        let events = [
+            RfkillEvent {
+                index: 0,
+                radio: Radio::Bluetooth,
+                soft: true,
+                hard: false,
+            },
+        ];
+        assert_eq!(plan_for(&events, Radio::Wlan), ChangePlan::ChangeAll);
+        let bytes = encode_change_all(Radio::Wlan, false);
+        assert_eq!(&bytes[..4], &0_u32.to_ne_bytes());
+        assert_eq!(bytes[4], TYPE_WLAN);
+        assert_eq!(bytes[5], OP_CHANGE_ALL);
+        assert_eq!(bytes[6], 0);
+        assert_eq!(bytes[7], 0);
+        let wlan = [RfkillEvent {
+            index: 1,
+            radio: Radio::Wlan,
+            soft: true,
+            hard: false,
+        }];
+        assert_eq!(
+            plan_for(&wlan, Radio::Wlan),
+            ChangePlan::PerRadio(vec![1])
+        );
+    }
+
+    #[test]
+    fn real_h700_events_cover_both_wlan_phys() {
+        // Index 0 is Bluetooth, indexes 1 and 2 are the two WLAN PHYs.
+        let raw = [
+            [0, 0, 0, 0, 2, 0, 1, 0],
+            [1, 0, 0, 0, 1, 0, 0, 0],
+            [2, 0, 0, 0, 1, 0, 0, 0],
+        ];
+        let events: Vec<_> = raw.iter().map(|bytes| decode_event(bytes).unwrap()).collect();
+        assert_eq!(events[0].radio, Radio::Bluetooth);
+        assert_eq!(events[1].radio, Radio::Wlan);
+        assert_eq!(events[2].radio, Radio::Wlan);
+        assert_eq!(indexes_for(&events, Radio::Wlan), vec![1, 2]);
+        assert_eq!(blocked_from_events(&events, Radio::Wlan), Some(false));
+
+        let blocked: Vec<_> = events
+            .iter()
+            .map(|event| RfkillEvent { soft: true, ..*event })
+            .collect();
+        assert_eq!(blocked_from_events(&blocked, Radio::Wlan), Some(true));
+        assert_eq!(indexes_for(&blocked, Radio::Wlan), vec![1, 2]);
+    }
 
     #[test]
     fn event_roundtrip_keeps_index_type_and_blocks() {

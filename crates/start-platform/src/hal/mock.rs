@@ -1,14 +1,17 @@
-use start_core::{timezone_by_offset, ClockSettings, PlatformSnapshot, Timezone};
+use std::sync::{Arc, Mutex};
+
+use start_core::{timezone_by_offset, ClockSettings, PlatformSnapshot, Timezone, WifiRadioState};
 
 use super::clock;
-use super::{Hal, HalError};
+use super::{Hal, HalError, WifiControl};
 
 /// Deterministic HAL used on the desktop, for screenshots and for tests.
 #[derive(Debug, Clone)]
 pub struct MockHal {
     pub battery: Option<u8>,
     pub charging: bool,
-    pub wifi: Option<bool>,
+    /// Shared with the UI worker so an async toggle is visible to `snapshot`.
+    pub wifi: Arc<Mutex<Option<bool>>>,
     pub bluetooth: Option<bool>,
     pub brightness: u8,
     pub volume: u8,
@@ -22,7 +25,7 @@ impl Default for MockHal {
         Self {
             battery: Some(85),
             charging: false,
-            wifi: Some(true),
+            wifi: Arc::new(Mutex::new(Some(true))),
             bluetooth: Some(false),
             brightness: 7,
             volume: 12,
@@ -70,10 +73,17 @@ impl Hal for MockHal {
                     .copied()
             })
             .unwrap_or_else(|| *timezone_by_offset(tz_offset));
+        let wifi = self.wifi.lock().map(|guard| *guard).unwrap_or(None);
+        let wifi_state = if wifi == Some(true) {
+            WifiRadioState::Configured
+        } else {
+            WifiRadioState::Disabled
+        };
         PlatformSnapshot {
             battery_percent: self.battery,
             charging: self.charging,
-            wifi: self.wifi,
+            wifi,
+            wifi_state,
             bluetooth: self.bluetooth,
             brightness: self.brightness,
             volume: self.volume,
@@ -99,9 +109,12 @@ impl Hal for MockHal {
         Ok(())
     }
 
+    fn wifi_control(&self) -> WifiControl {
+        WifiControl::mock(Arc::clone(&self.wifi))
+    }
+
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError> {
-        self.wifi = Some(on);
-        Ok(())
+        self.wifi_control().apply(on)
     }
 
     fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError> {

@@ -18,6 +18,7 @@ compile_error!("enable the `desktop` or `device` feature of start-platform");
 
 pub use hal::{
     bluez, netlink, rfkill, set_system_volume, system_volume, wpa_ctrl, Hal, HalError, MockHal,
+    WifiControl,
 };
 
 #[cfg(feature = "device")]

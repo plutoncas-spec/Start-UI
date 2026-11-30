@@ -6,7 +6,10 @@ use crate::rect::Rect;
 
 /// Sombra interior opaca del texto con foco: equivalente a
 /// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
-const INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
+/// Los iconos bitmap reutilizan exactamente este color para heredar el
+/// tratamiento del texto seleccionado.
+pub const TEXT_SELECTED_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
+const INNER_SHADOW: Color = TEXT_SELECTED_SHADOW;
 
 const ATLAS_WIDTH: usize = 512;
 const FIRST_CHAR: usize = 0x20;
@@ -29,7 +32,7 @@ pub const TEXT_OUTLINE_COLOR: Color = Color::rgb(0, 0, 0);
 pub const TEXT_OUTLINE_ALPHA: u8 = 128;
 /// The eight pixel-art neighbours used for the silhouette: (±2, ±2), (±2, 0)
 /// and (0, ±2). No intermediate coverage values are ever generated.
-const OUTLINE_OFFSETS: [(i32, i32); 8] = [
+pub const TEXT_OUTLINE_OFFSETS: [(i32, i32); 8] = [
     (-2, -2),
     (-2, 0),
     (-2, 2),
@@ -137,7 +140,7 @@ fn outline_bitmap(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
     let ow = w + 2 * OUTLINE_PX;
     let oh = h + 2 * OUTLINE_PX;
     let mut out = vec![0u8; ow * oh];
-    for &(dx, dy) in &OUTLINE_OFFSETS {
+    for &(dx, dy) in &TEXT_OUTLINE_OFFSETS {
         for row in 0..h {
             for col in 0..w {
                 if src[row * w + col] == 0 {

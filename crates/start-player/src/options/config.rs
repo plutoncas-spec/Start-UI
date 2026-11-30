@@ -1,0 +1,501 @@
+//! Configuración propia del menú `Options`, en TOML puro y 100 % Rust.
+//!
+//! Precedencia: juego > consola > defaults. Las rutas viven bajo
+//! `<USERDATA_PATH>/options/<tag>-<core>/` y nunca tocan `Saves/`, `States/`,
+//! `settings.toml` ni `minarch.cfg`.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::combo::ShortcutValues;
+use crate::input::ControlValues;
+
+use super::cht::CheatState;
+use super::navigation::FrontendValues;
+use super::shader_preset::ShaderState;
+
+pub const OPTIONS_DIR: &str = "options";
+pub const CONSOLE_FILE: &str = "console.toml";
+
+fn sync_dir(dir: &Path) {
+    if let Ok(handle) = File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Origien de los valores actualmente activos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigSource {
+    #[default]
+    Defaults,
+    Console,
+    Game,
+}
+
+impl ConfigSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Defaults => "Using defaults.",
+            Self::Console => "Using console config.",
+            Self::Game => "Using game config.",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub fn restored_message(self) -> &'static str {
+        match self {
+            Self::Defaults => "Restored defaults.",
+            Self::Console | Self::Game => "Restored console defaults.",
+        }
+    }
+}
+
+/// Estado de la propia sección `Save Changes`: última acción realizada. Se
+/// persiste con el resto de secciones para que las siete viajen juntas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SaveChangesState {
+    /// Etiqueta de la última acción (`Save for console`, `Save for game`, ...).
+    pub last_action: String,
+}
+
+/// Archivo TOML serializado por `Save Changes`. Cubre las siete secciones del
+/// menú (`Frontend`, `Emulator`, `Shaders`, `Cheats`, `Controls`, `Shortcuts` y
+/// `Save Changes`). Los campos nuevos tienen `default` para no invalidar
+/// configuraciones escritas por versiones anteriores.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct OptionsConfig {
+    /// 1/7: `Settings -> Frontend`.
+    pub frontend: FrontendValues,
+    /// 2/7: `Settings -> Emulator`, por clave libretro.
+    pub core: BTreeMap<String, String>,
+    /// 3/7: `Settings -> Shaders`.
+    pub shaders: ShaderState,
+    /// 4/7: `Settings -> Cheats`.
+    pub cheats: CheatState,
+    /// 5/7: `Settings -> Controls` (16 botones, turbo, modified, deadzone).
+    pub controls: ControlValues,
+    /// 6/7: `Settings -> Shortcuts` (`M + botón`).
+    pub shortcuts: ShortcutValues,
+    /// 7/7: `Settings -> Save Changes`.
+    pub save_changes: SaveChangesState,
+}
+
+impl OptionsConfig {
+    pub fn defaults() -> Self {
+        Self {
+            frontend: FrontendValues::default(),
+            core: BTreeMap::new(),
+            shaders: ShaderState::default(),
+            cheats: CheatState::default(),
+            controls: ControlValues::default(),
+            shortcuts: ShortcutValues::default(),
+            save_changes: SaveChangesState::default(),
+        }
+    }
+
+    /// Directorio de configuración de una consola/core. `tag` y `core` se
+    /// normalizan para que ningún nombre pueda escapar del directorio.
+    pub fn dir(userdata: &Path, tag: &str, core: &str) -> PathBuf {
+        userdata
+            .join(OPTIONS_DIR)
+            .join(format!("{}-{}", clean(tag), clean(core)))
+    }
+
+    pub fn console_path(userdata: &Path, tag: &str, core: &str) -> PathBuf {
+        Self::dir(userdata, tag, core).join(CONSOLE_FILE)
+    }
+
+    pub fn game_path(userdata: &Path, tag: &str, core: &str, game_stem: &str) -> PathBuf {
+        Self::dir(userdata, tag, core).join(format!("{}.toml", clean(game_stem)))
+    }
+
+    /// Carga con precedencia juego > consola > defaults. Un archivo inválido
+    /// se ignora sin borrarlo, para no destruir la configuración del usuario.
+    pub fn load(userdata: &Path, tag: &str, core: &str, game_stem: &str) -> (Self, ConfigSource) {
+        let game = Self::game_path(userdata, tag, core, game_stem);
+        if let Some(config) = read_config(&game) {
+            return (config, ConfigSource::Game);
+        }
+        let console = Self::console_path(userdata, tag, core);
+        if let Some(config) = read_config(&console) {
+            return (config, ConfigSource::Console);
+        }
+        (Self::defaults(), ConfigSource::Defaults)
+    }
+
+    /// Guarda una copia con `.tmp` + `sync_all` + `rename`, dejando un `.bak`
+    /// del archivo anterior. Nunca escribe fuera del directorio de opciones.
+    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+        write_synced(&tmp, text.as_bytes())?;
+        if path.is_file() {
+            // El `.bak` también se escribe de forma sincronizada antes del
+            // rename: nunca queda una copia a medias tras un corte de energía.
+            let backup = path.with_extension("toml.bak");
+            let backup_tmp = path.with_extension(format!("toml.{}.bak.tmp", std::process::id()));
+            if fs::copy(path, &backup_tmp).is_ok() {
+                if let Ok(handle) = File::open(&backup_tmp) {
+                    let _ = handle.sync_all();
+                }
+                if fs::rename(&backup_tmp, &backup).is_err() {
+                    let _ = fs::remove_file(&backup_tmp);
+                }
+            }
+        }
+        if let Err(error) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        if let Some(parent) = path.parent() {
+            sync_dir(parent);
+        }
+        Ok(())
+    }
+
+    /// Guarda la configuración de consola y retira la de juego: la consola
+    /// pasa a ser la única fuente activa.
+    pub fn save_for_console(
+        &self,
+        userdata: &Path,
+        tag: &str,
+        core: &str,
+        game_stem: &str,
+    ) -> io::Result<()> {
+        self.save_atomic(&Self::console_path(userdata, tag, core))?;
+        match fs::remove_file(Self::game_path(userdata, tag, core, game_stem)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Borra únicamente el archivo de configuración activo, sin tocar guardados.
+    pub fn restore_active(
+        userdata: &Path,
+        tag: &str,
+        core: &str,
+        game_stem: &str,
+        source: ConfigSource,
+    ) -> io::Result<()> {
+        let path = match source {
+            ConfigSource::Game => Self::game_path(userdata, tag, core, game_stem),
+            ConfigSource::Console | ConfigSource::Defaults => {
+                Self::console_path(userdata, tag, core)
+            }
+        };
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn clean(name: &str) -> String {
+    let out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "default".to_owned()
+    } else {
+        out
+    }
+}
+
+fn read_config(path: &Path) -> Option<OptionsConfig> {
+    let text = fs::read_to_string(path).ok()?;
+    match toml::from_str(&text) {
+        Ok(config) => Some(config),
+        Err(error) => {
+            eprintln!(
+                "start-player: invalid options TOML {}: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_config_wins_over_console_and_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let userdata = root.path();
+        let mut console = OptionsConfig::defaults();
+        console.frontend.screen_scaling = 3;
+        console
+            .save_atomic(&OptionsConfig::console_path(userdata, "GBA", "mgba"))
+            .unwrap();
+        let mut game = OptionsConfig::defaults();
+        game.frontend.screen_scaling = 0;
+        game.frontend.cpu_speed = 2;
+        game.save_atomic(&OptionsConfig::game_path(userdata, "GBA", "mgba", "Mario"))
+            .unwrap();
+
+        let (loaded, source) = OptionsConfig::load(userdata, "GBA", "mgba", "Mario");
+        assert_eq!(source, ConfigSource::Game);
+        assert_eq!(loaded.frontend.screen_scaling, 0);
+        assert_eq!(loaded.frontend.cpu_speed, 2);
+
+        let (loaded, source) = OptionsConfig::load(userdata, "GBA", "mgba", "Zelda");
+        assert_eq!(source, ConfigSource::Console);
+        assert_eq!(loaded.frontend.screen_scaling, 3);
+
+        let (loaded, source) = OptionsConfig::load(userdata, "GB", "gambatte", "Tetris");
+        assert_eq!(source, ConfigSource::Defaults);
+        assert_eq!(loaded, OptionsConfig::defaults());
+    }
+
+    #[test]
+    fn save_is_atomic_and_keeps_a_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let path = OptionsConfig::console_path(root.path(), "GB", "gambatte");
+        let mut first = OptionsConfig::defaults();
+        first.frontend.screen_effect = 1;
+        first.save_atomic(&path).unwrap();
+        let mut second = OptionsConfig::defaults();
+        second.frontend.screen_effect = 2;
+        second.save_atomic(&path).unwrap();
+
+        assert_eq!(read_config(&path).unwrap().frontend.screen_effect, 2);
+        assert_eq!(
+            read_config(&path.with_extension("toml.bak"))
+                .unwrap()
+                .frontend
+                .screen_effect,
+            1
+        );
+        assert!(!fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[test]
+    fn save_for_console_removes_game_config_and_restore_erases_active_file() {
+        let root = tempfile::tempdir().unwrap();
+        let userdata = root.path();
+        let mut game = OptionsConfig::defaults();
+        game.frontend.debug_hud = 1;
+        game.save_for_console(userdata, "GBA", "mgba", "Mario")
+            .unwrap();
+        assert!(!OptionsConfig::game_path(userdata, "GBA", "mgba", "Mario").is_file());
+        assert!(OptionsConfig::console_path(userdata, "GBA", "mgba").is_file());
+
+        OptionsConfig::restore_active(userdata, "GBA", "mgba", "Mario", ConfigSource::Console)
+            .unwrap();
+        assert!(!OptionsConfig::console_path(userdata, "GBA", "mgba").is_file());
+    }
+    #[test]
+    fn core_options_follow_game_console_defaults_precedence() {
+        let root = tempfile::tempdir().unwrap();
+        let mut console = OptionsConfig::defaults();
+        console.core.insert("foo_cpu".into(), "fast".into());
+        console
+            .save_atomic(&OptionsConfig::console_path(root.path(), "GBA", "mgba"))
+            .unwrap();
+        let mut game = OptionsConfig::defaults();
+        game.core.insert("foo_cpu".into(), "accurate".into());
+        game.save_atomic(&OptionsConfig::game_path(
+            root.path(),
+            "GBA",
+            "mgba",
+            "Mario",
+        ))
+        .unwrap();
+
+        let (loaded, source) = OptionsConfig::load(root.path(), "GBA", "mgba", "Mario");
+        assert_eq!(source, ConfigSource::Game);
+        assert_eq!(
+            loaded.core.get("foo_cpu").map(String::as_str),
+            Some("accurate")
+        );
+        let (loaded, source) = OptionsConfig::load(root.path(), "GBA", "mgba", "Zelda");
+        assert_eq!(source, ConfigSource::Console);
+        assert_eq!(loaded.core.get("foo_cpu").map(String::as_str), Some("fast"));
+        let (loaded, source) = OptionsConfig::load(root.path(), "GB", "gambatte", "Tetris");
+        assert_eq!(source, ConfigSource::Defaults);
+        assert!(loaded.core.is_empty());
+    }
+
+    #[test]
+    fn restore_active_clears_core_options_file() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = OptionsConfig::defaults();
+        config.core.insert("foo_cpu".into(), "fast".into());
+        config
+            .save_atomic(&OptionsConfig::game_path(
+                root.path(),
+                "GBA",
+                "mgba",
+                "Mario",
+            ))
+            .unwrap();
+        OptionsConfig::restore_active(root.path(), "GBA", "mgba", "Mario", ConfigSource::Game)
+            .unwrap();
+        assert!(!OptionsConfig::game_path(root.path(), "GBA", "mgba", "Mario").is_file());
+    }
+
+    #[test]
+    fn controls_and_shortcuts_roundtrip_through_options_toml() {
+        use crate::combo::ShortcutAction;
+        use start_core::input::Button;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut config = OptionsConfig::defaults();
+        config.controls.mappings[0].logical = Button::X;
+        config.controls.mappings[0].modifier = true;
+        config.controls.mappings[1].turbo = true;
+        config.controls.dpad_as_left_stick = true;
+        config.controls.deadzone = 2;
+        config.shortcuts.actions[0] = ShortcutAction::SaveState;
+        config.shortcuts.buttons[0] = Button::B;
+        config.shortcuts.ff_audio = true;
+        config
+            .save_atomic(&OptionsConfig::game_path(root.path(), "PS1", "pcsx", "Game"))
+            .unwrap();
+
+        let (loaded, source) = OptionsConfig::load(root.path(), "PS1", "pcsx", "Game");
+        assert_eq!(source, ConfigSource::Game);
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.shortcuts.label(0), "M + B");
+        assert_eq!(loaded.shortcuts.label(3), "M + Y");
+        assert!(loaded.shortcuts.ff_audio);
+    }
+
+    #[test]
+    fn cheat_states_roundtrip_and_default_to_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let (defaults, source) = OptionsConfig::load(root.path(), "GB", "gambatte", "Game");
+        assert_eq!(source, ConfigSource::Defaults);
+        assert!(defaults.cheats.enabled.is_empty());
+
+        let mut config = OptionsConfig::defaults();
+        config.cheats.file = "Game.cht".to_owned();
+        config.cheats.enabled = vec![true, false, true];
+        config
+            .save_atomic(&OptionsConfig::game_path(root.path(), "GB", "gambatte", "Game"))
+            .unwrap();
+
+        let (loaded, source) = OptionsConfig::load(root.path(), "GB", "gambatte", "Game");
+        assert_eq!(source, ConfigSource::Game);
+        assert_eq!(loaded.cheats, config.cheats);
+        assert_eq!(loaded.cheats.enabled, vec![true, false, true]);
+    }
+
+    #[test]
+    fn all_seven_sections_roundtrip_with_game_console_defaults_precedence() {
+        use crate::combo::ShortcutAction;
+        use start_core::input::Button;
+
+        let root = tempfile::tempdir().unwrap();
+        let userdata = root.path();
+        let mut console = OptionsConfig::defaults();
+        console.frontend.screen_scaling = 3;
+        console.core.insert("cpu".into(), "fast".into());
+        console.shaders.file = "Shaders/console.glsl".into();
+        console.shaders.passes = 2;
+        console.shaders.params.insert("p0_glow".into(), 0.5);
+        console.cheats.file = "console.cht".into();
+        console.controls.deadzone = 3;
+        console.shortcuts.actions[0] = ShortcutAction::SaveState;
+        console.save_for_console(userdata, "GBA", "mgba", "Game").unwrap();
+
+        let mut game = OptionsConfig::defaults();
+        game.frontend.screen_scaling = 0;
+        game.core.insert("cpu".into(), "accurate".into());
+        game.shaders.file = "Shaders/game.glsl".into();
+        game.shaders.passes = 3;
+        game.shaders.filter = super::super::shader_preset::ShaderFilter::Linear;
+        game.shaders.scales = vec![2, 4, 1];
+        game.shaders.params.insert("p0_glow".into(), 0.75);
+        game.cheats.file = "game.cht".into();
+        game.cheats.enabled = vec![true, false];
+        game.controls.mappings[0].logical = Button::X;
+        game.shortcuts.actions[0] = ShortcutAction::LoadState;
+        game.save_changes.last_action = "Save for game".into();
+        game.save_atomic(&OptionsConfig::game_path(userdata, "GBA", "mgba", "Game"))
+            .unwrap();
+
+        let (loaded, source) = OptionsConfig::load(userdata, "GBA", "mgba", "Game");
+        assert_eq!(source, ConfigSource::Game);
+        assert_eq!(loaded, game);
+        assert_eq!(loaded.shaders.file, "Shaders/game.glsl");
+        assert_eq!(loaded.shaders.params.get("p0_glow"), Some(&0.75));
+        assert_eq!(loaded.save_changes.last_action, "Save for game");
+
+        let (loaded, source) = OptionsConfig::load(userdata, "GBA", "mgba", "Other");
+        assert_eq!(source, ConfigSource::Console);
+        assert_eq!(loaded.frontend.screen_scaling, 3);
+        assert_eq!(loaded.core.get("cpu").map(String::as_str), Some("fast"));
+        assert_eq!(loaded.shaders.file, "Shaders/console.glsl");
+        assert_eq!(loaded.cheats.file, "console.cht");
+        assert_eq!(loaded.controls.deadzone, 3);
+        assert_eq!(loaded.shortcuts.label(0), "M + A");
+
+        let (loaded, source) = OptionsConfig::load(userdata, "GB", "gambatte", "Other");
+        assert_eq!(source, ConfigSource::Defaults);
+        assert_eq!(loaded, OptionsConfig::defaults());
+    }
+
+    #[test]
+    fn restore_defaults_deletes_only_the_active_options_toml() {
+        let root = tempfile::tempdir().unwrap();
+        let userdata = root.path();
+        let saves = userdata.join("Saves");
+        let states = userdata.join("States");
+        fs::create_dir_all(&saves).unwrap();
+        fs::create_dir_all(&states).unwrap();
+        fs::write(saves.join("Game.sav"), b"sram").unwrap();
+        fs::write(states.join("Game.state"), b"state").unwrap();
+        fs::write(userdata.join("settings.toml"), b"[ui]\n").unwrap();
+
+        let mut config = OptionsConfig::defaults();
+        config.shaders.file = "Shaders/crt.glsl".into();
+        config.save_atomic(&OptionsConfig::game_path(userdata, "GB", "gambatte", "Game"))
+            .unwrap();
+        let active = OptionsConfig::game_path(userdata, "GB", "gambatte", "Game");
+        OptionsConfig::restore_active(userdata, "GB", "gambatte", "Game", ConfigSource::Game)
+            .unwrap();
+
+        assert!(!active.is_file());
+        assert!(saves.join("Game.sav").is_file());
+        assert!(states.join("Game.state").is_file());
+        assert!(userdata.join("settings.toml").is_file());
+        let (loaded, source) = OptionsConfig::load(userdata, "GB", "gambatte", "Game");
+        assert_eq!(source, ConfigSource::Defaults);
+        assert_eq!(loaded, OptionsConfig::defaults());
+    }
+}

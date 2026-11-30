@@ -494,6 +494,10 @@ pub struct AppState {
     pub clock: ClockVisibility,
     pub screen_timeout: ScreenTimeout,
     pub wifi: WifiUiState,
+    /// Persisted user intent, mirrored from `settings.wifi`. The toggle key
+    /// follows this, never the lagging hardware probe, so a failed attempt is
+    /// not repeated by accident.
+    pub wifi_intent: bool,
     pub status: PlatformSnapshot,
     pub osd: Osd,
     pub toast: Option<Toast>,
@@ -532,6 +536,7 @@ impl AppState {
             clock: ClockVisibility::Shown,
             screen_timeout: ScreenTimeout::OneMin,
             wifi: WifiUiState::default(),
+            wifi_intent: false,
             status,
             osd: Osd::default(),
             toast: None,
@@ -773,11 +778,9 @@ impl AppState {
         }
         self.dirty = true;
 
-        // Compat: fuera de Wi-Fi, X/Y conservan su comportamiento legacy.
+        // X nunca debe duplicar A: conserva sólo sus acciones propias en las
+        // pantallas Wi-Fi (SCAN / DEL / FORGET). Y mantiene su acceso legacy.
         let action = match action {
-            Action::X if !matches!(self.route, Route::Wifi | Route::WifiPassword) => {
-                Action::Confirm
-            }
             Action::Y if !matches!(self.route, Route::Wifi | Route::WifiPassword) => Action::Menu,
             a => a,
         };
@@ -878,7 +881,10 @@ impl AppState {
             Action::Confirm => match self.menu_sel {
                 MENU_CUSTOMIZE => Effect::Route(Route::Customize),
                 MENU_SETTINGS => Effect::Route(Route::Settings),
-                MENU_WIFI => Effect::Wifi(self.status.wifi != Some(true)),
+                // A toggles the *intent*. If the previous attempt failed the
+                // persisted value still says what the user asked for, so A
+                // asks for the opposite instead of retrying the same state.
+                MENU_WIFI => Effect::Wifi(!self.wifi_intent),
                 MENU_BLUETOOTH => Effect::Bluetooth(self.status.bluetooth != Some(true)),
                 _ => Effect::None,
             },
@@ -1115,8 +1121,8 @@ impl AppState {
             Action::X => Effect::WifiOskBackspace, // X físico = DEL
             Action::Confirm => Effect::WifiOskConfirm,
             Action::Back => Effect::Back, // B vuelve a lista WI-FI
-            Action::Start => Effect::WifiConnect,
-            Action::Menu => Effect::None,
+            // Start nunca actúa como A: no conecta ni guarda desde el teclado.
+            Action::Menu | Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -1516,6 +1522,8 @@ mod tests {
 
         state.menu_sel = MENU_WIFI;
         state.status.wifi = Some(true);
+        // Even if the hardware probe lags behind, A follows the saved intent.
+        state.wifi_intent = true;
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
             Effect::Wifi(false)
@@ -1783,5 +1791,98 @@ mod tests {
         state.tick(now + crate::osd::OSD_DURATION);
         assert!(state.dirty, "the final repaint removes the OSD by itself");
         assert_eq!(state.osd.visible(now + crate::osd::OSD_DURATION), None);
+    }
+
+    #[test]
+    fn menu_wifi_off_uses_a_and_left_right_not_x_or_start() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.handle(Action::Menu, &catalog, now);
+        state.menu_sel = MENU_WIFI;
+        state.status.wifi = Some(true);
+        state.wifi_intent = true;
+
+        assert_eq!(state.handle(Action::X, &catalog, now), Effect::None);
+        assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
+        assert_eq!(state.status.wifi, Some(true));
+
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::Wifi(false)
+        );
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Wifi(true)
+        );
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::Wifi(false)
+        );
+    }
+
+    #[test]
+    fn wifi_toggle_follows_intent_even_when_the_hardware_probe_lags() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.handle(Action::Menu, &catalog, now);
+        state.menu_sel = MENU_WIFI;
+        state.status.wifi = Some(true);
+        state.wifi_intent = true;
+
+        // The ON attempt failed: the radio never came up, but the intent is
+        // still ON. A must ask for OFF instead of retrying the failed ON.
+        state.status.wifi = Some(false);
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::Wifi(false)
+        );
+        state.wifi_intent = false;
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::Wifi(true)
+        );
+    }
+
+    #[test]
+    fn x_and_start_never_duplicate_confirm_in_shell_routes() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+
+        state.route = Route::Settings;
+        assert_eq!(state.handle(Action::X, &catalog, now), Effect::None);
+        assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
+
+        state.route = Route::Customize;
+        state.customize_sel = 3;
+        let timeout = state.screen_timeout;
+        assert_eq!(state.handle(Action::X, &catalog, now), Effect::None);
+        assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
+        assert_eq!(state.screen_timeout, timeout);
+        assert!(matches!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::ScreenTimeout(_)
+        ));
+
+        state.route = Route::Wifi;
+        assert_eq!(state.handle(Action::X, &catalog, now), Effect::WifiScan);
+        assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
+
+        state.route = Route::WifiPassword;
+        assert_eq!(
+            state.handle(Action::X, &catalog, now),
+            Effect::WifiOskBackspace
+        );
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::WifiOskConfirm
+        );
+        assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
+
+        state.route = Route::WifiInfo;
+        assert_eq!(state.handle(Action::X, &catalog, now), Effect::WifiForget);
+        assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
     }
 }

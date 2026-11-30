@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use start_core::{
     posix_tz, set_process_timezone, timezone_by_name, timezone_by_offset, ClockSettings,
-    PlatformSnapshot, Timezone,
+    PlatformSnapshot, Timezone, WifiRadioState,
 };
 
 use super::audio_ctl::{enable_output_switches, set_system_volume as apply_system_volume};
@@ -17,29 +17,62 @@ use super::clock;
 use super::netlink;
 use super::rfkill::{self, Radio};
 use super::wpa_ctrl;
-use super::{Hal, HalError};
+use super::{publish_wifi_radio_state, wifi_radio_state, Hal, HalError, WifiControl};
 
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/axp2202-battery/capacity";
 const BATTERY_VOLTAGE: &str = "/sys/class/power_supply/axp2202-battery/voltage_now";
 const USB_ONLINE: &str = "/sys/class/power_supply/axp2202-usb/online";
-const WIFI_STATE: &str = "/sys/class/net/wlan0/operstate";
 const BACKLIGHT_DIR: &str = "/sys/class/backlight";
 const DISP_DEVICE: &str = "/dev/disp";
 const DISP_LCD_SET_BRIGHTNESS: libc::Ioctl = 0x102;
+
+/// Authoritative Wi-Fi state. A running `wpa_supplicant` alone is *not* enough
+/// to claim the radio is on or the network is usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiState {
+    /// rfkill blocked or no WLAN link: nothing is on.
+    Disabled,
+    /// rfkill unblocked and link UP, but no responsive supplicant.
+    Enabled,
+    /// Associated (`wpa_state=COMPLETED`) but no IPv4 address yet.
+    Associated,
+    /// Associated with a usable IPv4 configuration (DHCP hook applied it).
+    Configured,
+}
+
+impl WifiState {
+    pub fn is_on(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
+impl From<WifiState> for WifiRadioState {
+    fn from(state: WifiState) -> Self {
+        match state {
+            WifiState::Disabled => Self::Disabled,
+            WifiState::Enabled => Self::Enabled,
+            WifiState::Associated => Self::Associated,
+            WifiState::Configured => Self::Configured,
+        }
+    }
+}
+
+/// Called only from the Wi-Fi worker, never from `snapshot()`.
+pub(crate) fn publish_wifi_state(state: WifiState) {
+    publish_wifi_radio_state(state.into());
+}
 
 /// Real H700 HAL: sysfs, `/dev/disp`, ALSA and native Wi-Fi/Bluetooth control.
 #[derive(Debug, Clone)]
 pub struct LinuxHal {
     brightness: u8,
     volume: u8,
-    wifi: Option<bool>,
     bluetooth: Option<bool>,
     timezone: Timezone,
     backlight: Option<PathBuf>,
     battery_capacity: PathBuf,
     battery_voltage: PathBuf,
     usb_online: PathBuf,
-    wifi_state: PathBuf,
 }
 
 impl Default for LinuxHal {
@@ -59,18 +92,21 @@ impl LinuxHal {
         // NextUI enables the H700 codec output switches during initialization.
         // Native snd_mixer_* calls do the same, with no `amixer` subprocess.
         enable_output_switches();
+        // The event monitor is process-wide and idempotent; starting it here
+        // also takes over a supplicant launched by an earlier Start-UI session.
+        if let Err(error) = wpa_ctrl::start_monitor() {
+            log::debug!("Wi-Fi event monitor not started: {error}");
+        }
 
         Self {
             brightness,
             volume: 12,
-            wifi: None,
             bluetooth: None,
             timezone: Self::system_timezone(),
             backlight,
             battery_capacity: PathBuf::from(BATTERY_CAPACITY),
             battery_voltage: PathBuf::from(BATTERY_VOLTAGE),
             usb_online: PathBuf::from(USB_ONLINE),
-            wifi_state: PathBuf::from(WIFI_STATE),
         }
     }
 
@@ -92,13 +128,6 @@ impl LinuxHal {
         read_trim(&self.usb_online)
             .map(|value| value == "1")
             .unwrap_or(false)
-    }
-
-    fn wifi(&self) -> Option<bool> {
-        // Native rfkill/netlink/wpa_ctrl state wins; `operstate` and the last
-        // explicit toggle remain a fallback on a minimal rootfs.
-        Self::wifi_probe()
-            .or_else(|| wifi_enabled(self.wifi, read_trim(&self.wifi_state).as_deref()))
     }
 
     fn bluetooth(&self) -> Option<bool> {
@@ -149,20 +178,44 @@ impl LinuxHal {
         Ok(())
     }
 
-    /// Estado real del radio, sin fiar del último toggle pedido por la UI.
+    /// Estado real del radio: rfkill y enlace manda; el socket de control sólo
+    /// aporta liveness, y `STATUS` distingue asociado de configurado.
+    fn wifi_state() -> WifiState {
+        if Self::wlan_rfkill_blocked() != Some(false) {
+            return WifiState::Disabled;
+        }
+        if !netlink::link_is_up(wpa_ctrl::IFACE).unwrap_or(false) {
+            return WifiState::Disabled;
+        }
+        let ctrl = match wpa_ctrl::WpaCtrl::open() {
+            Ok(ctrl) => ctrl,
+            Err(_) => return WifiState::Enabled,
+        };
+        let status = match ctrl.status() {
+            Ok(status) => status,
+            Err(_) => return WifiState::Enabled,
+        };
+        if status.wpa_state() != "COMPLETED" {
+            return WifiState::Enabled;
+        }
+        let configured = !status.ip_address().is_empty()
+            || netlink::interface_info(wpa_ctrl::IFACE)
+                .map(|info| !info.ip.is_empty())
+                .unwrap_or(false);
+        if configured {
+            WifiState::Configured
+        } else {
+            WifiState::Associated
+        }
+    }
+
     fn wifi_probe() -> Option<bool> {
-        let blocked = rfkill::blocked(Radio::Wlan);
-        if blocked == Some(true) {
-            return Some(false);
-        }
-        let up = netlink::link_is_up(wpa_ctrl::IFACE).ok();
-        if up == Some(true) || wpa_ctrl::WpaCtrl::open().is_ok() {
-            return Some(true);
-        }
-        if blocked == Some(false) && up == Some(false) {
-            return Some(false);
-        }
-        None
+        Some(Self::wifi_state().is_on())
+    }
+
+    /// Aggregated soft/hard block of both WLAN PHYs (`phy0` and `phy1`).
+    fn wlan_rfkill_blocked() -> Option<bool> {
+        rfkill::blocked(Radio::Wlan)
     }
 
     /// BlueZ's `Powered` property is authoritative; `/dev/rfkill` covers a
@@ -186,31 +239,98 @@ impl LinuxHal {
     }
 
     fn wifi_config(&self) -> PathBuf {
-        let mut candidates = Vec::new();
-        if let Ok(root) = std::env::var("USERDATA_PATH") {
-            candidates.push(PathBuf::from(root).join("shared/wpa_supplicant.conf"));
+        wifi_config_path()
+    }
+}
+
+/// NextUI keeps its supplicant config under `$USERDATA_PATH`; BaseOS on the
+/// RG34XX exposes that as `.../userdata/shared`. We own that file even when it
+/// does not exist yet so `ensure_supplicant` can write the four H700 directives
+/// while preserving saved networks.
+fn wifi_config_path() -> PathBuf {
+    if let Some(root) = std::env::var_os("USERDATA_PATH") {
+        return PathBuf::from(root).join("shared/wpa_supplicant.conf");
+    }
+    let base = Path::new("/mnt/sdcard/.system/h700/userdata");
+    if base.is_dir() {
+        return base.join("shared/wpa_supplicant.conf");
+    }
+    let system = Path::new("/etc/wpa_supplicant.conf");
+    if system.is_file() {
+        return system.to_path_buf();
+    }
+    Path::new(wpa_ctrl::SOCKET_DIR).join("wpa_supplicant.conf")
+}
+
+/// Full Wi-Fi toggle, executed by the UI worker thread. All slow native calls
+/// (interface wait, supplicant start/stop, DHCP, rfkill convergence) live here.
+pub(crate) fn apply_wifi(on: bool, config: &Path) -> Result<(), HalError> {
+    if on {
+        // NextUI waits up to 100 × 250 ms for the H700 PHY to show up.
+        netlink::wait_for_interface(wpa_ctrl::IFACE).map_err(|error| {
+            HalError::Device(format!("wlan0 did not appear: {error}"))
+        })?;
+        rfkill::set_blocked(Radio::Wlan, false).map_err(|error| {
+            HalError::Device(format!("cannot unblock Wi-Fi radios: {error}"))
+        })?;
+        netlink::set_link(wpa_ctrl::IFACE, true)
+            .map_err(|error| HalError::Device(format!("cannot raise wlan0: {error}")))?;
+        wpa_ctrl::ensure_supplicant(config).map_err(|error| {
+            HalError::Device(format!("cannot start wpa_supplicant: {error}"))
+        })?;
+        wpa_ctrl::start_monitor()
+            .map_err(|error| HalError::Device(format!("cannot start Wi-Fi monitor: {error}")))?;
+        if let Err(error) = wpa_ctrl::start_dhcp() {
+            log::debug!("DHCP client not started yet: {error}");
         }
-        candidates.push(PathBuf::from(
-            "/mnt/sdcard/.system/h700/userdata/shared/wpa_supplicant.conf",
-        ));
-        candidates.push(PathBuf::from("/etc/wpa_supplicant.conf"));
-        for candidate in candidates {
-            if candidate.is_file() {
-                return candidate;
+    } else {
+        // Desasociar, parar DHCP, limpiar IP/ruta/DNS, terminar el supplicant
+        // propio, bajar el enlace y bloquear todos los PHY WLAN.
+        if let Ok(ctrl) = wpa_ctrl::WpaCtrl::open() {
+            if let Err(error) = ctrl.disconnect() {
+                log::debug!("wpa_ctrl DISCONNECT before power-off: {error}");
             }
         }
-        // `ensure_supplicant` creates this minimal config when missing.
-        Path::new(wpa_ctrl::SOCKET_DIR).join("wpa_supplicant.conf")
+        wpa_ctrl::stop_dhcp();
+        if let Err(error) = netlink::clear_ipv4(wpa_ctrl::IFACE) {
+            log::debug!("cannot clear IPv4 on power-off: {error}");
+        }
+        if let Err(error) = wpa_ctrl::terminate_supplicant() {
+            log::debug!("cannot terminate wpa_supplicant cleanly: {error}");
+        }
+        if let Err(error) = netlink::set_link(wpa_ctrl::IFACE, false) {
+            log::debug!("cannot lower wlan0 through netlink: {error}");
+        }
+        rfkill::set_blocked(Radio::Wlan, true).map_err(|error| {
+            HalError::Device(format!("cannot block Wi-Fi radios: {error}"))
+        })?;
+        let _ = LinuxHal::wait_for_state(true, LinuxHal::wlan_rfkill_blocked);
+    }
+    // Publish the *real* state even on failure. Hardcoding `Disabled` here
+    // would turn a failed power-off into a bogus success: the radio is still
+    // up, the UI would show it as off, and the retry loop would never fire.
+    let _ = LinuxHal::wait_for_state(on, LinuxHal::wifi_probe);
+    let state = LinuxHal::wifi_state();
+    publish_wifi_state(state);
+    if state.is_on() == on {
+        Ok(())
+    } else {
+        Err(HalError::Device(format!(
+            "Wi-Fi toggle to {on} not confirmed by rfkill/netlink/wpa_ctrl"
+        )))
     }
 }
 
 impl Hal for LinuxHal {
     fn snapshot(&mut self) -> PlatformSnapshot {
         let time = clock::local_now();
+        // Atomic read: no rfkill/netlink/supplicant I/O on the UI thread.
+        let wifi_state = wifi_radio_state();
         PlatformSnapshot {
             battery_percent: self.battery_percent(),
             charging: self.charging(),
-            wifi: self.wifi(),
+            wifi: Some(wifi_state.is_on()),
+            wifi_state,
             bluetooth: self.bluetooth(),
             brightness: self.brightness,
             volume: self.volume,
@@ -239,42 +359,13 @@ impl Hal for LinuxHal {
         Ok(())
     }
 
+    fn wifi_control(&self) -> WifiControl {
+        WifiControl::device(self.wifi_config())
+    }
+
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError> {
-        if on {
-            if let Err(error) = rfkill::set_blocked(Radio::Wlan, false) {
-                log::debug!("no rfkill WLAN event to unblock: {error}");
-            }
-            if let Err(error) = netlink::set_link(wpa_ctrl::IFACE, true) {
-                log::debug!("cannot raise wlan0 through netlink: {error}");
-            }
-            wpa_ctrl::ensure_supplicant(&self.wifi_config()).map_err(|error| {
-                HalError::Device(format!("cannot start wpa_supplicant: {error}"))
-            })?;
-            if let Err(error) = wpa_ctrl::start_dhcp() {
-                log::debug!("DHCP client not started yet: {error}");
-            }
-        } else {
-            wpa_ctrl::stop_dhcp();
-            if let Err(error) = wpa_ctrl::terminate_supplicant() {
-                log::debug!("cannot terminate wpa_supplicant cleanly: {error}");
-            }
-            if let Err(error) = netlink::set_link(wpa_ctrl::IFACE, false) {
-                log::debug!("cannot lower wlan0 through netlink: {error}");
-            }
-            if let Err(error) = rfkill::set_blocked(Radio::Wlan, true) {
-                log::debug!("no rfkill WLAN event to block: {error}");
-            }
-        }
-        // Sólo se publica el cambio si los controladores nativos lo confirman.
-        let confirmed = Self::wait_for_state(on, Self::wifi_probe);
-        self.wifi = confirmed;
-        if confirmed == Some(on) {
-            Ok(())
-        } else {
-            Err(HalError::Device(format!(
-                "Wi-Fi toggle to {on} not confirmed by rfkill/netlink/wpa_ctrl"
-            )))
-        }
+        // Kept for the suspend path; the UI itself always uses `wifi_control`.
+        self.wifi_control().apply(on)
     }
 
     fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError> {
@@ -435,12 +526,6 @@ fn sysfs_brightness(level: u8, max: u32) -> u32 {
 fn brightness_table(level: u8) -> u32 {
     const TABLE: [u32; 11] = [3, 4, 6, 9, 13, 18, 24, 30, 37, 44, 51];
     TABLE[(level as usize).min(TABLE.len() - 1)]
-}
-
-/// An explicit toggle wins over `operstate`, which remains `down` while no
-/// access point is associated even though `wpa_supplicant` is running.
-fn wifi_enabled(last: Option<bool>, operstate: Option<&str>) -> Option<bool> {
-    last.or_else(|| operstate.map(|state| state == "up"))
 }
 
 fn voltage_to_percent(millivolts: u32) -> u8 {
@@ -604,12 +689,11 @@ mod tests {
     }
 
     #[test]
-    fn explicit_wifi_toggle_wins_over_operstate() {
-        assert_eq!(wifi_enabled(Some(true), Some("down")), Some(true));
-        assert_eq!(wifi_enabled(Some(false), Some("up")), Some(false));
-        assert_eq!(wifi_enabled(None, Some("up")), Some(true));
-        assert_eq!(wifi_enabled(None, Some("down")), Some(false));
-        assert_eq!(wifi_enabled(None, None), None);
+    fn wifi_state_only_reports_on_when_radio_and_link_are_up() {
+        assert!(!WifiState::Disabled.is_on());
+        assert!(WifiState::Enabled.is_on());
+        assert!(WifiState::Associated.is_on());
+        assert!(WifiState::Configured.is_on());
     }
 
     #[test]

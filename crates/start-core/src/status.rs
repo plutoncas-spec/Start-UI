@@ -1,3 +1,24 @@
+/// Authoritative Wi-Fi state published by the native HAL worker. The UI never
+/// probes the radio itself: the 1 Hz snapshot only loads this value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiRadioState {
+    /// rfkill blocked or no WLAN link.
+    #[default]
+    Disabled,
+    /// Link up and supplicant alive, but not associated.
+    Enabled,
+    /// Associated (`wpa_state=COMPLETED`) but without a usable IPv4 address.
+    Associated,
+    /// Associated with the DHCP hook already applied IP, route and DNS.
+    Configured,
+}
+
+impl WifiRadioState {
+    pub fn is_on(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
 /// A cheap, `Copy` snapshot of the platform state.
 ///
 /// The UI only ever reads this value; all I/O happens in the platform layer
@@ -7,6 +28,8 @@ pub struct PlatformSnapshot {
     pub battery_percent: Option<u8>,
     pub charging: bool,
     pub wifi: Option<bool>,
+    /// Detailed, non-blocking Wi-Fi state. `wifi` is the derived on/off bit.
+    pub wifi_state: WifiRadioState,
     pub bluetooth: Option<bool>,
     pub brightness: u8,
     pub volume: u8,
@@ -30,6 +53,7 @@ impl Default for PlatformSnapshot {
             battery_percent: None,
             charging: false,
             wifi: None,
+            wifi_state: WifiRadioState::Disabled,
             bluetooth: None,
             brightness: 0,
             volume: 0,
@@ -53,6 +77,7 @@ impl PlatformSnapshot {
             battery_percent: Some(87),
             charging: false,
             wifi: Some(true),
+            wifi_state: WifiRadioState::Configured,
             bluetooth: Some(false),
             brightness: 7,
             volume: 12,
