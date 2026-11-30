@@ -7,7 +7,7 @@ use start_core::OsdKind;
 use start_gfx::{
     icon_ink,
     icons::{ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_VOLUME_24},
-    Color, Framebuffer, INNER_SHADOW,
+    Color, Framebuffer, TEXT_SELECTED_SHADOW,
 };
 use start_ui::{draw_osd, Layout};
 
@@ -209,13 +209,21 @@ fn in_game_osd_bar_frame_uses_the_icon_inner_shadow() {
     let at = |px: i32, py: i32| Color(fb.pixels()[(py * layout.width + px) as usize]);
     let mid_x = bar_x + 10 * 2 + 1;
     let mid_y = bar_y + 5 * 2 + 1;
-    assert_eq!(at(bar_x + 1, mid_y), INNER_SHADOW, "left frame edge");
+    assert_eq!(
+        at(bar_x + 1, mid_y),
+        TEXT_SELECTED_SHADOW,
+        "left frame edge"
+    );
     assert_eq!(
         at(bar_x + 2 + 1, mid_y),
         Color::WHITE,
         "inner frame stays 4 px"
     );
-    assert_eq!(at(mid_x, bar_y + 23), INNER_SHADOW, "bottom frame edge");
+    assert_eq!(
+        at(mid_x, bar_y + 23),
+        TEXT_SELECTED_SHADOW,
+        "bottom frame edge"
+    );
     assert_eq!(at(mid_x, bar_y + 1), Color::WHITE, "top frame stays white");
     assert_eq!(
         at(bar_x + 34 * 2 + 1, mid_y),

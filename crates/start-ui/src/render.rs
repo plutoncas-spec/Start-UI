@@ -10,7 +10,7 @@ use start_core::{
 use start_gfx::{
     draw_icon_24_styled, icon_fill_ink, icon_ink, Color, Framebuffer, IconInk, Rect, TextRenderer,
     TextStyle, INNER_SHADOW, ICON_BLUETOOTH_24, ICON_LOCK_24, ICON_WIFI_24, TEXT_OUTLINE_ALPHA,
-    TEXT_OUTLINE_PX,
+    TEXT_OUTLINE_PX, TEXT_SELECTED_SHADOW,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
@@ -1590,9 +1590,9 @@ pub(crate) fn draw_battery_body(
     }
 
     // Sombra interior de los iconos y del texto seleccionado sobre el marco
-    // blanco: borde izquierdo e inferior de la silueta completa. La regla usa
-    // `filled`, igual que `inner_shadow()` en `start-gfx`, y no toca el pozo ni
-    // el nivel; la cabecera se dibuja sin esta sombra.
+    // blanco: borde izquierdo e inferior de la silueta completa. Mismo color
+    // (`TEXT_SELECTED_SHADOW`) que `draw_icon_24` y misma regla sobre `filled`.
+    // No toca el pozo ni el nivel; la cabecera se dibuja sin esta sombra.
     if outline.inner_shadow() {
         for row in 0..shape.rows {
             for col in 0..shape.cols {
@@ -1602,7 +1602,7 @@ pub(crate) fn draw_battery_body(
                 let has_left = shape.filled(row, col - 1);
                 let has_down = shape.filled(row + 1, col);
                 if !has_left || !has_down {
-                    fb.fill_rect(cell(row, col), INNER_SHADOW);
+                    fb.fill_rect(cell(row, col), TEXT_SELECTED_SHADOW);
                 }
             }
         }
@@ -4183,8 +4183,11 @@ mod tests {
 
         // Misma regla que los iconos: sombra en el borde izquierdo e inferior
         // de la silueta, calculada sobre toda la caja, no por celdas aisladas.
-        assert_eq!(at(&fb, bar_x + 1, mid_y), INNER_SHADOW);
-        assert_eq!(at(&fb, mid_x, bar_y + (rows - 1) * block + 1), INNER_SHADOW);
+        assert_eq!(at(&fb, bar_x + 1, mid_y), TEXT_SELECTED_SHADOW);
+        assert_eq!(
+            at(&fb, mid_x, bar_y + (rows - 1) * block + 1),
+            TEXT_SELECTED_SHADOW
+        );
         assert_eq!(at(&fb, mid_x, bar_y + 1), theme::SELECTED);
         assert_eq!(
             at(&fb, bar_x + (cols - 1) * block + 1, mid_y),
@@ -4224,7 +4227,7 @@ mod tests {
         let icon_like = draw(BatteryOutline::IconLike);
         let sample = (101, 100 + 5 * block + 1);
         assert_eq!(at(&header, sample.0, sample.1), theme::SELECTED);
-        assert_eq!(at(&icon_like, sample.0, sample.1), INNER_SHADOW);
+        assert_eq!(at(&icon_like, sample.0, sample.1), TEXT_SELECTED_SHADOW);
     }
 
     #[test]
