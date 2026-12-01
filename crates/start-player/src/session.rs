@@ -611,12 +611,14 @@ pub fn run(
             caps.has_analog(),
         )?
     };
-    // `retro_init` ya ocurrió dentro de `open`: seleccionar el tipo de puerto
-    // antes de `retro_load_game` para los cores que lo cachean en la carga.
-    core.apply_controller_devices();
+    // `retro_init` ya ocurrió dentro de `open`. NO se llama
+    // `apply_controller_devices` antes de `retro_load_game`: cores como
+    // FCEUmm dejan los puertos de mando NULL hasta inicializar la máquina.
     let t_core = t0.elapsed();
     let t0 = Instant::now();
     RetroCore::load(&mut core, &launch.rom)?;
+    // `retro_set_controller_port_device` se aplica DESPUÉS de `retro_load_game`.
+    core.apply_controller_devices();
     let t_rom = t0.elapsed();
     // Los trucos clásicos se entregan al core con índices contiguos antes
     // del primer `retro_run`, igual que hace RetroArch al cargar la ROM.

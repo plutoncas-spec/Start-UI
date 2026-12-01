@@ -76,9 +76,10 @@ unsafe extern "C" fn noop_rumble(_port: c_uint, _id: c_uint, _strength: u16) -> 
     false
 }
 
-/// Logger real del core. La ABI es variádica en C; los argumentos extra se
-/// ignoran con seguridad en AArch64 (se reciben `level` y `fmt`).
-unsafe extern "C" fn core_log(level: c_uint, text: *const c_char) {
+/// Logger real del core. La ABI libretro `retro_log_cb` es variádica C
+/// (`level`, `fmt`, ...); se declara variadica para AArch64 y se ignoran los
+/// argumentos extra sin `vsnprintf` (`fmt` se imprime verbatim).
+unsafe extern "C" fn core_log(level: c_uint, text: *const c_char, _args: ...) {
     if text.is_null() {
         return;
     }
@@ -1109,6 +1110,7 @@ impl RetroCore for LibretroCore {
             height: 0,
         };
         self.host.geometry = geometry_from(av.geometry);
+        // libretro: `retro_set_controller_port_device` DESPUÉS de `retro_load_game`.
         for port in 0..2 {
             unsafe { (self.host.api.set_controller_port_device)(port, ffi::DEVICE_JOYPAD) };
         }
