@@ -66,6 +66,7 @@ use start_core::{
     PlatformSnapshot, PowerChoice, ScreenTimeout, UserSettings, BRIGHTNESS_MAX, POWER_HOLD,
 };
 use start_gfx::TextRenderer;
+use start_gfx::{Color, Framebuffer};
 use start_platform::device::{EvdevInput, FbdevPresenter, HardwareCaps};
 use start_platform::governor::{self, CpuMode};
 use start_platform::system::{self, PowerAction};
@@ -75,6 +76,7 @@ use start_ui::{
     Layout, CHEATS_EMPTY_LABEL, IN_GAME_ITEMS, POWER_ITEMS, SETTINGS_ITEMS, SHADERS_EMPTY_LABEL,
     VALUE_OFF, VALUE_ON,
 };
+use crate::gpu::OsdOverlay;
 
 use crate::combo::{ComboEngine, ShortcutAction, ShortcutValues, SHORTCUT_ITEMS};
 use crate::core::ButtonMask;
@@ -586,6 +588,7 @@ pub fn run(
     let mut core = unsafe {
         LibretroCore::open(
             &launch.core,
+            &launch.system,
             &system_dir,
             &save_dir,
             &loaded.0.core,
@@ -1558,18 +1561,35 @@ pub fn run(
             if let Some(g) = &mut gpu {
                 g.set_color_temperature(ui.status.color_temperature);
                 if let Some((kind, value)) = osd {
-                    // Mientras el OSD está visible se compone en CPU sobre el
-                    // frame ya escalado; el shader GPU aplica después el tinte.
-                    crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
-                    draw_osd(&mut game_frame, &layout, kind, value);
-                    let screen_aspect = game_frame.width() as f32 / game_frame.height() as f32;
-                    g.present_with_active_shader(
-                        game_frame.pixels(),
-                        game_frame.width(),
-                        game_frame.height(),
-                        screen_aspect,
-                        1.0,
-                    );
+                    // Fase 4: composición del OSD en GPU sin doble escalado.
+                    // Si hay shader activo, usamos present_with_active_shader_and_osd
+                    // para componer el overlay en GPU (una sola pasada + blending).
+                    // Si no hay shader, mantenemos el camino CPU habitual.
+                    if g.has_shader() {
+                        if let Some(ov) = crate::session::osd_overlay(kind, value, &layout) {
+                            g.present_with_active_shader_and_osd(
+                                pixels,
+                                fw,
+                                fh,
+                                aspect,
+                                Some(&ov.as_overlay()),
+                            );
+                        } else {
+                            g.present_with_active_shader(pixels, fw, fh, aspect, 1.0);
+                        }
+                    } else {
+                        // CPU/fallback sin shader: ruta directa, OSD dibujado en CPU.
+                        crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
+                        draw_osd(&mut game_frame, &layout, kind, value);
+                        let screen_aspect = game_frame.width() as f32 / game_frame.height() as f32;
+                        g.present_with_active_shader(
+                            game_frame.pixels(),
+                            game_frame.width(),
+                            game_frame.height(),
+                            screen_aspect,
+                            1.0,
+                        );
+                    }
                 } else {
                     g.present_with_active_shader(pixels, fw, fh, aspect, 1.0);
                 }
@@ -2553,6 +2573,95 @@ fn handle_controls_action(
         _ => {}
     }
     Ok(false)
+}
+
+/// Overlay del OSD con propiedad: RGBA extraído por doble pase negro/blanco.
+pub struct OsdOverlayOwned {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    /// Orden B,G,R,A porque el shader base invierte R/B.
+    pub rgba: Vec<u8>,
+}
+
+impl OsdOverlayOwned {
+    /// Construye el `OsdOverlay` prestado que consume la GPU.
+    pub fn as_overlay(&self) -> OsdOverlay<'_> {
+        OsdOverlay {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+            rgba: &self.rgba,
+        }
+    }
+}
+
+pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverlayOwned> {
+    let rect = start_ui::osd::osd_rect(layout);
+    let x = rect.x.max(0) as u32;
+    let y = rect.y.max(0) as u32;
+    let w = rect.w.max(0) as u32;
+    let h = rect.h.max(0) as u32;
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    // Técnica de doble pase (negro/blanco) para extraer alpha del OSD.
+    // 1. Dibujar OSD sobre fondo negro puro → píxeles = color * alpha
+    // 2. Dibujar OSD sobre fondo blanco puro → píxeles = color * alpha + (1 - alpha)
+    // 3. alpha = white - black (por componente, max)
+    // 4. color = black / alpha
+    let full_w = layout.width.max(1) as u32;
+    let full_h = layout.height.max(1) as u32;
+
+    let mut fb_black = Framebuffer::new(full_w, full_h);
+    fb_black.clear(Color::BLACK);
+    draw_osd(&mut fb_black, layout, kind, value);
+
+    let mut fb_white = Framebuffer::new(full_w, full_h);
+    fb_white.clear(Color(0xFFFFFF));
+    draw_osd(&mut fb_white, layout, kind, value);
+
+    let black_full = fb_black.pixels();
+    let white_full = fb_white.pixels();
+    let count = (w * h) as usize;
+    let mut rgba = Vec::with_capacity(count * 4);
+    let fw_usize = full_w as usize;
+    let x_usize = x as usize;
+    let y_usize = y as usize;
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    for row in 0..h_usize {
+        for col in 0..w_usize {
+            let idx = (y_usize + row) * fw_usize + (x_usize + col);
+            let b = black_full[idx];
+            let w = white_full[idx];
+            // Extraer componentes RGB de 24-bit (0xRRGGBB)
+            let br = ((b >> 16) & 0xFF) as u16;
+            let bg = ((b >> 8) & 0xFF) as u16;
+            let bb = (b & 0xFF) as u16;
+            let wr = ((w >> 16) & 0xFF) as u16;
+            let wg = ((w >> 8) & 0xFF) as u16;
+            let wb = (w & 0xFF) as u16;
+            // alpha = max(white - black) por componente, escalado a 0..255
+            let ar = wr.saturating_sub(br);
+            let ag = wg.saturating_sub(bg);
+            let ab = wb.saturating_sub(bb);
+            let alpha = ar.max(ag).max(ab).min(255) as u8;
+            // Si alpha == 0, color = 0. Si no, color = black * 255 / alpha
+            let r = if alpha == 0 { 0 } else { (br as u32 * 255 / alpha as u32) as u8 };
+            let g = if alpha == 0 { 0 } else { (bg as u32 * 255 / alpha as u32) as u8 };
+            let b = if alpha == 0 { 0 } else { (bb as u32 * 255 / alpha as u32) as u8 };
+            // Almacenar en orden B,G,R,A porque el shader base invierte R/B
+            rgba.push(b);
+            rgba.push(g);
+            rgba.push(r);
+            rgba.push(alpha);
+        }
+    }
+    Some(OsdOverlayOwned { x, y, w, h, rgba })
 }
 
 #[cfg(test)]

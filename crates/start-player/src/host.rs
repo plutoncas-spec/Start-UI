@@ -19,8 +19,9 @@ use crate::ffi::{
     self, Api, AudioBufferStatusCallback, AudioBufferStatusFn, CoreOptionDefinition,
     CoreOptionDisplay, CoreOptionV2Category, CoreOptionV2Definition,
     CoreOptionsIntl, CoreOptionsUpdateDisplayCallback, CoreOptionsUpdateDisplayCallbackFn,
-    CoreOptionsV2, CoreOptionsV2Intl, ControllerInfo, DiskControlInterface,
-    GameGeometry, GameInfo, LogCallback, RumbleInterface, SystemAvInfo, Variable,
+    CoreOptionsV2, CoreOptionsV2Intl, ControllerInfo, DiskControlExtInterface,
+    DiskControlInterface, GameGeometry, GameInfo, LogCallback, Message, RumbleInterface,
+    SystemAvInfo, Variable,
 };
 use crate::options::{legacy_codes, Cheat, CoreCategory, CoreOption, CoreOptionTable};
 
@@ -75,39 +76,26 @@ unsafe extern "C" fn noop_rumble(_port: c_uint, _id: c_uint, _strength: u16) -> 
     false
 }
 
-unsafe extern "C" fn noop_disk_count() -> c_uint {
-    0
+/// Logger real del core. La ABI es variádica en C; los argumentos extra se
+/// ignoran con seguridad en AArch64 (se reciben `level` y `fmt`).
+unsafe extern "C" fn core_log(level: c_uint, text: *const c_char) {
+    if text.is_null() {
+        return;
+    }
+    let message = CStr::from_ptr(text).to_string_lossy();
+    let level = match level {
+        0 => "debug",
+        1 => "info",
+        2 => "warn",
+        _ => "error",
+    };
+    eprintln!("start-player core [{level}]: {message}");
 }
-
-unsafe extern "C" fn noop_disk_name(_index: c_uint, _name: *mut c_char, _len: usize) -> bool {
-    false
-}
-
-unsafe extern "C" fn noop_disk_open(_index: c_uint) -> bool {
-    false
-}
-
-unsafe extern "C" fn noop_disk_close() -> bool {
-    false
-}
-
-unsafe extern "C" fn noop_log() {}
 
 impl Default for RumbleInterface {
     fn default() -> Self {
         Self {
             set_rumble_state: noop_rumble,
-        }
-    }
-}
-
-impl Default for DiskControlInterface {
-    fn default() -> Self {
-        Self {
-            get_num_disks: noop_disk_count,
-            get_disk_name: noop_disk_name,
-            open_disk: noop_disk_open,
-            close_disk: noop_disk_close,
         }
     }
 }
@@ -136,10 +124,55 @@ fn pixel_rgb(format: PixelFormat, bytes: &[u8]) -> u32 {
     }
 }
 
+/// Copia propia de `retro_system_info`; los punteros originales son del core.
+#[derive(Default)]
+struct CoreInfo {
+    core_tag: String,
+    library_name: String,
+    library_version: String,
+    valid_extensions: String,
+    need_fullpath: bool,
+    block_extract: bool,
+}
+
+impl CoreInfo {
+    unsafe fn from_ffi(info: &ffi::SystemInfo, core_tag: &str) -> Self {
+        Self {
+            core_tag: core_tag.to_owned(),
+            library_name: cstr(info.library_name).unwrap_or_default(),
+            library_version: cstr(info.library_version).unwrap_or_default(),
+            valid_extensions: cstr(info.valid_extensions).unwrap_or_default(),
+            need_fullpath: info.need_fullpath,
+            block_extract: info.block_extract,
+        }
+    }
+
+    /// Un core sin lista de extensiones, o con `block_extract`, gestiona él
+    /// mismo el archivo: no lo rechazamos por no declarar `zip`/`m3u`.
+    fn supports_extension(&self, extension: &str) -> bool {
+        if self.block_extract || self.valid_extensions.is_empty() {
+            return true;
+        }
+        self.valid_extensions
+            .split('|')
+            .any(|candidate| candidate.trim().eq_ignore_ascii_case(extension))
+    }
+}
+
+/// Con `need_fullpath` el core abre la ROM por ruta: no la leemos a memoria.
+fn content_bytes(rom: &Path, need_fullpath: bool) -> Result<Option<Vec<u8>>, CoreError> {
+    if need_fullpath {
+        Ok(None)
+    } else {
+        Ok(Some(std::fs::read(rom)?))
+    }
+}
+
 /// Estado que comparten los callbacks y el hilo que llama al core.
 pub struct Host {
     _lib: Option<Library>,
     api: Api,
+    core_info: CoreInfo,
     video: Vec<u32>,
     video_size: (u32, u32),
     format: PixelFormat,
@@ -163,7 +196,8 @@ pub struct Host {
     legacy_core_options: bool,
     update_display: Option<CoreOptionsUpdateDisplayCallbackFn>,
     rumble: RumbleInterface,
-    disk: DiskControlInterface,
+    /// Callbacks de disco que el core nos entrega; `None` si no los registra.
+    disk: Option<DiskControlExtInterface>,
     audio_status: Option<AudioBufferStatusFn>,
 }
 
@@ -171,6 +205,7 @@ impl Host {
     fn new(
         lib: Option<Library>,
         api: Api,
+        core_info: CoreInfo,
         system: &Path,
         save: &Path,
         saved: &BTreeMap<String, String>,
@@ -183,6 +218,7 @@ impl Host {
         Ok(Self {
             _lib: lib,
             api,
+            core_info,
             video: Vec::new(),
             video_size: (0, 0),
             format: PixelFormat::Xrgb8888,
@@ -204,7 +240,7 @@ impl Host {
             legacy_core_options: false,
             update_display: None,
             rumble: RumbleInterface::default(),
-            disk: DiskControlInterface::default(),
+            disk: None,
             audio_status: None,
         })
     }
@@ -424,10 +460,27 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         return false;
     }
     match cmd {
+        ffi::SET_ROTATION => true,
+        ffi::GET_OVERSCAN => {
+            *(data as *mut bool) = true;
+            true
+        }
         ffi::GET_CAN_DUPE => {
             *(data as *mut bool) = true;
             true
         }
+        ffi::SET_MESSAGE => {
+            let message = &*(data as *const Message);
+            if let Some(msg) = cstr(message.msg) {
+                eprintln!("start-player core: {msg}");
+            }
+            true
+        }
+        ffi::SHUTDOWN => {
+            eprintln!("start-player: core requested shutdown");
+            true
+        }
+        ffi::SET_SUPPORT_NO_GAME => true,
         ffi::GET_INPUT_DEVICE_CAPABILITIES => with_host(|h| {
             let analog = if h.analog_available {
                 1 << ffi::DEVICE_ANALOG
@@ -628,17 +681,37 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         }
         ffi::GET_LOG_INTERFACE => {
             let log = LogCallback {
-                log: noop_log as *const c_void,
+                log: core_log as *const c_void,
             };
             ptr::write(data as *mut LogCallback, log);
+            true
+        }
+        ffi::GET_LANGUAGE => {
+            // RETRO_LANGUAGE_ENGLISH
+            *(data as *mut c_uint) = 0;
+            true
+        }
+        ffi::GET_AUDIO_VIDEO_ENABLE => {
+            *(data as *mut c_uint) = ffi::AV_ENABLE_VIDEO | ffi::AV_ENABLE_AUDIO;
+            true
+        }
+        ffi::GET_INPUT_BITMASKS => {
+            *(data as *mut bool) = true;
             true
         }
         ffi::GET_DISK_CONTROL_INTERFACE_VERSION => {
             *(data as *mut c_uint) = 1;
             true
         }
+        // El core entrega sus callbacks: se leen y se guardan, nunca se
+        // sobrescribe su estructura (bug del port anterior).
         ffi::SET_DISK_CONTROL_INTERFACE => {
-            with_host(|h| ptr::write(data as *mut DiskControlInterface, h.disk)).is_some()
+            let classic = ptr::read(data as *const DiskControlInterface);
+            with_host(|h| h.disk = Some(classic.into())).is_some()
+        }
+        ffi::SET_DISK_CONTROL_EXT_INTERFACE => {
+            let ext = ptr::read(data as *const DiskControlExtInterface);
+            with_host(|h| h.disk = Some(ext)).is_some()
         }
         ffi::SET_AUDIO_BUFFER_STATUS_CALLBACK => {
             let cb = ptr::read(data as *const AudioBufferStatusCallback);
@@ -721,6 +794,9 @@ pub struct LibretroCore {
     loaded: bool,
     sink: Sink,
     resampler: Option<Resampler>,
+    /// Tasa de muestreo actualmente usada por el `resampler`. Cambia si
+    /// `SET_SYSTEM_AV_INFO` altera `host.av.sample_rate`.
+    audio_rate: f64,
 }
 
 impl LibretroCore {
@@ -729,6 +805,7 @@ impl LibretroCore {
     /// `path` debe ser un `.so` libretro compatible con la ABI de esta ABI.
     pub unsafe fn open(
         path: &Path,
+        core_tag: &str,
         system: &Path,
         save: &Path,
         saved_options: &BTreeMap<String, String>,
@@ -737,7 +814,7 @@ impl LibretroCore {
         if LIVE.swap(true, Ordering::AcqRel) {
             return Err(CoreError::Busy);
         }
-        let result = Self::open_inner(path, system, save, saved_options, analog_available);
+        let result = Self::open_inner(path, core_tag, system, save, saved_options, analog_available);
         if result.is_err() {
             LIVE.store(false, Ordering::Release);
         }
@@ -746,6 +823,7 @@ impl LibretroCore {
 
     unsafe fn open_inner(
         path: &Path,
+        core_tag: &str,
         system: &Path,
         save: &Path,
         saved_options: &BTreeMap<String, String>,
@@ -758,7 +836,34 @@ impl LibretroCore {
         if version != ffi::API_VERSION {
             return Err(CoreError::Api(version));
         }
-        let mut host = Host::new(Some(lib), api, system, save, saved_options, analog_available)?;
+        let core_info = match api.get_system_info {
+            Some(get_system_info) => {
+                let mut info = ffi::SystemInfo::default();
+                get_system_info(&mut info);
+                CoreInfo::from_ffi(&info, core_tag)
+            }
+            None => CoreInfo {
+                core_tag: core_tag.to_owned(),
+                ..CoreInfo::default()
+            },
+        };
+        eprintln!(
+            "start-player: core={} version={} tag={} extensions={} need_fullpath={}",
+            core_info.library_name,
+            core_info.library_version,
+            core_info.core_tag,
+            core_info.valid_extensions,
+            core_info.need_fullpath
+        );
+        let mut host = Host::new(
+            Some(lib),
+            api,
+            core_info,
+            system,
+            save,
+            saved_options,
+            analog_available,
+        )?;
         let _active = Active::new(&mut host as *mut Host);
         (host.api.set_environment)(environment);
         (host.api.set_video_refresh)(video_refresh);
@@ -772,23 +877,42 @@ impl LibretroCore {
             loaded: false,
             sink: Sink::new(),
             resampler: None,
+            audio_rate: 0.0,
         })
     }
 
     /// Abre ALSA a 48 kHz fijo y resamplea desde la tasa exacta del core.
     pub fn start_audio(&mut self) -> Result<(), crate::audio::AudioError> {
-        let rate = if self.host.av.sample_rate.is_finite() && self.host.av.sample_rate > 0.0 {
-            self.host.av.sample_rate
-        } else {
-            f64::from(OUTPUT_HZ)
-        };
+        let rate = self.effective_audio_rate();
         self.sink.open(OUTPUT_HZ)?;
+        self.audio_rate = rate;
         self.resampler = Some(Resampler::new(rate, f64::from(OUTPUT_HZ)));
         Ok(())
     }
 
+    /// Tasa efectiva del core: `host.av.sample_rate` si es válida, si no 48 kHz.
+    fn effective_audio_rate(&self) -> f64 {
+        let rate = self.host.av.sample_rate;
+        if rate.is_finite() && rate > 0.0 {
+            rate
+        } else {
+            f64::from(OUTPUT_HZ)
+        }
+    }
+
+    /// Recrea el `Resampler` si `SET_SYSTEM_AV_INFO` cambió la frecuencia.
+    /// Conserva el ring de ALSA; sólo reinicia la tabla de resampleo.
+    pub fn sync_audio_rate(&mut self) {
+        let rate = self.effective_audio_rate();
+        if self.audio_rate != rate {
+            self.audio_rate = rate;
+            self.resampler = Some(Resampler::new(rate, f64::from(OUTPUT_HZ)));
+        }
+    }
+
     /// Drena las muestras del core, aplica DRC y las envía al ring de ALSA.
     pub fn pump_audio(&mut self, volume: u8, dt_scale: f64) {
+        self.sync_audio_rate();
         let samples = RetroCore::take_audio(self);
         if samples.is_empty() {
             return;
@@ -944,13 +1068,30 @@ impl LibretroCore {
 
 impl RetroCore for LibretroCore {
     fn load(&mut self, rom: &Path) -> Result<(), CoreError> {
-        let bytes = std::fs::read(rom)?;
+        let extension = rom
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(extension.as_str(), "zip" | "m3u")
+            && !self.host.core_info.supports_extension(&extension)
+        {
+            return Err(CoreError::Rom(format!(
+                "el core {} no declara soporte para .{}; extrae el contenido o usa otra ROM",
+                self.host.core_info.core_tag, extension
+            )));
+        }
         let path = CString::new(rom.to_string_lossy().as_bytes())
             .map_err(|e| CoreError::Rom(e.to_string()))?;
+        let bytes = content_bytes(rom, self.host.core_info.need_fullpath)?;
+        let (data, size) = match &bytes {
+            Some(bytes) => (bytes.as_ptr().cast(), bytes.len()),
+            None => (ptr::null(), 0),
+        };
         let info = GameInfo {
             path: path.as_ptr(),
-            data: bytes.as_ptr().cast(),
-            size: bytes.len(),
+            data,
+            size,
             meta: ptr::null(),
         };
         let _active = unsafe { Active::new(&mut self.host as *mut Host) };
@@ -1016,13 +1157,18 @@ impl RetroCore for LibretroCore {
     }
 
     fn serialize(&mut self) -> Result<Vec<u8>, CoreError> {
+        let (Some(size_fn), Some(serialize)) =
+            (self.host.api.serialize_size, self.host.api.serialize)
+        else {
+            return Err(CoreError::State);
+        };
         let _active = unsafe { Active::new(&mut self.host as *mut Host) };
-        let size = unsafe { (self.host.api.serialize_size)() };
+        let size = unsafe { size_fn() };
         if size == 0 {
             return Err(CoreError::State);
         }
         let mut state = vec![0u8; size];
-        if unsafe { (self.host.api.serialize)(state.as_mut_ptr().cast(), size) } {
+        if unsafe { serialize(state.as_mut_ptr().cast(), size) } {
             Ok(state)
         } else {
             Err(CoreError::State)
@@ -1030,8 +1176,11 @@ impl RetroCore for LibretroCore {
     }
 
     fn unserialize(&mut self, state: &[u8]) -> Result<(), CoreError> {
+        let Some(unserialize) = self.host.api.unserialize else {
+            return Err(CoreError::State);
+        };
         let _active = unsafe { Active::new(&mut self.host as *mut Host) };
-        if unsafe { (self.host.api.unserialize)(state.as_ptr().cast(), state.len()) } {
+        if unsafe { unserialize(state.as_ptr().cast(), state.len()) } {
             Ok(())
         } else {
             Err(CoreError::State)
@@ -1155,6 +1304,7 @@ mod tests {
             init: stub_void,
             deinit: stub_void,
             api_version: stub_version,
+            get_system_info: None,
             get_system_av_info: stub_av,
             set_environment: stub_env,
             set_video_refresh: stub_video,
@@ -1167,9 +1317,9 @@ mod tests {
             unload_game: stub_unload,
             reset: stub_reset,
             run: stub_run,
-            serialize_size: stub_size,
-            serialize: stub_serialize,
-            unserialize: stub_unserialize,
+            serialize_size: Some(stub_size),
+            serialize: Some(stub_serialize),
+            unserialize: Some(stub_unserialize),
             get_memory_data: Some(stub_memory),
             get_memory_size: Some(stub_memory_size),
             cheat_reset: None,
@@ -1181,12 +1331,238 @@ mod tests {
         Host::new(
             None,
             stub_api(),
+            CoreInfo::default(),
             Path::new("/tmp/system"),
             Path::new("/tmp/saves"),
             saved,
             false,
         )
         .unwrap()
+    }
+
+    fn stub_libretro_core(sample_rate: f64) -> LibretroCore {
+        let mut host = stub_host(&BTreeMap::new());
+        host.av.sample_rate = sample_rate;
+        LibretroCore {
+            host,
+            loaded: false,
+            sink: Sink::new(),
+            resampler: Some(Resampler::new(sample_rate, f64::from(OUTPUT_HZ))),
+            audio_rate: sample_rate,
+        }
+    }
+
+    #[test]
+    fn sync_audio_rate_recreates_resampler_on_frequency_change() {
+        let mut core = stub_libretro_core(44100.0);
+        assert_eq!(core.audio_rate, 44100.0);
+        assert!(core.resampler.is_some());
+
+        // `SET_SYSTEM_AV_INFO` altera la frecuencia del core.
+        core.host.av.sample_rate = 48000.0;
+        core.sync_audio_rate();
+        assert_eq!(core.audio_rate, 48000.0);
+        assert!(core.resampler.is_some());
+
+        // Sin cambio de frecuencia no se recrea (audio_rate ya coincide).
+        core.sync_audio_rate();
+        assert_eq!(core.audio_rate, 48000.0);
+        assert!(core.resampler.is_some());
+    }
+
+    #[test]
+    fn sync_audio_rate_falls_back_to_output_hz_for_invalid_rate() {
+        let mut core = stub_libretro_core(44100.0);
+        core.host.av.sample_rate = f64::NAN;
+        core.sync_audio_rate();
+        assert_eq!(core.audio_rate, f64::from(OUTPUT_HZ));
+        assert!(core.resampler.is_some());
+
+        core.host.av.sample_rate = -1.0;
+        core.audio_rate = 44100.0;
+        core.sync_audio_rate();
+        assert_eq!(core.audio_rate, f64::from(OUTPUT_HZ));
+    }
+
+    unsafe extern "C" fn test_set_eject(_ejected: bool) -> bool {
+        true
+    }
+    unsafe extern "C" fn test_get_eject() -> bool {
+        true
+    }
+    unsafe extern "C" fn test_get_index() -> c_uint {
+        7
+    }
+    unsafe extern "C" fn test_set_index(_index: c_uint) -> bool {
+        true
+    }
+    unsafe extern "C" fn test_get_num_images() -> c_uint {
+        3
+    }
+    unsafe extern "C" fn test_replace_image(_index: c_uint, _path: *const c_char) -> bool {
+        true
+    }
+    unsafe extern "C" fn test_add_image() -> bool {
+        true
+    }
+    unsafe extern "C" fn test_get_image_path(_index: c_uint, _s: *mut c_char, _len: usize) -> bool {
+        true
+    }
+
+    #[test]
+    fn environment_reports_av_bitmasks_language_and_overscan() {
+        let mut host = stub_host(&BTreeMap::new());
+        let _active = unsafe { Active::new(&mut host as *mut Host) };
+
+        let mut av: c_uint = 0;
+        assert!(unsafe {
+            environment(
+                ffi::GET_AUDIO_VIDEO_ENABLE,
+                (&mut av as *mut c_uint).cast::<c_void>(),
+            )
+        });
+        assert_eq!(av, ffi::AV_ENABLE_VIDEO | ffi::AV_ENABLE_AUDIO);
+
+        let mut masks = false;
+        assert!(unsafe {
+            environment(
+                ffi::GET_INPUT_BITMASKS,
+                (&mut masks as *mut bool).cast::<c_void>(),
+            )
+        });
+        assert!(masks);
+
+        let mut language: c_uint = 99;
+        assert!(unsafe {
+            environment(
+                ffi::GET_LANGUAGE,
+                (&mut language as *mut c_uint).cast::<c_void>(),
+            )
+        });
+        assert_eq!(language, 0);
+
+        let mut overscan = false;
+        assert!(unsafe {
+            environment(
+                ffi::GET_OVERSCAN,
+                (&mut overscan as *mut bool).cast::<c_void>(),
+            )
+        });
+        assert!(overscan);
+        assert!(unsafe {
+            environment(
+                ffi::SET_ROTATION,
+                (&mut language as *mut c_uint).cast::<c_void>(),
+            )
+        });
+        assert!(unsafe {
+            environment(
+                ffi::SET_SUPPORT_NO_GAME,
+                (&mut overscan as *mut bool).cast::<c_void>(),
+            )
+        });
+
+        let mut log = LogCallback { log: ptr::null() };
+        assert!(unsafe {
+            environment(
+                ffi::GET_LOG_INTERFACE,
+                (&mut log as *mut LogCallback).cast(),
+            )
+        });
+        assert!(!log.log.is_null());
+    }
+
+    #[test]
+    fn disk_control_callbacks_are_read_from_the_core() {
+        let mut host = stub_host(&BTreeMap::new());
+        let classic = DiskControlInterface {
+            set_eject_state: test_set_eject,
+            get_eject_state: test_get_eject,
+            get_image_index: test_get_index,
+            set_image_index: test_set_index,
+            get_num_images: test_get_num_images,
+            replace_image_index: test_replace_image,
+            add_image_index: test_add_image,
+        };
+        let mut buffer = classic;
+        {
+            let _active = unsafe { Active::new(&mut host as *mut Host) };
+            assert!(unsafe {
+                environment(
+                    ffi::SET_DISK_CONTROL_INTERFACE,
+                    (&mut buffer as *mut DiskControlInterface).cast::<c_void>(),
+                )
+            });
+        }
+        let stored = host.disk.unwrap();
+        assert_eq!(
+            stored.get_num_images as usize,
+            test_get_num_images as *const () as usize
+        );
+        assert!(stored.set_initial_image.is_none());
+
+        let ext = DiskControlExtInterface {
+            get_image_path: Some(test_get_image_path),
+            ..stored
+        };
+        let mut buffer = ext;
+        {
+            let _active = unsafe { Active::new(&mut host as *mut Host) };
+            assert!(unsafe {
+                environment(
+                    ffi::SET_DISK_CONTROL_EXT_INTERFACE,
+                    (&mut buffer as *mut DiskControlExtInterface).cast::<c_void>(),
+                )
+            });
+        }
+        assert_eq!(
+            host.disk.unwrap().get_image_path.map(|f| f as usize),
+            Some(test_get_image_path as *const () as usize)
+        );
+    }
+
+    #[test]
+    fn need_fullpath_does_not_read_the_rom_into_memory() {
+        let missing = Path::new("/tmp/start-player-need-fullpath-no-such-rom");
+        assert!(content_bytes(missing, true).unwrap().is_none());
+
+        let root = tempfile::tempdir().unwrap();
+        let rom = root.path().join("game.gba");
+        std::fs::write(&rom, b"rom").unwrap();
+        assert_eq!(content_bytes(&rom, false).unwrap(), Some(b"rom".to_vec()));
+    }
+
+    #[test]
+    fn declared_extensions_and_block_extract_gate_archives() {
+        let mut info = CoreInfo {
+            valid_extensions: "gba|zip".to_owned(),
+            ..CoreInfo::default()
+        };
+        assert!(info.supports_extension("zip"));
+        assert!(info.supports_extension("GBA"));
+        assert!(!info.supports_extension("m3u"));
+        info.valid_extensions.clear();
+        assert!(info.supports_extension("m3u"));
+        info.valid_extensions = "gba".to_owned();
+        info.block_extract = true;
+        assert!(info.supports_extension("m3u"));
+    }
+
+    #[test]
+    fn cores_without_save_states_still_open_but_report_state_error() {
+        let mut api = stub_api();
+        api.serialize_size = None;
+        api.serialize = None;
+        api.unserialize = None;
+        let mut core = stub_core(api);
+        assert!(matches!(
+            RetroCore::serialize(&mut core),
+            Err(CoreError::State)
+        ));
+        assert!(matches!(
+            RetroCore::unserialize(&mut core, &[1]),
+            Err(CoreError::State)
+        ));
     }
 
     unsafe fn get_variable(_host: &Host, key: &CStr) -> Option<String> {
@@ -1427,6 +1803,7 @@ mod tests {
             host: Host::new(
                 None,
                 api,
+                CoreInfo::default(),
                 Path::new("/tmp/system"),
                 Path::new("/tmp/saves"),
                 &BTreeMap::new(),
@@ -1436,6 +1813,7 @@ mod tests {
             loaded: false,
             sink: Sink::new(),
             resampler: None,
+            audio_rate: 0.0,
         }
     }
 

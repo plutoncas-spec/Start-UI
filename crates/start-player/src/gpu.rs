@@ -62,8 +62,21 @@ const GL_FRAMEBUFFER: GLenum = 0x8D40;
 const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 const GL_LINEAR: GLint = 0x2601;
+const GL_BLEND: GLenum = 0x0BE2;
+const GL_SRC_ALPHA: GLenum = 0x0302;
+const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 /// Límite de textura intermedia en el Mali del H700.
 const MAX_SHADER_TEXTURE: u32 = 2048;
+
+/// Overlay RGBA en coordenadas del panel, recortado a su rectángulo.
+/// Los bytes ya vienen en orden B,G,R,A porque el shader base invierte R/B.
+pub struct OsdOverlay<'a> {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: &'a [u8],
+}
 
 #[repr(C)]
 struct FbdevWindow { width: u16, height: u16 }
@@ -110,6 +123,10 @@ pub struct Gpu {
     tex: GLuint,
     tex_w: u32,
     tex_h: u32,
+    /// Segunda textura: OSD compuesto en GPU, sin escalar el frame dos veces.
+    osd_tex: GLuint,
+    osd_tex_w: u32,
+    osd_tex_h: u32,
     prog: GLuint,
     a_pos: GLint,
     a_uv: GLint,
@@ -173,6 +190,9 @@ pub struct Gpu {
     gl_delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint),
     gl_delete_buffers: unsafe extern "C" fn(GLsizei, *const GLuint),
     gl_pixel_storei: unsafe extern "C" fn(GLenum, GLint),
+    gl_enable: unsafe extern "C" fn(GLenum),
+    gl_disable: unsafe extern "C" fn(GLenum),
+    gl_blend_func: unsafe extern "C" fn(GLenum, GLenum),
     gl_finish: Option<unsafe extern "C" fn()>,
     gl_delete_program: Option<unsafe extern "C" fn(GLuint)>,
     // FBO para cadenas de shaders (GLES2 los incluye en el core).
@@ -273,6 +293,9 @@ impl Gpu {
             let gl_delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint) = gs!(b"glDeleteTextures\0");
             let gl_delete_buffers: unsafe extern "C" fn(GLsizei, *const GLuint) = gs!(b"glDeleteBuffers\0");
             let gl_pixel_storei: unsafe extern "C" fn(GLenum, GLint) = gs!(b"glPixelStorei\0");
+            let gl_enable: unsafe extern "C" fn(GLenum) = gs!(b"glEnable\0");
+            let gl_disable: unsafe extern "C" fn(GLenum) = gs!(b"glDisable\0");
+            let gl_blend_func: unsafe extern "C" fn(GLenum, GLenum) = gs!(b"glBlendFunc\0");
             let gl_finish: Option<unsafe extern "C" fn()> = sym::<unsafe extern "C" fn()>(&gles, b"glFinish\0").ok();
             let gl_delete_program: Option<unsafe extern "C" fn(GLuint)> = sym(&gles, b"glDeleteProgram\0").ok();
             let gl_gen_framebuffers: Option<unsafe extern "C" fn(GLsizei, *mut GLuint)> = sym(&gles, b"glGenFramebuffers\0").ok();
@@ -296,6 +319,14 @@ impl Gpu {
             gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             gl_pixel_storei(0x0CF5 /*UNPACK_ALIGNMENT*/, 1);
             let zero_tex = [0u32; 4];
+            gl_tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA as GLint, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero_tex.as_ptr().cast());
+            let mut osd_tex = 0u32;
+            gl_gen_textures(1, &mut osd_tex);
+            gl_bind_texture(GL_TEXTURE_2D, osd_tex);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             gl_tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA as GLint, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero_tex.as_ptr().cast());
 
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
@@ -332,9 +363,9 @@ impl Gpu {
             eprintln!("start-player: GPU EGL OK {}x{}", w, h);
             Ok(Gpu {
                 _egl: egl, _gles: gles, display, surface, context, win, w: w as u32, h: h as u32,
-                tex, tex_w: 0, tex_h: 0, prog, a_pos, a_uv, u_tex, u_bright, u_phosphor, u_temp, u_effect, temp: 0.0, front_scaling: 1, front_effect: 0, vbo, shader: None,
+                tex, tex_w: 0, tex_h: 0, osd_tex, osd_tex_w: 0, osd_tex_h: 0, prog, a_pos, a_uv, u_tex, u_bright, u_phosphor, u_temp, u_effect, temp: 0.0, front_scaling: 1, front_effect: 0, vbo, shader: None,
                 egl_get_display, egl_initialize, egl_bind_api, egl_choose_config, egl_create_window_surface, egl_create_context, egl_make_current, egl_swap_buffers, egl_swap_interval, egl_query_surface, egl_terminate,
-                gl_viewport, gl_clear_color, gl_clear, gl_gen_textures, gl_bind_texture, gl_tex_parameteri, gl_tex_image_2d, gl_tex_sub_image_2d, gl_create_shader, gl_shader_source, gl_compile_shader, gl_get_shaderiv, gl_create_program, gl_attach_shader, gl_link_program, gl_get_programiv, gl_use_program, gl_get_attrib_location, gl_get_uniform_location, gl_gen_buffers, gl_bind_buffer, gl_buffer_data, gl_enable_vertex_attrib_array, gl_vertex_attrib_pointer, gl_uniform1i, gl_uniform1f, gl_uniform2f, gl_uniform_matrix4fv, gl_active_texture, gl_draw_arrays, gl_delete_textures, gl_delete_buffers, gl_pixel_storei, gl_finish,
+                gl_viewport, gl_clear_color, gl_clear, gl_gen_textures, gl_bind_texture, gl_tex_parameteri, gl_tex_image_2d, gl_tex_sub_image_2d, gl_create_shader, gl_shader_source, gl_compile_shader, gl_get_shaderiv, gl_create_program, gl_attach_shader, gl_link_program, gl_get_programiv, gl_use_program, gl_get_attrib_location, gl_get_uniform_location, gl_gen_buffers, gl_bind_buffer, gl_buffer_data, gl_enable_vertex_attrib_array, gl_vertex_attrib_pointer, gl_uniform1i, gl_uniform1f, gl_uniform2f, gl_uniform_matrix4fv, gl_active_texture, gl_draw_arrays, gl_delete_textures, gl_delete_buffers, gl_pixel_storei, gl_enable, gl_disable, gl_blend_func, gl_finish,
                 gl_delete_program, gl_gen_framebuffers, gl_bind_framebuffer, gl_framebuffer_texture_2d, gl_check_framebuffer_status, gl_delete_framebuffers,
             })
         }
@@ -685,6 +716,259 @@ impl Gpu {
         }
     }
 
+    /// Devuelve `true` cuando hay una cadena de shaders instalada.
+    pub fn has_shader(&self) -> bool {
+        self.shader.is_some()
+    }
+
+    /// Dibuja el overlay del OSD recortado a su rectángulo sobre el framebuffer
+    /// actual, con mezcla alpha. `rgba` ya viene en B,G,R,A porque el programa
+    /// base (`self.prog`) invierte R/B al muestrear.
+    pub fn draw_osd_quad(&mut self, overlay: &OsdOverlay<'_>) {
+        let fw = self.w as f32;
+        let fh = self.h as f32;
+        if fw == 0.0 || fh == 0.0 || overlay.w == 0 || overlay.h == 0 {
+            return;
+        }
+        let l = (overlay.x as f32 / fw) * 2.0 - 1.0;
+        let r = ((overlay.x + overlay.w) as f32 / fw) * 2.0 - 1.0;
+        let t = 1.0 - (overlay.y as f32 / fh) * 2.0;
+        let b = 1.0 - ((overlay.y + overlay.h) as f32 / fh) * 2.0;
+        let verts: [f32; 16] = [l, b, 0., 1., r, b, 1., 1., l, t, 0., 0., r, t, 1., 0.];
+        unsafe {
+            // El OSD se posiciona en píxeles del panel completo: restaurar viewport.
+            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
+            (self.gl_enable)(GL_BLEND);
+            (self.gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.gl_use_program)(self.prog);
+            (self.gl_uniform1f)(self.u_bright, 1.0);
+            (self.gl_uniform1f)(self.u_phosphor, 0.0);
+            (self.gl_uniform1f)(self.u_temp, 0.0);
+            (self.gl_uniform1f)(self.u_effect, 0.0);
+            (self.gl_active_texture)(GL_TEXTURE0);
+            (self.gl_bind_texture)(GL_TEXTURE_2D, self.osd_tex);
+            if self.osd_tex_w != overlay.w || self.osd_tex_h != overlay.h {
+                (self.gl_tex_image_2d)(
+                    GL_TEXTURE_2D, 0, GL_RGBA as GLint, overlay.w as GLsizei, overlay.h as GLsizei,
+                    0, GL_RGBA, GL_UNSIGNED_BYTE, overlay.rgba.as_ptr().cast(),
+                );
+                self.osd_tex_w = overlay.w;
+                self.osd_tex_h = overlay.h;
+            } else {
+                (self.gl_tex_sub_image_2d)(
+                    GL_TEXTURE_2D, 0, 0, 0, overlay.w as GLsizei, overlay.h as GLsizei,
+                    GL_RGBA, GL_UNSIGNED_BYTE, overlay.rgba.as_ptr().cast(),
+                );
+            }
+            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+            (self.gl_buffer_data)(
+                GL_ARRAY_BUFFER, (verts.len() * 4) as isize, verts.as_ptr().cast(), GL_STATIC_DRAW,
+            );
+            (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
+            (self.gl_vertex_attrib_pointer)(
+                self.a_pos as GLuint, 2, GL_FLOAT, GL_FALSE, 16, ptr::null(),
+            );
+            (self.gl_enable_vertex_attrib_array)(self.a_uv as GLuint);
+            (self.gl_vertex_attrib_pointer)(
+                self.a_uv as GLuint, 2, GL_FLOAT, GL_FALSE, 16, 8usize as *const c_void,
+            );
+            (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (self.gl_disable)(GL_BLEND);
+        }
+    }
+
+    /// Como `present_with_active_shader` pero, cuando hay OSD visible, lo
+    /// compone en GPU sobre el frame ya procesado por el shader (o el camino
+    /// simple) y hace un solo `eglSwapBuffers`. Sin escalar el frame dos veces.
+    pub fn present_with_active_shader_and_osd(
+        &mut self,
+        src: &[u32],
+        sw: u32,
+        sh: u32,
+        aspect: f32,
+        overlay: Option<&OsdOverlay<'_>>,
+    ) {
+        if sw == 0 || sh == 0 || src.len() < sw as usize * sh as usize {
+            return;
+        }
+        let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, self.w, self.h);
+        unsafe {
+            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
+            (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
+            (self.gl_clear)(GL_COLOR_BUFFER_BIT);
+            (self.gl_bind_texture)(GL_TEXTURE_2D, self.tex);
+            if self.tex_w != sw || self.tex_h != sh {
+                (self.gl_tex_image_2d)(
+                    GL_TEXTURE_2D, 0, GL_RGBA as GLint, sw as GLsizei, sh as GLsizei,
+                    0, GL_RGBA, GL_UNSIGNED_BYTE, src.as_ptr().cast(),
+                );
+                self.tex_w = sw;
+                self.tex_h = sh;
+            } else {
+                (self.gl_tex_sub_image_2d)(
+                    GL_TEXTURE_2D, 0, 0, 0, sw as GLsizei, sh as GLsizei,
+                    GL_RGBA, GL_UNSIGNED_BYTE, src.as_ptr().cast(),
+                );
+            }
+            let l = (x0 / self.w as f32) * 2.0 - 1.0;
+            let r = ((x0 + rw) / self.w as f32) * 2.0 - 1.0;
+            let t = 1.0 - (y0 / self.h as f32) * 2.0;
+            let b = 1.0 - ((y0 + rh) / self.h as f32) * 2.0;
+            let verts: [f32; 16] = [l, b, 0., 1., r, b, 1., 1., l, t, 0., 0., r, t, 1., 0.];
+            if let Some(chain) = self.shader.as_mut() {
+                // Cadena de shaders: renderiza a los FBOs y al framebuffer por defecto.
+                let mut input = self.tex;
+                let mut input_w = sw;
+                let mut input_h = sh;
+                let out_w = rw.max(1.0) as u32;
+                let out_h = rh.max(1.0) as u32;
+                let bind_fb = self.gl_bind_framebuffer.expect("FBO available when shader is set");
+                let attach_fb =
+                    self.gl_framebuffer_texture_2d.expect("FBO available when shader is set");
+                let check_fb =
+                    self.gl_check_framebuffer_status.expect("FBO available when shader is set");
+                let last_index = chain.passes.len() - 1;
+                for index in 0..=last_index {
+                    let last = index == last_index;
+                    let (target_w, target_h) = if last {
+                        (out_w, out_h)
+                    } else {
+                        let scale = chain.passes[index].scale.max(1);
+                        (
+                            (input_w.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
+                            (input_h.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
+                        )
+                    };
+                    if !last {
+                        let texture = chain.textures[index];
+                        if chain.sizes[index] != (target_w, target_h) {
+                            (self.gl_bind_texture)(GL_TEXTURE_2D, texture);
+                            (self.gl_tex_image_2d)(
+                                GL_TEXTURE_2D, 0, GL_RGBA as GLint,
+                                target_w as GLsizei, target_h as GLsizei, 0, GL_RGBA,
+                                GL_UNSIGNED_BYTE, ptr::null(),
+                            );
+                            chain.sizes[index] = (target_w, target_h);
+                        }
+                        bind_fb(GL_FRAMEBUFFER, chain.fbos[index]);
+                        attach_fb(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+                        if check_fb(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                            bind_fb(GL_FRAMEBUFFER, 0);
+                            (self.gl_use_program)(self.prog);
+                            if let Some(ov) = overlay {
+                                self.draw_osd_quad(ov);
+                            }
+                            if let Some(gl_finish) = self.gl_finish {
+                                gl_finish();
+                            }
+                            (self.egl_swap_buffers)(self.display, self.surface);
+                            return;
+                        }
+                        (self.gl_viewport)(0, 0, target_w as GLint, target_h as GLint);
+                    } else {
+                        bind_fb(GL_FRAMEBUFFER, 0);
+                        (self.gl_viewport)(
+                            x0 as GLint, y0 as GLint, rw as GLint, rh as GLint,
+                        );
+                    }
+                    let program = &chain.passes[index];
+                    (self.gl_use_program)(program.program);
+                    set_uniform2f(self.gl_uniform2f, program.output_size, out_w as f32, out_h as f32);
+                    set_uniform2f(self.gl_uniform2f, program.texture_size, input_w as f32, input_h as f32);
+                    set_uniform2f(
+                        self.gl_uniform2f, program.input_size, sw as f32, sh as f32,
+                    );
+                    if program.frame_count >= 0 {
+                        if program.frame_count_int {
+                            (self.gl_uniform1i)(
+                                program.frame_count, chain.frame_count as GLint,
+                            );
+                        } else {
+                            (self.gl_uniform1f)(
+                                program.frame_count, chain.frame_count as f32,
+                            );
+                        }
+                    }
+                    if program.bright >= 0 {
+                        (self.gl_uniform1f)(program.bright, 1.0);
+                    }
+                    if program.temp >= 0 {
+                        (self.gl_uniform1f)(program.temp, self.temp);
+                    }
+                    for (_, location, value) in &program.params {
+                        if *location >= 0 {
+                            (self.gl_uniform1f)(*location, *value);
+                        }
+                    }
+                    (self.gl_active_texture)(GL_TEXTURE0);
+                    (self.gl_bind_texture)(GL_TEXTURE_2D, input);
+                    let pass_verts: [f32; 16] =
+                        [-1., -1., 0., 1., 1., -1., 1., 1., -1., 1., 0., 0., 1., 1., 1., 0.];
+                    (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+                    (self.gl_buffer_data)(
+                        GL_ARRAY_BUFFER,
+                        (pass_verts.len() * 4) as isize,
+                        pass_verts.as_ptr().cast(),
+                        GL_STATIC_DRAW,
+                    );
+                    if program.a_pos >= 0 {
+                        (self.gl_enable_vertex_attrib_array)(program.a_pos as GLuint);
+                        (self.gl_vertex_attrib_pointer)(
+                            program.a_pos as GLuint, 2, GL_FLOAT, GL_FALSE, 16, ptr::null(),
+                        );
+                    }
+                    if program.a_uv >= 0 {
+                        (self.gl_enable_vertex_attrib_array)(program.a_uv as GLuint);
+                        (self.gl_vertex_attrib_pointer)(
+                            program.a_uv as GLuint, 2, GL_FLOAT, GL_FALSE, 16,
+                            8usize as *const c_void,
+                        );
+                    }
+                    (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                    if !last {
+                        input = chain.textures[index];
+                        input_w = target_w;
+                        input_h = target_h;
+                    }
+                }
+                bind_fb(GL_FRAMEBUFFER, 0);
+                (self.gl_use_program)(self.prog);
+                (self.gl_uniform1f)(self.u_bright, 1.0);
+                (self.gl_uniform1f)(self.u_phosphor, 0.0);
+                chain.frame_count = chain.frame_count.wrapping_add(1);
+            } else {
+                // Camino simple sin shaders: un solo pase al rectángulo destino.
+                (self.gl_uniform1f)(self.u_bright, 1.0);
+                (self.gl_uniform1f)(self.u_phosphor, 0.0);
+                (self.gl_uniform1f)(self.u_temp, self.temp);
+                (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
+                (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+                (self.gl_buffer_data)(
+                    GL_ARRAY_BUFFER,
+                    (verts.len() * 4) as isize,
+                    verts.as_ptr().cast(),
+                    GL_STATIC_DRAW,
+                );
+                (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
+                (self.gl_vertex_attrib_pointer)(
+                    self.a_pos as GLuint, 2, GL_FLOAT, GL_FALSE, 16, ptr::null(),
+                );
+                (self.gl_enable_vertex_attrib_array)(self.a_uv as GLuint);
+                (self.gl_vertex_attrib_pointer)(
+                    self.a_uv as GLuint, 2, GL_FLOAT, GL_FALSE, 16, 8usize as *const c_void,
+                );
+                (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            }
+            if let Some(ov) = overlay {
+                self.draw_osd_quad(ov);
+            }
+            if let Some(gl_finish) = self.gl_finish {
+                gl_finish();
+            }
+            (self.egl_swap_buffers)(self.display, self.surface);
+        }
+    }
+
     /// Presenta textura con rectángulo destino explícito (coords píxel panel).
     /// Usado por transiciones CRT (ancho fijo, altura animada) en GPU.
     #[allow(clippy::too_many_arguments)]
@@ -742,6 +1026,7 @@ impl Gpu {
         self.clear_shader();
         unsafe {
             (self.gl_delete_textures)(1, &self.tex);
+            (self.gl_delete_textures)(1, &self.osd_tex);
             (self.gl_delete_buffers)(1, &self.vbo);
             (self.egl_make_current)(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             (self.egl_terminate)(self.display);

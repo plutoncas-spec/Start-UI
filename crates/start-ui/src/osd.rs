@@ -158,7 +158,7 @@ fn osd_top() -> i32 {
 /// icono de temperatura. El
 /// borde derecho sigue a 16 px de la pantalla y el superior a 20 px de la
 /// batería.
-pub(crate) fn osd_rect(layout: &crate::layout::Layout) -> Rect {
+pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
     let wide = osd_widest_icon_silhouette();
     let tall = osd_reference_icon_silhouette();
     debug_assert_eq!(

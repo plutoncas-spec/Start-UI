@@ -13,7 +13,13 @@ use crate::core::CoreError;
 pub const API_VERSION: c_uint = 1;
 
 // RETRO_ENVIRONMENT_*
+pub const RETRO_ENVIRONMENT_EXPERIMENTAL: c_uint = 0x10000;
+pub const SET_ROTATION: c_uint = 1;
+pub const GET_OVERSCAN: c_uint = 2;
 pub const GET_CAN_DUPE: c_uint = 3;
+pub const SET_MESSAGE: c_uint = 6;
+pub const SHUTDOWN: c_uint = 7;
+pub const SET_SUPPORT_NO_GAME: c_uint = 18;
 pub const GET_SYSTEM_DIRECTORY: c_uint = 9;
 pub const SET_PIXEL_FORMAT: c_uint = 10;
 pub const SET_DISK_CONTROL_INTERFACE: c_uint = 13;
@@ -25,9 +31,17 @@ pub const SET_CONTROLLER_INFO: c_uint = 35;
 pub const GET_RUMBLE_INTERFACE: c_uint = 23;
 pub const GET_LOG_INTERFACE: c_uint = 27;
 pub const GET_SAVE_DIRECTORY: c_uint = 31;
+pub const GET_LANGUAGE: c_uint = 39;
+/// `47 | RETRO_ENVIRONMENT_EXPERIMENTAL`: corrige la corrupción de gráficos al
+/// cargar save states en FBNeo (ver `ma_environment.c`).
+pub const GET_AUDIO_VIDEO_ENABLE: c_uint = 47 | RETRO_ENVIRONMENT_EXPERIMENTAL;
+pub const GET_INPUT_BITMASKS: c_uint = 51 | RETRO_ENVIRONMENT_EXPERIMENTAL;
+pub const AV_ENABLE_VIDEO: c_uint = 1 << 0;
+pub const AV_ENABLE_AUDIO: c_uint = 1 << 1;
 pub const SET_SYSTEM_AV_INFO: c_uint = 32;
 pub const SET_GEOMETRY: c_uint = 37;
 pub const GET_DISK_CONTROL_INTERFACE_VERSION: c_uint = 57;
+pub const SET_DISK_CONTROL_EXT_INTERFACE: c_uint = 58;
 pub const SET_AUDIO_BUFFER_STATUS_CALLBACK: c_uint = 62;
 
 // Core Options. Se mantienen los números clásicos (45..55) y los modernos
@@ -98,6 +112,18 @@ pub struct ControllerDescription {
 pub struct ControllerInfo {
     pub types: *const ControllerDescription,
     pub num_types: c_uint,
+}
+
+/// `retro_system_info`: ficha técnica del core, leída antes de `retro_init`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SystemInfo {
+    pub library_name: *const c_char,
+    pub library_version: *const c_char,
+    /// Lista de extensiones separadas por `|`, p. ej. `gba|gb|zip`.
+    pub valid_extensions: *const c_char,
+    pub need_fullpath: bool,
+    pub block_extract: bool,
 }
 
 #[repr(C)]
@@ -265,18 +291,69 @@ pub struct LogCallback {
     pub log: *const c_void,
 }
 
-pub type DiskCountFn = unsafe extern "C" fn() -> c_uint;
-pub type DiskNameFn = unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool;
-pub type DiskOpenFn = unsafe extern "C" fn(c_uint) -> bool;
-pub type DiskCloseFn = unsafe extern "C" fn() -> bool;
+pub type DiskSetEjectFn = unsafe extern "C" fn(bool) -> bool;
+pub type DiskGetEjectFn = unsafe extern "C" fn() -> bool;
+pub type DiskGetIndexFn = unsafe extern "C" fn() -> c_uint;
+pub type DiskSetIndexFn = unsafe extern "C" fn(c_uint) -> bool;
+pub type DiskGetNumImagesFn = unsafe extern "C" fn() -> c_uint;
+pub type DiskReplaceImageFn = unsafe extern "C" fn(c_uint, *const c_char) -> bool;
+pub type DiskAddImageFn = unsafe extern "C" fn() -> bool;
+pub type DiskSetInitialImageFn = unsafe extern "C" fn(c_uint, *const c_char) -> bool;
+pub type DiskGetImagePathFn = unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool;
+pub type DiskGetImageLabelFn = unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool;
 
+/// `retro_disk_control_callback` (ABI clásica, 7 callbacks).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DiskControlInterface {
-    pub get_num_disks: DiskCountFn,
-    pub get_disk_name: DiskNameFn,
-    pub open_disk: DiskOpenFn,
-    pub close_disk: DiskCloseFn,
+    pub set_eject_state: DiskSetEjectFn,
+    pub get_eject_state: DiskGetEjectFn,
+    pub get_image_index: DiskGetIndexFn,
+    pub set_image_index: DiskSetIndexFn,
+    pub get_num_images: DiskGetNumImagesFn,
+    pub replace_image_index: DiskReplaceImageFn,
+    pub add_image_index: DiskAddImageFn,
+}
+
+/// `retro_disk_control_ext_callback`: los tres últimos callbacks son opcionales.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DiskControlExtInterface {
+    pub set_eject_state: DiskSetEjectFn,
+    pub get_eject_state: DiskGetEjectFn,
+    pub get_image_index: DiskGetIndexFn,
+    pub set_image_index: DiskSetIndexFn,
+    pub get_num_images: DiskGetNumImagesFn,
+    pub replace_image_index: DiskReplaceImageFn,
+    pub add_image_index: DiskAddImageFn,
+    pub set_initial_image: Option<DiskSetInitialImageFn>,
+    pub get_image_path: Option<DiskGetImagePathFn>,
+    pub get_image_label: Option<DiskGetImageLabelFn>,
+}
+
+impl From<DiskControlInterface> for DiskControlExtInterface {
+    fn from(classic: DiskControlInterface) -> Self {
+        Self {
+            set_eject_state: classic.set_eject_state,
+            get_eject_state: classic.get_eject_state,
+            get_image_index: classic.get_image_index,
+            set_image_index: classic.set_image_index,
+            get_num_images: classic.get_num_images,
+            replace_image_index: classic.replace_image_index,
+            add_image_index: classic.add_image_index,
+            set_initial_image: None,
+            get_image_path: None,
+            get_image_label: None,
+        }
+    }
+}
+
+/// `retro_message` (formato clásico).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Message {
+    pub msg: *const c_char,
+    pub frames: c_uint,
 }
 
 pub type EnvironmentFn = unsafe extern "C" fn(c_uint, *mut c_void) -> bool;
@@ -291,12 +368,15 @@ pub type CheatSetFn = unsafe extern "C" fn(c_uint, bool, *const c_char);
 /// Símbolos `retro_*` que usa el frontend. La biblioteca debe vivir mientras se
 /// usen estos punteros; `LibretroCore` la mantiene en `Host`.
 ///
-/// Cheats y memoria son opcionales: la mayoría de cores los exporta, pero un
-/// core mínimo puede prescindir de ellos sin impedir la carga del juego.
+/// Cheats, memoria, información del sistema y guardado de estados son
+/// opcionales: la mayoría de cores los exporta, pero un core mínimo puede
+/// prescindir de ellos sin impedir la carga del juego.
 pub struct Api {
     pub init: unsafe extern "C" fn(),
     pub deinit: unsafe extern "C" fn(),
     pub api_version: unsafe extern "C" fn() -> c_uint,
+    /// `None` si el core no expone su ficha técnica; se asume `need_fullpath=false`.
+    pub get_system_info: Option<unsafe extern "C" fn(*mut SystemInfo)>,
     pub get_system_av_info: unsafe extern "C" fn(*mut SystemAvInfo),
     pub set_environment: unsafe extern "C" fn(EnvironmentFn),
     pub set_video_refresh: unsafe extern "C" fn(VideoRefreshFn),
@@ -309,9 +389,10 @@ pub struct Api {
     pub unload_game: unsafe extern "C" fn(),
     pub reset: unsafe extern "C" fn(),
     pub run: unsafe extern "C" fn(),
-    pub serialize_size: unsafe extern "C" fn() -> usize,
-    pub serialize: unsafe extern "C" fn(*mut c_void, usize) -> bool,
-    pub unserialize: unsafe extern "C" fn(*const c_void, usize) -> bool,
+    /// Save states opcionales: sin ellos el juego arranca, pero no hay `resume.state`.
+    pub serialize_size: Option<unsafe extern "C" fn() -> usize>,
+    pub serialize: Option<unsafe extern "C" fn(*mut c_void, usize) -> bool>,
+    pub unserialize: Option<unsafe extern "C" fn(*const c_void, usize) -> bool>,
     /// `None` cuando el core no implementa cheats (Fase F).
     pub cheat_reset: Option<unsafe extern "C" fn()>,
     pub cheat_set: Option<CheatSetFn>,
@@ -343,6 +424,7 @@ impl Api {
             init: get!("retro_init"),
             deinit: get!("retro_deinit"),
             api_version: get!("retro_api_version"),
+            get_system_info: optional!("retro_get_system_info"),
             get_system_av_info: get!("retro_get_system_av_info"),
             set_environment: get!("retro_set_environment"),
             set_video_refresh: get!("retro_set_video_refresh"),
@@ -355,9 +437,9 @@ impl Api {
             unload_game: get!("retro_unload_game"),
             reset: get!("retro_reset"),
             run: get!("retro_run"),
-            serialize_size: get!("retro_serialize_size"),
-            serialize: get!("retro_serialize"),
-            unserialize: get!("retro_unserialize"),
+            serialize_size: optional!("retro_serialize_size"),
+            serialize: optional!("retro_serialize"),
+            unserialize: optional!("retro_unserialize"),
             get_memory_data: optional!("retro_get_memory_data"),
             get_memory_size: optional!("retro_get_memory_size"),
             cheat_reset: optional!("retro_cheat_reset"),
