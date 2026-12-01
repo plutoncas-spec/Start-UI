@@ -72,7 +72,7 @@ use start_platform::governor::{self, CpuMode};
 use start_platform::system::{self, PowerAction};
 use start_platform::{set_system_volume, Hal, LinuxHal};
 use start_ui::{
-    decode_scaled_png, draw_osd, render_in_game, render_power_screen, CoverImage, InGameMenu,
+    decode_scaled_png, render_in_game, render_power_screen, CoverImage, InGameMenu,
     Layout, CHEATS_EMPTY_LABEL, IN_GAME_ITEMS, POWER_ITEMS, SETTINGS_ITEMS, SHADERS_EMPTY_LABEL,
     VALUE_OFF, VALUE_ON,
 };
@@ -1499,7 +1499,7 @@ pub fn run(
             menu.options = options_view.as_ref();
             render_in_game(&mut game_frame, text, &menu, &layout);
             if let Some((kind, value)) = ui.osd.visible(now) {
-                draw_osd(&mut game_frame, &layout, kind, value);
+                start_ui::draw_osd(&mut game_frame, &layout, kind, value);
             }
             game_frame.apply_color_temperature(ui.status.color_temperature);
             if let Some(device) = presenter.as_mut() {
@@ -1557,7 +1557,7 @@ pub fn run(
                     } else {
                         // CPU/fallback sin shader: ruta directa, OSD dibujado en CPU.
                         crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
-                        draw_osd(&mut game_frame, &layout, kind, value);
+                        start_ui::draw_osd(&mut game_frame, &layout, kind, value);
                         let screen_aspect = game_frame.width() as f32 / game_frame.height() as f32;
                         g.present_with_active_shader(
                             game_frame.pixels(),
@@ -1573,7 +1573,7 @@ pub fn run(
             } else {
                 crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
                 if let Some((kind, value)) = osd {
-                    draw_osd(&mut game_frame, &layout, kind, value);
+                    start_ui::draw_osd(&mut game_frame, &layout, kind, value);
                 }
                 game_frame.apply_color_temperature(ui.status.color_temperature);
                 if let Some(device) = presenter.as_mut() {
@@ -2585,33 +2585,24 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
     }
 
     // Técnica de doble pase (negro/blanco) para extraer alpha del OSD.
-    // 1. Dibujar OSD sobre fondo negro puro → píxeles = color * alpha
-    // 2. Dibujar OSD sobre fondo blanco puro → píxeles = color * alpha + (1 - alpha)
-    // 3. alpha = white - black (por componente, max)
-    // 4. color = black / alpha
-    let full_w = layout.width.max(1) as u32;
-    let full_h = layout.height.max(1) as u32;
-
-    let mut fb_black = Framebuffer::new(full_w, full_h);
-    fb_black.clear(Color::BLACK);
-    draw_osd(&mut fb_black, layout, kind, value);
-
-    let mut fb_white = Framebuffer::new(full_w, full_h);
-    fb_white.clear(Color(0xFFFFFF));
-    draw_osd(&mut fb_white, layout, kind, value);
-
-    let black_full = fb_black.pixels();
-    let white_full = fb_white.pixels();
+    // SOLO se asignan/suben w*h píxeles del sub-rectángulo osd_rect recortado,
+    // nunca un framebuffer RGBA de pantalla completa (720x480) por frame.
     let count = (w * h) as usize;
     let mut rgba = Vec::with_capacity(count * 4);
-    let fw_usize = full_w as usize;
-    let x_usize = x as usize;
-    let y_usize = y as usize;
+    // framebuffers CPU recortados a w x h (no fullscreen).
+    let mut fb_black = Framebuffer::new(w, h);
+    fb_black.clear(Color::BLACK);
+    start_ui::draw_osd(&mut fb_black, layout, kind, value);
+    let mut fb_white = Framebuffer::new(w, h);
+    fb_white.clear(Color(0xFFFFFF));
+    start_ui::draw_osd(&mut fb_white, layout, kind, value);
+    let black_full = fb_black.pixels();
+    let white_full = fb_white.pixels();
     let w_usize = w as usize;
     let h_usize = h as usize;
     for row in 0..h_usize {
         for col in 0..w_usize {
-            let idx = (y_usize + row) * fw_usize + (x_usize + col);
+            let idx = row * w_usize + col;
             let b = black_full[idx];
             let w = white_full[idx];
             // Extraer componentes RGB de 24-bit (0xRRGGBB)

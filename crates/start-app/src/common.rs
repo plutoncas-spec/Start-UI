@@ -1044,8 +1044,6 @@ impl Session {
                         let mut snap = self.hal.snapshot();
                         snap.color_temperature = self.settings.color_temperature;
                         self.state.status = snap;
-                        let label = if on { "WiFi enabled" } else { "WiFi disabled" };
-                        self.state.osd.show_message(label, Instant::now());
                         // Entering the network list while Wi-Fi was off starts
                         // the radio first; scan once it is actually up.
                         if on
@@ -1058,10 +1056,6 @@ impl Session {
                         log::warn!("cannot switch Wi-Fi to {on}: {message}");
                         // Keep the saved intent: `refresh_status` retries with
                         // backoff instead of silently swallowing the error.
-                        self.state.osd.show_message(
-                            format!("WiFi failed: {message}"),
-                            Instant::now(),
-                        );
                     }
                     self.state.dirty = true;
                 }
@@ -1072,7 +1066,6 @@ impl Session {
                     self.wifi_job = Some(WifiJob::Toggle(rx));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.state.osd.show_message("WiFi failed: worker stopped", Instant::now());
                     self.state.dirty = true;
                 }
             },
@@ -1373,7 +1366,7 @@ impl Session {
         self.start_wifi_job(on, true, false);
     }
 
-    fn start_wifi_job(&mut self, on: bool, announce: bool, force: bool) {
+    fn start_wifi_job(&mut self, on: bool, _announce: bool, force: bool) {
         if self.wifi_job.is_some() {
             return;
         }
@@ -1386,10 +1379,6 @@ impl Session {
         self.state.wifi_intent = on;
         self.save_settings();
         self.state.dirty = true;
-        if announce {
-            let label = if on { "Enabling WiFi..." } else { "Disabling WiFi..." };
-            self.state.osd.show_message(label, Instant::now());
-        }
 
         let (tx, rx) = mpsc::channel();
         self.wifi_job = Some(WifiJob::Toggle(rx));
@@ -1411,9 +1400,6 @@ impl Session {
         if let Err(error) = spawned {
             self.wifi_job = None;
             log::warn!("cannot start Wi-Fi worker: {error}");
-            self.state
-                .osd
-                .show_message(format!("WiFi failed: {error}"), Instant::now());
         }
     }
 
@@ -2469,7 +2455,7 @@ mod tests {
     }
 
     #[test]
-    fn wifi_failure_keeps_the_intent_and_reports_it_in_the_osd() {
+    fn wifi_failure_keeps_the_intent_without_an_osd_toast() {
         let (_dir, mut session) = session();
         let now = Instant::now();
         session.settings.wifi = true;
@@ -2487,10 +2473,7 @@ mod tests {
         assert!(session.settings.wifi, "the requested intent survives a failure");
         assert!(session.state.wifi_intent);
         assert!(session.wifi_job.is_none());
-        assert_eq!(
-            session.state.osd.message(now),
-            Some("WiFi failed: rfkill did not confirm")
-        );
+        assert_eq!(session.state.osd.message(now), None);
     }
 
     #[test]
@@ -2513,7 +2496,7 @@ mod tests {
         assert_eq!(session.wifi_retries, 0);
         assert_eq!(session.wifi_retry_at, None);
         assert_eq!(session.state.status.wifi, Some(false));
-        assert_eq!(session.state.osd.message(now), Some("WiFi disabled"));
+        assert_eq!(session.state.osd.message(now), None);
     }
 
     #[test]

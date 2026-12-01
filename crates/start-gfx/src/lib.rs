@@ -14,9 +14,10 @@ pub mod text;
 pub use color::{Color, INNER_SHADOW};
 pub use framebuffer::Framebuffer;
 pub use icons::{
-    draw_icon_24, draw_icon_24_styled, icon_fill_ink, icon_ink, icon_scale_for_text_height, IconInk,
+    ICON_VOLUME_PNG, ICON_BRIGHTNESS_PNG, ICON_TEMP_PNG, ICON_WIFI_PNG, ICON_BT_PNG, RgbaIcon, rgba_icon,
+    draw_icon_24, draw_icon_24_alpha, draw_icon_24_styled, draw_rgba_icon, draw_icon_alpha_18, icon_fill_ink, icon_fill_ink_alpha, icon_ink, icon_ink_alpha, icon_ink_alpha_18, icon_scale_for_text_height, IconInk,
     ICON_BLUETOOTH_24, ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_LOCK_24, ICON_VOLUME_24,
-    ICON_WIFI_24, ICON_NATIVE_HEIGHT,
+    ICON_WIFI_24, ICON_NATIVE_HEIGHT, ICON_VOLUME_18_ALPHA, ICON_COLOR_TEMP_18_ALPHA, ICON_BRIGHTNESS_18_ALPHA,
 };
 pub use rect::Rect;
 pub use text::{

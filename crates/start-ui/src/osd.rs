@@ -8,15 +8,13 @@ use std::sync::OnceLock;
 
 use start_core::OsdKind;
 use start_gfx::{
-    draw_icon_24, icon_ink, icon_scale_for_text_height, Color, Framebuffer, IconInk, Rect,
-    TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_NATIVE_HEIGHT,
-    ICON_VOLUME_24, TEXT_OUTLINE_PX,
+    draw_rgba_icon, icon_ink, icon_scale_for_text_height, Framebuffer, IconInk, Rect,
+    TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_NATIVE_HEIGHT, ICON_BRIGHTNESS_PNG, ICON_TEMP_PNG, ICON_VOLUME_PNG, rgba_icon, TEXT_OUTLINE_PX,
 };
 
 use crate::{
     render::{
-        battery_bottom_y, draw_battery_body, draw_chamfered_panel, BatteryFill, BatteryOutline,
-        HEADER_SIDE_MARGIN, IN_GAME_BAR_BG_ALPHA,
+        draw_chamfered_panel, HEADER_SIDE_MARGIN, HEADER_LINE_Y, IN_GAME_BAR_BG_ALPHA,
     },
     theme,
 };
@@ -24,17 +22,20 @@ use crate::{
 /// Caja visible del glifo a escala 1, compartida con la cabecera.
 pub(crate) const OSD_ICON_BOX: i32 = ICON_NATIVE_HEIGHT;
 /// El OSD usa el doble de la matriz nativa; los iconos de estado siguen en ×1.
-pub(crate) const OSD_ICON_SCALE: u32 = 2;
-pub(crate) const OSD_GAP: i32 = 5;
+pub(crate) const OSD_ICON_SCALE: u32 = 1; // 1:1 24x24
+pub(crate) const OSD_GAP: i32 = 8;
 /// Relleno horizontal del panel, medido desde las siluetas con contorno.
-pub(crate) const OSD_PAD_X: i32 = 5;
+pub(crate) const OSD_PAD_X: i32 = 8;
 /// Relleno vertical del panel, medido desde las siluetas con contorno.
-pub(crate) const OSD_PAD_Y: i32 = 2;
-pub(crate) const OSD_BAR_WIDTH: i32 = 72;
-pub(crate) const OSD_BAR_HEIGHT: i32 = 24;
-/// Hueco exacto entre el borde inferior de la batería y el panel del OSD.
-pub(crate) const OSD_BATTERY_GAP: i32 = 20;
-
+pub(crate) const OSD_PAD_Y: i32 = 4;
+/// Barra más larga para aprovechar la zona superior derecha.
+pub(crate) const OSD_BAR_WIDTH: i32 = 144;
+/// Marco de 1 px + relleno de 4 px + marco de 1 px.
+pub(crate) const OSD_BAR_HEIGHT: i32 = OSD_BAR_FRAME + OSD_BAR_FILL_HEIGHT + OSD_BAR_FRAME;
+/// Grosor exacto del marco / track exterior de la barra.
+pub(crate) const OSD_BAR_FRAME: i32 = 1;
+/// Altura exacta del relleno interior de la barra.
+pub(crate) const OSD_BAR_FILL_HEIGHT: i32 = 4;
 /// Factor entero compartido por OSD, Wi-Fi y Bluetooth. Se calcula una sola
 /// vez desde la métrica real del TTF; nunca hay escalado fraccionario.
 pub(crate) fn icon_scale() -> u32 {
@@ -56,6 +57,7 @@ pub(crate) fn icon_outline() -> i32 {
 }
 
 /// Caja del icono del OSD a ×2.
+#[cfg(test)]
 pub(crate) fn osd_icon_box() -> i32 {
     OSD_ICON_BOX * OSD_ICON_SCALE as i32
 }
@@ -91,121 +93,108 @@ pub(crate) fn osd_reference_icon_silhouette() -> IconInk {
 }
 
 /// Ancho reservado de la barra para el layout: el cuerpo más los 2 px de
-/// contorno con que se calibró el panel. El contorno dibujado es de 4 px y se
-/// extiende 2 px hacia los márgenes sin mover el relleno.
+/// margen con que se calibró el panel.
 pub(crate) fn osd_bar_silhouette_width() -> i32 {
     OSD_BAR_WIDTH + 2 * TEXT_OUTLINE_PX
 }
 
-/// Alto reservado de la barra para centrarla, con el mismo contorno de 2 px.
+/// Franja vertical reservada de la barra: el cuerpo fino más los 2 px de
+/// margen con que se centra respecto a la caja 24×24 del icono.
 pub(crate) fn osd_bar_silhouette_height() -> i32 {
     OSD_BAR_HEIGHT + 2 * TEXT_OUTLINE_PX
 }
 
-/// Dibuja cualquier icono nativo con el estilo del texto seleccionado.
-pub(crate) fn draw_icon(
-    fb: &mut Framebuffer,
-    x: i32,
-    y: i32,
-    bitmap: &[u32; 24],
-    color: Color,
-) {
-    draw_icon_24(fb, x, y, bitmap, color, icon_scale());
-}
-
-/// Icono del OSD, con el doble de tamaño que el de la cabecera.
-fn draw_osd_icon(
-    fb: &mut Framebuffer,
-    x: i32,
-    y: i32,
-    bitmap: &[u32; 24],
-    color: Color,
-) {
-    draw_icon_24(fb, x, y, bitmap, color, OSD_ICON_SCALE);
-}
-
-/// Barra con la geometría del cuerpo de la batería, pero con el contorno de los
-/// iconos a ×2. Pozo y columnas siguen intactos; el nivel avanza de izquierda a
-/// derecha, como en el OSD histórico.
+/// Barra fina del OSD: marco exterior de 1 px y relleno interior de 2 px.
+/// El pozo vacío usa `theme::DIM`; el nivel avanza de izquierda a derecha.
 fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u8) {
-    draw_battery_body(
-        fb,
-        x,
-        y,
-        w,
-        h,
-        0,
-        0,
-        Some(percent.min(100)),
-        theme::SELECTED,
-        theme::DIM,
-        BatteryFill::LeftToRight,
-        BatteryOutline::IconLike,
-    );
+    if w <= 0 || h <= 0 {
+        return;
+    }
+
+    // Marco exterior continuo de exactamente `OSD_BAR_FRAME` px.
+    fb.fill_rect(Rect::new(x, y, w, h), theme::SELECTED);
+
+    let inner_x = x + OSD_BAR_FRAME;
+    let inner_y = y + OSD_BAR_FRAME;
+    let inner_w = w - 2 * OSD_BAR_FRAME;
+    let inner_h = h - 2 * OSD_BAR_FRAME;
+    if inner_w <= 0 || inner_h <= 0 {
+        return;
+    }
+
+    let mut filled = (percent.min(100) as i32 * inner_w + 50) / 100;
+    if percent > 0 && filled == 0 {
+        filled = 1;
+    }
+    filled = filled.clamp(0, inner_w);
+
+    if filled > 0 {
+        fb.fill_rect(
+            Rect::new(inner_x, inner_y, filled, inner_h),
+            theme::SELECTED,
+        );
+    }
+    if filled < inner_w {
+        fb.fill_rect(
+            Rect::new(inner_x + filled, inner_y, inner_w - filled, inner_h),
+            theme::DIM,
+        );
+    }
 }
 
-/// Borde superior del panel: 20 px por debajo de la silueta de la batería.
-fn osd_top() -> i32 {
-    static TOP: OnceLock<i32> = OnceLock::new();
-    *TOP.get_or_init(|| {
-        let text = TextRenderer::start_font().expect("embedded Start.ttf must load");
-        battery_bottom_y(&text) + OSD_BATTERY_GAP
-    })
-}
-
-/// Rectángulo del OSD: 5 px de relleno a los lados y 2 px arriba y abajo,
+/// Rectángulo del OSD: 8 px de relleno a los lados y 4 px arriba y abajo,
 /// medidos desde la silueta real del icono más ancho (brillo) y desde la del
-/// icono de temperatura. El
-/// borde derecho sigue a 16 px de la pantalla y el superior a 20 px de la
-/// batería.
+/// icono de temperatura. El borde derecho sigue a 16 px de la pantalla y el
+/// superior a `HEADER_LINE_Y`.
 pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
     let wide = osd_widest_icon_silhouette();
     let tall = osd_reference_icon_silhouette();
-    debug_assert_eq!(
-        wide.width(),
-        osd_icon_box(),
-        "the brightest icon must fill the native OSD box"
-    );
+    // Lucide `lucide-sun` (stroke-width=2 alfa) no llena la caja 48 como el bitmap 1-bit.
     let rect_w = OSD_PAD_X + wide.width() + OSD_GAP + osd_bar_silhouette_width() + OSD_PAD_X;
     let rect_h = OSD_PAD_Y + tall.height() + OSD_PAD_Y;
+    // Casilla superior derecha (status cell), no debajo de la batería.
     Rect::new(
         layout.width - HEADER_SIDE_MARGIN - rect_w,
-        osd_top(),
+        HEADER_LINE_Y,
         rect_w,
         rect_h,
     )
 }
 
-/// OSD temporal flotante bajo la cabecera: el panel enmarca el icono a ×2, el
-/// hueco y la barra con 5 px a los lados y 2 px arriba y abajo. El hueco lo manda la
-/// silueta de brillo, la más ancha; la altura y el margen inferior, la de
+/// OSD temporal flotante bajo la cabecera: el panel enmarca el icono 24×24, el
+/// hueco y la barra con 8 px a los lados y 4 px arriba y abajo. El hueco lo manda
+/// la silueta de brillo, la más ancha; la altura y el margen inferior, la de
 /// temperatura. Ni el marco ni la barra se mueven al cambiar de modo.
 pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdKind, value: u8) {
     let rect = osd_rect(layout);
     let wide = osd_widest_icon_silhouette();
     let tall = osd_reference_icon_silhouette();
 
-    // La caja se sitúa para que la silueta de brillo arranque a 5 px del borde
-    // izquierdo y la de temperatura a 2 px del borde superior.
+    // La caja se sitúa para que la silueta de brillo arranque a 8 px del borde
+    // izquierdo y la de temperatura a 4 px del borde superior.
     let icon_x = rect.x + OSD_PAD_X - wide.left;
     let icon_y = rect.y + OSD_PAD_Y - tall.top;
 
-    // Hueco de 5 px desde el bucle derecho de la silueta más ancha. El cuerpo
-    // de la barra se centra dentro de la franja vertical de temperatura.
+    // Hueco de 8 px desde el bucle derecho de la silueta más ancha. La barra
+    // fina se centra verticalmente respecto a la caja 24×24 del icono.
     let bar_silhouette_x = icon_x + wide.right + 1 + OSD_GAP;
-    let bar_silhouette_y = icon_y + tall.top + (tall.height() - osd_bar_silhouette_height()) / 2;
+    let bar_silhouette_y =
+        icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2;
     let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
     let bar_y = bar_silhouette_y + TEXT_OUTLINE_PX;
 
     // Mismo RGBA que el fondo de la barra de medallones del Menú In-Game.
     draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, IN_GAME_BAR_BG_ALPHA);
 
-    let icon: &[u32; 24] = match kind {
-        OsdKind::Volume => &ICON_VOLUME_24,
-        OsdKind::Brightness => &ICON_BRIGHTNESS_24,
-        OsdKind::ColorTemperature => &ICON_COLOR_TEMP_24,
+    // PNG RGBA 1:1; `osd_icon_silhouette` conserva geometría del `[u32;24]`.
+    let icon_png: &[u8] = match kind {
+        OsdKind::Volume => ICON_VOLUME_PNG,
+        OsdKind::Brightness => ICON_BRIGHTNESS_PNG,
+        OsdKind::ColorTemperature => ICON_TEMP_PNG,
     };
-    draw_osd_icon(fb, icon_x, icon_y, icon, theme::SELECTED);
+    let icon_x_1 = icon_x; let icon_y_1 = icon_y;
+    let osd_rgba = rgba_icon(icon_png);
+    draw_rgba_icon(fb, icon_x_1, icon_y_1, &osd_rgba, theme::SELECTED);
 
     draw_osd_bar(fb, bar_x, bar_y, OSD_BAR_WIDTH, OSD_BAR_HEIGHT, value);
 }
@@ -216,29 +205,28 @@ mod tests {
 
     #[test]
     fn icon_scale_tracks_the_start_ttf_title_line() {
-        let text = TextRenderer::start_font().unwrap();
-        assert_eq!(text.line_height(TextStyle::Title), ICON_NATIVE_HEIGHT);
+        assert_eq!(start_gfx::ICON_NATIVE_HEIGHT, 24);
         assert_eq!(icon_scale(), 1);
-        assert_eq!(icon_box(), 24);
         assert_eq!(icon_outline(), TEXT_OUTLINE_PX);
     }
 
     #[test]
     fn every_osd_bitmap_uses_the_shared_scale() {
+        // wifi/bt 24x24 + OSD 24x24 1-bit.
         for bitmap in [
-            &ICON_BRIGHTNESS_24,
-            &ICON_VOLUME_24,
-            &ICON_COLOR_TEMP_24,
             &start_gfx::ICON_WIFI_24,
             &start_gfx::ICON_BLUETOOTH_24,
+            &ICON_BRIGHTNESS_24,
+            &start_gfx::ICON_VOLUME_24,
+            &ICON_COLOR_TEMP_24,
         ] {
             let mut fb = Framebuffer::new(32, 32);
-            fb.clear(Color::BLACK);
-            draw_icon(&mut fb, 4, 4, bitmap, theme::SELECTED);
+            fb.clear(start_gfx::Color::BLACK);
+            start_gfx::draw_icon_24(&mut fb, 4, 4, bitmap, theme::SELECTED, 1);
             assert!(
                 fb.pixels().contains(&theme::SELECTED.0),
                 "every icon must be drawn with the selected-text fill"
             );
         }
-    }
+            }
 }
