@@ -5,7 +5,6 @@
 //! dibujará encima con `start-ui::render`, sin una segunda tubería EGL.
 
 pub mod audio;
-pub mod autosave;
 pub mod combo;
 pub mod core;
 pub mod emu;

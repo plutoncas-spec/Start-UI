@@ -81,6 +81,22 @@ use crate::gpu::OsdOverlay;
 use crate::combo::{ComboEngine, ShortcutAction, ShortcutValues, SHORTCUT_ITEMS};
 use crate::core::ButtonMask;
 use crate::emu::{load_slot, save_resume, save_slot};
+
+/// Guardado síncrono justo antes de suspender. Escribe `.sav` y `resume.state`
+/// una sola vez y actualiza el marcador de auto-resume; no hay worker ni
+/// escrituras periódicas mientras el juego está en marcha.
+fn save_before_suspend(
+    core: &mut impl RetroCore,
+    store: &Store,
+    sdcard: &Path,
+    system: &str,
+    rom: &Path,
+) {
+    if let Err(error) = save_resume(core, store) {
+        eprintln!("start-player: suspend save failed: {error}");
+    }
+    write_auto_resume(sdcard, system, rom);
+}
 use crate::host::{default_dirs, LibretroCore};
 use crate::input::{button_name, ControlValues, Pad, MAX_VOLUME, MAPPING_SLOTS};
 use crate::options::{
@@ -706,8 +722,6 @@ pub fn run(
     let mut repeat: Option<Repeat> = None;
     let system_tag = launch.system.clone();
     let sdcard_root = sdcard.clone();
-    let mut autosave = crate::autosave::SaveWorker::spawn();
-    let mut next_autosave = Instant::now() + Duration::from_secs(15);
     let mut power_held_since: Option<Instant> = None;
     let mut power_modal_triggered = false;
     let mut power_return_menu = false;
@@ -808,7 +822,6 @@ pub fn run(
                 if let Ok(g) = crate::gpu::Gpu::open() {
                     gpu = Some(g);
                 }
-                next_autosave = now + Duration::from_secs(15);
                 eprintln!("start-player: Power woke the console; audio and core resumed");
             } else {
                 std::thread::sleep(Duration::from_millis(16));
@@ -862,8 +875,7 @@ pub fn run(
                             core.set_input(0, ButtonMask::default());
                             if !power_return_menu {
                                 gpu = crate::gpu::Gpu::open().ok();
-                                next_autosave = now + Duration::from_secs(15);
-                            }
+                                            }
                         }
                         _ => {}
                     }
@@ -1061,18 +1073,8 @@ pub fn run(
 
         if suspend_game {
             // Pausa limpia: sin run_frame ni pump_audio, y PCM cerrado antes de
-            // suspender. El estado en curso se conserva para el auto-resume.
-            autosave.flush();
-            if let Ok(state) = core.serialize() {
-                autosave.submit(crate::autosave::SaveJob {
-                    state_path: store.state_path(0),
-                    state,
-                    sram_path: store.sram_path(),
-                    sram: core.save_ram(),
-                });
-            }
-            autosave.flush();
-            write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
+            // suspender. Guardado síncrono antes de dormir; el estado se conserva.
+            save_before_suspend(&mut core, &store, &sdcard_root, &system_tag, &launch.rom);
             core.set_input(0, ButtonMask::default());
             pad.clear();
             combos.clear();
@@ -1105,7 +1107,6 @@ pub fn run(
                     if let Ok(g) = crate::gpu::Gpu::open() {
                         gpu = Some(g);
                     }
-                    next_autosave = wake_now + Duration::from_secs(15);
                     eprintln!("start-player: resumed from hardware sleep; Power release ignored");
                     continue 'main;
                 }
@@ -1119,8 +1120,7 @@ pub fn run(
                     if let Ok(g) = crate::gpu::Gpu::open() {
                         gpu = Some(g);
                     }
-                    next_autosave = now + Duration::from_secs(15);
-                }
+                    }
             }
         }
 
@@ -1132,9 +1132,7 @@ pub fn run(
         }
 
         if let Some(selected) = power_confirm.take() {
-            // Guardado sincronizado antes de cortar la alimentación: el worker
-            // de autosave puede tener una escritura en vuelo, así que se vacía.
-            autosave.flush();
+            // Guardado sincronizado antes de cortar la alimentación.
             match save_resume(&mut core, &store) {
                 Ok(()) => {
                     write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
@@ -1165,7 +1163,6 @@ pub fn run(
                     eprintln!(
                         "start-player: power screen save failed, keeping the game alive: {error}"
                     );
-                    autosave = crate::autosave::SaveWorker::spawn();
                     ui.set_message("Save failed", now);
                 }
             }
@@ -1246,15 +1243,7 @@ pub fn run(
                 ui.menu_prefs = Some((prefs.battery_percentage, prefs.clock, prefs.screen_timeout));
                 ui.screen_timeout = prefs.screen_timeout;
                 ui.last_input_at = now;
-                // Guardar resume al abrir menú (protege ante corte de energía), en background.
-                if let Ok(state) = core.serialize() {
-                    autosave.submit(crate::autosave::SaveJob {
-                        state_path: store.state_path(0),
-                        state,
-                        sram_path: store.sram_path(),
-                        sram: core.save_ram(),
-                    });
-                }
+                // Fase 1: sin autosave en apertura de menú; sólo suspensión síncrona.
                 if let Some(g) = &mut gpu {
                     g.close();
                     gpu = None;
@@ -1271,7 +1260,6 @@ pub fn run(
             if !ui.menu {
                 // Reabrir GPU al volver al juego.
                 gpu = crate::gpu::Gpu::open().ok();
-                next_autosave = now + Duration::from_secs(15);
             }
         }
 
@@ -1308,19 +1296,6 @@ pub fn run(
                 core.set_input(0, ButtonMask::default());
                 eprintln!("start-player: power held for 1.5s; opening power screen");
             }
-        }
-
-        if !ui.menu && ui.power_modal.is_none() && now >= next_autosave {
-            // Autosave periódico (~15s): serializa en hilo principal, escribe en worker.
-            if let Ok(state) = core.serialize() {
-                autosave.submit(crate::autosave::SaveJob {
-                    state_path: store.state_path(0),
-                    state,
-                    sram_path: store.sram_path(),
-                    sram: core.save_ram(),
-                });
-            }
-            next_autosave = now + Duration::from_secs(15);
         }
 
         if ui.power_modal.is_some() {
@@ -1669,8 +1644,7 @@ pub fn run(
         }
     }
 
-    // Flush autosave worker antes del guardado final para evitar carreras.
-    autosave.flush();
+    // Fase 1: sin worker de autosave; guardado final síncrono.
     match save_resume(&mut core, &store) {
         Ok(()) => {
             if voluntary_quit {
