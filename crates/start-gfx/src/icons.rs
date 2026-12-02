@@ -15,7 +15,6 @@ use crate::{
 /// `Press Start 2P.ttf` y de `Start.ttf` (24 px).
 pub const ICON_NATIVE_HEIGHT: i32 = 24;
 
-
 /// Candado para redes Wi-Fi protegidas, con el mismo origen de bits que el
 /// resto de glifos (bit 23 = columna 0, bit 0 = columna 23).
 pub const ICON_LOCK_24: [u32; 24] = [
@@ -100,33 +99,49 @@ pub fn icon_fill_ink_alpha(bitmap: &[u8; 576]) -> IconInk {
 /// `icon_ink` para iconos alfa `[u8;576]` (24x24 opacidad 0..255).
 /// `icon_ink_alpha` para iconos alfa 18x18 `[u8; 324]`.
 pub fn icon_ink_alpha_18(bitmap: &[u8; 324]) -> IconInk {
-    let mut ink = IconInk { left: 18, top: 18, right: -1, bottom: -1 };
+    let mut ink = IconInk {
+        left: 18,
+        top: 18,
+        right: -1,
+        bottom: -1,
+    };
     for row in 0..18i32 {
         for col in 0..18i32 {
-            if bitmap[(row * 18 + col) as usize] == 0 { continue; }
-            ink.top = ink.top.min(row); ink.bottom = row;
-            ink.left = ink.left.min(col); ink.right = ink.right.max(col);
+            if bitmap[(row * 18 + col) as usize] == 0 {
+                continue;
+            }
+            ink.top = ink.top.min(row);
+            ink.bottom = row;
+            ink.left = ink.left.min(col);
+            ink.right = ink.right.max(col);
         }
     }
     ink
 }
 
 pub fn icon_ink_alpha(bitmap: &[u8; 576]) -> IconInk {
-    let mut ink = IconInk { left: 24, top: 24, right: -1, bottom: -1 };
+    let mut ink = IconInk {
+        left: 24,
+        top: 24,
+        right: -1,
+        bottom: -1,
+    };
     for row in 0..24i32 {
         for col in 0..24i32 {
-            if bitmap[(row * 24 + col) as usize] == 0 { continue; }
-            ink.top = ink.top.min(row); ink.bottom = row;
-            ink.left = ink.left.min(col); ink.right = ink.right.max(col);
+            if bitmap[(row * 24 + col) as usize] == 0 {
+                continue;
+            }
+            ink.top = ink.top.min(row);
+            ink.bottom = row;
+            ink.left = ink.left.min(col);
+            ink.right = ink.right.max(col);
         }
     }
     ink
 }
 
 pub fn icon_fill_ink(bitmap: &[u32; 24]) -> IconInk {
-    icon_bounds(|col, row| {
-        icon_pixel(bitmap, col, row) && !inner_shadow(bitmap, col, row)
-    })
+    icon_bounds(|col, row| icon_pixel(bitmap, col, row) && !inner_shadow(bitmap, col, row))
 }
 
 fn icon_bounds(keep: impl Fn(usize, usize) -> bool) -> IconInk {
@@ -179,13 +194,7 @@ fn scaled_pixel(bitmap: &[u32; 24], local_x: i32, local_y: i32, scale: i32) -> b
 
 /// Sólido equivalente a la silueta de 2 px del texto seleccionado: cualquier
 /// píxel de destino dentro de la distancia de contorno de un bit encendido.
-fn touches_icon(
-    bitmap: &[u32; 24],
-    local_x: i32,
-    local_y: i32,
-    scale: i32,
-    radius: i32,
-) -> bool {
+fn touches_icon(bitmap: &[u32; 24], local_x: i32, local_y: i32, scale: i32, radius: i32) -> bool {
     for dy in -radius..=radius {
         for dx in -radius..=radius {
             if scaled_pixel(bitmap, local_x - dx, local_y - dy, scale) {
@@ -251,12 +260,16 @@ pub fn draw_icon_alpha_18(
     for src_y in 0..18i32 {
         for src_x in 0..18i32 {
             let a = alpha_bitmap[(src_y * 18 + src_x) as usize];
-            if a == 0 { continue; }
+            if a == 0 {
+                continue;
+            }
             for sub_y in 0..scale {
                 for sub_x in 0..scale {
                     let dest_x = x + src_x * scale + sub_x;
                     let dest_y = y + src_y * scale + sub_y;
-                    if dest_x < 0 || dest_y < 0 || dest_x >= fb_width || dest_y >= fb_height { continue; }
+                    if dest_x < 0 || dest_y < 0 || dest_x >= fb_width || dest_y >= fb_height {
+                        continue;
+                    }
                     let index = dest_y as usize * fb_width as usize + dest_x as usize;
                     let dst = Color(fb.pixels()[index]);
                     let blended = fill.blend(dst, a);
@@ -275,11 +288,17 @@ pub struct RgbaIcon {
 }
 
 fn load_rgba_icon(png_bytes: &[u8]) -> RgbaIcon {
-    let img = image::load_from_memory(png_bytes).expect("embedded icon png").to_rgba8();
+    let img = image::load_from_memory(png_bytes)
+        .expect("embedded icon png")
+        .to_rgba8();
     let (width, height) = (img.width(), img.height());
     // leak bytes 'static (build-time embedded; one-shot).
     let leaked: &'static mut [u8] = Box::leak(img.into_raw().into_boxed_slice());
-    RgbaIcon { rgba: leaked, width, height }
+    RgbaIcon {
+        rgba: leaked,
+        width,
+        height,
+    }
 }
 
 /// PNG RGBA 1:1: pinta píxel por píxel con alpha blending puro + `tint`.
@@ -294,10 +313,14 @@ pub fn draw_rgba_icon(fb: &mut Framebuffer, x: i32, y: i32, icon: &RgbaIcon, tin
         for sx in 0..icon.width as i32 {
             let idx = ((sy * icon.width as i32 + sx) * 4) as usize;
             let a = icon.rgba[idx + 3];
-            if a == 0 { continue; }
+            if a == 0 {
+                continue;
+            }
             let dest_x = x + sx;
             let dest_y = y + sy;
-            if dest_x < 0 || dest_y < 0 || dest_x >= fb_w || dest_y >= fb_h { continue; }
+            if dest_x < 0 || dest_y < 0 || dest_x >= fb_w || dest_y >= fb_h {
+                continue;
+            }
             let index = dest_y as usize * fb_w as usize + dest_x as usize;
             let dst = Color(fb.pixels()[index]);
             // alpha blending puro + tint (icono blanco -> `tint_color`).
@@ -416,13 +439,17 @@ pub fn draw_icon_24_alpha(
     for src_y in 0..24i32 {
         for src_x in 0..24i32 {
             let a = alpha_bitmap[(src_y * 24 + src_x) as usize];
-            if a == 0 { continue; }
+            if a == 0 {
+                continue;
+            }
             // contorno sutil + relleno mezclado por cobertura
             for sub_y in 0..scale {
                 for sub_x in 0..scale {
                     let dest_x = x + src_x * scale + sub_x;
                     let dest_y = y + src_y * scale + sub_y;
-                    if dest_x < 0 || dest_y < 0 || dest_x >= fb_width || dest_y >= fb_height { continue; }
+                    if dest_x < 0 || dest_y < 0 || dest_x >= fb_width || dest_y >= fb_height {
+                        continue;
+                    }
                     let index = dest_y as usize * fb_width as usize + dest_x as usize;
                     let dst = Color(fb.pixels()[index]);
                     let blended = fill.blend(dst, a);
@@ -472,7 +499,13 @@ pub fn draw_icon_24_styled(
     for row in 0..24usize {
         for col in 0..24usize {
             if icon_pixel(bitmap, col, row) {
-                write_block(fb, x + col as i32 * scale, y + row as i32 * scale, scale, fill);
+                write_block(
+                    fb,
+                    x + col as i32 * scale,
+                    y + row as i32 * scale,
+                    scale,
+                    fill,
+                );
             }
         }
     }
@@ -497,35 +530,13 @@ pub fn draw_icon_24_styled(
 }
 
 pub const ICON_VOLUME_24: [u32; 24] = [
-    0x000000,
-    0x000000,
-    0x0067E0,
-    0x0067E0,
-    0x01E018,
-    0x01E018,
-    0x066786,
-    0x066786,
-    0x786066,
-    0x786066,
-    0x606666,
-    0x606666,
-    0x606666,
-    0x606666,
-    0x786066,
-    0x786066,
-    0x066786,
-    0x066786,
-    0x01E018,
-    0x01E018,
-    0x0067E0,
-    0x0067E0,
-    0x000000,
-    0x000000,
+    0x000000, 0x000000, 0x0067E0, 0x0067E0, 0x01E018, 0x01E018, 0x066786, 0x066786, 0x786066,
+    0x786066, 0x606666, 0x606666, 0x606666, 0x606666, 0x786066, 0x786066, 0x066786, 0x066786,
+    0x01E018, 0x01E018, 0x0067E0, 0x0067E0, 0x000000, 0x000000,
 ];
 
 pub const ICON_COLOR_TEMP_24: [u32; 24] = [
-    0x000000, 0x000000,
-    0x003C00, 0x003C00, // tope termómetro
+    0x000000, 0x000000, 0x003C00, 0x003C00, // tope termómetro
     0x006600, 0x006600, // tubo
     0x006630, 0x006630, // tubo + marca 1
     0x006600, 0x006600, // tubo
@@ -539,154 +550,114 @@ pub const ICON_COLOR_TEMP_24: [u32; 24] = [
 ];
 
 pub const ICON_BRIGHTNESS_24: [u32; 24] = [
-    0x000000, 0x000000,
-    0x001800, 0x001800, // rayo superior
-    0x000000,
-    0x060060, 0x060060, // rayos diagonales sup
+    0x000000, 0x000000, 0x001800, 0x001800, // rayo superior
+    0x000000, 0x060060, 0x060060, // rayos diagonales sup
     0x007E00, 0x007E00, // borde sup sol
     0x018180, 0x018180, // centro sol
     0x39819C, 0x39819C, // rayos laterales + centro sol
     0x018180, 0x018180, // centro sol
     0x007E00, 0x007E00, // borde inf sol
     0x060060, 0x060060, // rayos diagonales inf
-    0x000000,
-    0x001800, 0x001800, // rayo inferior
+    0x000000, 0x001800, 0x001800, // rayo inferior
     0x000000, 0x000000,
 ];
 
 pub const ICON_WIFI_24: [u32; 24] = [
-    0x000000, 0x000000, 0x000000,
-    0x03FF00, 0x03FF00, // arco superior ancho
+    0x000000, 0x000000, 0x000000, 0x03FF00, 0x03FF00, // arco superior ancho
     0x0C00C0, 0x0C00C0, // extremos arco superior
-    0x000000,
-    0x01FE00, 0x01FE00, // arco medio
+    0x000000, 0x01FE00, 0x01FE00, // arco medio
     0x060180, 0x060180, // extremos arco medio
-    0x000000,
-    0x007800, 0x007800, // arco inferior
+    0x000000, 0x007800, 0x007800, // arco inferior
     0x018600, 0x018600, // extremos arco inferior
-    0x000000,
-    0x001800, 0x001800, // punto base
+    0x000000, 0x001800, 0x001800, // punto base
     0x000000, 0x000000, 0x000000, 0x000000,
 ];
 
 pub const ICON_BLUETOOTH_24: [u32; 24] = [
-    0x000000, 0x000000,
-    0x003000, 0x003000, // punta superior
-    0x003C00, 0x003C00,
-    0x063300, 0x063300, // brazo sup izq + diag der
-    0x01B300, 0x01B300,
+    0x000000, 0x000000, 0x003000, 0x003000, // punta superior
+    0x003C00, 0x003C00, 0x063300, 0x063300, // brazo sup izq + diag der
+    0x01B300, 0x01B300, 0x007C00, 0x007C00, // cruce central
     0x007C00, 0x007C00, // cruce central
-    0x007C00, 0x007C00, // cruce central
-    0x01B300, 0x01B300,
-    0x063300, 0x063300, // brazo inf izq + diag der
-    0x003C00, 0x003C00,
-    0x003000, 0x003000, // punta inferior
+    0x01B300, 0x01B300, 0x063300, 0x063300, // brazo inf izq + diag der
+    0x003C00, 0x003C00, 0x003000, 0x003000, // punta inferior
     0x000000, 0x000000,
 ];
 
 pub const ICON_VOLUME_18_ALPHA: [u8; 324] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0,
-    0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0,
-    0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0,
-    0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0,
-    0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0,
-    0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0,
-    0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0,
-    0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0,
-    0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0,
-    0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0,
-    0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0,
-    0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255,
+    255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0,
+    0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0,
+    255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0,
+    0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255,
+    0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0,
+    255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0,
+    0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0,
+    0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 255, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0,
 ];
 
 pub const ICON_COLOR_TEMP_18_ALPHA: [u8; 324] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0,
-    0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0,
-    0, 255, 255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0,
-    0, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 0,
-    0, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 0,
-    0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0,
-    0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0,
-    0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 255, 255, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+    255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0,
+    0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 255,
+    255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0,
+    255, 255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 255,
+    0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0,
 ];
 
 pub const ICON_BRIGHTNESS_18_ALPHA: [u8; 324] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0,
-    0, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0,
-    0, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0,
-    0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255,
+    255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0,
+    0, 0, 0, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 0, 255,
+    255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255,
+    255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+    255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 pub const ICON_BLUETOOTH_18_ALPHA: [u8; 324] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 255, 0, 255, 255, 0, 255, 255, 255, 0, 0, 0, 0, 0,
-    0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+    255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255, 255, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 255, 255, 255, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255, 255, 0,
+    255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 pub const ICON_WIFI_18_ALPHA: [u8; 324] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0,
-    0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0,
-    0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0,
-    0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0,
-    0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+    255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0,
+    255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0,
+    255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 #[cfg(test)]
@@ -701,16 +672,32 @@ mod tests {
     fn icon_ink_measures_the_tight_bitmap_bounds() {
         assert_eq!(
             icon_ink(&ICON_WIFI_24),
-            IconInk { left: 4, top: 3, right: 17, bottom: 19 }
+            IconInk {
+                left: 4,
+                top: 3,
+                right: 17,
+                bottom: 19
+            }
         );
         assert_eq!(
             icon_ink(&ICON_BLUETOOTH_24),
-            IconInk { left: 5, top: 2, right: 15, bottom: 21 }
+            IconInk {
+                left: 5,
+                top: 2,
+                right: 15,
+                bottom: 21
+            }
         );
-        let _ = icon_fill_ink(&ICON_WIFI_24); let _ = icon_fill_ink(&ICON_BLUETOOTH_24);
+        let _ = icon_fill_ink(&ICON_WIFI_24);
+        let _ = icon_fill_ink(&ICON_BLUETOOTH_24);
         assert_eq!(
             icon_ink(&[0; 24]),
-            IconInk { left: 24, top: 24, right: -1, bottom: -1 }
+            IconInk {
+                left: 24,
+                top: 24,
+                right: -1,
+                bottom: -1
+            }
         );
         assert!(icon_ink(&[0; 24]).is_empty());
     }
@@ -727,7 +714,9 @@ mod tests {
             &ICON_LOCK_24,
         ] {
             assert_eq!(bitmap.len(), 24);
-            for row in bitmap { assert_eq!(row >> 24, 0, "24 pixels wide"); }
+            for row in bitmap {
+                assert_eq!(row >> 24, 0, "24 pixels wide");
+            }
         }
         for row in &ICON_LOCK_24 {
             assert_eq!(row >> 24, 0, "a row must not use more than 24 bits");
@@ -739,9 +728,10 @@ mod tests {
         // iconos alfa [u8;576]; alpha>0 = píxel activo. (re-verificado tras Lucide)
         let px = |b: &[u8; 576], c: usize, r: usize| b[r * 24 + c] > 0;
         let _ = px; // mantener prueba de orden de bits en icons alfa no trivial
-        // iconos 1-bit clásicos
-        // Wi-Fi/BT/Volume/Temp/Brightness ahora son alfa; ver tests dedicados.
-        let _ = &ICON_WIFI_24; let _ = &ICON_BLUETOOTH_24;
+                    // iconos 1-bit clásicos
+                    // Wi-Fi/BT/Volume/Temp/Brightness ahora son alfa; ver tests dedicados.
+        let _ = &ICON_WIFI_24;
+        let _ = &ICON_BLUETOOTH_24;
         // (Bluetooth/Volume ahora son iconos alfa; no `icon_pixel`.)
         // (Colour temperature `lucide-moon` ahora alfa; no `icon_pixel`.)
         // Lock: shackle, body edge and empty margin.
@@ -790,7 +780,8 @@ mod tests {
 
         // Brightness left edge (col 2, row 11) gets the selected shadow only
         // when the caller asks for the focused-text treatment.
-        let _ = pixel(&plain, 3, 12); let _ = pixel(&shaded, 3, 12); // ICON_LOCK_24 test
+        let _ = pixel(&plain, 3, 12);
+        let _ = pixel(&shaded, 3, 12); // ICON_LOCK_24 test
     }
 
     #[test]

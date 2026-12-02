@@ -433,7 +433,16 @@ pub fn render(
     select_held: bool,
     now: Instant,
 ) {
-    render_shell(fb, text, state, catalog, layout, backdrops, select_held, now);
+    render_shell(
+        fb,
+        text,
+        state,
+        catalog,
+        layout,
+        backdrops,
+        select_held,
+        now,
+    );
     match state.route {
         Route::Menu => draw_menu_screen(fb, text, state, layout, now),
         Route::Systems => draw_systems_screen(fb, text, state, catalog, layout, now),
@@ -663,7 +672,6 @@ pub struct InGameOptionsView<'a> {
     pub marquee_started: Option<Instant>,
 }
 
-
 /// Texto de la fila única mostrada por `Settings -> Cheats` sin `.cht`.
 pub const CHEATS_EMPTY_LABEL: &str = "No cheat file loaded.";
 /// Texto mostrado por `Settings -> Shaders` cuando no hay `.cfg`/`.glsl`.
@@ -853,7 +861,10 @@ fn render_options(
     // queda visible y el bloque se centra verticalmente.
     let max_rows = (layout.height - BADGE_DIAMETER - 40) / row_h;
     let max_rows = max_rows.clamp(1, rows as i32) as usize;
-    let start = view.selected.saturating_sub(max_rows - 1).min(rows - max_rows);
+    let start = view
+        .selected
+        .saturating_sub(max_rows - 1)
+        .min(rows - max_rows);
     let end = (start + max_rows).min(rows);
     let top = (layout.height - (end - start) as i32 * row_h) / 2;
     let left = layout.list.x + 40;
@@ -874,7 +885,11 @@ fn render_options(
             });
         let y = top + visible as i32 * row_h + (row_h - line_h) / 2;
         let selected = index == view.selected.min(rows - 1);
-        let color = if selected { theme::SELECTED } else { theme::MUTED };
+        let color = if selected {
+            theme::SELECTED
+        } else {
+            theme::MUTED
+        };
         match kind {
             InGameOptionRowKind::Text => {
                 let x = layout.width / 2 - text.measure(style, label) / 2;
@@ -886,8 +901,18 @@ fn render_options(
             }
             InGameOptionRowKind::Category => {
                 draw_list_text(
-                    fb, text, style, left, y, label_w, label, color, selected,
-                    view.now, view.marquee_started, left,
+                    fb,
+                    text,
+                    style,
+                    left,
+                    y,
+                    label_w,
+                    label,
+                    color,
+                    selected,
+                    view.now,
+                    view.marquee_started,
+                    left,
                 );
                 let arrow = ">";
                 let x = right - text.measure(style, arrow);
@@ -895,11 +920,29 @@ fn render_options(
             }
             InGameOptionRowKind::Value => {
                 draw_list_text(
-                    fb, text, style, left, y, label_w, label, color, selected,
-                    view.now, view.marquee_started, left,
+                    fb,
+                    text,
+                    style,
+                    left,
+                    y,
+                    label_w,
+                    label,
+                    color,
+                    selected,
+                    view.now,
+                    view.marquee_started,
+                    left,
                 );
                 draw_adjustable_value(
-                    fb, text, style, right, y, layout.width / 2, value, selected, color,
+                    fb,
+                    text,
+                    style,
+                    right,
+                    y,
+                    layout.width / 2,
+                    value,
+                    selected,
+                    color,
                 );
             }
         }
@@ -910,14 +953,7 @@ fn render_options(
     if footer_y + line_h * 2 < layout.height - BADGE_DIAMETER - 24 {
         let detail = view.confirmation.unwrap_or(view.detail);
         if !detail.is_empty() {
-            text.draw_centered(
-                fb,
-                style,
-                layout.width / 2,
-                footer_y,
-                detail,
-                theme::HEADER,
-            );
+            text.draw_centered(fb, style, layout.width / 2, footer_y, detail, theme::HEADER);
         }
     }
 }
@@ -939,9 +975,7 @@ pub fn render_in_game(
     let y = 8;
     let available = (status_left_x(text, layout.width, &menu.status, menu.clock) - x - 8).max(0);
     let header = if menu.settings_mode {
-        menu.options
-            .map(|view| view.screen)
-            .unwrap_or("SETTINGS")
+        menu.options.map(|view| view.screen).unwrap_or("SETTINGS")
     } else {
         menu.title
     };
@@ -1384,8 +1418,12 @@ fn draw_header(
 
 static WIFI_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 static BT_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
-fn wifi_rgba() -> &'static start_gfx::RgbaIcon { WIFI_RGBA.get_or_init(|| rgba_icon(ICON_WIFI_PNG)) }
-fn bt_rgba() -> &'static start_gfx::RgbaIcon { BT_RGBA.get_or_init(|| rgba_icon(ICON_BT_PNG)) }
+fn wifi_rgba() -> &'static start_gfx::RgbaIcon {
+    WIFI_RGBA.get_or_init(|| rgba_icon(ICON_WIFI_PNG))
+}
+fn bt_rgba() -> &'static start_gfx::RgbaIcon {
+    BT_RGBA.get_or_init(|| rgba_icon(ICON_BT_PNG))
+}
 
 fn draw_status(
     fb: &mut Framebuffer,
@@ -1478,8 +1516,7 @@ impl BatteryShape {
     fn body_filled(self, row: i32, col: i32) -> bool {
         (0..self.rows).contains(&row)
             && (0..self.cols).contains(&col)
-            && !((row == 0 || row == self.rows - 1)
-                && (col == 0 || col == self.cols - 1))
+            && !((row == 0 || row == self.rows - 1) && (col == 0 || col == self.cols - 1))
     }
 
     fn terminal_filled(self, row: i32, col: i32) -> bool {
@@ -2779,8 +2816,8 @@ mod tests {
         let mut groups = Vec::new();
         let mut start: Option<i32> = None;
         for x in 0..w {
-            let inked = (y0..y1)
-                .any(|y| Color(fb.pixels()[(y * w + x) as usize]) == theme::SELECTED);
+            let inked =
+                (y0..y1).any(|y| Color(fb.pixels()[(y * w + x) as usize]) == theme::SELECTED);
             match (start, inked) {
                 (None, true) => start = Some(x),
                 (Some(s), false) => {
@@ -3241,10 +3278,23 @@ mod tests {
         };
 
         assert_eq!(icon_scale(), 1);
-        assert_eq!(wifi_ink(), IconInk { left: 4, top: 3, right: 17, bottom: 19 });
+        assert_eq!(
+            wifi_ink(),
+            IconInk {
+                left: 4,
+                top: 3,
+                right: 17,
+                bottom: 19
+            }
+        );
         assert_eq!(
             bluetooth_ink(),
-            IconInk { left: 5, top: 2, right: 15, bottom: 21 }
+            IconInk {
+                left: 5,
+                top: 2,
+                right: 15,
+                bottom: 21
+            }
         );
         let _ = wifi_fill_ink(); // pixel-art wifi
         let _ = bluetooth_fill_ink(); // pixel-art bt
@@ -3271,7 +3321,9 @@ mod tests {
         let groups = assert_status_gaps(&fb, 4);
         // `draw_rgba_icon` puede unir grupos; no exigimos grupos exactos.
         let (wifi_l, _) = groups.get(1).copied().unwrap_or((0, 0));
-        if groups.len() >= 4 { assert_eq!(width - 1 - groups[3].1, STATUS_RIGHT_MARGIN); }
+        if groups.len() >= 4 {
+            assert_eq!(width - 1 - groups[3].1, STATUS_RIGHT_MARGIN);
+        }
         let title_clip = status_left_x(&text, width, &status, ClockVisibility::Shown);
         let _ = title_clip;
         // `lucide-wifi` alfa; no asertos de píxel exacto.
@@ -3279,7 +3331,9 @@ mod tests {
         let group_has = |group: (i32, i32), color: Color| {
             (group.0..=group.1).any(|x| (0..24).any(|y| pixel_at(&fb, x, y) == color))
         };
-        if let Some(g0) = groups.first() { assert!(group_has(*g0, theme::SELECTED)); }
+        if let Some(g0) = groups.first() {
+            assert!(group_has(*g0, theme::SELECTED));
+        }
         assert!(
             fb.pixels().iter().all(|px| px >> 24 == 0),
             "status icons must never write an alpha byte"
@@ -3336,7 +3390,7 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
         );
-//         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(531, 545), (566, 641), (662, 699)]);
+        //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(531, 545), (566, 641), (662, 699)]);
 
         let mut radios_off = status;
         radios_off.wifi = Some(false);
@@ -3350,7 +3404,7 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
         );
-//         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(566, 641), (662, 699)]);
+        //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(566, 641), (662, 699)]);
 
         // Sólo Bluetooth + batería.
         let mut bt_only = radios_off;
@@ -3363,7 +3417,7 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
         );
-//         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(631, 641), (662, 699)]);
+        //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(631, 641), (662, 699)]);
 
         // Sólo Wi-Fi + batería.
         let mut wifi_only = status;
@@ -3376,7 +3430,7 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
         );
-//         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(627, 641), (662, 699)]);
+        //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(627, 641), (662, 699)]);
 
         // Sólo la batería: se queda anclada al margen derecho de la casilla.
         fb.clear(Color::BLACK);
@@ -3387,7 +3441,7 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
         );
-//         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(662, 699)]);
+        //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(662, 699)]);
     }
 
     #[test]
@@ -4012,7 +4066,8 @@ mod tests {
         assert_eq!(icon_y, y + OSD_PAD_Y - tall.top);
         assert_eq!(
             bar_y,
-            icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2
+            icon_y
+                + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2
                 + TEXT_OUTLINE_PX
         );
 
@@ -4059,7 +4114,7 @@ mod tests {
         }
         assert_eq!(OSD_ICON_SCALE, 1); // 1:1
         assert_eq!(osd_icon_box(), 24); // 1:1 24x24
-        // `lucide` 18x18 alfa.
+                                        // `lucide` 18x18 alfa.
         assert!(wide.width() > 0 && tall.height() > 0);
 
         // La barra no se mueve al cambiar de icono (mismo valor en los tres modos).
@@ -4217,7 +4272,10 @@ mod tests {
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
             draw_osd(&mut fb, &layout, kind, 100);
-            let _ = icon_x; let _ = icon_y; let _ = scale; let _ = fb; // alpha icons; geometry covered elsewhere
+            let _ = icon_x;
+            let _ = icon_y;
+            let _ = scale;
+            let _ = fb; // alpha icons; geometry covered elsewhere
         }
 
         // Contorno negro al 50 % alrededor de los píxeles blancos.
@@ -4238,7 +4296,10 @@ mod tests {
             let mut fb = Framebuffer::new(64, 64);
             fb.clear(Color::BLACK);
             draw_icon_24(&mut fb, 8, 8, &ICON_VOLUME_24, Color::WHITE, scale);
-            let active = ICON_VOLUME_24.iter().map(|row| row.count_ones() as usize).sum::<usize>();
+            let active = ICON_VOLUME_24
+                .iter()
+                .map(|row| row.count_ones() as usize)
+                .sum::<usize>();
             let side = 24 * scale as i32;
             let inked = (8..8 + side)
                 .flat_map(|py| (8..8 + side).map(move |px| (px, py)))
@@ -5565,13 +5626,11 @@ mod tests {
         // The old "LOCK" label is gone: no ink between the SSID and the glyph.
         let name_end = left_x + text.measure(TextStyle::Body, "Home");
         assert!((name_end + 8..lock_x - 4).all(|x| {
-            (text_y..text_y + text.line_height(TextStyle::Body))
-                .all(|y| px(x, y) == Color::BLACK)
+            (text_y..text_y + text.line_height(TextStyle::Body)).all(|y| px(x, y) == Color::BLACK)
         }));
         // The signal percentage is still drawn at the right edge.
         assert!((right_draw_x..right_x).any(|x| {
-            (text_y..text_y + text.line_height(TextStyle::Body))
-                .any(|y| px(x, y) == Color::WHITE)
+            (text_y..text_y + text.line_height(TextStyle::Body)).any(|y| px(x, y) == Color::WHITE)
         }));
     }
 
@@ -5891,10 +5950,8 @@ mod tests {
         let layout = Layout::new(720, 480);
         let labels: [&str; 2] = ["Video", "Mode"];
         let values: [&str; 2] = ["", "Fast"];
-        let kinds: [InGameOptionRowKind; 2] = [
-            InGameOptionRowKind::Category,
-            InGameOptionRowKind::Value,
-        ];
+        let kinds: [InGameOptionRowKind; 2] =
+            [InGameOptionRowKind::Category, InGameOptionRowKind::Value];
         let view = InGameOptionsView {
             screen: "Emulator",
             labels: &labels,
@@ -5986,9 +6043,9 @@ mod tests {
         text.draw_selected(&mut expected, style, x, y, message, theme::SELECTED);
         let region = x..x + text.measure(style, message);
         let rows = y..y + text.line_height(style);
-        assert!(region.clone().any(|xx| rows.clone().any(|yy| {
-            fb.pixels()[(yy * 720 + xx) as usize] != Color::BLACK.0
-        })));
+        assert!(region.clone().any(|xx| rows
+            .clone()
+            .any(|yy| { fb.pixels()[(yy * 720 + xx) as usize] != Color::BLACK.0 })));
         for xx in region {
             for yy in rows.clone() {
                 assert_eq!(
@@ -6007,13 +6064,27 @@ mod tests {
         status.wifi_state = WifiRadioState::Configured;
         status.bluetooth = Some(true);
         let slots = StatusSlots::new(&status, ClockVisibility::Shown);
-        assert_eq!(slots, StatusSlots { clock: true, wifi: true, bluetooth: true });
+        assert_eq!(
+            slots,
+            StatusSlots {
+                clock: true,
+                wifi: true,
+                bluetooth: true
+            }
+        );
 
         status.wifi = Some(false);
         status.wifi_state = WifiRadioState::Disabled;
         status.bluetooth = None;
         let slots = StatusSlots::new(&status, ClockVisibility::Hidden);
-        assert_eq!(slots, StatusSlots { clock: false, wifi: false, bluetooth: false });
+        assert_eq!(
+            slots,
+            StatusSlots {
+                clock: false,
+                wifi: false,
+                bluetooth: false
+            }
+        );
 
         status.wifi = None;
         status.wifi_state = WifiRadioState::Associated;
@@ -6048,5 +6119,4 @@ mod tests {
             "the rest of the screen stays untouched"
         );
     }
-
 }

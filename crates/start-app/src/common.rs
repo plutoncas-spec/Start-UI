@@ -2511,7 +2511,10 @@ mod tests {
         .unwrap();
 
         session.tick(now);
-        assert!(session.settings.wifi, "the requested intent survives a failure");
+        assert!(
+            session.settings.wifi,
+            "the requested intent survives a failure"
+        );
         assert!(session.state.wifi_intent);
         assert!(session.wifi_job.is_none());
         assert_eq!(session.state.osd.message(now), None);
