@@ -483,8 +483,17 @@ pub fn render_overlays(
     }
 }
 
-/// Etiquetas del menú principal, compartidas con el cálculo del marquee.
-pub const MENU_ITEM_LABELS: [&str; MENU_ITEMS] = ["Customize", "Settings", "Wi-Fi", "Bluetooth"];
+/// Etiquetas del menú principal en el orden de la cuadrícula 4x4.
+pub const MENU_ITEM_LABELS: [&str; MENU_ITEMS] = [
+    "Games",
+    "Recent Games",
+    "Settings",
+    "Customize",
+    "Wi-Fi",
+    "Bluetooth",
+    "Reboot",
+    "Power Off",
+];
 /// Opciones de la Pantalla de Apagado, compartida por Start-UI y start-player.
 pub const POWER_ITEMS: [&str; 2] = ["Power Off", "Reset"];
 /// Espacio libre entre el final de una fila y el inicio de la siguiente.
@@ -5269,7 +5278,16 @@ mod tests {
 
     #[test]
     fn menu_is_a_full_screen_centered_list_without_a_panel() {
-        const ITEMS: [&str; MENU_ITEMS] = ["Customize", "Settings", "Wi-Fi", "Bluetooth"];
+        const ITEMS: [&str; MENU_ITEMS] = [
+            "Games",
+            "Recent Games",
+            "Settings",
+            "Customize",
+            "Wi-Fi",
+            "Bluetooth",
+            "Reboot",
+            "Power Off",
+        ];
         let text = TextRenderer::embedded().unwrap();
         let catalog = catalog_with_system("Game Boy Advance");
         let layout = Layout::new(720, 480);
@@ -5301,7 +5319,7 @@ mod tests {
             "the previous screen's header title must not be drawn"
         );
 
-        // The four options are centred in 24 px type inside 48 px rows, with
+        // The eight options are centred in 24 px type inside 48 px rows, with
         // white only on the selection and no fill or accent bar at the edge.
         assert_eq!(text.measure(TextStyle::Title, "M"), 24);
         assert_eq!(

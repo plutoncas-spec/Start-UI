@@ -1200,6 +1200,12 @@ impl Session {
             Effect::Quit => Outcome::Quit,
             Effect::Reset => Outcome::Reset,
             Effect::PowerOff => Outcome::PowerOff,
+            Effect::PowerScreen(choice) => {
+                self.state.power_modal = Some(choice.index());
+                self.power_countdown = countdown_for(choice, now);
+                self.state.dirty = true;
+                Outcome::None
+            }
             Effect::Back | Effect::Home | Effect::Route(_) => {
                 if matches!(effect, Effect::Route(Route::Clock)) {
                     self.seed_clock();
@@ -1742,7 +1748,8 @@ mod tests {
     use super::*;
     use start_core::{
         BatteryPercentage, Catalog, Config, StartupScreen, UserSettings, MENU_BLUETOOTH,
-        MENU_CUSTOMIZE, MENU_SETTINGS, MENU_WIFI, POWER_HOLD, POWER_RELEASE_GUARD,
+        MENU_CUSTOMIZE, MENU_GAMES, MENU_POWER_OFF, MENU_REBOOT, MENU_SETTINGS, MENU_WIFI,
+        POWER_HOLD, POWER_RELEASE_GUARD,
     };
     use start_gfx::TextRenderer;
     use start_platform::MockHal;
@@ -1828,19 +1835,23 @@ mod tests {
 
         session.dispatch(Action::Menu, now);
         session.state.menu_sel = MENU_WIFI;
-        session.dispatch(Action::Left, now);
-        assert!(!session.state.wifi_intent, "intent is immediate");
+        session.state.status.wifi = Some(false);
+        session.state.wifi_intent = false;
+        session.settings.wifi = false;
+        session.dispatch(Action::Confirm, now);
+        assert!(session.state.wifi_intent, "intent is immediate");
         settle_wifi(&mut session, now);
-        assert_eq!(session.state.status.wifi, Some(false));
+        assert_eq!(session.state.status.wifi, Some(true));
         assert_eq!(session.state.route, Route::Menu);
 
         session.state.menu_sel = MENU_BLUETOOTH;
-        session.dispatch(Action::Right, now);
+        session.state.status.bluetooth = Some(false);
+        session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.status.bluetooth, Some(true));
         assert_eq!(session.state.route, Route::Menu);
 
         let saved = UserSettings::load(&session.paths.userdata).unwrap();
-        assert!(!saved.wifi);
+        assert!(saved.wifi);
         assert!(saved.bluetooth);
     }
 
@@ -1872,6 +1883,7 @@ mod tests {
 
         session.dispatch(Action::Menu, now);
         assert_eq!(session.state.route, Route::Menu);
+        session.state.menu_sel = MENU_CUSTOMIZE;
         session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.nav_stack.last().unwrap().route, Route::Menu);
@@ -1886,7 +1898,8 @@ mod tests {
         let now = Instant::now();
 
         session.dispatch(Action::Menu, now);
-        assert_eq!(session.state.menu_sel, MENU_CUSTOMIZE);
+        assert_eq!(session.state.menu_sel, MENU_GAMES);
+        session.state.menu_sel = MENU_CUSTOMIZE;
         session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.startup_screen, StartupScreen::Systems);
@@ -1913,6 +1926,7 @@ mod tests {
         let now = Instant::now();
 
         session.dispatch(Action::Menu, now);
+        session.state.menu_sel = MENU_CUSTOMIZE;
         session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.battery_percentage, BatteryPercentage::Hidden);
@@ -1943,6 +1957,7 @@ mod tests {
         let now = Instant::now();
 
         session.dispatch(Action::Menu, now);
+        session.state.menu_sel = MENU_CUSTOMIZE;
         session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.clock, ClockVisibility::Shown);
@@ -1968,6 +1983,7 @@ mod tests {
         let (dir, mut session) = session();
         let now = Instant::now();
         session.dispatch(Action::Menu, now);
+        session.state.menu_sel = MENU_CUSTOMIZE;
         session.dispatch(Action::Confirm, now);
         session.dispatch(Action::Right, now);
         assert_eq!(session.settings.startup_screen, StartupScreen::RecentGames);
@@ -2095,7 +2111,7 @@ mod tests {
         let now = Instant::now();
 
         session.dispatch(Action::Menu, now);
-        session.state.menu_sel = 1;
+        session.state.menu_sel = MENU_SETTINGS;
         session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.route, Route::Settings);
         session.dispatch(Action::Down, now);
@@ -2308,6 +2324,7 @@ mod tests {
         let (_dir, mut session) = session();
         let now = Instant::now();
         session.dispatch(Action::Menu, now);
+        session.state.menu_sel = MENU_CUSTOMIZE;
         session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.customize_sel, 0);
@@ -2355,7 +2372,7 @@ mod tests {
     }
 
     #[test]
-    fn wifi_off_uses_a_and_left_right_but_x_and_start_are_inert() {
+    fn wifi_toggle_uses_a_while_left_right_navigate() {
         let (_dir, mut session) = session();
         let now = Instant::now();
         session.dispatch(Action::Menu, now);
@@ -2377,13 +2394,44 @@ mod tests {
         assert!(!session.settings.wifi);
         assert!(!UserSettings::load(&session.paths.userdata).unwrap().wifi);
 
+        // Izquierda/Derecha ya no son interruptores: mueven el foco.
         session.dispatch_press(Button::Right, now);
+        assert_eq!(session.state.menu_sel, MENU_BLUETOOTH);
+        assert_eq!(session.state.status.wifi, Some(false));
+        session.dispatch_press(Button::Left, now);
+        assert_eq!(session.state.menu_sel, MENU_WIFI);
+
+        session.dispatch_press(Button::A, now);
         settle_wifi(&mut session, now);
         assert_eq!(session.state.status.wifi, Some(true));
-        session.dispatch_press(Button::Left, now);
-        settle_wifi(&mut session, now);
-        assert_eq!(session.state.status.wifi, Some(false));
-        assert!(!UserSettings::load(&session.paths.userdata).unwrap().wifi);
+        assert!(UserSettings::load(&session.paths.userdata).unwrap().wifi);
+    }
+
+    #[test]
+    fn menu_reboot_and_power_off_open_the_power_screen() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.dispatch(Action::Menu, now);
+
+        session.state.menu_sel = MENU_REBOOT;
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(
+            session.state.power_modal,
+            Some(PowerChoice::Reset.index()),
+            "Reboot must preselect Reset in the existing power screen"
+        );
+        assert!(session.power_countdown.is_none());
+
+        session.state.power_modal = None;
+        session.power_countdown = None;
+        session.state.menu_sel = MENU_POWER_OFF;
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(
+            session.state.power_modal,
+            Some(PowerChoice::PowerOff.index())
+        );
+        assert!(session.power_countdown.is_some());
+        assert_eq!(session.state.route, Route::Menu);
     }
 
     #[test]

@@ -31,10 +31,11 @@ pub use settings::{
     BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, COLOR_TEMPERATURE_NEUTRAL, TZ_MAX, TZ_MIN, VOLUME_MAX,
 };
 pub use state::{
-    wifi_osk_layout, AppState, Effect, Navigation, Overlay, Route, Toast, WifiJobState,
-    WifiNetwork, WifiOskKey, WifiOskLayout, WifiUiState, CUSTOMIZE_ROWS, MAX_RECENT_GAMES,
-    MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_ITEMS, MENU_SETTINGS, MENU_WIFI, WIFI_OSK_COLS,
-    WIFI_OSK_ROWS,
+    menu_cell_active, wifi_osk_layout, AppState, Effect, Navigation, Overlay, Route, Toast,
+    WifiJobState, WifiNetwork, WifiOskKey, WifiOskLayout, WifiUiState, CUSTOMIZE_ROWS,
+    MAX_RECENT_GAMES, MENU_BLUETOOTH, MENU_CELLS, MENU_COLS, MENU_CUSTOMIZE, MENU_GAMES,
+    MENU_ITEMS, MENU_POWER_OFF, MENU_REBOOT, MENU_RECENT_GAMES, MENU_ROWS, MENU_SETTINGS,
+    MENU_WIFI, WIFI_OSK_COLS, WIFI_OSK_ROWS,
 };
 pub use status::{PlatformSnapshot, WifiRadioState};
 pub use systems::{

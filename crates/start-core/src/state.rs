@@ -6,16 +6,26 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Catalog, Game, System};
 use crate::input::Action;
 use crate::osd::Osd;
+use crate::power::PowerChoice;
 use crate::settings::{
     BatteryPercentage, ClockSettings, ClockVisibility, ScreenTimeout, StartupScreen,
 };
 use crate::status::PlatformSnapshot;
 
-pub const MENU_ITEMS: usize = 4;
-pub const MENU_CUSTOMIZE: usize = 0;
-pub const MENU_SETTINGS: usize = 1;
-pub const MENU_WIFI: usize = 2;
-pub const MENU_BLUETOOTH: usize = 3;
+/// Opciones activas del menú principal: las 8 primeras celdas de la cuadrícula.
+pub const MENU_ITEMS: usize = 8;
+/// Cuadrícula lógica 4x4. Las filas 3 y 4 quedan reservadas para el futuro.
+pub const MENU_COLS: usize = 4;
+pub const MENU_ROWS: usize = 4;
+pub const MENU_CELLS: usize = MENU_COLS * MENU_ROWS;
+pub const MENU_GAMES: usize = 0;
+pub const MENU_RECENT_GAMES: usize = 1;
+pub const MENU_SETTINGS: usize = 2;
+pub const MENU_CUSTOMIZE: usize = 3;
+pub const MENU_WIFI: usize = 4;
+pub const MENU_BLUETOOTH: usize = 5;
+pub const MENU_REBOOT: usize = 6;
+pub const MENU_POWER_OFF: usize = 7;
 /// Filas de `Customize`: Startup Screen, Battery Percentage, Clock, Screen Timeout.
 pub const CUSTOMIZE_ROWS: usize = 4;
 
@@ -67,6 +77,8 @@ pub enum Effect {
     Quit,
     Reset,
     PowerOff,
+    /// Abre la pantalla de apagado con la opción indicada preseleccionada.
+    PowerScreen(PowerChoice),
     /// Absolute 0..10 backlight level, already clamped by the module.
     Brightness(u8),
     /// Relative volume step in the 0..20 range.
@@ -859,7 +871,7 @@ impl AppState {
                     self.route
                 };
                 if route == Route::Menu {
-                    self.menu_sel = MENU_CUSTOMIZE;
+                    self.menu_sel = MENU_GAMES;
                 }
                 self.route = route;
                 Effect::Route(route)
@@ -870,33 +882,22 @@ impl AppState {
 
     fn handle_menu(&mut self, action: Action) -> Effect {
         match action {
-            Action::Up => {
-                self.menu_sel = (self.menu_sel + MENU_ITEMS - 1) % MENU_ITEMS;
-                Effect::None
-            }
-            Action::Down => {
-                self.menu_sel = (self.menu_sel + 1) % MENU_ITEMS;
+            Action::Up | Action::Down | Action::Left | Action::Right => {
+                self.menu_sel = move_menu_grid(self.menu_sel, action);
                 Effect::None
             }
             Action::Confirm => match self.menu_sel {
-                MENU_CUSTOMIZE => Effect::Route(Route::Customize),
+                MENU_GAMES => Effect::Route(Route::Games),
+                MENU_RECENT_GAMES => Effect::Route(Route::RecentGames),
                 MENU_SETTINGS => Effect::Route(Route::Settings),
+                MENU_CUSTOMIZE => Effect::Route(Route::Customize),
                 // A toggles the *intent*. If the previous attempt failed the
                 // persisted value still says what the user asked for, so A
                 // asks for the opposite instead of retrying the same state.
                 MENU_WIFI => Effect::Wifi(!self.wifi_intent),
                 MENU_BLUETOOTH => Effect::Bluetooth(self.status.bluetooth != Some(true)),
-                _ => Effect::None,
-            },
-            // Los switches cambian con A, Izquierda o Derecha sin abrir subpantallas.
-            Action::Left => match self.menu_sel {
-                MENU_WIFI => Effect::Wifi(false),
-                MENU_BLUETOOTH => Effect::Bluetooth(false),
-                _ => Effect::None,
-            },
-            Action::Right => match self.menu_sel {
-                MENU_WIFI => Effect::Wifi(true),
-                MENU_BLUETOOTH => Effect::Bluetooth(true),
+                MENU_REBOOT => Effect::PowerScreen(PowerChoice::Reset),
+                MENU_POWER_OFF => Effect::PowerScreen(PowerChoice::PowerOff),
                 _ => Effect::None,
             },
             Action::Back => Effect::Back,
@@ -1372,6 +1373,43 @@ impl AppState {
     }
 }
 
+/// Una celda de la cuadrícula está activa mientras tenga una opción asignada.
+/// Las filas 3 y 4 (índices 8..15) quedan reservadas y nunca reciben foco.
+pub fn menu_cell_active(index: usize) -> bool {
+    index < MENU_ITEMS.min(MENU_CELLS)
+}
+
+/// Movimiento sin wrap por la cuadrícula 4x4, saltando celdas inactivas.
+/// Mantiene la selección si no hay ninguna celda activa en esa dirección.
+fn move_menu_grid(current: usize, action: Action) -> usize {
+    if current >= MENU_CELLS || !menu_cell_active(current) {
+        return current;
+    }
+    let row = current / MENU_COLS;
+    let col = current % MENU_COLS;
+    match action {
+        Action::Left => (0..col)
+            .rev()
+            .map(|c| row * MENU_COLS + c)
+            .find(|&index| menu_cell_active(index))
+            .unwrap_or(current),
+        Action::Right => ((col + 1)..MENU_COLS)
+            .map(|c| row * MENU_COLS + c)
+            .find(|&index| menu_cell_active(index))
+            .unwrap_or(current),
+        Action::Up => (0..row)
+            .rev()
+            .map(|r| r * MENU_COLS + col)
+            .find(|&index| menu_cell_active(index))
+            .unwrap_or(current),
+        Action::Down => ((row + 1)..MENU_ROWS)
+            .map(|r| r * MENU_COLS + col)
+            .find(|&index| menu_cell_active(index))
+            .unwrap_or(current),
+        _ => current,
+    }
+}
+
 fn wrap(current: usize, delta: i32, count: usize) -> usize {
     if count == 0 {
         return 0;
@@ -1492,7 +1530,10 @@ mod tests {
         assert_eq!(state.route, Route::Games);
         state.handle(Action::Menu, &catalog, now);
         assert_eq!(state.route, Route::Menu);
-        state.handle(Action::Down, &catalog, now);
+        // Games -> Recent Games -> Settings en la primera fila.
+        state.handle(Action::Right, &catalog, now);
+        state.handle(Action::Right, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_SETTINGS);
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
             Effect::Route(Route::Settings)
@@ -1507,34 +1548,56 @@ mod tests {
     }
 
     #[test]
-    fn menu_offers_recent_settings_and_two_switches() {
-        assert_eq!(MENU_ITEMS, 4);
-        assert_eq!(MENU_CUSTOMIZE, 0);
-        assert_eq!(MENU_SETTINGS, 1);
-        assert_eq!(MENU_WIFI, 2);
-        assert_eq!(MENU_BLUETOOTH, 3);
+    fn menu_offers_eight_grid_cells_and_two_switches() {
+        assert_eq!(MENU_ITEMS, 8);
+        assert_eq!(MENU_CELLS, 16);
+        assert_eq!(MENU_GAMES, 0);
+        assert_eq!(MENU_RECENT_GAMES, 1);
+        assert_eq!(MENU_SETTINGS, 2);
+        assert_eq!(MENU_CUSTOMIZE, 3);
+        assert_eq!(MENU_WIFI, 4);
+        assert_eq!(MENU_BLUETOOTH, 5);
+        assert_eq!(MENU_REBOOT, 6);
+        assert_eq!(MENU_POWER_OFF, 7);
 
         let catalog = catalog();
         let now = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
         state.handle(Action::Menu, &catalog, now);
         assert_eq!(state.route, Route::Menu);
+        assert_eq!(state.menu_sel, MENU_GAMES);
 
+        // La cruceta recorre la cuadrícula sin wrap y salta las celdas vacías.
+        state.handle(Action::Right, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_RECENT_GAMES);
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_BLUETOOTH);
+        state.handle(Action::Right, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_REBOOT);
+        state.handle(Action::Right, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_POWER_OFF);
+        state.handle(Action::Right, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_POWER_OFF);
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_POWER_OFF);
+        state.handle(Action::Up, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_CUSTOMIZE);
+        state.handle(Action::Left, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_SETTINGS);
+        state.handle(Action::Left, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_RECENT_GAMES);
+        state.handle(Action::Left, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_GAMES);
+        state.handle(Action::Left, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_GAMES);
+
+        // A alterna Wi-Fi y Bluetooth sin salir de la pantalla.
         state.menu_sel = MENU_WIFI;
         state.status.wifi = Some(true);
-        // Even if the hardware probe lags behind, A follows the saved intent.
         state.wifi_intent = true;
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
             Effect::Wifi(false)
-        );
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::Wifi(false)
-        );
-        assert_eq!(
-            state.handle(Action::Right, &catalog, now),
-            Effect::Wifi(true)
         );
         assert_eq!(state.route, Route::Menu);
 
@@ -1544,25 +1607,40 @@ mod tests {
             state.handle(Action::Confirm, &catalog, now),
             Effect::Bluetooth(true)
         );
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::Bluetooth(false)
-        );
-        assert_eq!(
-            state.handle(Action::Right, &catalog, now),
-            Effect::Bluetooth(true)
-        );
         assert_eq!(state.route, Route::Menu);
 
-        // Wrapping keeps the four-option cursor inside the menu.
-        state.menu_sel = MENU_BLUETOOTH;
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_CUSTOMIZE);
+        // Reboot y Power Off reutilizan la pantalla de apagado existente.
+        state.menu_sel = MENU_REBOOT;
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
-            Effect::Route(Route::Customize)
+            Effect::PowerScreen(PowerChoice::Reset)
         );
-        assert_eq!(state.route, Route::Customize);
+        state.menu_sel = MENU_POWER_OFF;
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::PowerScreen(PowerChoice::PowerOff)
+        );
+    }
+
+    #[test]
+    fn menu_grid_confirms_the_four_destination_tiles() {
+        let catalog = catalog();
+        let now = Instant::now();
+        for (selection, route) in [
+            (MENU_GAMES, Route::Games),
+            (MENU_RECENT_GAMES, Route::RecentGames),
+            (MENU_SETTINGS, Route::Settings),
+            (MENU_CUSTOMIZE, Route::Customize),
+        ] {
+            let mut state = AppState::new(PlatformSnapshot::mock());
+            state.route = Route::Menu;
+            state.menu_sel = selection;
+            assert_eq!(
+                state.handle(Action::Confirm, &catalog, now),
+                Effect::Route(route)
+            );
+            assert_eq!(state.route, route);
+        }
     }
 
     #[test]
@@ -1572,6 +1650,7 @@ mod tests {
         let mut state = AppState::new(PlatformSnapshot::mock());
 
         state.handle(Action::Menu, &catalog, now);
+        state.menu_sel = MENU_CUSTOMIZE;
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
             Effect::Route(Route::Customize)
@@ -1794,7 +1873,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_wifi_off_uses_a_and_left_right_not_x_or_start() {
+    fn menu_wifi_toggles_with_a_while_left_right_navigate() {
         let catalog = catalog();
         let now = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
@@ -1811,14 +1890,17 @@ mod tests {
             state.handle(Action::Confirm, &catalog, now),
             Effect::Wifi(false)
         );
+        state.wifi_intent = false;
         assert_eq!(
-            state.handle(Action::Right, &catalog, now),
+            state.handle(Action::Confirm, &catalog, now),
             Effect::Wifi(true)
         );
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::Wifi(false)
-        );
+
+        // Izquierda/Derecha ya no son interruptores: navegan por la cuadrícula.
+        assert_eq!(state.handle(Action::Right, &catalog, now), Effect::None);
+        assert_eq!(state.menu_sel, MENU_BLUETOOTH);
+        assert_eq!(state.handle(Action::Left, &catalog, now), Effect::None);
+        assert_eq!(state.menu_sel, MENU_WIFI);
     }
 
     #[test]
