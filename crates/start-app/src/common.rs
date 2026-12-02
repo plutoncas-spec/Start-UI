@@ -886,15 +886,8 @@ impl Session {
                     self.recent_text_max_w(),
                 ))
             }
-            Route::Menu => {
-                let item = start_ui::render::MENU_ITEM_LABELS.get(self.state.menu_sel)?;
-                Some((
-                    (Route::Menu, self.state.menu_sel, 0),
-                    *item,
-                    TextStyle::List,
-                    (self.layout.list.w - 2 * pad).max(0),
-                ))
-            }
+            // El menú principal ya no usa marquee: dibuja el nombre de la celda
+            // enfocada centrado bajo la cabecera, con `draw_plain`.
             Route::Wifi => {
                 let net = self.state.wifi.networks.get(self.state.wifi.sel)?;
                 let left_x = self.layout.list.x + pad;

@@ -1,6 +1,10 @@
+use start_core::{MENU_COLS, MENU_ROWS};
 use start_gfx::Rect;
 
 use crate::theme;
+
+/// Lado de cada celda de la cuadrícula invisible del menú principal.
+pub const MENU_CELL_SIZE: i32 = 100;
 
 /// Static geometry for the current screen size.
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +88,24 @@ impl Layout {
         let block = (visible as i32 * theme::MENU_ROW_HEIGHT).min(self.list.h);
         (self.height - block) / 2
     }
+
+    /// Origen de la cuadrícula del menú principal: 4x4 celdas de 100x100
+    /// centradas en horizontal y entre la cabecera y el footer. En 720x480 da
+    /// `(160, 50)`, es decir 160..560 x 50..450. Las 16 celdas caben completas.
+    pub fn menu_grid_origin(&self) -> (i32, i32) {
+        let grid_w = MENU_COLS as i32 * MENU_CELL_SIZE;
+        let grid_h = MENU_ROWS as i32 * MENU_CELL_SIZE;
+        let x = (self.width - grid_w) / 2;
+        let preferred = (self.height - grid_h) / 2;
+        let top = self.header.bottom() + 6;
+        let bottom_limit = self.footer.y - grid_h - 2;
+        let y = if bottom_limit >= top {
+            preferred.clamp(top, bottom_limit)
+        } else {
+            preferred
+        };
+        (x, y)
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +140,14 @@ mod tests {
         let menu_top = layout.menu_rows_y(4);
         assert_eq!(menu_top, 480 - menu_top - menu_block);
         assert_eq!(menu_top, (480 - menu_block) / 2);
+
+        let (grid_x, grid_y) = layout.menu_grid_origin();
+        assert_eq!((grid_x, grid_y), (160, 50));
+        assert_eq!(grid_x + 4 * MENU_CELL_SIZE, layout.width - grid_x);
+        assert!(
+            grid_y >= layout.header.bottom() && grid_y + 4 * MENU_CELL_SIZE <= layout.footer.y,
+            "the 4x4 grid must fit between the header and the footer"
+        );
     }
 
     #[test]

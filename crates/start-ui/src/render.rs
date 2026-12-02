@@ -4,17 +4,18 @@ use std::time::Instant;
 
 use start_core::{
     state_view_inner_width, AppState, BatteryPercentage, Catalog, ClockVisibility,
-    PlatformSnapshot, Route, CUSTOMIZE_ROWS, MENU_BLUETOOTH, MENU_ITEMS, MENU_WIFI,
+    PlatformSnapshot, Route, CUSTOMIZE_ROWS, MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_GAMES,
+    MENU_ITEMS, MENU_POWER_OFF, MENU_REBOOT, MENU_RECENT_GAMES, MENU_SETTINGS, MENU_WIFI,
     STATE_VIEW_BORDER, STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
 use start_gfx::{
-    draw_icon_24_styled, draw_rgba_icon, icon_fill_ink, icon_ink, Color, Framebuffer, IconInk, Rect, TextRenderer,
-    TextStyle, INNER_SHADOW, ICON_BLUETOOTH_24, ICON_LOCK_24, ICON_WIFI_24, ICON_WIFI_PNG, ICON_BT_PNG, rgba_icon, TEXT_OUTLINE_ALPHA,
-    TEXT_OUTLINE_PX,
+    draw_icon_24_styled, draw_rgba_icon, icon_fill_ink, icon_ink, rgba_icon, Color, Framebuffer,
+    IconInk, Rect, TextRenderer, TextStyle, TileIcon, ICON_BLUETOOTH_24, ICON_BT_PNG, ICON_LOCK_24,
+    ICON_TILE_SIZE, ICON_WIFI_24, ICON_WIFI_PNG, INNER_SHADOW, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
-use crate::layout::Layout;
+use crate::layout::{Layout, MENU_CELL_SIZE};
 use crate::osd::{icon_box, icon_outline, icon_scale};
 use crate::theme;
 
@@ -2645,54 +2646,71 @@ fn draw_games_screen(
     }
 }
 
-/// Full-screen menu: a centred column of 24 px options in 48 px rows, one
-/// whole size below the 32 px `SYSTEMS` list. No panel, fill, accent bar or
-/// duplicated hint text inside it. The shell draws the background, the
-/// `START-UI` title, the status cluster and the A/B badges.
+/// Full-screen main menu: a 4x4 invisible grid of 100 px cells centred between
+/// the header and the footer. Only the first eight cells are active; each one
+/// shows a 64 px Lucide icon tinted white when focused and grey otherwise. The
+/// selected name sits centred just below the header in plain 16 px type, with
+/// no outline, inner shadow, panel, fill or border anywhere.
 fn draw_menu_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
     state: &AppState,
     layout: &Layout,
-    now: Instant,
+    _now: Instant,
 ) {
-    let block_y = layout.menu_rows_y(MENU_ITEMS);
-    for (index, item) in MENU_ITEM_LABELS.iter().enumerate() {
-        let y = block_y + index as i32 * theme::MENU_ROW_HEIGHT;
-        let row = Rect::new(
-            layout.list.x,
-            y,
-            layout.list.w,
-            theme::MENU_ROW_HEIGHT - 2 * theme::ROW_INSET,
-        );
-        let selected = index == state.menu_sel;
-        let on = match index {
-            MENU_WIFI => state.wifi_intent,
-            MENU_BLUETOOTH => state.status.bluetooth == Some(true),
-            _ => false,
+    let (grid_x, grid_y) = layout.menu_grid_origin();
+    let icon_pad = (MENU_CELL_SIZE - ICON_TILE_SIZE as i32) / 2;
+    let cols = start_core::MENU_COLS as i32;
+
+    for index in 0..MENU_ITEMS {
+        let Some(icon) = menu_tile_icon(state, index) else {
+            continue;
         };
-        // El propio rótulo es el interruptor: no hay texto ni píldora a la
-        // derecha. El foco manda: blanco puro; sin foco, violeta si está ON y
-        // gris estándar si está OFF.
-        let color = theme::focus_color(selected, on);
-        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
-        let text_x = layout.width / 2 - text.measure(TextStyle::List, item) / 2;
-        let max_w = (row.w - 2 * theme::ROW_TEXT_PAD).max(0);
-        draw_list_text(
-            fb,
-            text,
-            TextStyle::List,
-            text_x,
-            text_y,
-            max_w,
-            item,
-            color,
-            selected,
-            now,
-            state.marquee_started,
-            layout.width / 2 - max_w / 2,
-        );
+        let col = index as i32 % cols;
+        let row = index as i32 / cols;
+        let x = grid_x + col * MENU_CELL_SIZE + icon_pad;
+        let y = grid_y + row * MENU_CELL_SIZE + icon_pad;
+        let color = if index == state.menu_sel {
+            theme::SELECTED
+        } else {
+            theme::MUTED
+        };
+        draw_rgba_icon(fb, x, y, icon.rgba(), color);
     }
+
+    if let Some(label) = MENU_ITEM_LABELS.get(state.menu_sel) {
+        let style = TextStyle::Body;
+        let x = (layout.width - text.measure(style, label)) / 2;
+        text.draw_plain(fb, style, x, layout.header.bottom(), label, theme::SELECTED);
+    }
+}
+
+/// Icono de cada celda. Wi-Fi y Bluetooth eligen la variante `off` cuando el
+/// estado está apagado; las celdas reservadas (índices 8..15) devuelven `None`.
+fn menu_tile_icon(state: &AppState, index: usize) -> Option<TileIcon> {
+    Some(match index {
+        MENU_GAMES => TileIcon::Games,
+        MENU_RECENT_GAMES => TileIcon::RecentGames,
+        MENU_SETTINGS => TileIcon::Settings,
+        MENU_CUSTOMIZE => TileIcon::Customize,
+        MENU_WIFI => {
+            if state.wifi_intent {
+                TileIcon::Wifi
+            } else {
+                TileIcon::WifiOff
+            }
+        }
+        MENU_BLUETOOTH => {
+            if state.status.bluetooth == Some(true) {
+                TileIcon::Bluetooth
+            } else {
+                TileIcon::BluetoothOff
+            }
+        }
+        MENU_REBOOT => TileIcon::Reboot,
+        MENU_POWER_OFF => TileIcon::PowerOff,
+        _ => return None,
+    })
 }
 
 /// Floating status line used by Wi-Fi work (progress and failures). It is
@@ -2726,12 +2744,11 @@ mod tests {
     use super::*;
     use crate::osd::{
         icon_scale, osd_bar_silhouette_height, osd_bar_silhouette_width, osd_icon_box,
-        osd_icon_silhouette, osd_rect, osd_reference_icon_silhouette,
-        osd_widest_icon_silhouette,
-        OSD_BAR_FILL_HEIGHT, OSD_BAR_FRAME, OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_GAP,
-        OSD_ICON_BOX, OSD_ICON_SCALE, OSD_PAD_X, OSD_PAD_Y,
+        osd_icon_silhouette, osd_rect, osd_reference_icon_silhouette, osd_widest_icon_silhouette,
+        OSD_BAR_FILL_HEIGHT, OSD_BAR_FRAME, OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_GAP, OSD_ICON_BOX,
+        OSD_ICON_SCALE, OSD_PAD_X, OSD_PAD_Y,
     };
-    use start_core::{OsdKind, WifiRadioState, MENU_CUSTOMIZE};
+    use start_core::{OsdKind, WifiRadioState};
     use start_gfx::{
         draw_icon_24, ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_LOCK_24, ICON_VOLUME_24,
         TEXT_SELECTED_SHADOW,
@@ -5277,147 +5294,93 @@ mod tests {
     }
 
     #[test]
-    fn menu_is_a_full_screen_centered_list_without_a_panel() {
-        const ITEMS: [&str; MENU_ITEMS] = [
-            "Games",
-            "Recent Games",
-            "Settings",
-            "Customize",
-            "Wi-Fi",
-            "Bluetooth",
-            "Reboot",
-            "Power Off",
-        ];
+    fn menu_is_a_centered_4x4_icon_grid_without_a_panel() {
         let text = TextRenderer::embedded().unwrap();
         let catalog = catalog_with_system("Game Boy Advance");
         let layout = Layout::new(720, 480);
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
-        state.route = Route::Games;
         state.route = Route::Menu;
+        state.menu_sel = MENU_GAMES;
+        state.wifi_intent = false;
+        state.status.bluetooth = Some(false);
+
+        let (grid_x, grid_y) = layout.menu_grid_origin();
+        assert_eq!((grid_x, grid_y), (160, 50));
+        assert_eq!(MENU_CELL_SIZE, 100);
+        assert_eq!(ICON_TILE_SIZE, 64);
+        let icon_pad = (MENU_CELL_SIZE - ICON_TILE_SIZE as i32) / 2;
+        assert_eq!(icon_pad, 18);
+
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
         assert_eq!(header_title(&state, &catalog), "START-UI");
-        assert_eq!(header_styles(&state), (TextStyle::Title, TextStyle::Body));
 
-        // The old floating panel is gone in every colour it used.
-        let panel_colors = [
-            Color::rgb(9, 9, 9).0,
-            Color::rgb(4, 4, 4).0,
-            theme::BORDER.0,
-        ];
-        let _ = &panel_colors; // no panel
-
-        // The header says START-UI, not the game list's system name.
-        let menu_w = text.measure(TextStyle::Title, "START-UI");
-        let system_w = text.measure(TextStyle::Title, "Game Boy Advance");
-        assert!(
-            (16 + menu_w + 8..16 + system_w).all(|x| (8..8 + text.line_height(TextStyle::Title))
-                .all(|y| px(x, y) != theme::HEADER.0)),
-            "the previous screen's header title must not be drawn"
-        );
-
-        // The eight options are centred in 24 px type inside 48 px rows, with
-        // white only on the selection and no fill or accent bar at the edge.
-        assert_eq!(text.measure(TextStyle::Title, "M"), 24);
-        assert_eq!(
-            text.measure(TextStyle::Display, "M"),
-            32,
-            "the Systems list must stay at 32 px"
-        );
-        assert_eq!(
-            text.measure(TextStyle::Body, "M"),
-            16,
-            "Games and Settings must stay at 16 px"
-        );
-        assert_eq!(theme::ACTIVE.0, Color::rgb(0x87, 0x4B, 0xFF).0);
-        assert_eq!(start_gfx::text::TEXT_OUTLINE_ALPHA, 128);
-        let block_y = layout.menu_rows_y(ITEMS.len());
-        for (index, item) in ITEMS.iter().enumerate() {
-            let row_y = block_y + index as i32 * theme::MENU_ROW_HEIGHT;
-            let row_h = theme::MENU_ROW_HEIGHT - 2 * theme::ROW_INSET;
-            let text_y = row_y + (row_h - text.line_height(TextStyle::Title)) / 2;
-            let left = layout.width / 2 - text.measure(TextStyle::Title, item) / 2;
-            let on = match index {
-                MENU_WIFI => state.wifi_intent,
-                MENU_BLUETOOTH => state.status.bluetooth == Some(true),
-                _ => false,
+        // Los ocho iconos se pintan 64x64 en el origen exacto de su celda.
+        for index in 0..MENU_ITEMS {
+            let col = index as i32 % 4;
+            let row = index as i32 / 4;
+            let x = grid_x + col * MENU_CELL_SIZE + icon_pad;
+            let y = grid_y + row * MENU_CELL_SIZE + icon_pad;
+            let expected = if index == MENU_GAMES {
+                theme::SELECTED
+            } else {
+                theme::MUTED
             };
-            let expected = theme::focus_color(index == state.menu_sel, on).0;
-            let has_color = (left..left + text.measure(TextStyle::Title, item)).any(|x| {
-                (text_y..text_y + text.line_height(TextStyle::Title)).any(|y| px(x, y) == expected)
-            });
-            assert!(has_color, "{item} must be a centred 24 px option");
+            let has_ink = (x..x + ICON_TILE_SIZE as i32)
+                .any(|sx| (y..y + ICON_TILE_SIZE as i32).any(|sy| px(sx, sy) == expected.0));
+            assert!(has_ink, "cell {index} must be a {expected:?} 64x64 icon");
             assert_eq!(
-                px(layout.list.x, row_y),
+                px(grid_x + col * MENU_CELL_SIZE, grid_y + row * MENU_CELL_SIZE),
                 Color::BLACK.0,
-                "menu rows have no fill or accent bar"
+                "cells have no fill or border"
             );
-
-            // No hay ON/OFF ni píldora a la derecha: el rótulo es el switch.
-            if matches!(index, MENU_WIFI | MENU_BLUETOOTH) {
-                let clear_from = left + text.measure(TextStyle::Title, item) + 16;
-                assert!(
-                    (clear_from..layout.list.right())
-                        .all(|x| { (row_y..row_y + row_h).all(|y| px(x, y) == Color::BLACK.0) }),
-                    "{item} must not draw a right-hand ON/OFF label"
-                );
-            }
         }
 
-        // Bluetooth empieza OFF: gris de lista. Al seleccionarlo, blanco puro.
-        let bt_y = block_y + MENU_BLUETOOTH as i32 * theme::MENU_ROW_HEIGHT;
-        let bt_row_h = theme::MENU_ROW_HEIGHT - 2 * theme::ROW_INSET;
-        let bt_text_y = bt_y + (bt_row_h - text.line_height(TextStyle::Title)) / 2;
-        let bt_w = text.measure(TextStyle::Title, "Bluetooth");
-        let bt_left = layout.width / 2 - bt_w / 2;
-        state.menu_sel = MENU_BLUETOOTH;
-        let mut selected_fb = Framebuffer::new(720, 480);
-        selected_fb.clear(Color::BLACK);
-        draw(&mut selected_fb, &text, &state, &catalog, &layout);
+        // Las filas 3 y 4 quedan reservadas y no dibujan nada. El límite
+        // inferior excluye los medallones del footer, que asoman por encima de
+        // `footer.y` (36 px de badge en una barra de 28).
+        let empty_top = grid_y + 2 * MENU_CELL_SIZE;
+        let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
         assert!(
-            (bt_left..bt_left + bt_w).any(|x| {
-                (bt_text_y..bt_text_y + text.line_height(TextStyle::Title))
-                    .any(|y| selected_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+            (empty_top..badge_top).all(|y| {
+                (grid_x..grid_x + 4 * MENU_CELL_SIZE).all(|x| px(x, y) == Color::BLACK.0)
             }),
-            "an OFF switch turns pure white when selected"
+            "the two reserved rows must not draw anything"
         );
 
-        // Wi-Fi ON también pasa a blanco puro cuando tiene el foco.
-        state.menu_sel = MENU_WIFI;
-        let mut on_selected_fb = Framebuffer::new(720, 480);
-        on_selected_fb.clear(Color::BLACK);
-        draw(&mut on_selected_fb, &text, &state, &catalog, &layout);
-        let wifi_y = block_y + MENU_WIFI as i32 * theme::MENU_ROW_HEIGHT;
-        let wifi_text_y = wifi_y + (bt_row_h - text.line_height(TextStyle::Title)) / 2;
-        let wifi_w = text.measure(TextStyle::Title, "Wi-Fi");
-        let wifi_left = layout.width / 2 - wifi_w / 2;
+        // El nombre enfocado va centrado bajo la cabecera, en blanco y 16 px.
+        let label_y = layout.header.bottom();
+        let label = MENU_ITEM_LABELS[MENU_GAMES];
+        let label_w = text.measure(TextStyle::Body, label);
+        let label_x = (layout.width - label_w) / 2;
         assert!(
-            (wifi_left..wifi_left + wifi_w).any(|x| {
-                (wifi_text_y..wifi_text_y + text.line_height(TextStyle::Title))
-                    .any(|y| on_selected_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+            (label_x..label_x + label_w).any(|x| {
+                (label_y..label_y + text.line_height(TextStyle::Body))
+                    .any(|y| px(x, y) == Color::WHITE.0)
             }),
-            "focus overrides the ON purple with pure white"
+            "the focused name must be white and centred below the header"
         );
 
-        // The game list underneath is not drawn at all.
-        let game_x = layout.list.x + theme::ROW_TEXT_PAD;
-        let game_y = layout.list.y
-            + (theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET - text.line_height(TextStyle::Body))
-                / 2;
-        let game_w = text.measure(TextStyle::Body, "Game 0");
+        // Al mover el foco cambia el nombre superior.
+        state.menu_sel = MENU_RECENT_GAMES;
+        let mut recent_fb = Framebuffer::new(720, 480);
+        recent_fb.clear(Color::BLACK);
+        draw(&mut recent_fb, &text, &state, &catalog, &layout);
+        let recent = MENU_ITEM_LABELS[MENU_RECENT_GAMES];
+        let recent_w = text.measure(TextStyle::Body, recent);
+        let recent_x = (layout.width - recent_w) / 2;
         assert!(
-            (game_x..game_x + game_w)
-                .flat_map(|x| {
-                    (game_y..game_y + text.line_height(TextStyle::Body)).map(move |y| px(x, y))
-                })
-                .all(|pixel| pixel != theme::SELECTED.0 && pixel != theme::MUTED.0),
-            "the menu must not draw the game list behind it"
+            (recent_x..recent_x + recent_w).any(|x| {
+                (label_y..label_y + text.line_height(TextStyle::Body))
+                    .any(|y| recent_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+            }),
+            "the focused name must follow the selection"
         );
 
-        state.menu_sel = MENU_CUSTOMIZE;
+        // El footer mantiene B BACK y A SELECT/TOGGLE según la celda.
         let mut buf = [Hint {
             key: "",
             action: "",
@@ -5448,6 +5411,70 @@ mod tests {
                     action: "TOGGLE"
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn menu_switches_between_on_and_off_icon_variants() {
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.wifi_intent = true;
+        state.status.bluetooth = Some(true);
+        assert_eq!(menu_tile_icon(&state, MENU_WIFI), Some(TileIcon::Wifi));
+        assert_eq!(
+            menu_tile_icon(&state, MENU_BLUETOOTH),
+            Some(TileIcon::Bluetooth)
+        );
+
+        state.wifi_intent = false;
+        state.status.bluetooth = Some(false);
+        assert_eq!(menu_tile_icon(&state, MENU_WIFI), Some(TileIcon::WifiOff));
+        assert_eq!(
+            menu_tile_icon(&state, MENU_BLUETOOTH),
+            Some(TileIcon::BluetoothOff)
+        );
+
+        // Sólo las ocho primeras celdas tienen icono.
+        for index in MENU_ITEMS..start_core::MENU_CELLS {
+            assert_eq!(menu_tile_icon(&state, index), None);
+        }
+
+        // La variante elegida cambia los píxeles que se dibujan en la celda.
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = Catalog::default();
+        let layout = Layout::new(720, 480);
+        let (grid_x, grid_y) = layout.menu_grid_origin();
+        let icon_pad = (MENU_CELL_SIZE - ICON_TILE_SIZE as i32) / 2;
+        let render = |wifi: bool, bluetooth: bool| {
+            let mut app = AppState::new(start_core::PlatformSnapshot::mock());
+            app.route = Route::Menu;
+            app.menu_sel = MENU_GAMES;
+            app.wifi_intent = wifi;
+            app.status.bluetooth = Some(bluetooth);
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            draw(&mut fb, &text, &app, &catalog, &layout);
+            fb
+        };
+        let off = render(false, false);
+        let wifi_on = render(true, false);
+        let bt_on = render(false, true);
+        let cell_differs = |a: &Framebuffer, b: &Framebuffer, x: i32, y: i32| {
+            (x..x + ICON_TILE_SIZE as i32).any(|sx| {
+                (y..y + ICON_TILE_SIZE as i32).any(|sy| {
+                    a.pixels()[(sy * 720 + sx) as usize] != b.pixels()[(sy * 720 + sx) as usize]
+                })
+            })
+        };
+        let wifi_x = grid_x + icon_pad;
+        let wifi_y = grid_y + MENU_CELL_SIZE + icon_pad;
+        let bt_x = grid_x + MENU_CELL_SIZE + icon_pad;
+        assert!(
+            cell_differs(&off, &wifi_on, wifi_x, wifi_y),
+            "Wi-Fi off must use a different icon asset"
+        );
+        assert!(
+            cell_differs(&off, &bt_on, bt_x, wifi_y),
+            "Bluetooth off must use a different icon asset"
         );
     }
 
