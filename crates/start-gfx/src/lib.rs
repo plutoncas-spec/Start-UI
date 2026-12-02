@@ -14,10 +14,15 @@ pub mod text;
 pub use color::{Color, INNER_SHADOW};
 pub use framebuffer::Framebuffer;
 pub use icons::{
-    ICON_VOLUME_PNG, ICON_BRIGHTNESS_PNG, ICON_TEMP_PNG, ICON_WIFI_PNG, ICON_BT_PNG, RgbaIcon, rgba_icon,
-    draw_icon_24, draw_icon_24_alpha, draw_icon_24_styled, draw_rgba_icon, draw_icon_alpha_18, icon_fill_ink, icon_fill_ink_alpha, icon_ink, icon_ink_alpha, icon_ink_alpha_18, icon_scale_for_text_height, IconInk,
-    ICON_BLUETOOTH_24, ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_LOCK_24, ICON_VOLUME_24,
-    ICON_WIFI_24, ICON_NATIVE_HEIGHT, ICON_VOLUME_18_ALPHA, ICON_COLOR_TEMP_18_ALPHA, ICON_BRIGHTNESS_18_ALPHA,
+    draw_icon_24, draw_icon_24_alpha, draw_icon_24_styled, draw_icon_alpha_18, draw_rgba_icon,
+    icon_fill_ink, icon_fill_ink_alpha, icon_ink, icon_ink_alpha, icon_ink_alpha_18,
+    icon_scale_for_text_height, rgba_icon, IconInk, RgbaIcon, TileIcon, ICON_BLUETOOTH_24,
+    ICON_BRIGHTNESS_18_ALPHA, ICON_BRIGHTNESS_24, ICON_BRIGHTNESS_PNG, ICON_BT_PNG,
+    ICON_COLOR_TEMP_18_ALPHA, ICON_COLOR_TEMP_24, ICON_LOCK_24, ICON_NATIVE_HEIGHT, ICON_TEMP_PNG,
+    ICON_TILE_BLUETOOTH_OFF_PNG, ICON_TILE_BLUETOOTH_PNG, ICON_TILE_CUSTOMIZE_PNG,
+    ICON_TILE_GAMES_PNG, ICON_TILE_POWER_OFF_PNG, ICON_TILE_REBOOT_PNG, ICON_TILE_RECENT_GAMES_PNG,
+    ICON_TILE_SETTINGS_PNG, ICON_TILE_SIZE, ICON_TILE_WIFI_OFF_PNG, ICON_TILE_WIFI_PNG,
+    ICON_VOLUME_18_ALPHA, ICON_VOLUME_24, ICON_VOLUME_PNG, ICON_WIFI_24, ICON_WIFI_PNG,
 };
 pub use rect::Rect;
 pub use text::{

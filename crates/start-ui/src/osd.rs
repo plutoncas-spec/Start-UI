@@ -8,14 +8,13 @@ use std::sync::OnceLock;
 
 use start_core::OsdKind;
 use start_gfx::{
-    draw_rgba_icon, icon_ink, icon_scale_for_text_height, Framebuffer, IconInk, Rect,
-    TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_NATIVE_HEIGHT, ICON_BRIGHTNESS_PNG, ICON_TEMP_PNG, ICON_VOLUME_PNG, rgba_icon, TEXT_OUTLINE_PX,
+    draw_rgba_icon, icon_ink, icon_scale_for_text_height, rgba_icon, Framebuffer, IconInk, Rect,
+    RgbaIcon, TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_BRIGHTNESS_PNG, ICON_COLOR_TEMP_24,
+    ICON_NATIVE_HEIGHT, ICON_TEMP_PNG, ICON_VOLUME_PNG, TEXT_OUTLINE_PX,
 };
 
 use crate::{
-    render::{
-        draw_chamfered_panel, HEADER_SIDE_MARGIN, HEADER_LINE_Y, IN_GAME_BAR_BG_ALPHA,
-    },
+    render::{draw_chamfered_panel, HEADER_LINE_Y, HEADER_SIDE_MARGIN, IN_GAME_BAR_BG_ALPHA},
     theme,
 };
 
@@ -187,16 +186,23 @@ pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdK
     draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, IN_GAME_BAR_BG_ALPHA);
 
     // PNG RGBA 1:1; `osd_icon_silhouette` conserva geometría del `[u32;24]`.
-    let icon_png: &[u8] = match kind {
-        OsdKind::Volume => ICON_VOLUME_PNG,
-        OsdKind::Brightness => ICON_BRIGHTNESS_PNG,
-        OsdKind::ColorTemperature => ICON_TEMP_PNG,
-    };
-    let icon_x_1 = icon_x; let icon_y_1 = icon_y;
-    let osd_rgba = rgba_icon(icon_png);
-    draw_rgba_icon(fb, icon_x_1, icon_y_1, &osd_rgba, theme::SELECTED);
+    // El decodificado vive en caché: sin esto cada frame filtraría 2 KB por
+    // icono por el `Box::leak` de `load_rgba_icon`.
+    draw_rgba_icon(fb, icon_x, icon_y, osd_icon(kind), theme::SELECTED);
 
     draw_osd_bar(fb, bar_x, bar_y, OSD_BAR_WIDTH, OSD_BAR_HEIGHT, value);
+}
+
+/// Icono PNG del OSD, decodificado una sola vez por variante.
+fn osd_icon(kind: OsdKind) -> &'static RgbaIcon {
+    static VOLUME: OnceLock<RgbaIcon> = OnceLock::new();
+    static BRIGHTNESS: OnceLock<RgbaIcon> = OnceLock::new();
+    static TEMP: OnceLock<RgbaIcon> = OnceLock::new();
+    match kind {
+        OsdKind::Volume => VOLUME.get_or_init(|| rgba_icon(ICON_VOLUME_PNG)),
+        OsdKind::Brightness => BRIGHTNESS.get_or_init(|| rgba_icon(ICON_BRIGHTNESS_PNG)),
+        OsdKind::ColorTemperature => TEMP.get_or_init(|| rgba_icon(ICON_TEMP_PNG)),
+    }
 }
 
 #[cfg(test)]
@@ -228,5 +234,5 @@ mod tests {
                 "every icon must be drawn with the selected-text fill"
             );
         }
-            }
+    }
 }
