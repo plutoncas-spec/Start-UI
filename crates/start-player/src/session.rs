@@ -530,7 +530,7 @@ struct Ui {
     slot: u8,
     status: PlatformSnapshot,
     osd: Osd,
-    hal: LinuxHal,
+    hal: Box<dyn Hal>,
     next_status: Instant,
     message: Option<String>,
     message_until: Instant,
@@ -579,7 +579,7 @@ struct Ui {
 
 impl Ui {
     fn new(volume: u8, color_temperature: u8) -> Self {
-        let mut hal = LinuxHal::new();
+        let mut hal: Box<dyn Hal> = Box::new(LinuxHal::new());
         let mut ui = Self {
             menu: false,
             selected: 0,
@@ -624,9 +624,12 @@ impl Ui {
 
     fn refresh(&mut self, now: Instant) {
         if now >= self.next_status {
+            let brightness = self.status.brightness;
             let temperature = self.status.color_temperature;
             self.status = self.hal.snapshot();
-            // Temperature is a renderer grade, never read back from the HAL.
+            // Brightness and temperature are renderer/session-owned grades, never
+            // read back stale from the HAL.
+            self.status.brightness = brightness;
             self.status.color_temperature = temperature;
             self.next_status = now + STATUS_INTERVAL;
         }
@@ -812,6 +815,13 @@ pub fn run(
     pad.set_caps(caps);
     pad.set_controls(controls);
     let mut ui = Ui::new(pad.volume(), launch.color_temperature);
+    if let Some(brightness) = UserSettings::load(&launch.userdata)
+        .or_else(|| UserSettings::from_nextui(&launch.userdata))
+        .map(|s| s.brightness.min(BRIGHTNESS_MAX))
+    {
+        ui.status.brightness = brightness;
+        let _ = ui.hal.set_brightness(brightness);
+    }
     refresh_controls(&mut ui, &pad);
     ui.frontend = loaded.0.frontend;
     ui.shortcuts = loaded.0.shortcuts.clone();
@@ -3246,5 +3256,78 @@ mod tests {
         assert!(rows.iter().any(|(label, _)| *label == "R3"));
         assert!(!rows.iter().any(|(label, _)| *label == "Deadzone"));
         assert!(!rows.iter().any(|(label, _)| *label == "Left Stick"));
+    }
+
+    fn make_test_ui(brightness: u8) -> Ui {
+        use start_platform::hal::MockHal;
+
+        let mut hal: Box<dyn Hal> = Box::new(MockHal::new());
+        hal.set_brightness(brightness).unwrap();
+        Ui {
+            menu: false,
+            selected: 0,
+            slot: 1,
+            status: hal.snapshot(),
+            osd: Osd::default(),
+            hal,
+            next_status: Instant::now() + STATUS_INTERVAL,
+            message: None,
+            message_until: Instant::now(),
+            settings_mode: false,
+            settings_selected: 0,
+            controls_mode: false,
+            controls_selected: 0,
+            capturing: false,
+            controls: controls_rows(&ControlValues::default(), HardwareCaps::default()),
+            preview_key: None,
+            preview: None,
+            delete_armed: None,
+            power_modal: None,
+            power_countdown: None,
+            suspended: false,
+            power_down_at_suspend: false,
+            resume_tick: None,
+            screen_timeout: ScreenTimeout::OneMin,
+            last_input_at: Instant::now(),
+            menu_backdrop: Vec::new(),
+            menu_prefs: None,
+            options: InGameOptionsState::default(),
+            frontend: FrontendValues::default(),
+            shortcuts: ShortcutValues::default(),
+            cheats: CheatFile::default(),
+            shaders: ShaderState::default(),
+            shader_entries: Vec::new(),
+            settings_dirty: false,
+            shader_preset: ShaderPreset::default(),
+        }
+    }
+
+    #[test]
+    fn synced_brightness_is_preserved_and_menu_up_does_not_jump_to_80_percent() {
+        let mut ui = make_test_ui(2);
+        let now = Instant::now();
+        let userdata = Path::new("/tmp/start-ui-test-userdata");
+        let mut gpu = None;
+
+        // Simulate init sync as session::run does after Ui::new.
+        ui.status.brightness = 2;
+        ui.hal.set_brightness(2).unwrap();
+
+        // Ui::refresh must preserve session-owned brightness, not stale HAL defaults.
+        ui.next_status = now;
+        ui.refresh(now);
+        assert_eq!(ui.status.brightness, 2);
+
+        apply_menu_combo(&mut ui, Button::Up, now, userdata, &mut gpu);
+
+        assert_eq!(ui.status.brightness, 3);
+        assert_eq!(
+            (ui.status.brightness as u16 * 100 / BRIGHTNESS_MAX as u16) as u8,
+            30
+        );
+        assert_ne!(
+            (ui.status.brightness as u16 * 100 / BRIGHTNESS_MAX as u16) as u8,
+            80
+        );
     }
 }
