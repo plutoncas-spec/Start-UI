@@ -11,17 +11,18 @@ use start_core::input::Button;
 use crate::core::ButtonMask;
 use crate::input::{button_name, retro_mask, MAPPING_SLOTS};
 
-/// Las nueve acciones configurables, en el orden de la subpantalla `Shortcuts`.
-pub const SHORTCUT_ITEMS: [&str; 9] = [
+/// Las diez acciones configurables, en el orden de la subpantalla `Shortcuts`.
+pub const SHORTCUT_ITEMS: [&str; 10] = [
     "Save State",
     "Load State",
-    "Reset Game",
+    "Reset",
     "Save & Quit",
     "Cycle Scaling",
     "Cycle Effect",
     "Toggle FF",
     "Hold FF",
     "Screenshot",
+    "Rewind",
 ];
 
 /// Botones que pueden asignarse a un atajo (los 14 clásicos más L3/R3).
@@ -63,6 +64,8 @@ pub enum ShortcutAction {
     ToggleFf,
     HoldFf,
     Screenshot,
+    /// Retrocede estados del anillo de rewind mientras se mantiene.
+    Rewind,
 }
 
 impl ShortcutAction {
@@ -70,7 +73,11 @@ impl ShortcutAction {
     pub fn is_repeatable(self) -> bool {
         matches!(
             self,
-            Self::BrightnessUp | Self::BrightnessDown | Self::TemperatureUp | Self::TemperatureDown
+            Self::BrightnessUp
+                | Self::BrightnessDown
+                | Self::TemperatureUp
+                | Self::TemperatureDown
+                | Self::Rewind
         )
     }
 
@@ -83,32 +90,35 @@ impl ShortcutAction {
             Self::TemperatureDown => "Temperature -",
             Self::SaveState => "Save State",
             Self::LoadState => "Load State",
-            Self::ResetGame => "Reset Game",
+            Self::ResetGame => "Reset",
             Self::SaveAndQuit => "Save & Quit",
             Self::CycleScaling => "Cycle Scaling",
             Self::CycleEffect => "Cycle Effect",
             Self::ToggleFf => "Toggle FF",
             Self::HoldFf => "Hold FF",
             Self::Screenshot => "Screenshot",
+            Self::Rewind => "Rewind",
         }
     }
 }
 
 /// Acción y botón de cada fila. Se guardan como dos arrays (sin `Option`) para
 /// que TOML pueda serializarlos sin valores nulos. El orden es `SHORTCUT_ITEMS`.
+/// Los arrays son `Vec` para admitir filas nuevas (p.ej. `Rewind`) sin romper los
+/// TOML guardados con menos entradas que la lista actual.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShortcutValues {
-    pub actions: [ShortcutAction; 9],
-    pub buttons: [Button; 9],
+    pub actions: Vec<ShortcutAction>,
+    pub buttons: Vec<Button>,
     /// Audio durante la aceleración; desactivado por defecto para no saturar ALSA.
     pub ff_audio: bool,
 }
 
 impl Default for ShortcutValues {
     fn default() -> Self {
-        let mut actions = [ShortcutAction::None; 9];
-        let mut buttons = [Button::A; 9];
+        let mut actions = vec![ShortcutAction::None; 10];
+        let mut buttons = vec![Button::A; 10];
         // `M + Y` es históricamente "salir"; equivale a `Save & Quit`.
         actions[3] = ShortcutAction::SaveAndQuit;
         buttons[3] = Button::Y;
@@ -123,6 +133,17 @@ impl Default for ShortcutValues {
 impl ShortcutValues {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Alinea las filas con `SHORTCUT_ITEMS`: una TOML vieja puede persistir
+    /// menos filas que la lista actual y la nueva (`Rewind`) arranca desatada.
+    pub fn normalize(&mut self) {
+        while self.actions.len() < SHORTCUT_ITEMS.len() {
+            self.actions.push(ShortcutAction::None);
+            self.buttons.push(Button::A);
+        }
+        self.actions.truncate(SHORTCUT_ITEMS.len());
+        self.buttons.truncate(SHORTCUT_ITEMS.len());
     }
 
     /// Etiqueta de la fila configurada: `Off` o `M + <botón>`.
@@ -189,6 +210,7 @@ pub const fn action_for_index(index: usize) -> ShortcutAction {
         6 => ShortcutAction::ToggleFf,
         7 => ShortcutAction::HoldFf,
         8 => ShortcutAction::Screenshot,
+        9 => ShortcutAction::Rewind,
         _ => ShortcutAction::None,
     }
 }
@@ -215,10 +237,12 @@ pub struct ComboEngine {
 
 impl ComboEngine {
     pub fn new(values: ShortcutValues) -> Self {
-        Self {
+        let mut engine = Self {
             values,
             ..Self::default()
-        }
+        };
+        engine.values.normalize();
+        engine
     }
 
     pub fn values(&self) -> &ShortcutValues {
@@ -227,6 +251,7 @@ impl ComboEngine {
 
     pub fn set_values(&mut self, values: ShortcutValues) {
         self.values = values;
+        self.values.normalize();
         self.clear();
     }
 
@@ -308,11 +333,14 @@ mod tests {
     #[test]
     fn defaults_keep_menu_exit_and_dpad_levels() {
         let values = ShortcutValues::default();
+        assert_eq!(values.actions.len(), SHORTCUT_ITEMS.len());
+        assert_eq!(values.buttons.len(), SHORTCUT_ITEMS.len());
         assert_eq!(values.actions[3], ShortcutAction::SaveAndQuit);
         assert_eq!(values.buttons[3], Button::Y);
         assert!(!values.ff_audio);
         assert_eq!(values.label(3), "M + Y");
         assert_eq!(values.label(0), "Off");
+        assert_eq!(values.label(SHORTCUT_ITEMS.len() - 1), "Off");
 
         let mut engine = ComboEngine::new(values);
         engine.process(Button::Menu, true);
@@ -400,6 +428,51 @@ mod tests {
         assert_eq!(
             engine.process(Button::Y, true),
             Some((ShortcutAction::Screenshot, true))
+        );
+    }
+}
+
+#[cfg(test)]
+mod rewind_tests {
+    use super::*;
+
+    #[test]
+    fn rewind_action_is_assignable_repeatable_and_serde_safe() {
+        let a = ShortcutAction::Rewind;
+        assert_eq!(a.label(), "Rewind");
+        assert!(a.is_repeatable(), "rewind while held");
+        // serde snake_case additive: no rompe TOML guardado
+        let sv = ShortcutValues {
+            actions: vec![ShortcutAction::Rewind; SHORTCUT_ITEMS.len()],
+            buttons: vec![Button::Left; SHORTCUT_ITEMS.len()],
+            ff_audio: false,
+        };
+        let toml = toml::to_string(&sv).unwrap();
+        let back: ShortcutValues = toml::from_str(&toml).unwrap();
+        assert_eq!(back.actions[0], ShortcutAction::Rewind);
+    }
+
+    #[test]
+    fn rewind_row_cycles_through_off_and_bindable_buttons() {
+        let mut values = ShortcutValues::default();
+        // La fila `Rewind` (última) arranca en Off y se cicla como el resto.
+        assert_eq!(values.label(SHORTCUT_ITEMS.len() - 1), "Off");
+        values.cycle(SHORTCUT_ITEMS.len() - 1, 1);
+        assert_eq!(
+            values.actions[SHORTCUT_ITEMS.len() - 1],
+            ShortcutAction::Rewind
+        );
+        assert_eq!(
+            values.label(SHORTCUT_ITEMS.len() - 1),
+            "M + A",
+            "rewinding is bound to M + A by default when cycled"
+        );
+        // `M` + A con la fila Rewind dispararía el atajo: la acción correcta.
+        let mut engine = ComboEngine::new(values);
+        engine.process(Button::Menu, true);
+        assert_eq!(
+            engine.process(Button::A, true),
+            Some((ShortcutAction::Rewind, true))
         );
     }
 }

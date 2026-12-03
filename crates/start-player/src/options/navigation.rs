@@ -73,18 +73,26 @@ pub const SAVE_CHANGES_ITEMS: [&str; 3] = ["Save for console", "Save for game", 
 /// Frontend curado por defecto (esenciales del jugador). `debug_hud` sigue
 /// serializado en `FrontendValues` (`#[serde(default)]`) aunque su fila esté
 /// oculta; `FRONTEND_LABELS` se mantiene para `set`/`raw`/`label`.
-pub const FRONTEND_ITEMS: [&str; 4] = ["Screen Scaling", "Max FF Speed", "CPU Speed", "Rewind"];
+pub const FRONTEND_ITEMS: [&str; 5] = [
+    "Screen Scaling",
+    "Screen Effect",
+    "Max FF Speed",
+    "CPU Speed",
+    "Rewind",
+];
 
 /// Etiquetas visibles, una por opción y valor, ya resueltas para el render.
 pub type FrontendLabels = [&'static [&'static str]; 7];
 
 pub const FRONTEND_LABELS: FrontendLabels = [
-    &["Native", "Aspect", "Aspect Screen", "Fullscreen"],
+    // Screen Scaling: Original = 1:1, Aspect = mantener proporción, Fill = estirar,
+    // Fullscreen = ocupar la pantalla. Índices 0..=3 intactos (valores crudos).
+    &["Original", "Aspect", "Fill", "Fullscreen"],
     &["Sharp", "Smooth"],
     &["None", "Line", "Grid"],
-    &["None", "2x", "3x", "4x", "6x", "8x"],
+    &["Off", "2x", "3x", "4x", "6x", "8x"],
     &["Off", "On"],
-    &["Auto", "Performance", "Powersave"],
+    &["Auto", "Performance", "Power Save"],
     &["Off", "On"],
 ];
 
@@ -266,9 +274,10 @@ impl FrontendValues {
 pub fn frontend_field_index(item: usize) -> usize {
     match item {
         0 => 0, // Screen Scaling
-        1 => 3, // Max FF Speed
-        2 => 5, // CPU Speed
-        3 => 6, // Rewind
+        1 => 2, // Screen Effect
+        2 => 3, // Max FF Speed
+        3 => 5, // CPU Speed
+        4 => 6, // Rewind
         _ => 0,
     }
 }
@@ -287,6 +296,23 @@ mod tests {
         assert_eq!(values.label(4), "Off");
         assert_eq!(values.label(5), "Performance");
         assert_eq!(values.label(6), "Off");
+        // Nuevas etiquetas: `Original` (1:1) y `Power Save`.
+        let original = FrontendValues {
+            screen_scaling: 0,
+            ..FrontendValues::default()
+        };
+        assert_eq!(original.label(0), "Original");
+        let power_save = FrontendValues {
+            cpu_speed: 2,
+            ..FrontendValues::default()
+        };
+        assert_eq!(power_save.label(5), "Power Save");
+        // `Max FF Speed` ahora arranca en `Off`.
+        let off_ff = FrontendValues {
+            max_ff_speed: 0,
+            ..FrontendValues::default()
+        };
+        assert_eq!(off_ff.label(3), "Off");
     }
 
     #[test]
@@ -294,9 +320,9 @@ mod tests {
         let mut state = InGameOptionsState::default();
         state.enter(OptionsScreen::Frontend);
         assert_eq!(state.screen, OptionsScreen::Frontend);
-        state.move_selection(false, 6);
+        state.move_selection(false, FRONTEND_ITEMS.len());
         assert_eq!(state.selected, 1);
-        state.move_selection(true, 6);
+        state.move_selection(true, FRONTEND_ITEMS.len());
         assert_eq!(state.selected, 0);
         let next = state.step_value(-1, 4, 0);
         assert_eq!(next, 3);
@@ -320,10 +346,10 @@ mod tests {
     fn left_and_right_step_frontend_values_with_wrap() {
         let mut state = InGameOptionsState::default();
         let mut values = FrontendValues::default();
-        // Derecha en Screen Scaling: Aspect -> Aspect Screen.
+        // Derecha en Screen Scaling: Aspect -> Fill (estirar).
         let next = state.step_value(1, FRONTEND_LABELS[0].len(), values.raw(0));
         values.set(0, next);
-        assert_eq!(values.label(0), "Aspect Screen");
+        assert_eq!(values.label(0), "Fill");
         // Izquierda en CPU Speed: Performance -> Auto.
         let next = state.step_value(-1, FRONTEND_LABELS[5].len(), values.raw(5));
         values.set(5, next);
@@ -339,16 +365,23 @@ mod tests {
         // Frontend curado: solo esenciales; `debug_hud` oculto pero serializado.
         assert_eq!(
             FRONTEND_ITEMS,
-            ["Screen Scaling", "Max FF Speed", "CPU Speed", "Rewind"]
+            [
+                "Screen Scaling",
+                "Screen Effect",
+                "Max FF Speed",
+                "CPU Speed",
+                "Rewind",
+            ]
         );
         assert!(!FRONTEND_ITEMS.contains(&"Debug HUD"));
         assert!(!FRONTEND_ITEMS.contains(&"Screen Sharpness"));
-        assert!(!FRONTEND_ITEMS.contains(&"Screen Effect"));
+        assert!(FRONTEND_ITEMS.contains(&"Screen Effect"));
         // mapa a índices reales de `FrontendValues`.
         assert_eq!(frontend_field_index(0), 0);
-        assert_eq!(frontend_field_index(1), 3);
-        assert_eq!(frontend_field_index(2), 5);
-        assert_eq!(frontend_field_index(3), 6);
+        assert_eq!(frontend_field_index(1), 2);
+        assert_eq!(frontend_field_index(2), 3);
+        assert_eq!(frontend_field_index(3), 5);
+        assert_eq!(frontend_field_index(4), 6);
         // `debug_hud` sigue en TOML; TOML viejo sin él carga.
         let old = "screen_scaling=1
 screen_sharpness=0

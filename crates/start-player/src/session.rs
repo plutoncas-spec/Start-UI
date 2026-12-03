@@ -815,6 +815,7 @@ pub fn run(
     refresh_controls(&mut ui, &pad);
     ui.frontend = loaded.0.frontend;
     ui.shortcuts = loaded.0.shortcuts.clone();
+    ui.shortcuts.normalize();
     ui.cheats = cheats;
     ui.shaders = loaded.0.shaders;
     reload_shader_preset(&mut ui, &sdcard, system_path.as_deref());
@@ -2026,7 +2027,7 @@ fn apply_shortcut(
             }
         }
         ShortcutAction::Rewind => {
-            if pressed && rewind.rewind_one(core) {
+            if pressed && rewind.enabled && rewind.rewind_one(core) {
                 core.audio_sink().ring().clear();
                 ui.set_message("Rewind", now);
             }
