@@ -36,43 +36,78 @@ pub fn blit_nearest(frame: &[u32], width: u32, height: u32, aspect: f32, dst: &m
         return;
     }
     let rect = fit_rect(aspect).intersect(Rect::new(0, 0, dst.width() as i32, dst.height() as i32));
-    if rect.is_empty() {
+    blit_into(
+        frame,
+        width,
+        height,
+        0,
+        0,
+        width as i32,
+        height as i32,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        dst,
+    );
+}
+
+/// Dibuja `src_w × src_h` del frame escalado al rectángulo destino indicado,
+/// muestreo NEAREST. `src_*` se mapean proporcionalmente a `dst_*`.
+#[allow(clippy::too_many_arguments)]
+fn blit_into(
+    frame: &[u32],
+    width: u32,
+    height: u32,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    dst: &mut Framebuffer,
+) {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
         dst.clear(Color::BLACK);
         return;
     }
     let full =
-        rect.x == 0 && rect.y == 0 && rect.w as u32 == dst.width() && rect.h as u32 == dst.height();
+        dst_x == 0 && dst_y == 0 && dst_w == dst.width() as i32 && dst_h == dst.height() as i32;
     if !full {
         dst.clear(Color::BLACK);
     }
     let sw = width as usize;
     let sh = height as usize;
-    let rw = rect.w as usize;
-    let rh = rect.h as usize;
     let stride = dst.width() as usize;
-    let x0 = rect.x as usize;
-    let y0 = rect.y as usize;
-
+    let x0 = dst_x as usize;
+    let y0 = dst_y as usize;
+    let rw = dst_w as usize;
+    let rh = dst_h as usize;
     let mut xmap: Vec<usize> = Vec::with_capacity(rw);
     for dx in 0..rw {
-        xmap.push((dx * sw / rw).min(sw - 1));
+        let sx = src_x as f32 + (dx as f32) * src_w as f32 / dst_w as f32;
+        xmap.push(sx.round().min(sw as f32 - 1.0) as usize);
     }
-
-    let out = dst.pixels_mut();
+    let mut ymap: Vec<usize> = Vec::with_capacity(rh);
     for dy in 0..rh {
-        let sy = (dy * sh / rh).min(sh - 1);
+        let sy = src_y as f32 + (dy as f32) * src_h as f32 / dst_h as f32;
+        ymap.push(sy.min((sh - 1) as f32) as usize);
+    }
+    let out = dst.pixels_mut();
+    for (dy, &sy) in ymap.iter().enumerate() {
         let src_row = sy * sw;
         let dst_row = (y0 + dy) * stride + x0;
         let dst_line = &mut out[dst_row..dst_row + rw];
         let src = &frame[src_row..src_row + sw];
         for (dx, dst_px) in dst_line.iter_mut().enumerate() {
-            *dst_px = unsafe { *src.get_unchecked(*xmap.get_unchecked(dx)) };
+            *dst_px = unsafe { *src.get_unchecked(xmap[dx]) };
         }
     }
 }
 
-/// Variante con `Screen Scaling` de `Frontend`. El valor 1 (Aspect) y el 2
-/// (Aspect Screen) conservan el comportamiento histórico de `blit_nearest`.
+/// Variante con `Screen Scaling` de `Frontend`.
 pub fn blit_frontend(
     frame: &[u32],
     width: u32,
@@ -81,13 +116,78 @@ pub fn blit_frontend(
     scaling: u8,
     dst: &mut Framebuffer,
 ) {
-    let effective = match scaling {
-        2 => DEFAULT_ASPECT,
-        3 => dst.width() as f32 / dst.height() as f32,
-        // 0 = Native, 1 = Aspect (por defecto): conservan el aspecto del core.
-        _ => aspect,
+    if width == 0 || height == 0 || frame.len() < width as usize * height as usize {
+        blit_nearest(frame, width, height, aspect, dst);
+        return;
+    }
+    let out_w = dst.width();
+    let out_h = dst.height();
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        DEFAULT_ASPECT
     };
-    blit_nearest(frame, width, height, effective, dst);
+    match scaling {
+        0 => {
+            // Original: escala entera pixel-perfect y centra el frame.
+            let scale = (out_w / width).min(out_h / height).max(1);
+            let dw = width * scale;
+            let dh = height * scale;
+            blit_into(
+                frame,
+                width,
+                height,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                ((out_w - dw) as f32 * 0.5) as i32,
+                ((out_h - dh) as f32 * 0.5) as i32,
+                dw as i32,
+                dh as i32,
+                dst,
+            );
+        }
+        1 => blit_nearest(frame, width, height, aspect, dst),
+        2 => {
+            // Cropped: cover, mantiene la proporción y recorta sin deformar.
+            let content_w = if out_w as f32 / out_h as f32 > aspect {
+                out_w as f32
+            } else {
+                out_h as f32 * aspect
+            };
+            let content_h = if out_w as f32 / out_h as f32 > aspect {
+                content_w / aspect
+            } else {
+                out_h as f32
+            };
+            let scale = (content_w / width as f32).max(content_h / height as f32);
+            let scaled_w = width as f32 * scale;
+            let scaled_h = height as f32 * scale;
+            let win_x = ((scaled_w - out_w as f32) / 2.0).max(0.0) as i32;
+            let win_y = ((scaled_h - out_h as f32) / 2.0).max(0.0) as i32;
+            let src_x = (win_x as f32 / scale) as i32;
+            let src_y = (win_y as f32 / scale) as i32;
+            let src_w = (out_w as f32 / scale) as i32;
+            let src_h = (out_h as f32 / scale) as i32;
+            blit_into(
+                frame,
+                width,
+                height,
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                0,
+                0,
+                out_w as i32,
+                out_h as i32,
+                dst,
+            );
+        }
+        3 => blit_nearest(frame, width, height, out_w as f32 / out_h as f32, dst),
+        _ => blit_nearest(frame, width, height, aspect, dst),
+    }
 }
 
 /// Reduce un frame `0x00RRGGBB` a RGB8 con muestreo más cercano.

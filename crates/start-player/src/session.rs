@@ -1115,6 +1115,7 @@ pub fn run(
 
             if *down && matches!(*button, Button::VolumeUp | Button::VolumeDown) {
                 ui.status.volume = pad.volume();
+                ui.settings_dirty = true;
                 ui.osd.show(
                     OsdKind::Volume,
                     (ui.status.volume as u16 * 100 / MAX_VOLUME as u16) as u8,
@@ -1737,12 +1738,16 @@ pub fn run(
                             &mut game_frame,
                         );
                         start_ui::draw_osd(&mut game_frame, &layout, kind, value);
-                        let screen_aspect = game_frame.width() as f32 / game_frame.height() as f32;
-                        g.present_with_active_shader(
+                        // Frame ya escalado por `blit_frontend`: presentación directa
+                        // a panel completo, sin re-aplicar el `Screen Scaling`.
+                        g.present_scaled_bright(
                             game_frame.pixels(),
                             game_frame.width(),
                             game_frame.height(),
-                            screen_aspect,
+                            0.0,
+                            0.0,
+                            game_frame.width() as f32,
+                            game_frame.height() as f32,
                             1.0,
                         );
                     }
@@ -1757,12 +1762,16 @@ pub fn run(
                         &mut game_frame,
                     );
                     render_debug_hud(&mut game_frame, text, fps, frametime_ms);
-                    let screen_aspect = game_frame.width() as f32 / game_frame.height() as f32;
-                    g.present_with_active_shader(
+                    // Frame ya escalado por `blit_frontend`: presentación directa
+                    // a panel completo, sin re-aplicar el `Screen Scaling`.
+                    g.present_scaled_bright(
                         game_frame.pixels(),
                         game_frame.width(),
                         game_frame.height(),
-                        screen_aspect,
+                        0.0,
+                        0.0,
+                        game_frame.width() as f32,
+                        game_frame.height() as f32,
                         1.0,
                     );
                 } else {
@@ -1880,6 +1889,9 @@ pub fn run(
             let _ = device.present(to_ui);
         }
     }
+    // Persistir SIEMPRE los ajustes sucios (brillo/volumen/temperatura) al salir
+    // de la sesión, aunque el OSD no haya expirado.
+    persist_settings_dirty(&mut ui, &launch.userdata);
     Ok(())
 }
 
@@ -2069,7 +2081,7 @@ fn is_repeatable(button: Button) -> bool {
 
 /// M + D-pad: Arriba/Abajo = brillo, Izquierda/Derecha = temperatura de color.
 /// El valor se muestra en el OSD y se persiste en `settings.toml` del launcher.
-/// Persiste UNA vez en disco los ajustes sucios (brillo/temperatura),
+/// Persiste UNA vez en disco los ajustes sucios (brillo/volumen/temperatura),
 /// reemplazando el `UserSettings::load`+`save` síncrono por evento.
 fn persist_settings_dirty(ui: &mut Ui, userdata: &Path) {
     if !ui.settings_dirty {
@@ -2079,6 +2091,7 @@ fn persist_settings_dirty(ui: &mut Ui, userdata: &Path) {
         .or_else(|| UserSettings::from_nextui(userdata))
         .unwrap_or_default();
     settings.brightness = ui.status.brightness;
+    settings.volume = ui.status.volume;
     settings.color_temperature = ui.status.color_temperature;
     let _ = settings.save(userdata);
     ui.settings_dirty = false;
@@ -2295,6 +2308,7 @@ fn handle_menu_action(
             let _ = set_system_volume(next);
             pad.set_volume(next);
             ui.status.volume = next;
+            ui.settings_dirty = true;
         }
         _ => {}
     }
@@ -2703,6 +2717,7 @@ fn adjust_volume(button: Button, ui: &mut Ui, pad: &mut Pad) {
     let _ = set_system_volume(next);
     pad.set_volume(next);
     ui.status.volume = next;
+    ui.settings_dirty = true;
 }
 
 /// Alterna las opciones no-mapeado de la subpantalla `Controls`.

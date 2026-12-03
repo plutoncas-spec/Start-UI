@@ -85,9 +85,10 @@ pub const FRONTEND_ITEMS: [&str; 5] = [
 pub type FrontendLabels = [&'static [&'static str]; 7];
 
 pub const FRONTEND_LABELS: FrontendLabels = [
-    // Screen Scaling: Original = 1:1, Aspect = mantener proporción, Fill = estirar,
-    // Fullscreen = ocupar la pantalla. Índices 0..=3 intactos (valores crudos).
-    &["Original", "Aspect", "Fill", "Fullscreen"],
+    // Screen Scaling: Original = 1:1, Aspect = mantener proporción, Cropped =
+    // recorte sin deformar, Fullscreen = ocupar la pantalla. Índices 0..=3 intactos
+    // (valores crudos).
+    &["Original", "Aspect", "Cropped", "Fullscreen"],
     &["Sharp", "Smooth"],
     &["None", "Line", "Grid"],
     &["Off", "2x", "3x", "4x", "6x", "8x"],
@@ -346,10 +347,10 @@ mod tests {
     fn left_and_right_step_frontend_values_with_wrap() {
         let mut state = InGameOptionsState::default();
         let mut values = FrontendValues::default();
-        // Derecha en Screen Scaling: Aspect -> Fill (estirar).
+        // Derecha en Screen Scaling: Aspect -> Cropped (recorte sin deformar).
         let next = state.step_value(1, FRONTEND_LABELS[0].len(), values.raw(0));
         values.set(0, next);
-        assert_eq!(values.label(0), "Fill");
+        assert_eq!(values.label(0), "Cropped");
         // Izquierda en CPU Speed: Performance -> Auto.
         let next = state.step_value(-1, FRONTEND_LABELS[5].len(), values.raw(5));
         values.set(5, next);

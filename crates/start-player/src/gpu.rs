@@ -134,10 +134,8 @@ pub struct Gpu {
     a_pos: GLint,
     a_uv: GLint,
     u_tex: GLint,
-    u_bright: GLint,
-    u_phosphor: GLint,
-    u_temp: GLint,
     u_effect: GLint,
+    u_temp: GLint,
     /// -1.0 = warm, 0.0 = neutral, 1.0 = cool.
     temp: f32,
     /// Modo de escalado elegido en `Frontend` (1 = Aspect, el histórico).
@@ -495,7 +493,7 @@ impl Gpu {
             );
 
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
-            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uBright;uniform float uPhosphor;uniform float uTemp;uniform float uEffect;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=vec3(c.b,c.g,c.r);rgb=mix(rgb,vec3(1.0),clamp(uPhosphor,0.0,1.0))*uBright;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);rgb.r*=1.0+0.18*warm-0.12*cool;rgb.g*=1.0-0.05*abs(uTemp);rgb.b*=1.0-0.18*warm+0.15*cool;if(uEffect>0.5){float l=step(0.5,fract(vUv.y*240.0));rgb*=mix(1.0,0.80,l);}if(uEffect>1.5){float g=step(0.5,fract(vUv.x*320.0));rgb*=mix(1.0,0.80,g);}gl_FragColor=vec4(clamp(rgb,0.0,1.0),c.a);}\0";
+            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uEffect;uniform float uTemp;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=c.bgr;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*warm-0.12*cool,1.0-0.05*abs(uTemp),1.0-0.18*warm+0.15*cool);rgb=rgb*max(tint,vec3(0.0));gl_FragColor=vec4(clamp(rgb,0.0,1.0),1.0);}\0";
             let prog = make_prog(
                 gl_create_shader,
                 gl_shader_source,
@@ -576,10 +574,9 @@ impl Gpu {
                 a_pos,
                 a_uv,
                 u_tex,
-                u_bright,
-                u_phosphor,
-                u_temp,
                 u_effect,
+                u_temp,
+                // no-op: clean shader, no color vars
                 temp: 0.0,
                 front_scaling: 1,
                 front_effect: 0,
@@ -1084,8 +1081,7 @@ impl Gpu {
             }
             bind_fb(GL_FRAMEBUFFER, 0);
             (self.gl_use_program)(self.prog);
-            (self.gl_uniform1f)(self.u_bright, 1.0);
-            (self.gl_uniform1f)(self.u_phosphor, 0.0);
+            // no-op: clean shader, no brightness/temp default
             runtime.frame_count = runtime.frame_count.wrapping_add(1);
             if let Some(gl_finish) = self.gl_finish {
                 gl_finish();
@@ -1095,7 +1091,7 @@ impl Gpu {
     }
 
     pub fn present(&mut self, src: &[u32], sw: u32, sh: u32, aspect: f32) {
-        let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, self.w, self.h);
+        let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, sw, sh, self.w, self.h);
         self.present_scaled(src, sw, sh, x0, y0, rw, rh);
     }
 
@@ -1109,7 +1105,7 @@ impl Gpu {
         aspect: f32,
         brightness: f32,
     ) {
-        let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, self.w, self.h);
+        let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, sw, sh, self.w, self.h);
         if self.shader.is_some() {
             self.present_with_shader(src, sw, sh, x0, y0, rw, rh, brightness);
         } else {
@@ -1142,8 +1138,7 @@ impl Gpu {
             (self.gl_enable)(GL_BLEND);
             (self.gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             (self.gl_use_program)(self.prog);
-            (self.gl_uniform1f)(self.u_bright, 1.0);
-            (self.gl_uniform1f)(self.u_phosphor, 0.0);
+            // OSD neutro: sin temperatura (negro puro preservado).
             (self.gl_uniform1f)(self.u_temp, 0.0);
             (self.gl_uniform1f)(self.u_effect, 0.0);
             (self.gl_active_texture)(GL_TEXTURE0);
@@ -1219,7 +1214,7 @@ impl Gpu {
         if sw == 0 || sh == 0 || src.len() < sw as usize * sh as usize {
             return;
         }
-        let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, self.w, self.h);
+        let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, sw, sh, self.w, self.h);
         unsafe {
             (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
             (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
@@ -1403,13 +1398,10 @@ impl Gpu {
                 }
                 bind_fb(GL_FRAMEBUFFER, 0);
                 (self.gl_use_program)(self.prog);
-                (self.gl_uniform1f)(self.u_bright, 1.0);
-                (self.gl_uniform1f)(self.u_phosphor, 0.0);
+                (self.gl_uniform1f)(self.u_temp, self.temp);
                 chain.frame_count = chain.frame_count.wrapping_add(1);
             } else {
                 // Camino simple sin shaders: un solo pase al rectángulo destino.
-                (self.gl_uniform1f)(self.u_bright, 1.0);
-                (self.gl_uniform1f)(self.u_phosphor, 0.0);
                 (self.gl_uniform1f)(self.u_temp, self.temp);
                 (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
                 (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
@@ -1532,8 +1524,9 @@ impl Gpu {
                     src.as_ptr().cast(),
                 );
             }
-            (self.gl_uniform1f)(self.u_bright, brightness);
-            (self.gl_uniform1f)(self.u_phosphor, phosphor);
+            // shader limpio: solo temperatura multiplicativa `uTemp`.
+            // `uTex` (sampler2D) NO se sobrescribe con floats; brillo/fósforo neutros.
+            let _ = (brightness, phosphor);
             (self.gl_uniform1f)(self.u_temp, self.temp);
             (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
             let fw = self.w as f32;
@@ -1567,8 +1560,6 @@ impl Gpu {
                 8usize as *const c_void,
             );
             (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-            (self.gl_uniform1f)(self.u_bright, 1.0);
-            (self.gl_uniform1f)(self.u_phosphor, 0.0);
             if let Some(gl_finish) = self.gl_finish {
                 gl_finish();
             }
@@ -1614,16 +1605,64 @@ fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
     (x, y, w, h)
 }
 
-/// Rectángulo según `Screen Scaling`. El valor 1 (Aspect, defecto) conserva
-/// exactamente el comportamiento histórico: respeta el aspecto declarado por
-/// el core. `Aspect Screen` fuerza el 4:3 del panel, `Fullscreen` lo ocupa
-/// todo y `Native` mantiene el aspecto del core sin forzar el panel.
+/// Rectángulo según `Screen Scaling`. Los cuatro modos se aplican sobre el
+/// panel `out_w × out_h`:
+/// - `0` Original: mayor factor entero de escala (`(out_w / sw).min(out_h / sh)`)
+///   centrado; escalado entero pixel-perfect (1:1 de píxeles).
+/// - `1` Aspect: ajusta el frame al aspecto declarado por el core (`fit_rect`).
+/// - `2` Cropped: cobertura (`cover`) que mantiene la proporción sin deformar
+///   y recorta los bordes sobrantes.
+/// - `3` Fullscreen: ocupa todo el panel estirado.
+///
 /// No se toca `glFinish`/swap.
-fn frontend_rect(scaling: u8, aspect: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
+fn frontend_rect(
+    scaling: u8,
+    aspect: f32,
+    sw: u32,
+    sh: u32,
+    out_w: u32,
+    out_h: u32,
+) -> (f32, f32, f32, f32) {
     match scaling {
-        2 => fit_rect(4.0 / 3.0, out_w, out_h),
+        0 => {
+            // Original: escala entera pixel-perfect y centra el frame.
+            if sw > out_w || sh > out_h {
+                return fit_rect(aspect, out_w, out_h);
+            }
+            let scale = (out_w / sw).min(out_h / sh).max(1);
+            let w = sw * scale;
+            let h = sh * scale;
+            (
+                ((out_w as f32 - w as f32) * 0.5).round(),
+                ((out_h as f32 - h as f32) * 0.5).round(),
+                w as f32,
+                h as f32,
+            )
+        }
+        1 => fit_rect(aspect, out_w, out_h),
+        2 => {
+            // Cropped: cover, mantiene la proporción sin deformar y recorta.
+            if out_w as f32 / out_h as f32 > aspect {
+                let w = out_w as f32;
+                let h = (w / aspect).round();
+                (
+                    ((out_w as f32 - w) * 0.5).round(),
+                    ((out_h as f32 - h) * 0.5).round(),
+                    w,
+                    h,
+                )
+            } else {
+                let h = out_h as f32;
+                let w = (h * aspect).round();
+                (
+                    ((out_w as f32 - w) * 0.5).round(),
+                    ((out_h as f32 - h) * 0.5).round(),
+                    w,
+                    h,
+                )
+            }
+        }
         3 => (0.0, 0.0, out_w as f32, out_h as f32),
-        // 0 = Native, 1 = Aspect (por defecto): ambos usan el aspecto del core.
         _ => fit_rect(aspect, out_w, out_h),
     }
 }
@@ -1914,18 +1953,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frontend_scaling_default_matches_the_historical_path() {
+    fn frontend_original_is_integer_pixel_perfect() {
+        // NES 256x224 -> 2x = 512x448 centrado en el panel 720x480.
         assert_eq!(
-            frontend_rect(1, 4.0 / 3.0, 720, 480),
+            frontend_rect(0, 4.0 / 3.0, 256, 224, 720, 480),
+            (104.0, 16.0, 512.0, 448.0)
+        );
+        // GBA 240x160 -> 3x = 720x480 (rellena el panel).
+        assert_eq!(
+            frontend_rect(0, 1.5, 240, 160, 720, 480),
+            (0.0, 0.0, 720.0, 480.0)
+        );
+        // Frame más grande que el panel -> fallback a `fit_rect`.
+        assert_eq!(
+            frontend_rect(0, 4.0 / 3.0, 1280, 960, 720, 480),
             fit_rect(4.0 / 3.0, 720, 480)
         );
-        assert_eq!(frontend_rect(1, 1.0, 720, 480), fit_rect(1.0, 720, 480));
-        assert_eq!(frontend_rect(0, 1.0, 720, 480), fit_rect(1.0, 720, 480));
+        // Original nunca colapsa con Aspect.
+        assert_ne!(
+            frontend_rect(0, 4.0 / 3.0, 256, 224, 720, 480),
+            frontend_rect(1, 4.0 / 3.0, 256, 224, 720, 480)
+        );
+    }
+
+    #[test]
+    fn frontend_aspect_cropped_and_fullscreen_rects() {
+        // 1 = Aspect: mantiene la proporción del core (4:3 -> 640x480 en 720x480).
         assert_eq!(
-            frontend_rect(2, 1.0, 720, 480),
+            frontend_rect(1, 4.0 / 3.0, 256, 224, 720, 480),
             fit_rect(4.0 / 3.0, 720, 480)
         );
-        assert_eq!(frontend_rect(3, 1.0, 720, 480), (0.0, 0.0, 720.0, 480.0));
+        // 2 = Cropped: cover sin deformar; 4:3 en 720x480 -> 720x540 con recorte.
+        assert_eq!(
+            frontend_rect(2, 4.0 / 3.0, 256, 224, 720, 480),
+            (0.0, -30.0, 720.0, 540.0)
+        );
+        // 3 = Fullscreen: estira el frame a todo el panel.
+        assert_eq!(
+            frontend_rect(3, 1.0, 256, 224, 720, 480),
+            (0.0, 0.0, 720.0, 480.0)
+        );
     }
 
     #[test]

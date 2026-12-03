@@ -808,7 +808,12 @@ impl Session {
         // and brightness is owned by the persisted settings after a game.
         self.state.status.brightness = self.settings.brightness;
         self.state.status.color_temperature = self.settings.color_temperature;
-        self.settings.volume = self.state.status.volume;
+        // Volume: prefer the persisted value written by the player during the
+        // session instead of overwriting it with the pre-game HAL snapshot.
+        if let Err(error) = self.hal.set_volume(self.settings.volume) {
+            log::warn!("cannot restore volume: {error}");
+        }
+        self.state.status.volume = self.settings.volume;
         if let Some(on) = self.state.status.bluetooth {
             self.settings.bluetooth = on;
         }
