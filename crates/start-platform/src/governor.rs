@@ -40,21 +40,28 @@ impl CpuMode {
         }
     }
 
-    fn caps_at_mid(self) -> bool {
-        matches!(self, Self::Powersave)
-    }
-
     fn gpu_floor_is_min(self) -> bool {
         matches!(self, Self::Powersave)
     }
 }
 
+/// Piso H700 real (480 kHz); no se usa en Auto/Powersave (nada que no alcance).
+const H700_MIN_FREQ: u32 = 480_000;
+/// `Auto` (schedutil): `scaling_min_freq` ≥ éste para no caer en picos de frame
+/// (NES/SNES a velocidad completa); sube solo cuando haga falta, `max=1512000`.
+const AUTO_MIN_FREQ_PREFERRED: u32 = 936_000;
+/// `Power Save`: techo/`scaling_min_freq` equilibrado que SÍ alcanza NES/SNES
+/// sin lag (no `480000` que frena SNES).
+const POWERSAVE_FREQ_PREFERRED: u32 = 936_000;
+
 /// Frecuencias H700 ordenadas, con el mismo criterio que `governor.sh`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frequencies {
     pub min: u32,
     pub mid: u32,
     pub max: u32,
+    /// Todas las frecuencias disponibles ordenadas (para `floor`).
+    pub all: Vec<u32>,
 }
 
 impl Frequencies {
@@ -70,14 +77,42 @@ impl Frequencies {
         let max = *values.last()?;
         // El script calcula MID=((COUNT+1)/2) en base 1.
         let mid = values[values.len().div_ceil(2) - 1];
-        Some(Self { min, mid, max })
+        Some(Self {
+            min,
+            mid,
+            max,
+            all: values,
+        })
     }
 
-    fn cap(self, mode: CpuMode) -> u32 {
-        if mode.caps_at_mid() {
-            self.mid
-        } else {
-            self.max
+    /// Primera frecuencia disponible ≥ `preferred`; si ninguna, la máxima.
+    fn floor(&self, preferred: u32) -> u32 {
+        self.all
+            .iter()
+            .copied()
+            .find(|&f| f >= preferred)
+            .unwrap_or(self.max)
+    }
+
+    /// `scaling_min_freq` por modo.
+    fn min_freq(&self, mode: CpuMode) -> u32 {
+        match mode {
+            // `Performance`: piso = techo = máximo H700.
+            CpuMode::Performance => self.max,
+            // `Powersave`: fijo/equilibrado `POWERSAVE_FREQ_PREFERRED`.
+            CpuMode::Powersave => self.floor(POWERSAVE_FREQ_PREFERRED),
+            // `Auto` (schedutil): piso suficiente, sin `480000`.
+            CpuMode::Auto => self.floor(AUTO_MIN_FREQ_PREFERRED).max(H700_MIN_FREQ),
+        }
+    }
+
+    /// `scaling_max_freq` por modo.
+    fn max_freq(&self, mode: CpuMode) -> u32 {
+        match mode {
+            CpuMode::Performance => self.max,
+            // `Powersave`: mismo techo que piso → frecuencia fija/equilibrada.
+            CpuMode::Powersave => self.floor(POWERSAVE_FREQ_PREFERRED),
+            CpuMode::Auto => self.max,
         }
     }
 }
@@ -107,11 +142,14 @@ fn apply_policy(mode: CpuMode, dir: &Path) -> io::Result<bool> {
     let Some(frequencies) = Frequencies::parse(&text) else {
         return Ok(false);
     };
-    let cap = frequencies.cap(mode).to_string();
+    let min = frequencies.min_freq(mode);
+    let max = frequencies.max_freq(mode);
+    let min_s = min.to_string();
+    let max_s = max.to_string();
     write_optional(&dir.join("scaling_governor"), mode.governor())?;
-    write_optional(&dir.join("scaling_min_freq"), &frequencies.min.to_string())?;
-    write_optional(&dir.join("scaling_max_freq"), &cap)?;
-    verify_policy(mode, dir, frequencies.min, &cap)?;
+    write_optional(&dir.join("scaling_min_freq"), &min_s)?;
+    write_optional(&dir.join("scaling_max_freq"), &max_s)?;
+    verify_policy(mode, dir, min, &max_s)?;
     Ok(true)
 }
 
@@ -141,6 +179,18 @@ fn verify_policy(mode: CpuMode, dir: &Path, min: u32, max: &str) -> io::Result<(
             )));
         }
     }
+    // Loguea valores reales leídos tras aplicar el modo.
+    let gov = read_optional(&dir.join("scaling_governor"))?.unwrap_or_default();
+    let mn = read_optional(&dir.join("scaling_min_freq"))?.unwrap_or_default();
+    let mx = read_optional(&dir.join("scaling_max_freq"))?.unwrap_or_default();
+    eprintln!(
+        "start-platform: governor verified mode={} scaling_governor={} scaling_min_freq={} scaling_max_freq={} dir={}",
+        mode.as_str(),
+        gov,
+        mn,
+        mx,
+        dir.display()
+    );
     Ok(())
 }
 
@@ -226,8 +276,9 @@ mod tests {
         assert_eq!(frequencies.min, 100_000);
         assert_eq!(frequencies.mid, 200_000);
         assert_eq!(frequencies.max, 300_000);
-        assert_eq!(frequencies.cap(CpuMode::Powersave), 200_000);
-        assert_eq!(frequencies.cap(CpuMode::Auto), 300_000);
+        // Powersave en rango pequeño sin 936000 disponible → máximo; Auto→máximo.
+        assert_eq!(frequencies.max_freq(CpuMode::Powersave), 300_000);
+        assert_eq!(frequencies.max_freq(CpuMode::Auto), 300_000);
 
         let even = Frequencies::parse("400000 100000 300000 200000").unwrap();
         assert_eq!(even.mid, 200_000);
@@ -256,11 +307,12 @@ mod tests {
                 .unwrap(),
             "performance"
         );
+        // Performance: piso = techo = máximo (1500000).
         assert_eq!(
             read_optional(&dir.join("scaling_min_freq"))
                 .unwrap()
                 .unwrap(),
-            "600000"
+            "1500000"
         );
         assert_eq!(
             read_optional(&dir.join("scaling_max_freq"))
