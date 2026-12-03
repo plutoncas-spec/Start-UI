@@ -4,6 +4,7 @@
 //! como `start-app` antes del lanzamiento. Así, al salir del juego se devuelve
 //! el control al frontend sin conflictos de lectura ni un frame negro forzado.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -405,6 +406,71 @@ impl FfState {
     }
 }
 
+/// Anillo de rewind (port minimalista de unslot `rewind`): estados `serialize`
+/// periódicos; `unserialize` al retroceder. Activado en Frontend → Rewind.
+struct RewindState {
+    /// `VecDeque<Vec<u8>>`: snapshots `core.serialize()`, cap `cap`.
+    buf: VecDeque<Vec<u8>>,
+    cap: usize,
+    /// Captura cada `every` frames.
+    every: u32,
+    counter: u32,
+    /// Activado (Frontend → Rewind + shortcut `Rewind`).
+    enabled: bool,
+    /// Evita re-capturar justo después de restaurar.
+    rewinding: bool,
+}
+
+impl RewindState {
+    fn new(enabled: bool) -> Self {
+        Self {
+            buf: VecDeque::new(),
+            cap: 600,
+            every: 4,
+            counter: 0,
+            enabled,
+            rewinding: false,
+        }
+    }
+
+    /// Captura periódica cuando está activado. No toca Pacer ni audio.
+    fn capture(&mut self, core: &mut LibretroCore) {
+        if !self.enabled {
+            return;
+        }
+        if self.rewinding {
+            self.rewinding = false;
+            return;
+        }
+        self.counter = self.counter.wrapping_add(1);
+        if self.counter % self.every != 0 {
+            return;
+        }
+        if let Ok(state) = core.serialize() {
+            if !state.is_empty() {
+                if self.buf.len() >= self.cap {
+                    self.buf.pop_front();
+                }
+                self.buf.push_back(state);
+            }
+        }
+    }
+
+    /// Retrocede un paso con `core.unserialize`. Devuelve si restauró.
+    fn rewind_one(&mut self, core: &mut LibretroCore) -> bool {
+        // Descarta el snapshot actual (top) para no volver al mismo frame.
+        let _ = self.buf.pop_back();
+        match self.buf.pop_back() {
+            Some(state) => {
+                let ok = core.unserialize(&state).is_ok();
+                self.rewinding = ok;
+                ok
+            }
+            None => false,
+        }
+    }
+}
+
 /// Clave de la miniatura cacheada: ruta y tamaño exacto del visor.
 type PreviewKey = (PathBuf, u32, u32);
 
@@ -417,6 +483,37 @@ fn clear_preview(preview: &mut Option<CoverImage>, key: &mut Option<PreviewKey>)
 
 /// Restaura el frame limpio capturado al abrir el menú/modal. Sólo se vuelve a
 /// blit desde el core si no hay copia válida (p. ej. primer frame tras resize).
+/// Texto del Debug HUD (FPS reales + frametime ms). Puro, testable.
+fn hud_text(fps: f64, frametime_ms: f64) -> String {
+    format!("FPS {fps:5.1}\nFT {frametime_ms:5.2}ms")
+}
+
+/// Render discreto del Debug HUD en esquina superior derecha del `game_frame`.
+/// `debug_hud` sigue serializado; con `Off` no se llama. No toca Pacer/audio.
+fn render_debug_hud(frame: &mut Framebuffer, text: &TextRenderer, fps: f64, frametime_ms: f64) {
+    let label = hud_text(fps, frametime_ms);
+    let w = frame.width() as i32;
+    // discreto: esquina superior derecha, con sombra para leer sobre cualquier fondo
+    let x = (w - 150).max(2);
+    let style = start_gfx::TextStyle::Small;
+    // sombra
+    text.draw_plain(frame, style, x + 1, 3, &label, Color::BLACK);
+    text.draw_plain(frame, style, x, 2, &label, Color::WHITE);
+}
+
+#[cfg(test)]
+mod hud_tests {
+    use super::hud_text;
+
+    #[test]
+    fn hud_text_shows_fps_and_frametime() {
+        let s = hud_text(59.94, 16.68);
+        assert!(s.contains("FPS"), "{s}");
+        assert!(s.contains("FT"), "{s}");
+        assert!(s.contains("16.68"), "{s}");
+    }
+}
+
 fn restore_menu_backdrop(ui: &Ui, frame: &mut start_gfx::Framebuffer, core: &impl RetroCore) {
     if ui.menu_backdrop.len() == frame.pixels().len() {
         frame.pixels_mut().copy_from_slice(&ui.menu_backdrop);
@@ -476,6 +573,8 @@ struct Ui {
     pub(crate) shaders: ShaderState,
     pub(crate) shader_entries: Vec<ShaderEntry>,
     pub(crate) shader_preset: ShaderPreset,
+    /// Ajustes en memoria sucios; se persiste UNA vez cuando el OSD expira / al salir.
+    pub(crate) settings_dirty: bool,
 }
 
 impl Ui {
@@ -515,6 +614,7 @@ impl Ui {
             cheats: CheatFile::default(),
             shaders: ShaderState::default(),
             shader_entries: Vec::new(),
+            settings_dirty: false,
             shader_preset: ShaderPreset::default(),
         };
         ui.status.volume = volume.min(MAX_VOLUME);
@@ -566,6 +666,13 @@ pub fn run(
     TERM_REQUESTED.store(false, Ordering::Relaxed);
     install_term_handlers();
     let _cpu = CpuGovernor::performance();
+    // Afinidad de hilos portada de unslot `slot/src/cpus.rs`: emu→último CPU,
+    // presentación→penúltimo, resto→restantes; RT SCHED_RR para `emu`.
+    let _cpus_confined = crate::cpus::plan().map(|plan| {
+        let confined = crate::cpus::confine_slot(&plan);
+        crate::cpus::place_host(plan);
+        confined
+    });
     let sdcard = std::env::var_os("START_SD")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard"));
@@ -626,6 +733,12 @@ pub fn run(
     let t_core = t0.elapsed();
     let t0 = Instant::now();
     RetroCore::load(&mut core, &launch.rom)?;
+    // Tras `retro_load_game` el core (FCEUmm) ya ejecutó `SET_CORE_OPTIONS_V2` y
+    // declaró todas sus opciones; re-aplicamos los valores guardados (incl. el
+    // fallback `fceumm_sndvolume = 10`) y dejamos `dirty = true`, de modo que en el
+    // primer `retro_run` FCEUmm reciba `GET_VARIABLE_UPDATE = true` y emita audio
+    // real desde el primer frame, sin pasar por el menú.
+    core.apply_saved_options(&loaded.0.core);
     // `retro_set_controller_port_device` se aplica DESPUÉS de `retro_load_game`.
     core.apply_controller_devices();
     let t_rom = t0.elapsed();
@@ -741,6 +854,14 @@ pub fn run(
     // Un solo `swap` por ciclo del Pacer: FF ejecuta varios `retro_run` antes
     // de presentar. `audio=false` por defecto evita saturar el ring de ALSA.
     let mut ff = FfState::new(ui.frontend.max_ff_speed, ui.shortcuts.ff_audio);
+    let mut rewind = RewindState::new(ui.frontend.rewind == 1);
+    let mut last_frame = Instant::now();
+    // Cache de `osd_overlay` por (kind, value): no rehacer doble-pase w*h cada frame.
+    let mut osd_overlay_cache: Option<((OsdKind, u8), OsdOverlayOwned)> = None;
+    #[allow(unused_assignments)]
+    let mut fps = 0.0_f64;
+    #[allow(unused_assignments)]
+    let mut frametime_ms = 0.0_f64;
     write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
     eprintln!(
         "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
@@ -940,6 +1061,7 @@ pub fn run(
                     &sdcard_root,
                     &launch.system,
                     &mut ff,
+                    &mut rewind,
                     now,
                 )?;
                 if pressed && action.is_repeatable() {
@@ -1198,7 +1320,7 @@ pub fn run(
                         ShortcutAction::TemperatureDown => Button::Left,
                         _ => active.button,
                     };
-                    apply_menu_combo(&mut ui, fake, now, &launch.userdata);
+                    apply_menu_combo(&mut ui, fake, now, &launch.userdata, &mut gpu);
                 } else if ui.menu && !ui.capturing {
                     let quit = if ui.controls_mode {
                         handle_controls_action(
@@ -1451,7 +1573,10 @@ pub fn run(
                     shader_param_values.iter().map(String::as_str).collect()
                 }
                 OptionsScreen::Frontend => (0..FRONTEND_ITEMS.len())
-                    .map(|i| ui.frontend.label(i))
+                    .map(|i| {
+                        ui.frontend
+                            .label(crate::options::navigation::frontend_field_index(i))
+                    })
                     .collect(),
                 OptionsScreen::Shortcuts => shortcut_values.iter().map(String::as_str).collect(),
                 OptionsScreen::Emulator => emulator_rows
@@ -1548,7 +1673,15 @@ pub fn run(
                 core.set_input(0, pad.mask());
                 run_frame_with_cheats(&mut core, &ui.cheats.cheats, pad.mask());
             }
+            // Rewind: captura `core.serialize()` periódica si activado.
+            rewind.enabled = ui.frontend.rewind == 1 && !ui.menu;
+            rewind.capture(&mut core);
             let t1 = Instant::now();
+            // Debug HUD: frametime + FPS reales (no toca Pacer).
+            let prev = std::mem::replace(&mut last_frame, t1);
+            let dt_ns = t1.duration_since(prev).as_nanos().max(1) as f64;
+            frametime_ms = dt_ns / 1.0e6;
+            fps = 1.0e9 / dt_ns;
             let dt_scale = (pacer.period().as_secs_f64() / nominal_secs).clamp(0.98, 1.02);
             if !ff.active() || ff.audio {
                 core.pump_audio(pad.volume(), dt_scale);
@@ -1562,6 +1695,10 @@ pub fn run(
             let aspect = RetroCore::geometry(&core).aspect_ratio;
             let t3 = Instant::now();
             let swap_start = Instant::now();
+            // Persistir UNA vez al expirar el OSD (no por tecla).
+            if ui.settings_dirty && ui.osd.visible(now).is_none() {
+                persist_settings_dirty(&mut ui, &launch.userdata);
+            }
             let osd = ui.osd.visible(now);
             if let Some(g) = &mut gpu {
                 g.set_color_temperature(ui.status.color_temperature);
@@ -1571,7 +1708,13 @@ pub fn run(
                     // para componer el overlay en GPU (una sola pasada + blending).
                     // Si no hay shader, mantenemos el camino CPU habitual.
                     if g.has_shader() {
-                        if let Some(ov) = crate::session::osd_overlay(kind, value, &layout) {
+                        let key = (kind, value);
+                        let need = !matches!(&osd_overlay_cache, Some((k, _)) if *k == key);
+                        if need {
+                            osd_overlay_cache = crate::session::osd_overlay(kind, value, &layout)
+                                .map(|ov| (key, ov));
+                        }
+                        if let Some((_, ov)) = osd_overlay_cache.as_ref() {
                             g.present_with_active_shader_and_osd(
                                 pixels,
                                 fw,
@@ -1602,6 +1745,25 @@ pub fn run(
                             1.0,
                         );
                     }
+                } else if ui.frontend.debug_hud == 1 {
+                    // Debug HUD conectado (no se borra): FPS + frametime, sin OSD.
+                    crate::video::blit_frontend(
+                        pixels,
+                        fw,
+                        fh,
+                        aspect,
+                        ui.frontend.screen_scaling,
+                        &mut game_frame,
+                    );
+                    render_debug_hud(&mut game_frame, text, fps, frametime_ms);
+                    let screen_aspect = game_frame.width() as f32 / game_frame.height() as f32;
+                    g.present_with_active_shader(
+                        game_frame.pixels(),
+                        game_frame.width(),
+                        game_frame.height(),
+                        screen_aspect,
+                        1.0,
+                    );
                 } else {
                     g.present_with_active_shader(pixels, fw, fh, aspect, 1.0);
                 }
@@ -1771,9 +1933,10 @@ fn apply_shortcut(
     sdcard: &Path,
     system: &str,
     ff: &mut FfState,
+    rewind: &mut RewindState,
     now: Instant,
 ) -> PlayerResult<bool> {
-    if !pressed && action != ShortcutAction::HoldFf {
+    if !pressed && action != ShortcutAction::HoldFf && action != ShortcutAction::Rewind {
         return Ok(false);
     }
     match action {
@@ -1783,7 +1946,7 @@ fn apply_shortcut(
             } else {
                 Button::Down
             };
-            apply_menu_combo(ui, direction, now, userdata);
+            apply_menu_combo(ui, direction, now, userdata, gpu);
         }
         ShortcutAction::TemperatureUp | ShortcutAction::TemperatureDown => {
             let direction = if action == ShortcutAction::TemperatureUp {
@@ -1791,7 +1954,7 @@ fn apply_shortcut(
             } else {
                 Button::Left
             };
-            apply_menu_combo(ui, direction, now, userdata);
+            apply_menu_combo(ui, direction, now, userdata, gpu);
         }
         ShortcutAction::SaveState => match save_slot(core, store, ui.slot.max(1)) {
             Ok(()) => {
@@ -1862,6 +2025,12 @@ fn apply_shortcut(
                 }
             }
         }
+        ShortcutAction::Rewind => {
+            if pressed && rewind.rewind_one(core) {
+                core.audio_sink().ring().clear();
+                ui.set_message("Rewind", now);
+            }
+        }
         ShortcutAction::None => {
             let _ = (button, pad);
         }
@@ -1899,7 +2068,28 @@ fn is_repeatable(button: Button) -> bool {
 
 /// M + D-pad: Arriba/Abajo = brillo, Izquierda/Derecha = temperatura de color.
 /// El valor se muestra en el OSD y se persiste en `settings.toml` del launcher.
-fn apply_menu_combo(ui: &mut Ui, button: Button, now: Instant, userdata: &Path) {
+/// Persiste UNA vez en disco los ajustes sucios (brillo/temperatura),
+/// reemplazando el `UserSettings::load`+`save` síncrono por evento.
+fn persist_settings_dirty(ui: &mut Ui, userdata: &Path) {
+    if !ui.settings_dirty {
+        return;
+    }
+    let mut settings = UserSettings::load(userdata)
+        .or_else(|| UserSettings::from_nextui(userdata))
+        .unwrap_or_default();
+    settings.brightness = ui.status.brightness;
+    settings.color_temperature = ui.status.color_temperature;
+    let _ = settings.save(userdata);
+    ui.settings_dirty = false;
+}
+
+fn apply_menu_combo(
+    ui: &mut Ui,
+    button: Button,
+    now: Instant,
+    _userdata: &Path,
+    gpu: &mut Option<crate::gpu::Gpu>,
+) {
     let (kind, value) = match button {
         Button::Up | Button::Down => {
             let next = if button == Button::Up {
@@ -1908,14 +2098,11 @@ fn apply_menu_combo(ui: &mut Ui, button: Button, now: Instant, userdata: &Path) 
                 ui.status.brightness.saturating_sub(1)
             };
             let level = next.min(BRIGHTNESS_MAX);
+            // Hardware inmediato, sin bloqueo de disco.
             if ui.hal.set_brightness(level).is_ok() {
                 ui.status.brightness = level;
             }
-            let mut settings = UserSettings::load(userdata)
-                .or_else(|| UserSettings::from_nextui(userdata))
-                .unwrap_or_default();
-            settings.brightness = ui.status.brightness;
-            let _ = settings.save(userdata);
+            // NO `UserSettings::load`/`from_nextui`/`save` por evento.
             (
                 OsdKind::Brightness,
                 (ui.status.brightness as u16 * 100 / BRIGHTNESS_MAX as u16) as u8,
@@ -1928,17 +2115,18 @@ fn apply_menu_combo(ui: &mut Ui, button: Button, now: Instant, userdata: &Path) 
             } else {
                 (current + 5).min(100)
             };
+            // Estado en memoria + hardware inmediato `set_color_temperature`.
             ui.status.color_temperature = value;
-            let mut settings = UserSettings::load(userdata)
-                .or_else(|| UserSettings::from_nextui(userdata))
-                .unwrap_or_default();
-            settings.color_temperature = value;
-            let _ = settings.save(userdata);
+            if let Some(g) = gpu.as_mut() {
+                g.set_color_temperature(value);
+            }
             (OsdKind::ColorTemperature, value)
         }
         _ => return,
     };
     ui.osd.show(kind, value, now);
+    // Marca sucio; se persiste UNA vez cuando el OSD expira / al salir.
+    ui.settings_dirty = true;
 }
 
 /// Navegación circular de los 8 slots del visor: 1→8 y 8→1.
@@ -2309,7 +2497,8 @@ fn handle_settings_action(
                 }
             }
             Button::Left | Button::Right if ui.options.screen == OptionsScreen::Frontend => {
-                let index = ui.options.selected.min(FRONTEND_ITEMS.len() - 1);
+                let item = ui.options.selected.min(FRONTEND_ITEMS.len() - 1);
+                let index = crate::options::navigation::frontend_field_index(item);
                 let current = ui.frontend.raw(index);
                 let delta = if button == Button::Left { -1 } else { 1 };
                 let next = ui
@@ -2937,6 +3126,22 @@ mod tests {
         assert!(armed.is_none(), "an empty slot must not show [X] DELETE");
         assert!(!delete_confirm_active(armed, now));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rg34xx_controls_hide_analog_stick_rows_keep_buttons_remap_turbo() {
+        let caps = HardwareCaps::default(); // no sticks/L3/R3 (RG34XX)
+        let rows = controls_rows(&ControlValues::default(), caps);
+        let labels: Vec<&str> = rows.iter().map(|(l, _)| *l).collect();
+        // analog rows hidden
+        assert!(!labels.contains(&"Left Stick"));
+        assert!(!labels.contains(&"Right Stick"));
+        assert!(!labels.contains(&"Deadzone"));
+        assert!(!labels.contains(&"L3"));
+        assert!(!labels.contains(&"R3"));
+        // real buttons + remap + turbo + reset kept
+        assert!(labels.contains(&"Reset Defaults"));
+        assert!(rows.len() >= 14);
     }
 
     #[test]

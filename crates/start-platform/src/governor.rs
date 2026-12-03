@@ -49,10 +49,10 @@ impl CpuMode {
 const H700_MIN_FREQ: u32 = 480_000;
 /// `Auto` (schedutil): `scaling_min_freq` ≥ éste para no caer en picos de frame
 /// (NES/SNES a velocidad completa); sube solo cuando haga falta, `max=1512000`.
-const AUTO_MIN_FREQ_PREFERRED: u32 = 936_000;
+const AUTO_MIN_FREQ_PREFERRED: u32 = 1_104_000;
 /// `Power Save`: techo/`scaling_min_freq` equilibrado que SÍ alcanza NES/SNES
-/// sin lag (no `480000` que frena SNES).
-const POWERSAVE_FREQ_PREFERRED: u32 = 936_000;
+/// sin lag (no `480000` que frena SNES); elevado para que Snes9x no se quede corto.
+const POWERSAVE_FREQ_PREFERRED: u32 = 1_200_000;
 
 /// Frecuencias H700 ordenadas, con el mismo criterio que `governor.sh`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,11 +328,18 @@ mod tests {
                 .unwrap(),
             "conservative"
         );
+        // Power Save con piso=techo=1_200_000 (sube al primer disponible ≥ 1.2M → 1500000).
         assert_eq!(
             read_optional(&dir.join("scaling_max_freq"))
                 .unwrap()
                 .unwrap(),
-            "1000000"
+            "1500000"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_min_freq"))
+                .unwrap()
+                .unwrap(),
+            "1500000"
         );
     }
 

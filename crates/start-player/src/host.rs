@@ -1840,9 +1840,8 @@ mod tests {
         assert_eq!(unsafe { get_variable(&host, &key) }.as_deref(), Some("1x"));
         assert_eq!(host.table.options()[0].category_key, "video");
         let rows =
-            crate::options::visible_rows(host.table.options(), host.table.categories(), None, true);
-        // Category + `Show All Options`.
-        assert_eq!(rows.len(), 2);
+            crate::options::visible_rows(host.table.options(), host.table.categories(), None);
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, crate::options::OptionRowKind::Category);
 
         let display = CoreOptionDisplay {
@@ -1863,7 +1862,6 @@ mod tests {
             host.table.options(),
             host.table.categories(),
             Some("video"),
-            true,
         )
         .is_empty());
     }

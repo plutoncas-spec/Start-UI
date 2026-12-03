@@ -68,19 +68,15 @@ impl SaveChangesAction {
 
 pub const SAVE_CHANGES_ITEMS: [&str; 3] = ["Save for console", "Save for game", "Restore defaults"];
 
-/// Las seis opciones seguras de `Frontend`. Rewind y cualquier ajuste que
-/// afecte a `audio.rs` o `pacer.rs` quedan fuera de esta fase.
-pub const FRONTEND_ITEMS: [&str; 6] = [
-    "Screen Scaling",
-    "Screen Sharpness",
-    "Screen Effect",
-    "Max FF Speed",
-    "Debug HUD",
-    "CPU Speed",
-];
+/// Opciones de `Frontend`. `Debug HUD` conectado (FPS/frametime) y `Rewind`
+/// real. Cualquier ajuste que rompa `audio.rs`/`pacer.rs` queda fuera.
+/// Frontend curado por defecto (esenciales del jugador). `debug_hud` sigue
+/// serializado en `FrontendValues` (`#[serde(default)]`) aunque su fila esté
+/// oculta; `FRONTEND_LABELS` se mantiene para `set`/`raw`/`label`.
+pub const FRONTEND_ITEMS: [&str; 4] = ["Screen Scaling", "Max FF Speed", "CPU Speed", "Rewind"];
 
 /// Etiquetas visibles, una por opción y valor, ya resueltas para el render.
-pub type FrontendLabels = [&'static [&'static str]; 6];
+pub type FrontendLabels = [&'static [&'static str]; 7];
 
 pub const FRONTEND_LABELS: FrontendLabels = [
     &["Native", "Aspect", "Aspect Screen", "Fullscreen"],
@@ -89,6 +85,7 @@ pub const FRONTEND_LABELS: FrontendLabels = [
     &["None", "2x", "3x", "4x", "6x", "8x"],
     &["Off", "On"],
     &["Auto", "Performance", "Powersave"],
+    &["Off", "On"],
 ];
 
 /// Estado de navegación y edición de `Options`.
@@ -188,6 +185,8 @@ pub struct FrontendValues {
     pub max_ff_speed: u8,
     pub debug_hud: u8,
     pub cpu_speed: u8,
+    /// Rewind real (anillo `serialize`/`unserialize`); `#[serde(default)]`.
+    pub rewind: u8,
 }
 
 impl Default for FrontendValues {
@@ -199,6 +198,7 @@ impl Default for FrontendValues {
             max_ff_speed: 3,     // 4x
             debug_hud: 0,        // Off
             cpu_speed: 1,        // Performance en juego
+            rewind: 0,           // Off
         }
     }
 }
@@ -212,6 +212,7 @@ impl FrontendValues {
             self.max_ff_speed as usize,
             self.debug_hud as usize,
             self.cpu_speed as usize,
+            self.rewind as usize,
         ];
         FRONTEND_LABELS
             .get(index)
@@ -229,6 +230,7 @@ impl FrontendValues {
             self.max_ff_speed,
             self.debug_hud,
             self.cpu_speed,
+            self.rewind,
         ];
         raw.get(index).copied().unwrap_or(0) as usize
     }
@@ -242,11 +244,12 @@ impl FrontendValues {
             3 => self.max_ff_speed = clamped,
             4 => self.debug_hud = clamped,
             5 => self.cpu_speed = clamped,
+            6 => self.rewind = clamped,
             _ => {}
         }
     }
 
-    pub fn indices(&self) -> [usize; 6] {
+    pub fn indices(&self) -> [usize; 7] {
         [
             self.screen_scaling as usize,
             self.screen_sharpness as usize,
@@ -254,7 +257,19 @@ impl FrontendValues {
             self.max_ff_speed as usize,
             self.debug_hud as usize,
             self.cpu_speed as usize,
+            self.rewind as usize,
         ]
+    }
+}
+
+/// `FRONTEND_ITEMS[i]` → índice real en `FrontendValues`/`FRONTEND_LABELS`.
+pub fn frontend_field_index(item: usize) -> usize {
+    match item {
+        0 => 0, // Screen Scaling
+        1 => 3, // Max FF Speed
+        2 => 5, // CPU Speed
+        3 => 6, // Rewind
+        _ => 0,
     }
 }
 
@@ -271,6 +286,7 @@ mod tests {
         assert_eq!(values.label(3), "4x");
         assert_eq!(values.label(4), "Off");
         assert_eq!(values.label(5), "Performance");
+        assert_eq!(values.label(6), "Off");
     }
 
     #[test]
@@ -318,6 +334,54 @@ mod tests {
         assert_eq!(values.label(1), "Smooth");
         assert!(state.dirty);
     }
+    #[test]
+    fn frontend_is_curated_and_debug_hud_hidden_but_serialized() {
+        // Frontend curado: solo esenciales; `debug_hud` oculto pero serializado.
+        assert_eq!(
+            FRONTEND_ITEMS,
+            ["Screen Scaling", "Max FF Speed", "CPU Speed", "Rewind"]
+        );
+        assert!(!FRONTEND_ITEMS.contains(&"Debug HUD"));
+        assert!(!FRONTEND_ITEMS.contains(&"Screen Sharpness"));
+        assert!(!FRONTEND_ITEMS.contains(&"Screen Effect"));
+        // mapa a índices reales de `FrontendValues`.
+        assert_eq!(frontend_field_index(0), 0);
+        assert_eq!(frontend_field_index(1), 3);
+        assert_eq!(frontend_field_index(2), 5);
+        assert_eq!(frontend_field_index(3), 6);
+        // `debug_hud` sigue en TOML; TOML viejo sin él carga.
+        let old = "screen_scaling=1
+screen_sharpness=0
+screen_effect=0
+max_ff_speed=3
+debug_hud=1
+cpu_speed=1
+";
+        let values: FrontendValues = toml::from_str(old).unwrap();
+        assert_eq!(values.debug_hud, 1);
+        assert!(toml::to_string(&values).unwrap().contains("debug_hud"));
+        assert_eq!(values.rewind, 0);
+    }
+
+    #[test]
+    fn rewind_field_is_serde_default_and_toml_compatible() {
+        // TOML guardado viejo sin `rewind` no rompe.
+        let old = "screen_scaling=1
+screen_sharpness=0
+screen_effect=0
+max_ff_speed=3
+debug_hud=0
+cpu_speed=1
+";
+        let values: FrontendValues = toml::from_str(old).unwrap();
+        assert_eq!(values.rewind, 0);
+        assert_eq!(values.debug_hud, 0); // Debug HUD sigue serializado
+        assert_eq!(values.label(6), "Off");
+        // `debug_hud` se conserva en el esquema (no se borra).
+        let round = toml::to_string(&values).unwrap();
+        assert!(round.contains("debug_hud"));
+    }
+
     #[test]
     fn emulator_category_navigation_and_empty_state() {
         let mut state = InGameOptionsState::default();
