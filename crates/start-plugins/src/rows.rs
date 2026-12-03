@@ -62,25 +62,9 @@ pub fn draw_label(
     let max_label = (area.w / 2 - 16).max(0);
     let color = theme::focus_color(selected, active);
     if selected {
-        text.draw_truncated_selected(
-            fb,
-            TextStyle::Body,
-            area.x,
-            y + 4,
-            max_label,
-            label,
-            color,
-        );
+        text.draw_truncated_selected(fb, TextStyle::Body, area.x, y + 4, max_label, label, color);
     } else {
-        text.draw_truncated(
-            fb,
-            TextStyle::Body,
-            area.x,
-            y + 4,
-            max_label,
-            label,
-            color,
-        );
+        text.draw_truncated(fb, TextStyle::Body, area.x, y + 4, max_label, label, color);
     }
 }
 
@@ -161,7 +145,15 @@ pub fn draw_key_value(
     selected: bool,
 ) {
     draw_label(fb, text, area, y, label, selected, false);
-    draw_value(fb, text, area, y, value, theme::focus_color(selected, false), selected);
+    draw_value(
+        fb,
+        text,
+        area,
+        y,
+        value,
+        theme::focus_color(selected, false),
+        selected,
+    );
 }
 
 /// Etiqueta y valor con selector para una fila ajustable con Izquierda/Derecha.

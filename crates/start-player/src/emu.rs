@@ -116,7 +116,10 @@ pub fn save_resume(core: &mut impl RetroCore, store: &Store) -> PlayerResult<()>
                 ),
             },
             Err(e) => {
-                eprintln!("start-player: auto-resume sram save failed path={}: {e}", sram_path.display());
+                eprintln!(
+                    "start-player: auto-resume sram save failed path={}: {e}",
+                    sram_path.display()
+                );
                 failures.push(format!(".sav: {e}"));
             }
         }
@@ -144,7 +147,10 @@ pub fn save_resume(core: &mut impl RetroCore, store: &Store) -> PlayerResult<()>
             ),
         },
         Err(e) => {
-            eprintln!("start-player: auto-resume state save failed path={}: {e}", resume_path.display());
+            eprintln!(
+                "start-player: auto-resume state save failed path={}: {e}",
+                resume_path.display()
+            );
             failures.push(format!("resume.state: {e}"));
         }
     }
@@ -172,7 +178,10 @@ pub fn load_slot(core: &mut impl RetroCore, store: &Store, slot: u8) -> bool {
     let path = store.state_path(slot);
     let Some(state) = store.load_state(slot) else {
         if slot == 0 {
-            eprintln!("start-player: auto-resume not found path={}", path.display());
+            eprintln!(
+                "start-player: auto-resume not found path={}",
+                path.display()
+            );
         }
         return false;
     };
@@ -206,8 +215,6 @@ pub fn frame_duration(fps: f64) -> Duration {
         Duration::from_millis(1_000 / 60)
     }
 }
-
-
 
 fn drain_commands(
     rx: &Receiver<EmuCommand>,
@@ -392,7 +399,6 @@ mod tests {
         assert_eq!(frame_duration(0.0), Duration::from_millis(16));
         assert_eq!(frame_duration(f64::NAN), Duration::from_millis(16));
     }
-
 
     #[test]
     fn resume_and_slot_roundtrip_through_the_store() {

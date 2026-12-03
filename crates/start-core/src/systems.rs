@@ -83,7 +83,8 @@ pub const STATE_VIEW_HEIGHT: i32 = 250;
 pub const STATE_VIEW_BORDER: i32 = 10;
 pub const STATE_VIEW_BOTTOM_BORDER: i32 = 20;
 /// `250 - 10 - 20`: altura exacta del área de captura.
-pub const STATE_VIEW_INNER_HEIGHT: i32 = STATE_VIEW_HEIGHT - STATE_VIEW_BORDER - STATE_VIEW_BOTTOM_BORDER;
+pub const STATE_VIEW_INNER_HEIGHT: i32 =
+    STATE_VIEW_HEIGHT - STATE_VIEW_BORDER - STATE_VIEW_BOTTOM_BORDER;
 
 /// Relación de aspecto nativa usada por el visor de estados.
 ///
@@ -108,7 +109,10 @@ pub fn state_view_inner_width(tag: &str) -> i32 {
 /// Se guarda ya al tamaño interior del visor para que no haya un segundo
 /// escalado con `nearest` ni un estiramiento de aspecto al mostrarla.
 pub fn state_thumb_size(tag: &str) -> (u32, u32) {
-    (state_view_inner_width(tag).max(1) as u32, STATE_VIEW_INNER_HEIGHT as u32)
+    (
+        state_view_inner_width(tag).max(1) as u32,
+        STATE_VIEW_INNER_HEIGHT as u32,
+    )
 }
 
 #[cfg(test)]

@@ -116,7 +116,8 @@ impl CheatFile {
             let key = key.trim();
             let value = unquote(value);
             if key.eq_ignore_ascii_case("cheats") {
-                if let Some(count) = parse_u64(value).and_then(|count| usize::try_from(count).ok()) {
+                if let Some(count) = parse_u64(value).and_then(|count| usize::try_from(count).ok())
+                {
                     declared = Some(count);
                 }
                 continue;
@@ -162,10 +163,7 @@ impl CheatFile {
             }
         }
         cheats.truncate(CHEAT_MAX_COUNT);
-        Self {
-            cheats,
-            path: None,
-        }
+        Self { cheats, path: None }
     }
 
     /// Carga el primer `.cht` existente: `<SD>/Cheats/<tag>/` y, si no, la
@@ -605,7 +603,10 @@ mod tests {
         .unwrap();
 
         let file = CheatFile::discover(sdcard, "GB", "Game (USA) [!].zip").unwrap();
-        assert_eq!(file.path.as_deref(), Some(tagged.join("Game.cht").as_path()));
+        assert_eq!(
+            file.path.as_deref(),
+            Some(tagged.join("Game.cht").as_path())
+        );
         assert_eq!(file.cheats[0].description, "Tagged");
 
         assert_eq!(
@@ -620,7 +621,11 @@ mod tests {
         let dir = root.path().join("Cheats/GB");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Game.cht");
-        std::fs::write(&path, "cheats = 2\ncheat0_enable = false\ncheat1_enable = false\n").unwrap();
+        std::fs::write(
+            &path,
+            "cheats = 2\ncheat0_enable = false\ncheat1_enable = false\n",
+        )
+        .unwrap();
         let mut file = CheatFile::discover(root.path(), "GB", "Game").unwrap();
         let mut state = CheatState::from_file(&file);
         assert_eq!(state.file, "Game.cht");
@@ -635,7 +640,11 @@ mod tests {
 
         // Mismo nombre, contenido distinto: no se reutilizan los estados.
         state.file = "Game.cht".to_owned();
-        std::fs::write(&path, "cheats = 2\ncheat0_desc = Changed\ncheat0_code = AA\ncheat1_enable = false\n").unwrap();
+        std::fs::write(
+            &path,
+            "cheats = 2\ncheat0_desc = Changed\ncheat0_code = AA\ncheat1_enable = false\n",
+        )
+        .unwrap();
         let mut changed = CheatFile::discover(root.path(), "GB", "Game").unwrap();
         assert!(!state.apply_to(&mut changed));
         assert!(!changed.cheats[1].enabled);

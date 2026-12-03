@@ -267,17 +267,14 @@ fn wifi_config_path() -> PathBuf {
 pub(crate) fn apply_wifi(on: bool, config: &Path) -> Result<(), HalError> {
     if on {
         // NextUI waits up to 100 × 250 ms for the H700 PHY to show up.
-        netlink::wait_for_interface(wpa_ctrl::IFACE).map_err(|error| {
-            HalError::Device(format!("wlan0 did not appear: {error}"))
-        })?;
-        rfkill::set_blocked(Radio::Wlan, false).map_err(|error| {
-            HalError::Device(format!("cannot unblock Wi-Fi radios: {error}"))
-        })?;
+        netlink::wait_for_interface(wpa_ctrl::IFACE)
+            .map_err(|error| HalError::Device(format!("wlan0 did not appear: {error}")))?;
+        rfkill::set_blocked(Radio::Wlan, false)
+            .map_err(|error| HalError::Device(format!("cannot unblock Wi-Fi radios: {error}")))?;
         netlink::set_link(wpa_ctrl::IFACE, true)
             .map_err(|error| HalError::Device(format!("cannot raise wlan0: {error}")))?;
-        wpa_ctrl::ensure_supplicant(config).map_err(|error| {
-            HalError::Device(format!("cannot start wpa_supplicant: {error}"))
-        })?;
+        wpa_ctrl::ensure_supplicant(config)
+            .map_err(|error| HalError::Device(format!("cannot start wpa_supplicant: {error}")))?;
         wpa_ctrl::start_monitor()
             .map_err(|error| HalError::Device(format!("cannot start Wi-Fi monitor: {error}")))?;
         if let Err(error) = wpa_ctrl::start_dhcp() {
@@ -301,9 +298,8 @@ pub(crate) fn apply_wifi(on: bool, config: &Path) -> Result<(), HalError> {
         if let Err(error) = netlink::set_link(wpa_ctrl::IFACE, false) {
             log::debug!("cannot lower wlan0 through netlink: {error}");
         }
-        rfkill::set_blocked(Radio::Wlan, true).map_err(|error| {
-            HalError::Device(format!("cannot block Wi-Fi radios: {error}"))
-        })?;
+        rfkill::set_blocked(Radio::Wlan, true)
+            .map_err(|error| HalError::Device(format!("cannot block Wi-Fi radios: {error}")))?;
         let _ = LinuxHal::wait_for_state(true, LinuxHal::wlan_rfkill_blocked);
     }
     // Publish the *real* state even on failure. Hardcoding `Disabled` here

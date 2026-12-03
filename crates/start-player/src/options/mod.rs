@@ -10,7 +10,7 @@ pub mod core_options;
 pub mod navigation;
 pub mod shader_preset;
 
-pub use cht::{Cheat, CheatFile, CheatState, CHEAT_TYPE_SET_TO_VALUE, legacy_codes};
+pub use cht::{legacy_codes, Cheat, CheatFile, CheatState, CHEAT_TYPE_SET_TO_VALUE};
 pub use config::{ConfigSource, OptionsConfig, SaveChangesState, CONSOLE_FILE, OPTIONS_DIR};
 pub use core_options::{
     next_value, seed_defaults, visible_rows, CoreCategory, CoreOption, CoreOptionTable, OptionRow,

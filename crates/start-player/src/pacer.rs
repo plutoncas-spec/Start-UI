@@ -7,6 +7,7 @@ const WORK_WINDOW: usize = 32;
 pub struct Pacer {
     last_return: Option<Instant>,
     period: Duration,
+    nominal: Duration,
     work: Duration,
     works: [Duration; WORK_WINDOW],
     next: usize,
@@ -17,15 +18,16 @@ pub struct Pacer {
 
 impl Default for Pacer {
     fn default() -> Self {
-        Self::new()
+        Self::new(Duration::from_micros(16_667))
     }
 }
 
 impl Pacer {
-    pub fn new() -> Self {
+    pub fn new(nominal_period: Duration) -> Self {
         Pacer {
             last_return: None,
-            period: Duration::from_micros(16_760),
+            period: nominal_period,
+            nominal: nominal_period,
             work: Duration::from_millis(4),
             works: [Duration::from_millis(4); WORK_WINDOW],
             next: 0,
@@ -38,8 +40,9 @@ impl Pacer {
     pub fn fixed(period: Duration) -> Self {
         Pacer {
             period,
+            nominal: period,
             learns: false,
-            ..Self::new()
+            ..Default::default()
         }
     }
 
@@ -50,7 +53,7 @@ impl Pacer {
         } else {
             Duration::from_micros(16_667)
         };
-        Self::fixed(period)
+        Self::new(period)
     }
 
     pub fn period(&self) -> Duration {

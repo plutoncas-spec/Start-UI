@@ -287,7 +287,11 @@ fn write_resolv_conf(servers: &[Ipv4Addr]) -> io::Result<()> {
 
 fn ipv4_addresses(index: u32) -> io::Result<Vec<(Ipv4Addr, u8)>> {
     let mut socket = NetlinkSocket::new()?;
-    let seq = socket.send(RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, &dump_payload(AF_INET))?;
+    let seq = socket.send(
+        RTM_GETADDR,
+        NLM_F_REQUEST | NLM_F_DUMP,
+        &dump_payload(AF_INET),
+    )?;
     let mut addresses = Vec::new();
     socket.collect(seq, |message| {
         if message.kind == RTM_NEWADDR {
@@ -907,14 +911,8 @@ mod tests {
     #[test]
     fn dhcp_hook_dispatches_only_busybox_events() {
         let event = |name: &str| vec!["/proc/self/exe".to_string(), name.to_string()];
-        assert_eq!(
-            dhcp_hook_event(&event("bound")),
-            Some(DhcpHookEvent::Bound)
-        );
-        assert_eq!(
-            dhcp_hook_event(&event("renew")),
-            Some(DhcpHookEvent::Renew)
-        );
+        assert_eq!(dhcp_hook_event(&event("bound")), Some(DhcpHookEvent::Bound));
+        assert_eq!(dhcp_hook_event(&event("renew")), Some(DhcpHookEvent::Renew));
         assert_eq!(
             dhcp_hook_event(&event("deconfig")),
             Some(DhcpHookEvent::Deconfig)
@@ -988,11 +986,9 @@ mod tests {
 
     #[test]
     fn interface_wait_gives_up_after_the_configured_attempts() {
-        assert!(wait_for_interface_with(
-            "start-ui-does-not-exist",
-            2,
-            Duration::from_millis(1)
-        )
-        .is_err());
+        assert!(
+            wait_for_interface_with("start-ui-does-not-exist", 2, Duration::from_millis(1))
+                .is_err()
+        );
     }
 }

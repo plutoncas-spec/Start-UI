@@ -271,7 +271,9 @@ impl Pad {
     }
 
     fn mapping_index(physical: Button) -> Option<usize> {
-        default_mappings().iter().position(|m| m.physical == physical)
+        default_mappings()
+            .iter()
+            .position(|m| m.physical == physical)
     }
 
     pub fn controls(&self) -> &ControlValues {
@@ -627,5 +629,4 @@ mod tests {
         pad.clear_button(Button::L3);
         assert!(!pad.mask().has(retro_mask(Button::X)));
     }
-
 }

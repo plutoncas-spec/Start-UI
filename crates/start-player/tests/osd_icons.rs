@@ -10,7 +10,9 @@ const HEADER_LINE_Y: i32 = 8;
 const HEADER_SIDE_MARGIN: i32 = 16;
 const HEADER_STATUS_CELL: i32 = 240;
 
-fn layout() -> Layout { Layout::new(720, 480) }
+fn layout() -> Layout {
+    Layout::new(720, 480)
+}
 
 fn render(kind: OsdKind, value: u8) -> Framebuffer {
     let layout = layout();
@@ -25,21 +27,33 @@ fn osd_rect_is_top_right_status_cell() {
     let layout = layout();
     let r = osd_rect(&layout);
     assert_eq!(r.y, HEADER_LINE_Y, "y aligned to header line");
-    assert!(r.w <= HEADER_STATUS_CELL, "width <= HEADER_STATUS_CELL=240, got {}", r.w);
+    assert!(
+        r.w <= HEADER_STATUS_CELL,
+        "width <= HEADER_STATUS_CELL=240, got {}",
+        r.w
+    );
     assert!(r.w > 0 && r.h > 0, "non-empty");
     assert_eq!(r.right(), layout.width - HEADER_SIDE_MARGIN, "right margin");
-    assert!(r.x >= layout.width - HEADER_STATUS_CELL - HEADER_SIDE_MARGIN, "inside status cell");
+    assert!(
+        r.x >= layout.width - HEADER_STATUS_CELL - HEADER_SIDE_MARGIN,
+        "inside status cell"
+    );
 }
 
 #[test]
 fn all_three_osd_kinds_render_something_inside_bounds() {
     let layout = layout();
     let r = osd_rect(&layout);
-    for kind in [OsdKind::Volume, OsdKind::Brightness, OsdKind::ColorTemperature] {
+    for kind in [
+        OsdKind::Volume,
+        OsdKind::Brightness,
+        OsdKind::ColorTemperature,
+    ] {
         let fb = render(kind, 75);
         // algo se dibuja dentro del rectángulo del OSD
         let inside = (r.y..r.y + r.h).any(|py| {
-            (r.x..r.x + r.w).any(|px| fb.pixels()[(py * layout.width + px) as usize] != Color::BLACK.0)
+            (r.x..r.x + r.w)
+                .any(|px| fb.pixels()[(py * layout.width + px) as usize] != Color::BLACK.0)
         });
         assert!(inside, "{kind:?} must render inside osd_rect");
     }
@@ -49,7 +63,11 @@ fn all_three_osd_kinds_render_something_inside_bounds() {
 fn nothing_is_painted_outside_the_osd_rect() {
     let layout = layout();
     let r = osd_rect(&layout);
-    for kind in [OsdKind::Volume, OsdKind::Brightness, OsdKind::ColorTemperature] {
+    for kind in [
+        OsdKind::Volume,
+        OsdKind::Brightness,
+        OsdKind::ColorTemperature,
+    ] {
         let fb = render(kind, 50);
         for py in 0..layout.height {
             for px in 0..layout.width {
@@ -57,10 +75,12 @@ fn nothing_is_painted_outside_the_osd_rect() {
                 // la sombra/outline de iconos puede salir +-4 px; permitimos pequeño margen, no fuera del panel claro
                 if !inside {
                     // no exigimos total silencio por contorno; exigimos no pintar lejos del rectángulo
-                    let far = px < r.x - 8 || px >= r.right() + 8 || py < r.y - 8 || py >= r.bottom() + 8;
+                    let far =
+                        px < r.x - 8 || px >= r.right() + 8 || py < r.y - 8 || py >= r.bottom() + 8;
                     if far {
                         assert_eq!(
-                            fb.pixels()[(py * layout.width + px) as usize], Color::BLACK.0,
+                            fb.pixels()[(py * layout.width + px) as usize],
+                            Color::BLACK.0,
                             "{kind:?} painted far outside osd_rect at {px},{py}"
                         );
                     }
@@ -87,10 +107,14 @@ fn value_is_clamped_and_bar_present() {
     let r = osd_rect(&layout);
     // value=100 no panic; barra dentro
     let fb = render(OsdKind::Volume, 100);
-    let any = (r.y..r.y + r.h).any(|py| (r.x..r.x + r.w).any(|px| fb.pixels()[(py * layout.width + px) as usize] != Color::BLACK.0));
+    let any = (r.y..r.y + r.h).any(|py| {
+        (r.x..r.x + r.w).any(|px| fb.pixels()[(py * layout.width + px) as usize] != Color::BLACK.0)
+    });
     assert!(any);
     // value=0 también renderiza panel+icono
     let fb0 = render(OsdKind::Volume, 0);
-    let any0 = (r.y..r.y + r.h).any(|py| (r.x..r.x + r.w).any(|px| fb0.pixels()[(py * layout.width + px) as usize] != Color::BLACK.0));
+    let any0 = (r.y..r.y + r.h).any(|py| {
+        (r.x..r.x + r.w).any(|px| fb0.pixels()[(py * layout.width + px) as usize] != Color::BLACK.0)
+    });
     assert!(any0);
 }

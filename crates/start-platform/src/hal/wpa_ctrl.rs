@@ -253,7 +253,10 @@ impl WpaCtrl {
                     if matches!(
                         error.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => continue,
+                    ) =>
+                {
+                    continue
+                }
                 Err(error) => return Err(error),
             };
             self.queue_datagram(text);
@@ -726,8 +729,11 @@ pub fn terminate_supplicant() -> io::Result<()> {
                 libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
         }
-        if !wait_until(|| !process_alive(pid), Duration::from_millis(500), POLL_INTERVAL)
-            && process_alive(pid)
+        if !wait_until(
+            || !process_alive(pid),
+            Duration::from_millis(500),
+            POLL_INTERVAL,
+        ) && process_alive(pid)
         {
             // SAFETY: same exact PID after TERMINATE was ignored.
             unsafe {
@@ -1061,7 +1067,10 @@ mod tests {
         assert!(!ctrl
             .wait_event("CTRL-EVENT-CONNECTED", Duration::from_millis(1))
             .unwrap());
-        assert_eq!(ctrl.socket.read_timeout().unwrap(), Some(Duration::from_millis(1)));
+        assert_eq!(
+            ctrl.socket.read_timeout().unwrap(),
+            Some(Duration::from_millis(1))
+        );
         let responder = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             server.send(b"PONG").unwrap();
@@ -1075,15 +1084,14 @@ mod tests {
     #[test]
     fn next_event_reports_a_clean_timeout() {
         let (ctrl, _server) = fake_ctrl();
-        assert_eq!(
-            ctrl.next_event(Duration::from_millis(1)).unwrap(),
-            None
-        );
+        assert_eq!(ctrl.next_event(Duration::from_millis(1)).unwrap(), None);
     }
 
     #[test]
     fn events_are_recognised_with_severity_prefix() {
-        assert!(is_event("<3>CTRL-EVENT-CONNECTED - Connection to 00:11 completed"));
+        assert!(is_event(
+            "<3>CTRL-EVENT-CONNECTED - Connection to 00:11 completed"
+        ));
         assert!(is_event("<2>CTRL-EVENT-DISCONNECTED bssid=00:11"));
         assert!(!is_event("OK"));
         assert!(!is_event("PONG"));
@@ -1100,9 +1108,15 @@ mod tests {
                        mesh_fwding=1\n\
                    }\n";
         let merged = merge_supplicant_config(old);
-        assert_eq!(merged.lines().next(), Some("ctrl_interface=/tmp/wifi/sockets"));
+        assert_eq!(
+            merged.lines().next(),
+            Some("ctrl_interface=/tmp/wifi/sockets")
+        );
         for directive in DEFAULT_CONFIG.lines() {
-            assert!(merged.lines().any(|line| line == directive), "missing {directive}");
+            assert!(
+                merged.lines().any(|line| line == directive),
+                "missing {directive}"
+            );
         }
         assert!(merged.ends_with("wowlan_triggers=any\n"));
         assert!(merged.contains("ap_scan=1"));

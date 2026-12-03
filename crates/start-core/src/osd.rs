@@ -81,11 +81,17 @@ mod tests {
 
         osd.show(OsdKind::Volume, 20, now);
         assert_eq!(osd.visible(now), Some((OsdKind::Volume, 20)));
-        assert_eq!(osd.visible(now + OSD_DURATION - Duration::from_millis(1)), Some((OsdKind::Volume, 20)));
+        assert_eq!(
+            osd.visible(now + OSD_DURATION - Duration::from_millis(1)),
+            Some((OsdKind::Volume, 20))
+        );
         assert_eq!(osd.visible(now + OSD_DURATION), None);
 
         osd.show(OsdKind::Brightness, 7, now + OSD_DURATION);
-        assert_eq!(osd.visible(now + OSD_DURATION), Some((OsdKind::Brightness, 7)));
+        assert_eq!(
+            osd.visible(now + OSD_DURATION),
+            Some((OsdKind::Brightness, 7))
+        );
         osd.clear();
         assert_eq!(osd.visible(now + OSD_DURATION), None);
     }
@@ -99,8 +105,14 @@ mod tests {
         assert_eq!(osd.message(now), Some("Enabling WiFi..."));
         assert_eq!(osd.visible(now), Some((OsdKind::Volume, 10)));
         osd.show_message("WiFi failed: timeout", now + Duration::from_millis(10));
-        assert_eq!(osd.message(now + Duration::from_millis(10)), Some("WiFi failed: timeout"));
-        assert_eq!(osd.message(now + OSD_DURATION + Duration::from_millis(10)), None);
+        assert_eq!(
+            osd.message(now + Duration::from_millis(10)),
+            Some("WiFi failed: timeout")
+        );
+        assert_eq!(
+            osd.message(now + OSD_DURATION + Duration::from_millis(10)),
+            None
+        );
         // A normal adjustment clears the message so the bar can be drawn again.
         let later = now + OSD_DURATION;
         osd.show(OsdKind::Brightness, 50, later);

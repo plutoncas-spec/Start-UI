@@ -70,10 +70,7 @@ impl ShortcutAction {
     pub fn is_repeatable(self) -> bool {
         matches!(
             self,
-            Self::BrightnessUp
-                | Self::BrightnessDown
-                | Self::TemperatureUp
-                | Self::TemperatureDown
+            Self::BrightnessUp | Self::BrightnessDown | Self::TemperatureUp | Self::TemperatureDown
         )
     }
 
@@ -333,9 +330,18 @@ mod tests {
             engine.process(Button::Up, true),
             Some((ShortcutAction::BrightnessUp, true))
         );
-        assert_eq!(engine.repeat_action(Button::Down), ShortcutAction::BrightnessDown);
-        assert_eq!(engine.repeat_action(Button::Left), ShortcutAction::TemperatureDown);
-        assert_eq!(engine.repeat_action(Button::Right), ShortcutAction::TemperatureUp);
+        assert_eq!(
+            engine.repeat_action(Button::Down),
+            ShortcutAction::BrightnessDown
+        );
+        assert_eq!(
+            engine.repeat_action(Button::Left),
+            ShortcutAction::TemperatureDown
+        );
+        assert_eq!(
+            engine.repeat_action(Button::Right),
+            ShortcutAction::TemperatureUp
+        );
     }
 
     #[test]
@@ -396,5 +402,4 @@ mod tests {
             Some((ShortcutAction::Screenshot, true))
         );
     }
-
 }

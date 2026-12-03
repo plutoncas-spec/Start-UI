@@ -5,9 +5,7 @@ use start_gfx::{Framebuffer, Rect, TextRenderer};
 use start_ui::theme;
 
 use crate::registry::{Module, ModuleCtx};
-use crate::rows::{
-    block_y, draw_adjustable_value, draw_label, draw_value, StackBuf, ROW_HEIGHT,
-};
+use crate::rows::{block_y, draw_adjustable_value, draw_label, draw_value, StackBuf, ROW_HEIGHT};
 
 pub const SETTINGS_ITEMS: usize = 5;
 const LABELS: [&str; SETTINGS_ITEMS] = ["Wi-Fi", "Brightness", "Volume", "Clock", "About"];

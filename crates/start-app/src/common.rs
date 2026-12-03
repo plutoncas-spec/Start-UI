@@ -150,6 +150,7 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         Route::Clock => Some("clock"),
         Route::Systems
         | Route::Games
+        | Route::AllGames
         | Route::RecentGames
         | Route::Customize
         | Route::Wifi
@@ -323,6 +324,7 @@ impl Session {
                 self.state.game_sel,
                 usize::MAX,
             )),
+            Route::AllGames => Some((Route::AllGames, self.state.allgame_sel, 0, usize::MAX)),
             Route::RecentGames => Some((Route::RecentGames, 0, 0, self.state.recent_sel)),
             _ => None,
         };
@@ -336,6 +338,13 @@ impl Session {
                     .state
                     .selected_game(&self.catalog)
                     .and_then(|g| start_ui::find_cover(&g.path));
+                self.cover_cache.ensure(path);
+            }
+            Route::AllGames => {
+                let path = self
+                    .state
+                    .selected_all_game(&self.catalog)
+                    .and_then(|(_, g)| start_ui::find_cover(&g.path));
                 self.cover_cache.ensure(path);
             }
             Route::RecentGames => {
@@ -709,10 +718,13 @@ impl Session {
             let _ = self.state.navigation().save(&self.paths.userdata);
             return Outcome::None;
         }
-        // Select+A en Games/RecentGames: borra solo resume.state (slot 0)+thumb y lanza desde cero.
+        // Select+A en Games/AllGames/RecentGames: borra solo resume.state (slot 0)+thumb y lanza desde cero.
         if button == Button::A
             && self.select_held
-            && matches!(self.state.route, Route::Games | Route::RecentGames)
+            && matches!(
+                self.state.route,
+                Route::Games | Route::AllGames | Route::RecentGames
+            )
         {
             return self.launch_request(now, true);
         }
@@ -872,6 +884,15 @@ impl Session {
                 let game = self.state.selected_game(&self.catalog)?;
                 Some((
                     (Route::Games, self.state.system_sel, self.state.game_sel),
+                    &game.name,
+                    TextStyle::Body,
+                    self.games_text_max_w(),
+                ))
+            }
+            Route::AllGames => {
+                let (_, game) = self.state.selected_all_game(&self.catalog)?;
+                Some((
+                    (Route::AllGames, self.state.allgame_sel, 0),
                     &game.name,
                     TextStyle::Body,
                     self.games_text_max_w(),
@@ -1684,6 +1705,11 @@ impl Session {
                 path: recent.rom_path.clone(),
             };
             (system, game)
+        } else if self.state.route == Route::AllGames {
+            let Some((system, game)) = self.state.selected_all_game(&self.catalog) else {
+                return Outcome::None;
+            };
+            (system.clone(), game.clone())
         } else {
             let Some(system) = self.state.selected_system(&self.catalog).cloned() else {
                 return Outcome::None;
@@ -1886,6 +1912,23 @@ mod tests {
     }
 
     #[test]
+    fn menu_all_games_opens_the_global_list_and_b_returns_to_the_menu() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        session.dispatch(Action::Menu, now);
+        assert_eq!(session.state.route, Route::Menu);
+        assert_eq!(session.state.menu_sel, MENU_GAMES);
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(session.state.route, Route::AllGames);
+        assert_eq!(session.state.nav_stack.last().unwrap().route, Route::Menu);
+
+        session.dispatch_press(Button::B, now);
+        assert_eq!(session.state.route, Route::Menu);
+        assert_eq!(session.state.menu_sel, MENU_GAMES);
+    }
+
+    #[test]
     fn customize_persists_the_startup_screen_change() {
         let (_dir, mut session) = session();
         let now = Instant::now();
@@ -1996,6 +2039,37 @@ mod tests {
         assert_eq!(booted.state.nav_stack.last().unwrap().route, Route::Systems);
 
         let mut booted = booted;
+        booted.dispatch_press(Button::B, now);
+        assert_eq!(booted.state.route, Route::Systems);
+    }
+
+    #[test]
+    fn saved_all_games_startup_boots_into_the_global_list() {
+        let (dir, mut session) = session();
+        let now = Instant::now();
+        session.dispatch(Action::Menu, now);
+        session.state.menu_sel = MENU_CUSTOMIZE;
+        session.dispatch(Action::Confirm, now);
+        session.dispatch(Action::Right, now);
+        session.dispatch(Action::Right, now);
+        assert_eq!(session.settings.startup_screen, StartupScreen::AllGames);
+        let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
+        assert!(raw.contains("startup_screen = \"all\""), "{raw}");
+
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let mut booted = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(MockHal::new()),
+            "test",
+        );
+        assert_eq!(booted.state.route, Route::AllGames);
+        assert_eq!(booted.state.nav_stack.last().unwrap().route, Route::Systems);
+
         booted.dispatch_press(Button::B, now);
         assert_eq!(booted.state.route, Route::Systems);
     }

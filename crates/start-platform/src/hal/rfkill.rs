@@ -51,13 +51,7 @@ pub struct RfkillEvent {
 }
 
 /// Encode the little-endian `struct rfkill_event` expected by the kernel.
-fn encode_change(
-    index: u32,
-    radio_type: u8,
-    op: u8,
-    soft: bool,
-    hard: bool,
-) -> [u8; EVENT_LEN] {
+fn encode_change(index: u32, radio_type: u8, op: u8, soft: bool, hard: bool) -> [u8; EVENT_LEN] {
     let mut bytes = [0_u8; EVENT_LEN];
     bytes[..4].copy_from_slice(&index.to_ne_bytes());
     bytes[4] = radio_type;
@@ -264,14 +258,12 @@ mod tests {
 
     #[test]
     fn change_all_falls_back_when_no_index_was_observed() {
-        let events = [
-            RfkillEvent {
-                index: 0,
-                radio: Radio::Bluetooth,
-                soft: true,
-                hard: false,
-            },
-        ];
+        let events = [RfkillEvent {
+            index: 0,
+            radio: Radio::Bluetooth,
+            soft: true,
+            hard: false,
+        }];
         assert_eq!(plan_for(&events, Radio::Wlan), ChangePlan::ChangeAll);
         let bytes = encode_change_all(Radio::Wlan, false);
         assert_eq!(&bytes[..4], &0_u32.to_ne_bytes());
@@ -285,10 +277,7 @@ mod tests {
             soft: true,
             hard: false,
         }];
-        assert_eq!(
-            plan_for(&wlan, Radio::Wlan),
-            ChangePlan::PerRadio(vec![1])
-        );
+        assert_eq!(plan_for(&wlan, Radio::Wlan), ChangePlan::PerRadio(vec![1]));
     }
 
     #[test]
@@ -299,7 +288,10 @@ mod tests {
             [1, 0, 0, 0, 1, 0, 0, 0],
             [2, 0, 0, 0, 1, 0, 0, 0],
         ];
-        let events: Vec<_> = raw.iter().map(|bytes| decode_event(bytes).unwrap()).collect();
+        let events: Vec<_> = raw
+            .iter()
+            .map(|bytes| decode_event(bytes).unwrap())
+            .collect();
         assert_eq!(events[0].radio, Radio::Bluetooth);
         assert_eq!(events[1].radio, Radio::Wlan);
         assert_eq!(events[2].radio, Radio::Wlan);
@@ -308,7 +300,10 @@ mod tests {
 
         let blocked: Vec<_> = events
             .iter()
-            .map(|event| RfkillEvent { soft: true, ..*event })
+            .map(|event| RfkillEvent {
+                soft: true,
+                ..*event
+            })
             .collect();
         assert_eq!(blocked_from_events(&blocked, Radio::Wlan), Some(true));
         assert_eq!(indexes_for(&blocked, Radio::Wlan), vec![1, 2]);

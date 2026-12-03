@@ -92,14 +92,20 @@ fn drawing_a_frame_does_not_allocate() {
     let backdrops = Backdrops::none();
 
     // Warm up caches and the toast path before measuring.
-    render(&mut fb, &text, &state, &catalog, &layout, &backdrops, None, false, now);
+    render(
+        &mut fb, &text, &state, &catalog, &layout, &backdrops, None, false, now,
+    );
     state.route = Route::Games;
-    render(&mut fb, &text, &state, &catalog, &layout, &backdrops, None, false, now);
+    render(
+        &mut fb, &text, &state, &catalog, &layout, &backdrops, None, false, now,
+    );
     state.route = start_core::Route::Menu;
 
     ALLOCATIONS.store(0, Ordering::SeqCst);
     MEASURING.store(true, Ordering::SeqCst);
-    render(&mut fb, &text, &state, &catalog, &layout, &backdrops, None, false, now);
+    render(
+        &mut fb, &text, &state, &catalog, &layout, &backdrops, None, false, now,
+    );
     MEASURING.store(false, Ordering::SeqCst);
     let allocations = ALLOCATIONS.load(Ordering::SeqCst);
 

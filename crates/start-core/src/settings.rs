@@ -27,22 +27,35 @@ pub enum StartupScreen {
     Systems,
     #[serde(rename = "recent")]
     RecentGames,
+    #[serde(rename = "all")]
+    AllGames,
 }
 
 impl StartupScreen {
+    pub const ALL: [Self; 3] = [Self::Systems, Self::RecentGames, Self::AllGames];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Systems => "Systems",
             Self::RecentGames => "Recent Games",
+            Self::AllGames => "All Games",
         }
     }
 
-    /// Alterna entre las dos únicas opciones de `Customize`.
+    /// Cycles through the three startup destinations. `Izquierda` and
+    /// `Derecha` move in opposite directions.
+    pub fn step(self, direction: i32) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|value| *value == self)
+            .unwrap_or(0) as i32;
+        let count = Self::ALL.len() as i32;
+        Self::ALL[(index + direction).rem_euclid(count) as usize]
+    }
+
+    /// `A` advances to the next option.
     pub fn toggle(self) -> Self {
-        match self {
-            Self::Systems => Self::RecentGames,
-            Self::RecentGames => Self::Systems,
-        }
+        self.step(1)
     }
 }
 
@@ -463,6 +476,14 @@ fn numeric_setting(text: &str, key: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_screen_cycles_through_all_three_options() {
+        assert_eq!(StartupScreen::Systems.toggle(), StartupScreen::RecentGames);
+        assert_eq!(StartupScreen::RecentGames.toggle(), StartupScreen::AllGames);
+        assert_eq!(StartupScreen::AllGames.toggle(), StartupScreen::Systems);
+        assert_eq!(StartupScreen::AllGames.label(), "All Games");
+    }
 
     #[test]
     fn settings_round_trip_and_clamp() {

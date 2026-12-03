@@ -55,7 +55,13 @@ fn cubic_in(t: f32) -> f32 {
     t * t * t
 }
 
-pub fn compose(from: &Framebuffer, to: &Framebuffer, progress: f32, kind: TransitionKind, out: &mut Framebuffer) {
+pub fn compose(
+    from: &Framebuffer,
+    to: &Framebuffer,
+    progress: f32,
+    kind: TransitionKind,
+    out: &mut Framebuffer,
+) {
     let t = ease(progress.clamp(0.0, 1.0));
     match kind {
         TransitionKind::Fade => compose_fade(from, to, t, out),
@@ -68,7 +74,11 @@ pub fn compose(from: &Framebuffer, to: &Framebuffer, progress: f32, kind: Transi
     }
 }
 
-fn ensure_same_size(from: &Framebuffer, to: &Framebuffer, out: &mut Framebuffer) -> Option<(usize, usize)> {
+fn ensure_same_size(
+    from: &Framebuffer,
+    to: &Framebuffer,
+    out: &mut Framebuffer,
+) -> Option<(usize, usize)> {
     let w = from.width();
     let h = from.height();
     if to.width() != w || to.height() != h || out.width() != w || out.height() != h {
@@ -79,7 +89,9 @@ fn ensure_same_size(from: &Framebuffer, to: &Framebuffer, out: &mut Framebuffer)
 }
 
 fn compose_fade(from: &Framebuffer, to: &Framebuffer, t: f32, out: &mut Framebuffer) {
-    let Some((w, h)) = ensure_same_size(from, to, out) else { return };
+    let Some((w, h)) = ensure_same_size(from, to, out) else {
+        return;
+    };
     let a = (t * 255.0).round().clamp(0.0, 255.0) as u32;
     let ia = 255 - a;
     let src = from.pixels();
@@ -96,7 +108,9 @@ fn compose_fade(from: &Framebuffer, to: &Framebuffer, t: f32, out: &mut Framebuf
 }
 
 fn compose_zoom(from: &Framebuffer, to: &Framebuffer, t: f32, out: &mut Framebuffer) {
-    let Some((w, h)) = ensure_same_size(from, to, out) else { return };
+    let Some((w, h)) = ensure_same_size(from, to, out) else {
+        return;
+    };
     out.clear(Color::BLACK);
     let out_px = out.pixels_mut();
     let src = from.pixels();
@@ -110,11 +124,15 @@ fn compose_zoom(from: &Framebuffer, to: &Framebuffer, t: f32, out: &mut Framebuf
     let alpha = (t * 255.0).round().clamp(0.0, 255.0) as u32;
     for dy in 0..sh {
         let oy = y0 + dy;
-        if oy >= h { break; }
+        if oy >= h {
+            break;
+        }
         let sy = (dy * h / sh).min(h - 1);
         for dx in 0..sw {
             let ox = x0 + dx;
-            if ox >= w { break; }
+            if ox >= w {
+                break;
+            }
             let sx = (dx * w / sw).min(w - 1);
             let tp = dst[sy * w + sx];
             let oi = oy * w + ox;
@@ -133,7 +151,9 @@ fn compose_zoom(from: &Framebuffer, to: &Framebuffer, t: f32, out: &mut Framebuf
 }
 
 fn compose_cartridge(from: &Framebuffer, to: &Framebuffer, t: f32, out: &mut Framebuffer) {
-    let Some((w, h)) = ensure_same_size(from, to, out) else { return };
+    let Some((w, h)) = ensure_same_size(from, to, out) else {
+        return;
+    };
     let out_px = out.pixels_mut();
     let src = from.pixels();
     let dst = to.pixels();
@@ -141,7 +161,9 @@ fn compose_cartridge(from: &Framebuffer, to: &Framebuffer, t: f32, out: &mut Fra
     let y_off = ((1.0 - t) * h as f32).round() as i32;
     for dy in 0..h as i32 {
         let oy = dy + y_off;
-        if oy < 0 || oy >= h as i32 { continue; }
+        if oy < 0 || oy >= h as i32 {
+            continue;
+        }
         let src_row = dy as usize * w;
         let dst_row = oy as usize * w;
         out_px[dst_row..dst_row + w].copy_from_slice(&dst[src_row..src_row + w]);
@@ -161,7 +183,12 @@ struct CrtFrame {
 fn start_crt_in(elapsed_ms: f32, full_h: f32) -> CrtFrame {
     let t = (elapsed_ms / 180.0).clamp(0.0, 1.0);
     let h = CRT_LINE_PX + (full_h - CRT_LINE_PX) * cubic_out(t);
-    CrtFrame { dst_h: h, brightness: 1.0, phosphor: 0.0, fade_to_black: 0.0 }
+    CrtFrame {
+        dst_h: h,
+        brightness: 1.0,
+        phosphor: 0.0,
+        fade_to_black: 0.0,
+    }
 }
 
 /// Salida (260ms): Power-Off inverso.
@@ -191,38 +218,76 @@ fn start_crt_out(elapsed_ms: f32, full_h: f32) -> CrtFrame {
 
 /// Ejecuta transición StartCrt por GPU (100% GL_NEAREST, sin escalado CPU).
 /// `direction_in=true`: entrada al juego. false: salida (Quit/power-off).
-pub fn run_start_crt_gpu(
-    gpu: &mut Gpu,
-    frame: &Framebuffer,
-    direction_in: bool,
-) {
+pub fn run_start_crt_gpu(gpu: &mut Gpu, frame: &Framebuffer, direction_in: bool) {
     let w = gpu.w as f32;
     let h = gpu.h as f32;
     let dst_w = w; // ancho fijo
     let center_y = h / 2.0;
     let start = Instant::now();
     let frame_dt = Duration::from_millis(16);
-    let duration = if direction_in { CRT_DURATION } else { CRT_OUT_DURATION };
+    let duration = if direction_in {
+        CRT_DURATION
+    } else {
+        CRT_OUT_DURATION
+    };
 
     loop {
         let elapsed = start.elapsed();
         let ms = elapsed.as_secs_f32() * 1000.0;
-        let cf = if direction_in { start_crt_in(ms, h) } else { start_crt_out(ms, h) };
+        let cf = if direction_in {
+            start_crt_in(ms, h)
+        } else {
+            start_crt_out(ms, h)
+        };
         let dst_h = cf.dst_h.clamp(CRT_LINE_PX, h);
         let dst_y = (center_y - dst_h / 2.0).round();
         let bright = cf.brightness * (1.0 - cf.fade_to_black).max(0.0);
-        gpu.present_scaled_bright_phosphor(frame.pixels(), frame.width(), frame.height(), 0.0, dst_y, dst_w, dst_h, bright, cf.phosphor);
+        gpu.present_scaled_bright_phosphor(
+            frame.pixels(),
+            frame.width(),
+            frame.height(),
+            0.0,
+            dst_y,
+            dst_w,
+            dst_h,
+            bright,
+            cf.phosphor,
+        );
 
         if elapsed >= duration {
             if direction_in {
-                gpu.present_scaled_bright_phosphor(frame.pixels(), frame.width(), frame.height(), 0.0, 0.0, w, h, 1.0, 0.0);
+                gpu.present_scaled_bright_phosphor(
+                    frame.pixels(),
+                    frame.width(),
+                    frame.height(),
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    1.0,
+                    0.0,
+                );
             } else {
-                gpu.present_scaled_bright_phosphor(frame.pixels(), frame.width(), frame.height(), 0.0, center_y - CRT_LINE_PX / 2.0, dst_w, CRT_LINE_PX, 0.0, 0.0);
+                gpu.present_scaled_bright_phosphor(
+                    frame.pixels(),
+                    frame.width(),
+                    frame.height(),
+                    0.0,
+                    center_y - CRT_LINE_PX / 2.0,
+                    dst_w,
+                    CRT_LINE_PX,
+                    0.0,
+                    0.0,
+                );
             }
             break;
         }
 
-        let next = start + Duration::from_secs_f32(((elapsed.as_secs_f32() / frame_dt.as_secs_f32()).floor() + 1.0) * frame_dt.as_secs_f32());
+        let next = start
+            + Duration::from_secs_f32(
+                ((elapsed.as_secs_f32() / frame_dt.as_secs_f32()).floor() + 1.0)
+                    * frame_dt.as_secs_f32(),
+            );
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);
@@ -230,13 +295,20 @@ pub fn run_start_crt_gpu(
     }
 }
 
-
-fn compose_start_crt_cpu(from: &Framebuffer, to: &Framebuffer, progress: f32, out: &mut Framebuffer) {
+fn compose_start_crt_cpu(
+    from: &Framebuffer,
+    to: &Framebuffer,
+    progress: f32,
+    out: &mut Framebuffer,
+) {
     // Para transición genérica CPU: usar frame destino para entrada, origen para salida se decide por caller.
     // Aquí aproximamos: progress 0->1 muestra `from` colapsado/expandido hacia `to` como entrada.
     let w = from.width() as usize;
     let h = from.height() as usize;
-    if to.width() as usize != w || to.height() as usize != h { out.clear(Color::BLACK); return; }
+    if to.width() as usize != w || to.height() as usize != h {
+        out.clear(Color::BLACK);
+        return;
+    }
     let ms = progress.clamp(0.0, 1.0) * 180.0;
     let cf = start_crt_in(ms, h as f32);
     let dst_h = cf.dst_h.clamp(CRT_LINE_PX, h as f32);
@@ -264,11 +336,19 @@ where
     let mut out = Framebuffer::new(frame.width(), frame.height());
     let start = Instant::now();
     let frame_dt = Duration::from_millis(16);
-    let duration = if direction_in { CRT_DURATION } else { CRT_OUT_DURATION };
+    let duration = if direction_in {
+        CRT_DURATION
+    } else {
+        CRT_OUT_DURATION
+    };
     loop {
         let elapsed = start.elapsed();
         let ms = elapsed.as_secs_f32() * 1000.0;
-        let cf = if direction_in { start_crt_in(ms, h as f32) } else { start_crt_out(ms, h as f32) };
+        let cf = if direction_in {
+            start_crt_in(ms, h as f32)
+        } else {
+            start_crt_out(ms, h as f32)
+        };
         let dst_h = cf.dst_h.clamp(CRT_LINE_PX, h as f32);
         let top = ((h as f32 - dst_h) * 0.5).round().max(0.0) as usize;
         let bottom = (top + dst_h.round() as usize).min(h);
@@ -294,10 +374,18 @@ where
             }
         }
         present(&out);
-        if elapsed >= duration { break; }
-        let next = start + Duration::from_secs_f32(((elapsed.as_secs_f32() / frame_dt.as_secs_f32()).floor() + 1.0) * frame_dt.as_secs_f32());
+        if elapsed >= duration {
+            break;
+        }
+        let next = start
+            + Duration::from_secs_f32(
+                ((elapsed.as_secs_f32() / frame_dt.as_secs_f32()).floor() + 1.0)
+                    * frame_dt.as_secs_f32(),
+            );
         let now = Instant::now();
-        if next > now { std::thread::sleep(next - now); }
+        if next > now {
+            std::thread::sleep(next - now);
+        }
     }
 }
 
@@ -308,12 +396,8 @@ pub fn run_crt_vertical_gpu(gpu: &mut Gpu, frame: &Framebuffer, direction_in: bo
 
 /// Ejecuta una transición presentando frames compuestos.
 /// Para `StartCrt` sin GPU, caller debe usar fallback; aquí hacemos fade CPU.
-pub fn run_transition<F>(
-    from: &Framebuffer,
-    to: &Framebuffer,
-    kind: TransitionKind,
-    mut present: F,
-) where
+pub fn run_transition<F>(from: &Framebuffer, to: &Framebuffer, kind: TransitionKind, mut present: F)
+where
     F: FnMut(&Framebuffer),
 {
     let w = from.width();
@@ -337,7 +421,11 @@ pub fn run_transition<F>(
         if p >= 1.0 {
             break;
         }
-        let next = start + Duration::from_secs_f32(((elapsed.as_secs_f32() / frame_dt.as_secs_f32()).floor() + 1.0) * frame_dt.as_secs_f32());
+        let next = start
+            + Duration::from_secs_f32(
+                ((elapsed.as_secs_f32() / frame_dt.as_secs_f32()).floor() + 1.0)
+                    * frame_dt.as_secs_f32(),
+            );
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);

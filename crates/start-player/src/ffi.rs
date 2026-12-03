@@ -277,7 +277,8 @@ pub struct RumbleInterface {
     pub set_rumble_state: SetRumbleStateFn,
 }
 
-pub type AudioBufferStatusFn = unsafe extern "C" fn(active: bool, occupancy: c_uint, underrun_likely: bool);
+pub type AudioBufferStatusFn =
+    unsafe extern "C" fn(active: bool, occupancy: c_uint, underrun_likely: bool);
 
 #[repr(C)]
 #[derive(Clone, Copy)]

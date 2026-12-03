@@ -65,13 +65,20 @@ fn should_retry_write(e: &io::Error) -> bool {
 
 /// Reintento de una escritura atómica. El destino anterior **nunca** se borra:
 /// si el segundo intento falla, el guardado válido sigue en su sitio.
-fn retry_atomic_write<F>(path: &Path, data: &[u8], error: &io::Error, write_once: F) -> io::Result<()>
+fn retry_atomic_write<F>(
+    path: &Path,
+    data: &[u8],
+    error: &io::Error,
+    write_once: F,
+) -> io::Result<()>
 where
     F: Fn(&Path, &[u8]) -> io::Result<()>,
 {
     eprintln!(
         "start-player: persist write failed path={} err={} os={:?}; retrying after remount",
-        path.display(), error, error.raw_os_error()
+        path.display(),
+        error,
+        error.raw_os_error()
     );
     if error.raw_os_error() == Some(30) {
         remount_rw(path);
@@ -216,27 +223,64 @@ impl Store {
     pub fn load_controls(root: impl AsRef<Path>, system: &str) -> [start_core::input::Button; 14] {
         use start_core::input::Button;
         let defaults = [
-            Button::A, Button::B, Button::X, Button::Y,
-            Button::L1, Button::R1, Button::L2, Button::R2,
-            Button::Start, Button::Select, Button::Up, Button::Down, Button::Left, Button::Right,
+            Button::A,
+            Button::B,
+            Button::X,
+            Button::Y,
+            Button::L1,
+            Button::R1,
+            Button::L2,
+            Button::R2,
+            Button::Start,
+            Button::Select,
+            Button::Up,
+            Button::Down,
+            Button::Left,
+            Button::Right,
         ];
         let path = Self::controls_path(root, system);
-        let Ok(text) = fs::read_to_string(path) else { return defaults; };
+        let Ok(text) = fs::read_to_string(path) else {
+            return defaults;
+        };
         let mut out = defaults;
         for line in text.lines() {
-            let Some((k,v)) = line.split_once('=') else { continue; };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             let k = k.trim();
             let v = v.trim().trim_matches('"');
             let logical = match v {
-                "A"=>Button::A,"B"=>Button::B,"X"=>Button::X,"Y"=>Button::Y,
-                "L1"=>Button::L1,"R1"=>Button::R1,"L2"=>Button::L2,"R2"=>Button::R2,
-                "Start"=>Button::Start,"Select"=>Button::Select,
-                "Up"=>Button::Up,"Down"=>Button::Down,"Left"=>Button::Left,"Right"=>Button::Right,
+                "A" => Button::A,
+                "B" => Button::B,
+                "X" => Button::X,
+                "Y" => Button::Y,
+                "L1" => Button::L1,
+                "R1" => Button::R1,
+                "L2" => Button::L2,
+                "R2" => Button::R2,
+                "Start" => Button::Start,
+                "Select" => Button::Select,
+                "Up" => Button::Up,
+                "Down" => Button::Down,
+                "Left" => Button::Left,
+                "Right" => Button::Right,
                 _ => continue,
             };
             let idx = match k {
-                "A"=>0,"B"=>1,"X"=>2,"Y"=>3,"L1"=>4,"R1"=>5,"L2"=>6,"R2"=>7,
-                "Start"=>8,"Select"=>9,"Up"=>10,"Down"=>11,"Left"=>12,"Right"=>13,
+                "A" => 0,
+                "B" => 1,
+                "X" => 2,
+                "Y" => 3,
+                "L1" => 4,
+                "R1" => 5,
+                "L2" => 6,
+                "R2" => 7,
+                "Start" => 8,
+                "Select" => 9,
+                "Up" => 10,
+                "Down" => 11,
+                "Left" => 12,
+                "Right" => 13,
                 _ => continue,
             };
             out[idx] = logical;
@@ -244,16 +288,35 @@ impl Store {
         out
     }
 
-    pub fn save_controls(root: impl AsRef<Path>, system: &str, mappings: &[start_core::input::Button; 14]) -> io::Result<()> {
+    pub fn save_controls(
+        root: impl AsRef<Path>,
+        system: &str,
+        mappings: &[start_core::input::Button; 14],
+    ) -> io::Result<()> {
         use start_core::input::Button;
-        let names = ["A","B","X","Y","L1","R1","L2","R2","Start","Select","Up","Down","Left","Right"];
+        let names = [
+            "A", "B", "X", "Y", "L1", "R1", "L2", "R2", "Start", "Select", "Up", "Down", "Left",
+            "Right",
+        ];
         let to_name = |b: Button| match b {
-            Button::A=>"A",Button::B=>"B",Button::X=>"X",Button::Y=>"Y",Button::L1=>"L1",Button::R1=>"R1",Button::L2=>"L2",Button::R2=>"R2",
-            Button::Start=>"Start",Button::Select=>"Select",Button::Up=>"Up",Button::Down=>"Down",Button::Left=>"Left",Button::Right=>"Right",
-            _=>"A",
+            Button::A => "A",
+            Button::B => "B",
+            Button::X => "X",
+            Button::Y => "Y",
+            Button::L1 => "L1",
+            Button::R1 => "R1",
+            Button::L2 => "L2",
+            Button::R2 => "R2",
+            Button::Start => "Start",
+            Button::Select => "Select",
+            Button::Up => "Up",
+            Button::Down => "Down",
+            Button::Left => "Left",
+            Button::Right => "Right",
+            _ => "A",
         };
         let mut out = String::new();
-        for (i,name) in names.iter().enumerate() {
+        for (i, name) in names.iter().enumerate() {
             out.push_str(&format!("{name} = \"{}\"\n", to_name(mappings[i])));
         }
         atomic_write(&Self::controls_path(root, system), out.as_bytes())
@@ -267,7 +330,9 @@ impl Store {
     /// Indica si existe `resume.state` válido (>0 bytes) para ese sistema/ROM.
     pub fn has_resume(root: impl AsRef<Path>, system: &str, rom: &Path) -> bool {
         let path = Self::resume_state_path(root, system, rom);
-        fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+        fs::metadata(path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
     }
 
     /// Borra solo el `resume.state` (slot 0) y su thumbnail. Conserva `.sav` y slots 1..=9.
@@ -285,7 +350,9 @@ impl Store {
                         remount_sdcard_rw();
                         match fs::remove_file(&path) {
                             Ok(()) => {
-                                if let Some(dir) = path.parent() { sync_dir(dir); }
+                                if let Some(dir) = path.parent() {
+                                    sync_dir(dir);
+                                }
                             }
                             Err(e2) if e2.kind() == io::ErrorKind::NotFound => {}
                             Err(e2) => return Err(e2),
@@ -350,9 +417,7 @@ impl Store {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.sram_stem.clone());
-        let extension = rom
-            .extension()
-            .map(|s| s.to_string_lossy().into_owned());
+        let extension = rom.extension().map(|s| s.to_string_lossy().into_owned());
 
         let system_dir = self.save_dir();
         let root_dir = self.saves_root();
@@ -378,16 +443,28 @@ impl Store {
         }
         if let Some(ext) = extension {
             let rom_ext = save_name(&ext);
-            for stem in [self.stem.clone(), save_name(&file_stem), save_name(&file_name)] {
-                add(&system_dir, format!("{}.{}.{}", stem, rom_ext, LEGACY_SAVE_EXT));
-                add(&root_dir, format!("{}.{}.{}", stem, rom_ext, LEGACY_SAVE_EXT));
+            for stem in [
+                self.stem.clone(),
+                save_name(&file_stem),
+                save_name(&file_name),
+            ] {
+                add(
+                    &system_dir,
+                    format!("{}.{}.{}", stem, rom_ext, LEGACY_SAVE_EXT),
+                );
+                add(
+                    &root_dir,
+                    format!("{}.{}.{}", stem, rom_ext, LEGACY_SAVE_EXT),
+                );
             }
         }
 
         // Si conviven varias copias antiguas, se conserva la más reciente.
         let mut best: Option<(std::time::SystemTime, PathBuf, Vec<u8>)> = None;
         for source in candidates {
-            let Some(data) = read_file(&source) else { continue; };
+            let Some(data) = read_file(&source) else {
+                continue;
+            };
             let modified = fs::metadata(&source)
                 .and_then(|meta| meta.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -397,7 +474,9 @@ impl Store {
             }
         }
 
-        let Some((_, source, data)) = best else { return Ok(None); };
+        let Some((_, source, data)) = best else {
+            return Ok(None);
+        };
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -466,13 +545,7 @@ impl Store {
 
     /// Escribe sólo la miniatura PNG. Separada de `save_state` para que el
     /// guardado final pueda tratar su fallo como no fatal.
-    pub fn save_thumb(
-        &self,
-        slot: u8,
-        frame: &[u32],
-        width: u32,
-        height: u32,
-    ) -> io::Result<()> {
+    pub fn save_thumb(&self, slot: u8, frame: &[u32], width: u32, height: u32) -> io::Result<()> {
         let (thumb_w, thumb_h) = state_thumb_size(&self.system);
         let rgb = thumbnail_rgb(frame, width, height, thumb_w, thumb_h);
         if rgb.is_empty() {
@@ -579,10 +652,8 @@ mod tests {
 
     fn temp_root() -> PathBuf {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "start-player-persist-{}-{n}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("start-player-persist-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         path
     }
@@ -645,8 +716,14 @@ mod tests {
         // `Saves/` conserva el nombre del juego; `States/` mantiene el
         // sanitizado histórico para no romper `resume.state`.
         assert!(sram.ends_with("Saves/___Bios/Super Mario Bros.rom.sav"));
-        assert_eq!(store.state_path(0).file_name().unwrap(), "Super_Mario_Bros_rom.state");
-        assert_eq!(store.state_path(2).file_name().unwrap(), "Super_Mario_Bros_rom.state2");
+        assert_eq!(
+            store.state_path(0).file_name().unwrap(),
+            "Super_Mario_Bros_rom.state"
+        );
+        assert_eq!(
+            store.state_path(2).file_name().unwrap(),
+            "Super_Mario_Bros_rom.state2"
+        );
         assert_eq!(safe_name(""), "game");
         let _ = fs::remove_dir_all(root);
     }
@@ -686,10 +763,7 @@ mod tests {
             store.migrate_legacy_sram(rom).unwrap(),
             Some(dir.join("Pokemon Super Rojo Fuego.srm"))
         );
-        assert_eq!(
-            store.sram_path(),
-            dir.join("Pokemon Super Rojo Fuego.sav")
-        );
+        assert_eq!(store.sram_path(), dir.join("Pokemon Super Rojo Fuego.sav"));
         assert_eq!(store.load_sram(), Some(b"saved data".to_vec()));
 
         // El `.sav` canónico ya válido nunca se sobrescribe con fuentes viejas.
@@ -707,7 +781,9 @@ mod tests {
         fs::write(dir.join("Pokemon Super Rojo Fuego.gba.sav"), b"full name").unwrap();
         let store = Store::new(&root, "GBA", "Pokemon Super Rojo Fuego");
         assert_eq!(
-            store.migrate_legacy_sram(Path::new("Pokemon Super Rojo Fuego.gba")).unwrap(),
+            store
+                .migrate_legacy_sram(Path::new("Pokemon Super Rojo Fuego.gba"))
+                .unwrap(),
             Some(dir.join("Pokemon Super Rojo Fuego.gba.sav"))
         );
         assert_eq!(store.load_sram(), Some(b"full name".to_vec()));
@@ -743,11 +819,16 @@ mod tests {
         let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         filetime_for_test(&dir.join("Pokemon Super Rojo Fuego.srm"), older);
         fs::write(dir.join("Pokemon Super Rojo Fuego.gba.sav"), b"newer").unwrap();
-        filetime_for_test(&dir.join("Pokemon Super Rojo Fuego.gba.sav"), std::time::SystemTime::now());
+        filetime_for_test(
+            &dir.join("Pokemon Super Rojo Fuego.gba.sav"),
+            std::time::SystemTime::now(),
+        );
 
         let store = Store::new(&root, "GBA", "Pokemon Super Rojo Fuego");
         assert_eq!(
-            store.migrate_legacy_sram(Path::new("Pokemon Super Rojo Fuego.gba")).unwrap(),
+            store
+                .migrate_legacy_sram(Path::new("Pokemon Super Rojo Fuego.gba"))
+                .unwrap(),
             Some(dir.join("Pokemon Super Rojo Fuego.gba.sav"))
         );
         assert_eq!(store.load_sram(), Some(b"newer".to_vec()));
@@ -776,7 +857,9 @@ mod tests {
         let root = temp_root();
         let store = Store::new(&root, "SNES", "Game");
         let frame = vec![0xff00ff00u32; 32 * 32];
-        store.save_state_with_thumb(1, b"state", &frame, 32, 32).unwrap();
+        store
+            .save_state_with_thumb(1, b"state", &frame, 32, 32)
+            .unwrap();
         let png = store.load_thumb(1).unwrap();
         assert_eq!(&png[..8], &PNG_SIGNATURE);
         assert_eq!(&png[12..16], b"IHDR");

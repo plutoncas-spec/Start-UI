@@ -193,7 +193,20 @@ impl Framebuffer {
         color: Color,
         alpha: u8,
     ) {
-        self.draw_mask_alpha_clipped(dest_x, dest_y, w, h, mask, mask_stride, color, alpha, 0, 0, self.width as i32, self.height as i32);
+        self.draw_mask_alpha_clipped(
+            dest_x,
+            dest_y,
+            w,
+            h,
+            mask,
+            mask_stride,
+            color,
+            alpha,
+            0,
+            0,
+            self.width as i32,
+            self.height as i32,
+        );
     }
 
     /// Like [`draw_mask_alpha`], but clipped to an explicit destination rect.

@@ -301,6 +301,26 @@ fn load_rgba_icon(png_bytes: &[u8]) -> RgbaIcon {
     }
 }
 
+/// Decodifica un PNG y, si no mide ya `size`x`size`, lo amplía con vecino más
+/// cercano. Los iconos de la cuadrícula son pixel-art 24x24; interpolar los
+/// volvería borrosos.
+fn load_rgba_icon_scaled(png_bytes: &[u8], size: u32) -> RgbaIcon {
+    let img = image::load_from_memory(png_bytes)
+        .expect("embedded icon png")
+        .to_rgba8();
+    let img = if img.width() == size && img.height() == size {
+        img
+    } else {
+        image::imageops::resize(&img, size, size, image::imageops::FilterType::Nearest)
+    };
+    let leaked: &'static mut [u8] = Box::leak(img.into_raw().into_boxed_slice());
+    RgbaIcon {
+        rgba: leaked,
+        width: size,
+        height: size,
+    }
+}
+
 /// PNG RGBA 1:1: pinta píxel por píxel con alpha blending puro + `tint`.
 /// Sin `OUTLINE`, sin doble escalado. `scale` siempre 1 aquí.
 pub fn draw_rgba_icon(fb: &mut Framebuffer, x: i32, y: i32, icon: &RgbaIcon, tint_color: Color) {
@@ -341,12 +361,14 @@ pub const ICON_TEMP_PNG: &[u8] = include_bytes!("../assets/icons/temp.png");
 pub const ICON_WIFI_PNG: &[u8] = include_bytes!("../assets/icons/wifi.png");
 pub const ICON_BT_PNG: &[u8] = include_bytes!("../assets/icons/bt.png");
 
-/// Lado de los iconos de la cuadrícula principal, en píxeles.
-pub const ICON_TILE_SIZE: u32 = 64;
+/// Lado de los iconos de la cuadrícula principal, en píxeles. Los PNG de
+/// origen son 24x24 con alpha binario; se amplían x3 con vecino más cercano
+/// para conservar el aspecto pixel-art y llenar la celda.
+pub const ICON_TILE_SIZE: u32 = 72;
 
-// PNG RGBA 64x64 generados por `scripts/rasterize-tile-icons.sh` a partir de
-// los SVG de Lucide. `draw_rgba_icon` usa sólo el canal alfa, así que el trazo
-// negro que produce `rsvg-convert` se repinta con el color de tinte.
+// PNG RGBA 24x24 de `assets/pixel icons/`, copiados a este directorio para
+// `include_bytes!`. `draw_rgba_icon` usa sólo el canal alfa, así que el trazo
+// negro del PNG se repinta con el color de tinte.
 pub const ICON_TILE_GAMES_PNG: &[u8] = include_bytes!("../assets/icons/tiles/tile-games.png");
 pub const ICON_TILE_RECENT_GAMES_PNG: &[u8] =
     include_bytes!("../assets/icons/tiles/tile-recent-games.png");
@@ -400,7 +422,7 @@ impl TileIcon {
         TileIcon::PowerOff,
     ];
 
-    /// PNG RGBA 64x64 embutido para esta variante.
+    /// PNG RGBA 24x24 embutido para esta variante (se escala al dibujar).
     pub fn png(self) -> &'static [u8] {
         match self {
             TileIcon::Games => ICON_TILE_GAMES_PNG,
@@ -420,7 +442,7 @@ impl TileIcon {
     pub fn rgba(self) -> &'static RgbaIcon {
         static CACHE: [OnceLock<RgbaIcon>; TileIcon::ALL.len()] =
             [const { OnceLock::new() }; TileIcon::ALL.len()];
-        CACHE[self as usize].get_or_init(|| rgba_icon(self.png()))
+        CACHE[self as usize].get_or_init(|| load_rgba_icon_scaled(self.png(), ICON_TILE_SIZE))
     }
 }
 
@@ -809,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn tile_icons_are_embedded_64x64_rgba_with_ink() {
+    fn tile_icons_are_embedded_square_rgba_with_ink() {
         for icon in TileIcon::ALL {
             let rgba = icon.rgba();
             assert_eq!(rgba.width, ICON_TILE_SIZE, "{icon:?} width");

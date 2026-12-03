@@ -88,7 +88,8 @@ impl HardwareCaps {
 
 fn bit_set(bits: &[u8], code: u16) -> bool {
     let bit = code as usize;
-    bits.get(bit / 8).is_some_and(|byte| byte & (1u8 << (bit % 8)) != 0)
+    bits.get(bit / 8)
+        .is_some_and(|byte| byte & (1u8 << (bit % 8)) != 0)
 }
 
 /// Raw evdev reader for the built-in H700 pad and external controllers.
@@ -148,10 +149,10 @@ impl EvdevInput {
             ];
             if let Some(detected) = detect_caps(fd) {
                 let mut usable = detected;
-                usable.left_stick &= valid_axis_range(abs_ranges[0])
-                    && valid_axis_range(abs_ranges[1]);
-                usable.right_stick &= valid_axis_range(abs_ranges[2])
-                    && valid_axis_range(abs_ranges[3]);
+                usable.left_stick &=
+                    valid_axis_range(abs_ranges[0]) && valid_axis_range(abs_ranges[1]);
+                usable.right_stick &=
+                    valid_axis_range(abs_ranges[2]) && valid_axis_range(abs_ranges[3]);
                 caps.merge(usable);
             }
             devices.push(Device {
@@ -527,13 +528,8 @@ fn normalize_axis(value: i32, min: i32, max: i32) -> i16 {
 fn read_abs_range(fd: RawFd, axis: u16) -> (i32, i32) {
     let mut abs = [0u8; 24];
     // SAFETY: EVIOCGABS writes a 24-byte `input_absinfo`.
-    let result = unsafe {
-        libc::ioctl(
-            fd,
-            eviocgabs(axis),
-            abs.as_mut_ptr().cast::<libc::c_void>(),
-        )
-    };
+    let result =
+        unsafe { libc::ioctl(fd, eviocgabs(axis), abs.as_mut_ptr().cast::<libc::c_void>()) };
     if result < 0 {
         return (0, 0);
     }
@@ -677,5 +673,4 @@ mod tests {
         assert!(!valid_axis_range((0, 0)));
         assert!(!valid_axis_range((5, 5)));
     }
-
 }

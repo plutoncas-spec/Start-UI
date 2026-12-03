@@ -60,6 +60,7 @@ pub fn read_auto_resume(sdcard: &std::path::Path) -> Option<(String, PathBuf)> {
     Some((system, PathBuf::from(rom)))
 }
 
+use crate::gpu::OsdOverlay;
 use start_core::{
     countdown_for, countdown_seconds, in_resume_guard, is_short_power_release, move_selection,
     state_view_inner_width, BatteryPercentage, Button, ClockVisibility, Osd, OsdKind,
@@ -72,11 +73,10 @@ use start_platform::governor::{self, CpuMode};
 use start_platform::system::{self, PowerAction};
 use start_platform::{set_system_volume, Hal, LinuxHal};
 use start_ui::{
-    decode_scaled_png, render_in_game, render_power_screen, CoverImage, InGameMenu,
-    Layout, CHEATS_EMPTY_LABEL, IN_GAME_ITEMS, POWER_ITEMS, SETTINGS_ITEMS, SHADERS_EMPTY_LABEL,
-    VALUE_OFF, VALUE_ON,
+    decode_scaled_png, render_in_game, render_power_screen, CoverImage, InGameMenu, Layout,
+    CHEATS_EMPTY_LABEL, IN_GAME_ITEMS, POWER_ITEMS, SETTINGS_ITEMS, SHADERS_EMPTY_LABEL, VALUE_OFF,
+    VALUE_ON,
 };
-use crate::gpu::OsdOverlay;
 
 use crate::combo::{ComboEngine, ShortcutAction, ShortcutValues, SHORTCUT_ITEMS};
 use crate::core::ButtonMask;
@@ -98,12 +98,12 @@ fn save_before_suspend(
     write_auto_resume(sdcard, system, rom);
 }
 use crate::host::{default_dirs, LibretroCore};
-use crate::input::{button_name, ControlValues, Pad, MAX_VOLUME, MAPPING_SLOTS};
+use crate::input::{button_name, ControlValues, Pad, MAPPING_SLOTS, MAX_VOLUME};
 use crate::options::{
     discover_shaders, load_shader, next_value, shader_roots, visible_rows, Cheat, CheatFile,
     CheatState, ConfigSource, FrontendValues, InGameOptionsState, OptionRowKind, OptionsConfig,
-    OptionsScreen, SaveChangesAction, ShaderEntry, ShaderPreset, ShaderState,
-    FRONTEND_ITEMS, FRONTEND_LABELS, MAX_SHADER_PASSES, SAVE_CHANGES_ITEMS,
+    OptionsScreen, SaveChangesAction, ShaderEntry, ShaderPreset, ShaderState, FRONTEND_ITEMS,
+    FRONTEND_LABELS, MAX_SHADER_PASSES, SAVE_CHANGES_ITEMS,
 };
 use crate::persist::{png_rgb, Store};
 use crate::{PlayerResult, RetroCore};
@@ -131,13 +131,24 @@ fn controls_rows(controls: &ControlValues, caps: HardwareCaps) -> Vec<(&'static 
         rows.push((button_name(default.physical), value));
     }
     if caps.has_analog() {
-        rows.push(("Left Stick", if controls.left_stick { "On" } else { "Off" }.to_owned()));
-        rows.push(("Right Stick", if controls.right_stick { "On" } else { "Off" }.to_owned()));
+        rows.push((
+            "Left Stick",
+            if controls.left_stick { "On" } else { "Off" }.to_owned(),
+        ));
+        rows.push((
+            "Right Stick",
+            if controls.right_stick { "On" } else { "Off" }.to_owned(),
+        ));
         rows.push(("Deadzone", controls.deadzone.to_string()));
     } else {
         rows.push((
             "D-Pad as Left Stick",
-            if controls.dpad_as_left_stick { "On" } else { "Off" }.to_owned(),
+            if controls.dpad_as_left_stick {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_owned(),
         ));
     }
     rows.push(("Reset Defaults", String::new()));
@@ -236,13 +247,8 @@ fn reload_shader_preset(ui: &mut Ui, sdcard: &Path, system_path: Option<&Path>) 
         if ui.shader_preset.passes.is_empty() {
             ui.shaders.passes = 0;
         } else {
-            ui.shaders.passes = ui
-                .shaders
-                .passes
-                .min(ui.shader_preset.passes.len() as u8);
-            ui.shader_preset
-                .passes
-                .truncate(ui.shaders.passes as usize);
+            ui.shaders.passes = ui.shaders.passes.min(ui.shader_preset.passes.len() as u8);
+            ui.shader_preset.passes.truncate(ui.shaders.passes as usize);
         }
     } else {
         ui.shader_preset.passes.clear();
@@ -553,7 +559,10 @@ pub fn run(
     ui_frame: Option<start_gfx::Framebuffer>,
 ) -> PlayerResult<()> {
     let t_boot = Instant::now();
-    let caps = input.as_ref().map(|device| device.caps()).unwrap_or_default();
+    let caps = input
+        .as_ref()
+        .map(|device| device.caps())
+        .unwrap_or_default();
     TERM_REQUESTED.store(false, Ordering::Relaxed);
     install_term_handlers();
     let _cpu = CpuGovernor::performance();
@@ -713,7 +722,7 @@ pub fn run(
     let nominal_secs = nominal_period.as_secs_f64().max(0.001);
     // En H700 fbdev+Mali, eglSwapInterval(1) puede ser no-op/triple-buffer.
     // Usamos Pacer adaptativo estilo slot: aprende periodo real 12..22ms (EMA 95/5).
-    let mut pacer = crate::pacer::Pacer::new();
+    let mut pacer = crate::pacer::Pacer::new(nominal_period);
     eprintln!(
         "start-player: timing fps={:.4} nominal={:.3}ms pacer=adaptive",
         av.fps,
@@ -759,7 +768,14 @@ pub fn run(
         if let Some(g) = &mut gpu {
             g.present(pixels, fw, fh, aspect);
         } else {
-            crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
+            crate::video::blit_frontend(
+                pixels,
+                fw,
+                fh,
+                aspect,
+                ui.frontend.screen_scaling,
+                &mut game_frame,
+            );
             game_frame.apply_color_temperature(ui.status.color_temperature);
             if let Some(device) = presenter.as_mut() {
                 device.present(&game_frame)?;
@@ -877,7 +893,7 @@ pub fn run(
                             core.set_input(0, ButtonMask::default());
                             if !power_return_menu {
                                 gpu = crate::gpu::Gpu::open().ok();
-                                            }
+                            }
                         }
                         _ => {}
                     }
@@ -1122,7 +1138,7 @@ pub fn run(
                     if let Ok(g) = crate::gpu::Gpu::open() {
                         gpu = Some(g);
                     }
-                    }
+                }
             }
         }
 
@@ -1238,7 +1254,14 @@ pub fn run(
                 // Capturar frame del juego antes de que el menú UI tome fbdev.
                 let (pixels, fw, fh) = RetroCore::video(&core);
                 let aspect = RetroCore::geometry(&core).aspect_ratio;
-                crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
+                crate::video::blit_frontend(
+                    pixels,
+                    fw,
+                    fh,
+                    aspect,
+                    ui.frontend.screen_scaling,
+                    &mut game_frame,
+                );
                 // Una sola copia del fondo limpio y una sola lectura de ajustes.
                 ui.menu_backdrop = game_frame.pixels().to_vec();
                 let prefs = UserSettings::load(&launch.userdata).unwrap_or_default();
@@ -1284,7 +1307,14 @@ pub fn run(
                     // Congelar el frame actual para dibujar el modal encima.
                     let (pixels, fw, fh) = RetroCore::video(&core);
                     let aspect = RetroCore::geometry(&core).aspect_ratio;
-                    crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
+                    crate::video::blit_frontend(
+                        pixels,
+                        fw,
+                        fh,
+                        aspect,
+                        ui.frontend.screen_scaling,
+                        &mut game_frame,
+                    );
                     ui.menu_backdrop = game_frame.pixels().to_vec();
                     if let Some(mut g) = gpu.take() {
                         g.close();
@@ -1361,8 +1391,7 @@ pub fn run(
             };
             // Las filas del core se derivan del modelo normalizado; la vista
             // de render sigue siendo pura (sólo recibe slices prestados).
-            let emulator_rows = if ui.settings_mode
-                && ui.options.screen == OptionsScreen::Emulator
+            let emulator_rows = if ui.settings_mode && ui.options.screen == OptionsScreen::Emulator
             {
                 visible_rows(
                     core.core_options(),
@@ -1474,14 +1503,13 @@ pub fn run(
                 && matches!(
                     ui.options.screen,
                     OptionsScreen::Frontend
-                    | OptionsScreen::Emulator
-                    | OptionsScreen::Shaders
-                    | OptionsScreen::ShaderParameters
-                    | OptionsScreen::Shortcuts
-                    | OptionsScreen::Cheats
-                    | OptionsScreen::SaveChanges
-                )
-            {
+                        | OptionsScreen::Emulator
+                        | OptionsScreen::Shaders
+                        | OptionsScreen::ShaderParameters
+                        | OptionsScreen::Shortcuts
+                        | OptionsScreen::Cheats
+                        | OptionsScreen::SaveChanges
+                ) {
                 Some(start_ui::InGameOptionsView {
                     screen: ui.options.screen.as_str(),
                     labels: &labels,
@@ -1556,7 +1584,14 @@ pub fn run(
                         }
                     } else {
                         // CPU/fallback sin shader: ruta directa, OSD dibujado en CPU.
-                        crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
+                        crate::video::blit_frontend(
+                            pixels,
+                            fw,
+                            fh,
+                            aspect,
+                            ui.frontend.screen_scaling,
+                            &mut game_frame,
+                        );
                         start_ui::draw_osd(&mut game_frame, &layout, kind, value);
                         let screen_aspect = game_frame.width() as f32 / game_frame.height() as f32;
                         g.present_with_active_shader(
@@ -1571,7 +1606,14 @@ pub fn run(
                     g.present_with_active_shader(pixels, fw, fh, aspect, 1.0);
                 }
             } else {
-                crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut game_frame);
+                crate::video::blit_frontend(
+                    pixels,
+                    fw,
+                    fh,
+                    aspect,
+                    ui.frontend.screen_scaling,
+                    &mut game_frame,
+                );
                 if let Some((kind, value)) = osd {
                     start_ui::draw_osd(&mut game_frame, &layout, kind, value);
                 }
@@ -1751,15 +1793,13 @@ fn apply_shortcut(
             };
             apply_menu_combo(ui, direction, now, userdata);
         }
-        ShortcutAction::SaveState => {
-            match save_slot(core, store, ui.slot.max(1)) {
-                Ok(()) => {
-                    ui.invalidate_preview();
-                    ui.set_message(format!("Saved slot {}", ui.slot), now);
-                }
-                Err(error) => ui.set_message(format!("Save failed: {error}"), now),
+        ShortcutAction::SaveState => match save_slot(core, store, ui.slot.max(1)) {
+            Ok(()) => {
+                ui.invalidate_preview();
+                ui.set_message(format!("Saved slot {}", ui.slot), now);
             }
-        }
+            Err(error) => ui.set_message(format!("Save failed: {error}"), now),
+        },
         ShortcutAction::LoadState => {
             if load_slot(core, store, ui.slot.max(1)) {
                 ui.invalidate_preview();
@@ -1782,7 +1822,11 @@ fn apply_shortcut(
             return Ok(true);
         }
         ShortcutAction::CycleScaling | ShortcutAction::CycleEffect => {
-            let index = if action == ShortcutAction::CycleScaling { 0 } else { 2 };
+            let index = if action == ShortcutAction::CycleScaling {
+                0
+            } else {
+                2
+            };
             let next = (ui.frontend.raw(index) + 1) % FRONTEND_LABELS[index].len();
             ui.frontend.set(index, next);
             ui.options.dirty = true;
@@ -1808,7 +1852,10 @@ fn apply_shortcut(
             if pressed {
                 match save_screenshot(core, sdcard, system, now) {
                     Ok(path) => ui.set_message(
-                        format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                        format!(
+                            "Saved {}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
                         now,
                     ),
                     Err(error) => ui.set_message(format!("Screenshot failed: {error}"), now),
@@ -1948,7 +1995,18 @@ fn handle_menu_action(
     }
     if ui.settings_mode {
         return handle_settings_action(
-            button, ui, pad, now, options_ctx, gpu, core, combos, sdcard, None, ff, cheat_defaults,
+            button,
+            ui,
+            pad,
+            now,
+            options_ctx,
+            gpu,
+            core,
+            combos,
+            sdcard,
+            None,
+            ff,
+            cheat_defaults,
         );
     }
     let slots = IN_GAME_ITEMS.len();
@@ -2186,16 +2244,25 @@ fn handle_settings_action(
                 };
                 let result = match action {
                     SaveChangesAction::SaveForConsole => config.save_for_console(
-                        &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
+                        &ctx.userdata,
+                        &ctx.system,
+                        &ctx.core_tag,
+                        &ctx.game_stem,
                     ),
-                    SaveChangesAction::SaveForGame => config.save_atomic(
-                        &OptionsConfig::game_path(
-                            &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
-                        ),
-                    ),
+                    SaveChangesAction::SaveForGame => {
+                        config.save_atomic(&OptionsConfig::game_path(
+                            &ctx.userdata,
+                            &ctx.system,
+                            &ctx.core_tag,
+                            &ctx.game_stem,
+                        ))
+                    }
                     SaveChangesAction::RestoreDefaults => {
                         let removed = OptionsConfig::restore_active(
-                            &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
+                            &ctx.userdata,
+                            &ctx.system,
+                            &ctx.core_tag,
+                            &ctx.game_stem,
                             ui.options.loaded_from,
                         );
                         if removed.is_ok() {
@@ -2206,8 +2273,7 @@ fn handle_settings_action(
                             ff.hold = false;
                             ff.audio = ui.shortcuts.ff_audio;
                             pad.reset_mappings();
-                            for (cheat, enabled) in
-                                ui.cheats.cheats.iter_mut().zip(cheat_defaults)
+                            for (cheat, enabled) in ui.cheats.cheats.iter_mut().zip(cheat_defaults)
                             {
                                 cheat.enabled = *enabled;
                             }
@@ -2230,7 +2296,8 @@ fn handle_settings_action(
                     Ok(()) => {
                         if action != SaveChangesAction::RestoreDefaults {
                             ui.options.dirty = false;
-                            ui.options.loaded_from = if action == SaveChangesAction::SaveForConsole {
+                            ui.options.loaded_from = if action == SaveChangesAction::SaveForConsole
+                            {
                                 ConfigSource::Console
                             } else {
                                 ConfigSource::Game
@@ -2245,7 +2312,9 @@ fn handle_settings_action(
                 let index = ui.options.selected.min(FRONTEND_ITEMS.len() - 1);
                 let current = ui.frontend.raw(index);
                 let delta = if button == Button::Left { -1 } else { 1 };
-                let next = ui.options.step_value(delta, FRONTEND_LABELS[index].len(), current);
+                let next = ui
+                    .options
+                    .step_value(delta, FRONTEND_LABELS[index].len(), current);
                 ui.frontend.set(index, next);
                 apply_frontend_live(&ui.frontend, gpu);
             }
@@ -2275,7 +2344,9 @@ fn handle_settings_action(
                     );
                 }
             }
-            Button::A | Button::Left | Button::Right if ui.options.screen == OptionsScreen::Shaders => {
+            Button::A | Button::Left | Button::Right
+                if ui.options.screen == OptionsScreen::Shaders =>
+            {
                 let index = ui.options.selected.min(SHADER_ITEMS.len() - 1);
                 let delta = if button == Button::Left { -1 } else { 1 };
                 match index {
@@ -2337,7 +2408,8 @@ fn handle_settings_action(
                     let (text, _, param) = &label[index];
                     let mut updated = param.clone();
                     updated.step(delta);
-                    let key = crate::options::shader_preset::ShaderPass::param_key(index, &updated.name);
+                    let key =
+                        crate::options::shader_preset::ShaderPass::param_key(index, &updated.name);
                     ui.shaders.params.insert(key, updated.value);
                     ui.shader_preset.apply_state(&ui.shaders);
                     apply_shader_live(ui, gpu, false);
@@ -2368,7 +2440,9 @@ fn handle_settings_action(
 
     match button {
         Button::Up => ui.settings_selected = ui.settings_selected.saturating_sub(1),
-        Button::Down => ui.settings_selected = (ui.settings_selected + 1).min(SETTINGS_ITEMS.len() - 1),
+        Button::Down => {
+            ui.settings_selected = (ui.settings_selected + 1).min(SETTINGS_ITEMS.len() - 1)
+        }
         Button::B | Button::Menu => {
             ui.settings_mode = false;
             ui.options.leave();
@@ -2381,27 +2455,24 @@ fn handle_settings_action(
             2 => {
                 reload_shader_preset(ui, sdcard, system_path);
                 ui.options.enter(OptionsScreen::Shaders);
-                ui.options.loaded_from = OptionsConfig::load(
-                    &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
-                )
-                .1;
+                ui.options.loaded_from =
+                    OptionsConfig::load(&ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem)
+                        .1;
                 ui.settings_selected = 2;
             }
             1 => {
                 core.refresh_option_display();
                 ui.options.enter(OptionsScreen::Emulator);
-                ui.options.loaded_from = OptionsConfig::load(
-                    &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
-                )
-                .1;
+                ui.options.loaded_from =
+                    OptionsConfig::load(&ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem)
+                        .1;
                 ui.settings_selected = 1;
             }
             3 => {
                 ui.options.enter(OptionsScreen::Cheats);
-                ui.options.loaded_from = OptionsConfig::load(
-                    &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
-                )
-                .1;
+                ui.options.loaded_from =
+                    OptionsConfig::load(&ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem)
+                        .1;
                 ui.settings_selected = 3;
             }
             5 => {
@@ -2419,10 +2490,9 @@ fn handle_settings_action(
             }
             6 => {
                 ui.options.enter(OptionsScreen::SaveChanges);
-                ui.options.loaded_from = OptionsConfig::load(
-                    &ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem,
-                )
-                .1;
+                ui.options.loaded_from =
+                    OptionsConfig::load(&ctx.userdata, &ctx.system, &ctx.core_tag, &ctx.game_stem)
+                        .1;
                 ui.settings_selected = 6;
             }
             _ => {}
@@ -2618,9 +2688,21 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
             let ab = wb.saturating_sub(bb);
             let alpha = ar.max(ag).max(ab).min(255) as u8;
             // Si alpha == 0, color = 0. Si no, color = black * 255 / alpha
-            let r = if alpha == 0 { 0 } else { (br as u32 * 255 / alpha as u32) as u8 };
-            let g = if alpha == 0 { 0 } else { (bg as u32 * 255 / alpha as u32) as u8 };
-            let b = if alpha == 0 { 0 } else { (bb as u32 * 255 / alpha as u32) as u8 };
+            let r = if alpha == 0 {
+                0
+            } else {
+                (br as u32 * 255 / alpha as u32) as u8
+            };
+            let g = if alpha == 0 {
+                0
+            } else {
+                (bg as u32 * 255 / alpha as u32) as u8
+            };
+            let b = if alpha == 0 {
+                0
+            } else {
+                (bb as u32 * 255 / alpha as u32) as u8
+            };
             // Almacenar en orden B,G,R,A porque el shader base invierte R/B
             rgba.push(b);
             rgba.push(g);
@@ -2860,9 +2942,16 @@ mod tests {
     #[test]
     fn controls_rows_follow_detected_analog_hardware() {
         let plain = controls_rows(&ControlValues::default(), HardwareCaps::default());
-        assert!(plain.iter().any(|(label, _)| *label == "D-Pad as Left Stick"));
-        assert_eq!(plain.last().map(|(label, _)| *label), Some("Reset Defaults"));
-        assert!(!plain.iter().any(|(label, _)| *label == "L3" || *label == "R3"));
+        assert!(plain
+            .iter()
+            .any(|(label, _)| *label == "D-Pad as Left Stick"));
+        assert_eq!(
+            plain.last().map(|(label, _)| *label),
+            Some("Reset Defaults")
+        );
+        assert!(!plain
+            .iter()
+            .any(|(label, _)| *label == "L3" || *label == "R3"));
         assert!(!plain.iter().any(|(label, _)| *label == "Deadzone"));
 
         let caps = HardwareCaps {
@@ -2875,7 +2964,9 @@ mod tests {
         assert!(analog.iter().any(|(label, _)| *label == "L3"));
         assert!(analog.iter().any(|(label, _)| *label == "R3"));
         assert!(analog.iter().any(|(label, _)| *label == "Deadzone"));
-        assert!(!analog.iter().any(|(label, _)| *label == "D-Pad as Left Stick"));
+        assert!(!analog
+            .iter()
+            .any(|(label, _)| *label == "D-Pad as Left Stick"));
     }
 
     #[test]
@@ -2901,7 +2992,6 @@ mod tests {
         };
         assert_eq!(ff.frames(), 4);
     }
-
 
     #[test]
     fn cheats_rows_cover_empty_and_loaded_states() {
@@ -2936,5 +3026,4 @@ mod tests {
         assert!(!rows.iter().any(|(label, _)| *label == "Deadzone"));
         assert!(!rows.iter().any(|(label, _)| *label == "Left Stick"));
     }
-
 }

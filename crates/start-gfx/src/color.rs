@@ -32,12 +32,7 @@ impl Color {
     /// unused high byte of `Color`; it is never written straight to the
     /// framebuffer. `draw_icon_24` uses it to blend the outline only.
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
-        Color(
-            ((a as u32) << 24)
-                | ((r as u32) << 16)
-                | ((g as u32) << 8)
-                | (b as u32),
-        )
+        Color(((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
     }
 
     pub const fn a(self) -> u8 {
@@ -102,6 +97,9 @@ mod tests {
     fn rgba_keeps_rgb_channels_separate_from_alpha() {
         let outline = Color::rgba(0, 0, 0, 128);
         assert_eq!(outline.rgba_channels(), (0, 0, 0, 128));
-        assert_eq!(Color::rgb(0x12, 0x34, 0x56).rgba_channels(), (0x12, 0x34, 0x56, 0));
+        assert_eq!(
+            Color::rgb(0x12, 0x34, 0x56).rgba_channels(),
+            (0x12, 0x34, 0x56, 0)
+        );
     }
 }

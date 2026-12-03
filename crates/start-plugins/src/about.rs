@@ -93,10 +93,12 @@ mod tests {
     use start_core::{AppState, Catalog, Config, PlatformSnapshot, Route};
     use start_gfx::TextStyle;
 
-
     #[test]
     fn about_shows_readonly_info() {
-        assert_eq!(LABELS, ["Version", "Platform", "Battery", "Systems", "ROMs"]);
+        assert_eq!(
+            LABELS,
+            ["Version", "Platform", "Battery", "Systems", "ROMs"]
+        );
         let cfg = Config::default();
         let paths = cfg.resolved();
         let catalog = Catalog::default();
@@ -121,13 +123,11 @@ mod tests {
         // Logo START-UI presente
         let logo_y = area.y + 8;
         let has_white = (area.x..area.right()).any(|x| {
-            (logo_y..logo_y + text.line_height(TextStyle::Display)).any(|y| px(x, y) == Color::WHITE.0)
+            (logo_y..logo_y + text.line_height(TextStyle::Display))
+                .any(|y| px(x, y) == Color::WHITE.0)
         });
         assert!(has_white, "START-UI logo should be drawn");
 
-        assert_eq!(
-            AboutModule::new().handle(Action::Back, &ctx),
-            Effect::Back
-        );
+        assert_eq!(AboutModule::new().handle(Action::Back, &ctx), Effect::Back);
     }
 }

@@ -301,9 +301,20 @@ impl Resampler {
 /// Resamplea y empuja al ring con DRC. `dt_scale` compensa la diferencia
 /// entre el periodo real de present (vsync) y el periodo nominal del core
 /// (ej. 60Hz panel vs 59.7275Hz GBA).
-pub fn resample_and_push(ring: &Ring, resampler: &mut Resampler, src: &[i16], _volume: u8, dt_scale: f64) {
-    let scale = if dt_scale.is_finite() && dt_scale > 0.5 && dt_scale < 2.0 { dt_scale } else { 1.0 };
-    resampler.set_ratio(drc_ratio(ring.queued_frames(), drc_target(ring.capacity_frames())) * scale);
+pub fn resample_and_push(
+    ring: &Ring,
+    resampler: &mut Resampler,
+    src: &[i16],
+    _volume: u8,
+    dt_scale: f64,
+) {
+    let scale = if dt_scale.is_finite() && dt_scale > 0.5 && dt_scale < 2.0 {
+        dt_scale
+    } else {
+        1.0
+    };
+    resampler
+        .set_ratio(drc_ratio(ring.queued_frames(), drc_target(ring.capacity_frames())) * scale);
     let mut out = Vec::with_capacity(src.len() + TAPS * CHANNELS);
     resampler.process(src, &mut out);
     clamp_samples(&mut out);
@@ -327,8 +338,8 @@ fn kernel(cutoff: f64) -> Vec<f32> {
         let mut sum = 0.0;
         for (tap, slot) in taps.iter_mut().enumerate() {
             let x = tap as f64 + 1.0 - HALF as f64 - frac;
-            let window =
-                bessel_i0(BETA * (1.0 - (x / HALF as f64).powi(2)).max(0.0).sqrt()) / bessel_i0(BETA);
+            let window = bessel_i0(BETA * (1.0 - (x / HALF as f64).powi(2)).max(0.0).sqrt())
+                / bessel_i0(BETA);
             *slot = cutoff * sinc(cutoff * x) * window;
             sum += *slot;
         }
@@ -399,7 +410,9 @@ impl Alsa {
         if text.is_null() {
             format!("error {err}")
         } else {
-            unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
         }
     }
 

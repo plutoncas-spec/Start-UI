@@ -26,7 +26,12 @@ impl DesktopPresenter {
             .map_err(|error| PlatformError::Presenter(error.to_string()))?;
         let surface = Surface::new(&context, window.clone())
             .map_err(|error| PlatformError::Presenter(error.to_string()))?;
-        Ok(Self { surface, context, window, scale: 1 })
+        Ok(Self {
+            surface,
+            context,
+            window,
+            scale: 1,
+        })
     }
 
     pub fn set_scale(&mut self, scale: u32) {
@@ -69,7 +74,9 @@ impl DesktopPresenter {
             for x in 0..dst_w {
                 let sx = (x / scale).min(src_w.saturating_sub(1));
                 let dx = off_x + x as i32;
-                if dx < 0 || dx >= width as i32 { continue; }
+                if dx < 0 || dx >= width as i32 {
+                    continue;
+                }
                 buffer[dst_row + dx as usize] = framebuffer.pixels()[src_row + sx as usize];
             }
         }

@@ -48,8 +48,12 @@ pub struct WifiControl(WifiControlInner);
 #[derive(Debug, Clone)]
 enum WifiControlInner {
     #[cfg(feature = "device")]
-    Device { config: PathBuf },
-    Mock { wifi: Arc<Mutex<Option<bool>>> },
+    Device {
+        config: PathBuf,
+    },
+    Mock {
+        wifi: Arc<Mutex<Option<bool>>>,
+    },
 }
 
 impl WifiControl {

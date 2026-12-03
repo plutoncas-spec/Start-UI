@@ -37,6 +37,7 @@ pub enum Route {
     #[default]
     Systems,
     Games,
+    AllGames,
     RecentGames,
     Customize,
     Settings,
@@ -64,6 +65,8 @@ pub struct NavFrame {
     pub game_sel: usize,
     pub system_scroll: usize,
     pub game_scroll: usize,
+    pub allgame_sel: usize,
+    pub allgame_scroll: usize,
     pub recent_sel: usize,
     pub recent_scroll: usize,
     pub menu_sel: usize,
@@ -496,6 +499,9 @@ pub struct AppState {
     pub recent_sel: usize,
     pub recent_scroll: usize,
     pub recent_page: usize,
+    pub allgame_sel: usize,
+    pub allgame_scroll: usize,
+    pub allgame_page: usize,
     pub recent_games: Vec<RecentGame>,
     /// Valor mostrado/editado en `Customize` y aplicado en el próximo arranque.
     pub startup_screen: StartupScreen,
@@ -541,6 +547,9 @@ impl AppState {
             recent_sel: 0,
             recent_scroll: 0,
             recent_page: 1,
+            allgame_sel: 0,
+            allgame_scroll: 0,
+            allgame_page: 1,
             recent_games: Vec::new(),
             startup_screen: StartupScreen::Systems,
             customize_sel: 0,
@@ -573,6 +582,11 @@ impl AppState {
         self.recent_games.get(self.recent_sel)
     }
 
+    /// Selected entry of the global all-games list, together with its system.
+    pub fn selected_all_game<'a>(&self, catalog: &'a Catalog) -> Option<(&'a System, &'a Game)> {
+        catalog.all_game(self.allgame_sel)
+    }
+
     fn nav_frame(&self) -> NavFrame {
         NavFrame {
             route: self.route,
@@ -581,6 +595,8 @@ impl AppState {
             game_sel: self.game_sel,
             system_scroll: self.system_scroll,
             game_scroll: self.game_scroll,
+            allgame_sel: self.allgame_sel,
+            allgame_scroll: self.allgame_scroll,
             recent_sel: self.recent_sel,
             recent_scroll: self.recent_scroll,
             menu_sel: self.menu_sel,
@@ -594,6 +610,8 @@ impl AppState {
         self.game_sel = f.game_sel;
         self.system_scroll = f.system_scroll;
         self.game_scroll = f.game_scroll;
+        self.allgame_sel = f.allgame_sel;
+        self.allgame_scroll = f.allgame_scroll;
         self.recent_sel = f.recent_sel;
         self.recent_scroll = f.recent_scroll;
         self.menu_sel = f.menu_sel;
@@ -624,7 +642,8 @@ impl AppState {
     }
 
     /// Aplica la pantalla inicial persistida desde una raíz limpia. `RecentGames`
-    /// apila `Systems` para que `B` vuelva directamente a la pantalla principal.
+    /// y `AllGames` apilan `Systems` para que `B` vuelva directamente a la
+    /// pantalla principal.
     pub fn apply_startup_screen(&mut self, screen: StartupScreen) {
         self.startup_screen = screen;
         self.customize_sel = 0;
@@ -635,9 +654,13 @@ impl AppState {
         self.menu_sel = 0;
         self.recent_sel = 0;
         self.recent_scroll = 0;
+        self.allgame_sel = 0;
+        self.allgame_scroll = 0;
         self.reset_marquee();
         if screen == StartupScreen::RecentGames {
             self.apply_effect(Effect::Route(Route::RecentGames));
+        } else if screen == StartupScreen::AllGames {
+            self.apply_effect(Effect::Route(Route::AllGames));
         }
         self.dirty = true;
     }
@@ -660,11 +683,11 @@ impl AppState {
         self.route == Route::Systems
     }
 
-    /// M puede abrirse solo en Systems, Games, RecentGames.
+    /// M puede abrirse solo en Systems, Games, AllGames y RecentGames.
     pub fn can_open_menu(&self) -> bool {
         matches!(
             self.route,
-            Route::Systems | Route::Games | Route::RecentGames
+            Route::Systems | Route::Games | Route::AllGames | Route::RecentGames
         )
     }
 
@@ -749,6 +772,7 @@ impl AppState {
                     | Route::About
                     | Route::Clock
                     | Route::RecentGames
+                    | Route::AllGames
                     | Route::Customize
                     | Route::Wifi
                     | Route::WifiPassword
@@ -807,6 +831,7 @@ impl AppState {
             },
             Route::Systems => self.handle_systems(action, catalog, now),
             Route::Games => self.handle_games(action, catalog),
+            Route::AllGames => self.handle_all_games(action, catalog),
             Route::RecentGames => self.handle_recent(action),
             Route::Customize => self.handle_customize(action),
             Route::Wifi => self.handle_wifi(action),
@@ -826,6 +851,7 @@ impl AppState {
             && a.overlay == b.overlay
             && a.system_sel == b.system_sel
             && a.game_sel == b.game_sel
+            && a.allgame_sel == b.allgame_sel
             && a.recent_sel == b.recent_sel
             && a.menu_sel == b.menu_sel
     }
@@ -887,7 +913,7 @@ impl AppState {
                 Effect::None
             }
             Action::Confirm => match self.menu_sel {
-                MENU_GAMES => Effect::Route(Route::Games),
+                MENU_GAMES => Effect::Route(Route::AllGames),
                 MENU_RECENT_GAMES => Effect::Route(Route::RecentGames),
                 MENU_SETTINGS => Effect::Route(Route::Settings),
                 MENU_CUSTOMIZE => Effect::Route(Route::Customize),
@@ -984,6 +1010,45 @@ impl AppState {
         }
     }
 
+    fn handle_all_games(&mut self, action: Action, catalog: &Catalog) -> Effect {
+        let games = catalog.total_games();
+        match action {
+            Action::Up => {
+                self.move_all_game(-1, games);
+                Effect::None
+            }
+            Action::Down => {
+                self.move_all_game(1, games);
+                Effect::None
+            }
+            Action::L1 => {
+                self.move_all_game_page(-1, games);
+                Effect::None
+            }
+            Action::R1 => {
+                self.move_all_game_page(1, games);
+                Effect::None
+            }
+            Action::Confirm => {
+                if self.selected_all_game(catalog).is_some() {
+                    Effect::Launch
+                } else {
+                    Effect::None
+                }
+            }
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => {
+                if self.can_open_menu() {
+                    Effect::Route(Route::Menu)
+                } else {
+                    Effect::None
+                }
+            }
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
     fn handle_recent(&mut self, action: Action) -> Effect {
         let count = self.recent_games.len();
         match action {
@@ -1037,7 +1102,8 @@ impl AppState {
             }
             Action::Left | Action::Right | Action::Confirm => match self.customize_sel {
                 0 => {
-                    self.startup_screen = self.startup_screen.toggle();
+                    let direction = if action == Action::Left { -1 } else { 1 };
+                    self.startup_screen = self.startup_screen.step(direction);
                     Effect::StartupScreen(self.startup_screen)
                 }
                 1 => {
@@ -1247,6 +1313,24 @@ impl AppState {
         self.reset_marquee();
     }
 
+    fn move_all_game(&mut self, delta: i32, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.allgame_sel = wrap(self.allgame_sel, delta, count);
+        self.reset_marquee();
+    }
+
+    fn move_all_game_page(&mut self, delta: i32, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let page = self.allgame_page.max(1) as i32;
+        let next = self.allgame_sel as i32 + delta * page;
+        self.allgame_sel = next.clamp(0, count as i32 - 1) as usize;
+        self.reset_marquee();
+    }
+
     fn reset_marquee(&mut self) {
         self.marquee_key = None;
         self.marquee_started = None;
@@ -1276,6 +1360,7 @@ impl AppState {
         self.system_page = system_rows.max(1);
         self.game_page = game_rows.max(1);
         self.recent_page = game_rows.max(1);
+        self.allgame_page = game_rows.max(1);
         if catalog.systems.is_empty() {
             self.system_sel = 0;
             self.system_scroll = 0;
@@ -1302,6 +1387,15 @@ impl AppState {
         } else {
             self.recent_sel = self.recent_sel.min(recents - 1);
             self.recent_scroll = scroll_to(self.recent_sel, self.recent_scroll, game_rows);
+        }
+
+        let all_games = catalog.all_games().len();
+        if all_games == 0 {
+            self.allgame_sel = 0;
+            self.allgame_scroll = 0;
+        } else {
+            self.allgame_sel = self.allgame_sel.min(all_games - 1);
+            self.allgame_scroll = scroll_to(self.allgame_sel, self.allgame_scroll, game_rows);
         }
 
         let wifi_count = self.wifi.networks.len();
@@ -1379,8 +1473,10 @@ pub fn menu_cell_active(index: usize) -> bool {
     index < MENU_ITEMS.min(MENU_CELLS)
 }
 
-/// Movimiento sin wrap por la cuadrícula 4x4, saltando celdas inactivas.
-/// Mantiene la selección si no hay ninguna celda activa en esa dirección.
+/// Movimiento por la cuadrícula 4x4. Izquierda/derecha recorren en bucle
+/// todas las celdas activas (0 -> 1 -> ... -> 7 -> 0 y al revés); arriba/abajo
+/// saltan entre la fila superior e inferior sin wrap. Las celdas reservadas se
+/// siguen saltando.
 fn move_menu_grid(current: usize, action: Action) -> usize {
     if current >= MENU_CELLS || !menu_cell_active(current) {
         return current;
@@ -1388,13 +1484,12 @@ fn move_menu_grid(current: usize, action: Action) -> usize {
     let row = current / MENU_COLS;
     let col = current % MENU_COLS;
     match action {
-        Action::Left => (0..col)
-            .rev()
-            .map(|c| row * MENU_COLS + c)
+        Action::Left => (1..MENU_CELLS)
+            .map(|step| (current + MENU_CELLS - step) % MENU_CELLS)
             .find(|&index| menu_cell_active(index))
             .unwrap_or(current),
-        Action::Right => ((col + 1)..MENU_COLS)
-            .map(|c| row * MENU_COLS + c)
+        Action::Right => (1..MENU_CELLS)
+            .map(|step| (current + step) % MENU_CELLS)
             .find(|&index| menu_cell_active(index))
             .unwrap_or(current),
         Action::Up => (0..row)
@@ -1483,6 +1578,65 @@ mod tests {
     }
 
     #[test]
+    fn all_games_uses_its_own_cursor_and_launches_the_global_entry() {
+        let mut catalog = Catalog::default();
+        for (name, tag, games) in [
+            ("Nintendo (NES)", "NES", ["Zeta", "Alpha"]),
+            ("Super Nintendo (SNES)", "SNES", ["Beta", "Gamma"]),
+        ] {
+            catalog.systems.push(System {
+                name: name.into(),
+                tag: tag.into(),
+                dir: PathBuf::from(name),
+                games: games
+                    .iter()
+                    .map(|game| Game {
+                        name: (*game).into(),
+                        path: PathBuf::from(format!("{name}/{game}.rom")),
+                    })
+                    .collect(),
+            });
+        }
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.apply_effect(Effect::Route(Route::AllGames));
+        assert_eq!(state.route, Route::AllGames);
+        assert_eq!(state.nav_stack.last().unwrap().route, Route::Systems);
+
+        let (system, game) = state.selected_all_game(&catalog).unwrap();
+        assert_eq!(system.tag, "NES");
+        assert_eq!(game.name, "Alpha");
+
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.allgame_sel, 1);
+        let (system, game) = state.selected_all_game(&catalog).unwrap();
+        assert_eq!(system.tag, "SNES");
+        assert_eq!(game.name, "Beta");
+
+        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Launch);
+        assert_eq!(state.route, Route::AllGames, "launch keeps the list intact");
+        assert_eq!(state.allgame_sel, 1);
+
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
+        assert_eq!(state.route, Route::Systems);
+    }
+
+    #[test]
+    fn all_games_scroll_keeps_the_selection_visible() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::AllGames;
+        for _ in 0..4 {
+            state.handle(Action::Down, &catalog, now);
+        }
+        assert_eq!(state.allgame_sel, 4);
+        state.ensure_visible(10, 2, &catalog);
+        assert_eq!(state.allgame_sel, 4);
+        assert_eq!(state.allgame_scroll, 3);
+    }
+
+    #[test]
     fn start_opens_menu_on_systems_screen() {
         let catalog = catalog();
         let now = Instant::now();
@@ -1567,29 +1721,35 @@ mod tests {
         assert_eq!(state.route, Route::Menu);
         assert_eq!(state.menu_sel, MENU_GAMES);
 
-        // La cruceta recorre la cuadrícula sin wrap y salta las celdas vacías.
+        // Izquierda/derecha recorren en bucle todas las celdas activas y
+        // arriba/abajo saltan entre las dos filas.
+        for expected in 1..MENU_ITEMS {
+            state.handle(Action::Right, &catalog, now);
+            assert_eq!(state.menu_sel, expected);
+        }
         state.handle(Action::Right, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_GAMES, "right wraps 7 -> 0");
+
+        for expected in (0..MENU_ITEMS).rev() {
+            state.handle(Action::Left, &catalog, now);
+            assert_eq!(state.menu_sel, expected);
+        }
+        assert_eq!(state.menu_sel, MENU_GAMES);
+        state.handle(Action::Left, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_POWER_OFF, "left wraps 0 -> 7");
+
+        state.menu_sel = MENU_BLUETOOTH;
+        state.handle(Action::Up, &catalog, now);
         assert_eq!(state.menu_sel, MENU_RECENT_GAMES);
+        state.handle(Action::Up, &catalog, now);
+        assert_eq!(state.menu_sel, MENU_RECENT_GAMES, "up stops on the top row");
         state.handle(Action::Down, &catalog, now);
         assert_eq!(state.menu_sel, MENU_BLUETOOTH);
-        state.handle(Action::Right, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_REBOOT);
-        state.handle(Action::Right, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_POWER_OFF);
-        state.handle(Action::Right, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_POWER_OFF);
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_POWER_OFF);
-        state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_CUSTOMIZE);
-        state.handle(Action::Left, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_SETTINGS);
-        state.handle(Action::Left, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_RECENT_GAMES);
-        state.handle(Action::Left, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_GAMES);
-        state.handle(Action::Left, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_GAMES);
+        assert_eq!(
+            state.menu_sel, MENU_BLUETOOTH,
+            "down stops on the bottom row"
+        );
 
         // A alterna Wi-Fi y Bluetooth sin salir de la pantalla.
         state.menu_sel = MENU_WIFI;
@@ -1627,7 +1787,7 @@ mod tests {
         let catalog = catalog();
         let now = Instant::now();
         for (selection, route) in [
-            (MENU_GAMES, Route::Games),
+            (MENU_GAMES, Route::AllGames),
             (MENU_RECENT_GAMES, Route::RecentGames),
             (MENU_SETTINGS, Route::Settings),
             (MENU_CUSTOMIZE, Route::Customize),
@@ -1752,6 +1912,24 @@ mod tests {
         assert_eq!(state.nav_stack.last().unwrap().route, Route::Systems);
         assert_eq!(state.recent_sel, 0);
         assert_eq!(state.recent_scroll, 0);
+
+        assert_eq!(
+            state.handle(Action::Back, &Catalog::default(), Instant::now()),
+            Effect::Back
+        );
+        assert_eq!(state.route, Route::Systems);
+    }
+
+    #[test]
+    fn startup_screen_all_games_starts_there_and_back_returns_to_systems() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.allgame_sel = 5;
+        state.allgame_scroll = 3;
+        state.apply_startup_screen(StartupScreen::AllGames);
+        assert_eq!(state.route, Route::AllGames);
+        assert_eq!(state.nav_stack.last().unwrap().route, Route::Systems);
+        assert_eq!(state.allgame_sel, 0);
+        assert_eq!(state.allgame_scroll, 0);
 
         assert_eq!(
             state.handle(Action::Back, &Catalog::default(), Instant::now()),

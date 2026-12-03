@@ -281,18 +281,17 @@ mod tests {
     const WALLPAPER: &[u8] = include_bytes!("../../../assets/images/bg.png");
 
     fn catalog() -> Catalog {
-        Catalog {
-            systems: vec![System {
-                name: "Game Boy Advance".into(),
-                tag: "GBA".into(),
-                dir: PathBuf::from("Game Boy Advance (GBA)"),
-                games: vec![Game {
-                    name: "Game".into(),
-                    path: PathBuf::from("game.gba"),
-                }],
+        let mut catalog = Catalog::default();
+        catalog.systems.push(System {
+            name: "Game Boy Advance".into(),
+            tag: "GBA".into(),
+            dir: PathBuf::from("Game Boy Advance (GBA)"),
+            games: vec![Game {
+                name: "Game".into(),
+                path: PathBuf::from("game.gba"),
             }],
-            demo: false,
-        }
+        });
+        catalog
     }
 
     fn write_wallpaper(sdcard: &Path) {

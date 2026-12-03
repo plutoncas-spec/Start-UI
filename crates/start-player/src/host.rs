@@ -16,12 +16,11 @@ use libloading::Library;
 use crate::audio::{resample_and_push, Resampler, Sink, OUTPUT_HZ};
 use crate::core::{AvInfo, ButtonMask, CoreError, Geometry, PixelFormat, RetroCore};
 use crate::ffi::{
-    self, Api, AudioBufferStatusCallback, AudioBufferStatusFn, CoreOptionDefinition,
-    CoreOptionDisplay, CoreOptionV2Category, CoreOptionV2Definition,
+    self, Api, AudioBufferStatusCallback, AudioBufferStatusFn, ControllerInfo,
+    CoreOptionDefinition, CoreOptionDisplay, CoreOptionV2Category, CoreOptionV2Definition,
     CoreOptionsIntl, CoreOptionsUpdateDisplayCallback, CoreOptionsUpdateDisplayCallbackFn,
-    CoreOptionsV2, CoreOptionsV2Intl, ControllerInfo, DiskControlExtInterface,
-    DiskControlInterface, GameGeometry, GameInfo, LogCallback, Message, RumbleInterface,
-    SystemAvInfo, Variable,
+    CoreOptionsV2, CoreOptionsV2Intl, DiskControlExtInterface, DiskControlInterface, GameGeometry,
+    GameInfo, LogCallback, Message, RumbleInterface, SystemAvInfo, Variable,
 };
 use crate::options::{legacy_codes, Cheat, CoreCategory, CoreOption, CoreOptionTable};
 
@@ -317,7 +316,6 @@ impl Host {
     }
 }
 
-
 unsafe fn cstr(ptr: *const c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
@@ -337,7 +335,10 @@ fn analog_value(analog: &[[[i16; 2]; 2]; 2], port: c_uint, index: c_uint, id: c_
 
 /// El puerto 0 es `DualShock`/analógico sólo si el hardware tiene sticks y el
 /// core declaró ese tipo; el puerto 1 sigue siendo un RetroPad estándar.
-fn choose_controller_ids(controllers: &[(String, c_uint)], analog_available: bool) -> (c_uint, c_uint) {
+fn choose_controller_ids(
+    controllers: &[(String, c_uint)],
+    analog_available: bool,
+) -> (c_uint, c_uint) {
     let analog = controllers.iter().find(|(desc, id)| {
         id & ffi::DEVICE_BASE_MASK == ffi::DEVICE_ANALOG
             || desc.to_ascii_lowercase().contains("dualshock")
@@ -438,19 +439,26 @@ unsafe fn read_v1_table(ptr: *const CoreOptionDefinition) -> Vec<CoreOption> {
         return out;
     }
     for index in 0..4096 {
-        let Some(option) = from_v1(&*ptr.add(index)) else { break };
+        let Some(option) = from_v1(&*ptr.add(index)) else {
+            break;
+        };
         out.push(option);
     }
     out
 }
 
-unsafe fn read_v2_table(ptr: *const CoreOptionV2Definition, categories: &[CoreCategory]) -> Vec<CoreOption> {
+unsafe fn read_v2_table(
+    ptr: *const CoreOptionV2Definition,
+    categories: &[CoreCategory],
+) -> Vec<CoreOption> {
     let mut out = Vec::new();
     if ptr.is_null() {
         return out;
     }
     for index in 0..4096 {
-        let Some(option) = from_v2(&*ptr.add(index), categories) else { break };
+        let Some(option) = from_v2(&*ptr.add(index), categories) else {
+            break;
+        };
         out.push(option);
     }
     out
@@ -502,7 +510,9 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
                 }
                 for index in 0..info.num_types.min(16) {
                     let entry = &*info.types.add(index as usize);
-                    let Some(desc) = cstr(entry.desc) else { continue };
+                    let Some(desc) = cstr(entry.desc) else {
+                        continue;
+                    };
                     controllers.push((desc.to_owned(), entry.id));
                 }
                 if controllers.len() >= 64 {
@@ -603,7 +613,11 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             // 53 es SET_CORE_OPTIONS_V2_INTL y se gestiona más abajo.
             if with_host(|h| h.legacy_core_options).unwrap_or(false) && cmd == 53 {
                 let intl = &*(data as *const CoreOptionsV2Intl);
-                let v2 = if !intl.local.is_null() { intl.local } else { intl.us };
+                let v2 = if !intl.local.is_null() {
+                    intl.local
+                } else {
+                    intl.us
+                };
                 if v2.is_null() {
                     return false;
                 }
@@ -625,7 +639,11 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         52 => {
             if with_host(|h| h.legacy_core_options).unwrap_or(false) {
                 let intl = &*(data as *const CoreOptionsIntl);
-                let table = if !intl.local.is_null() { intl.local } else { intl.us };
+                let table = if !intl.local.is_null() {
+                    intl.local
+                } else {
+                    intl.us
+                };
                 let options = unsafe { read_v1_table(table) };
                 with_host(|h| h.apply_declaration(options, None)).is_some()
             } else {
@@ -637,14 +655,20 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         54 => {
             if with_host(|h| h.legacy_core_options).unwrap_or(false) {
                 let display = &*(data as *const CoreOptionDisplay);
-                let Some(key) = (unsafe { cstr(display.key) }) else { return false };
+                let Some(key) = (unsafe { cstr(display.key) }) else {
+                    return false;
+                };
                 with_host(|h| {
                     h.set_display(&key, display.visible);
                 })
                 .is_some()
             } else {
                 let intl = &*(data as *const CoreOptionsIntl);
-                let table = if !intl.local.is_null() { intl.local } else { intl.us };
+                let table = if !intl.local.is_null() {
+                    intl.local
+                } else {
+                    intl.us
+                };
                 let options = unsafe { read_v1_table(table) };
                 with_host(|h| h.apply_declaration(options, None)).is_some()
             }
@@ -655,7 +679,9 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
                 with_host(|h| h.update_display = callback.callback).is_some()
             } else {
                 let display = &*(data as *const CoreOptionDisplay);
-                let Some(key) = (unsafe { cstr(display.key) }) else { return false };
+                let Some(key) = (unsafe { cstr(display.key) }) else {
+                    return false;
+                };
                 with_host(|h| {
                     h.set_display(&key, display.visible);
                 })
@@ -664,7 +690,11 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         }
         68 => {
             let intl = &*(data as *const CoreOptionsV2Intl);
-            let v2 = if !intl.local.is_null() { intl.local } else { intl.us };
+            let v2 = if !intl.local.is_null() {
+                intl.local
+            } else {
+                intl.us
+            };
             if v2.is_null() {
                 return false;
             }
@@ -815,7 +845,14 @@ impl LibretroCore {
         if LIVE.swap(true, Ordering::AcqRel) {
             return Err(CoreError::Busy);
         }
-        let result = Self::open_inner(path, core_tag, system, save, saved_options, analog_available);
+        let result = Self::open_inner(
+            path,
+            core_tag,
+            system,
+            save,
+            saved_options,
+            analog_available,
+        );
         if result.is_err() {
             LIVE.store(false, Ordering::Release);
         }
@@ -1604,13 +1641,11 @@ mod tests {
             key: key.as_ptr(),
             value: raw.as_ptr(),
         }];
-        assert!(unsafe {
-            environment(
-                ffi::SET_VARIABLES,
-                variables.as_ptr() as *mut c_void,
-            )
-        });
-        assert_eq!(unsafe { get_variable(&host, &key) }.as_deref(), Some("fast"));
+        assert!(unsafe { environment(ffi::SET_VARIABLES, variables.as_ptr() as *mut c_void,) });
+        assert_eq!(
+            unsafe { get_variable(&host, &key) }.as_deref(),
+            Some("fast")
+        );
         assert!(unsafe { variable_update(&host) });
         assert!(!unsafe { variable_update(&host) });
     }
@@ -1645,13 +1680,11 @@ mod tests {
         };
         let definitions = [definition, CoreOptionDefinition::default()];
 
-        assert!(unsafe {
-            environment(
-                ffi::SET_CORE_OPTIONS,
-                definitions.as_ptr() as *mut c_void,
-            )
-        });
-        assert_eq!(unsafe { get_variable(&host, &key) }.as_deref(), Some("slow"));
+        assert!(unsafe { environment(ffi::SET_CORE_OPTIONS, definitions.as_ptr() as *mut c_void) });
+        assert_eq!(
+            unsafe { get_variable(&host, &key) }.as_deref(),
+            Some("slow")
+        );
         assert_eq!(host.table.options()[0].label_for("fast"), "Fast");
         assert_eq!(host.table.options()[0].label_for("slow"), "Slow");
         assert!(unsafe { variable_update(&host) });
@@ -1717,7 +1750,8 @@ mod tests {
         });
         assert_eq!(unsafe { get_variable(&host, &key) }.as_deref(), Some("1x"));
         assert_eq!(host.table.options()[0].category_key, "video");
-        let rows = crate::options::visible_rows(host.table.options(), host.table.categories(), None);
+        let rows =
+            crate::options::visible_rows(host.table.options(), host.table.categories(), None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, crate::options::OptionRowKind::Category);
 
@@ -1742,7 +1776,6 @@ mod tests {
         )
         .is_empty());
     }
-
 
     #[test]
     fn analog_state_uses_libretro_port_index_and_axis_order() {
@@ -1894,5 +1927,4 @@ mod tests {
         }]);
         FAKE_RAM.with(|ram| assert_eq!(&ram.borrow()[4..6], &[0x12, 0x34]));
     }
-
 }

@@ -384,7 +384,12 @@ mod tests {
         config.shortcuts.buttons[0] = Button::B;
         config.shortcuts.ff_audio = true;
         config
-            .save_atomic(&OptionsConfig::game_path(root.path(), "PS1", "pcsx", "Game"))
+            .save_atomic(&OptionsConfig::game_path(
+                root.path(),
+                "PS1",
+                "pcsx",
+                "Game",
+            ))
             .unwrap();
 
         let (loaded, source) = OptionsConfig::load(root.path(), "PS1", "pcsx", "Game");
@@ -406,7 +411,12 @@ mod tests {
         config.cheats.file = "Game.cht".to_owned();
         config.cheats.enabled = vec![true, false, true];
         config
-            .save_atomic(&OptionsConfig::game_path(root.path(), "GB", "gambatte", "Game"))
+            .save_atomic(&OptionsConfig::game_path(
+                root.path(),
+                "GB",
+                "gambatte",
+                "Game",
+            ))
             .unwrap();
 
         let (loaded, source) = OptionsConfig::load(root.path(), "GB", "gambatte", "Game");
@@ -431,7 +441,9 @@ mod tests {
         console.cheats.file = "console.cht".into();
         console.controls.deadzone = 3;
         console.shortcuts.actions[0] = ShortcutAction::SaveState;
-        console.save_for_console(userdata, "GBA", "mgba", "Game").unwrap();
+        console
+            .save_for_console(userdata, "GBA", "mgba", "Game")
+            .unwrap();
 
         let mut game = OptionsConfig::defaults();
         game.frontend.screen_scaling = 0;
@@ -484,7 +496,10 @@ mod tests {
 
         let mut config = OptionsConfig::defaults();
         config.shaders.file = "Shaders/crt.glsl".into();
-        config.save_atomic(&OptionsConfig::game_path(userdata, "GB", "gambatte", "Game"))
+        config
+            .save_atomic(&OptionsConfig::game_path(
+                userdata, "GB", "gambatte", "Game",
+            ))
             .unwrap();
         let active = OptionsConfig::game_path(userdata, "GB", "gambatte", "Game");
         OptionsConfig::restore_active(userdata, "GB", "gambatte", "Game", ConfigSource::Game)

@@ -3,9 +3,19 @@ use std::path::{Path, PathBuf};
 fn safe_name(name: &str) -> String {
     let clean: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    if clean.is_empty() { "game".to_owned() } else { clean }
+    if clean.is_empty() {
+        "game".to_owned()
+    } else {
+        clean
+    }
 }
 
 /// Ruta canónica de `resume.state` (slot 0), misma convención que
@@ -29,7 +39,9 @@ pub fn has_resume(system: &str, rom: &Path) -> bool {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard"));
     let path = resume_state_path(root, system, rom);
-    std::fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
 }
 
 /// Borra solo `resume.state` (slot 0) y su `.thumb.png`. Conserva `.sav` y slots 1..=9.

@@ -40,7 +40,8 @@ pub fn blit_nearest(frame: &[u32], width: u32, height: u32, aspect: f32, dst: &m
         dst.clear(Color::BLACK);
         return;
     }
-    let full = rect.x == 0 && rect.y == 0 && rect.w as u32 == dst.width() && rect.h as u32 == dst.height();
+    let full =
+        rect.x == 0 && rect.y == 0 && rect.w as u32 == dst.width() && rect.h as u32 == dst.height();
     if !full {
         dst.clear(Color::BLACK);
     }

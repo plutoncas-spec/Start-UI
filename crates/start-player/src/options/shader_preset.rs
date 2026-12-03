@@ -236,10 +236,9 @@ impl ShaderPreset {
         };
         for (index, pass) in self.passes.iter().enumerate() {
             for param in &pass.params {
-                state.params.insert(
-                    ShaderPass::param_key(index, &param.name),
-                    param.value,
-                );
+                state
+                    .params
+                    .insert(ShaderPass::param_key(index, &param.name), param.value);
             }
         }
         state
@@ -330,11 +329,7 @@ impl ShaderState {
     }
 
     pub fn scale(&self, index: usize) -> u32 {
-        self.scales
-            .get(index)
-            .copied()
-            .unwrap_or(1)
-            .clamp(1, 8)
+        self.scales.get(index).copied().unwrap_or(1).clamp(1, 8)
     }
 
     pub fn cycle_scale(&mut self, index: usize, delta: i32) {
@@ -343,8 +338,8 @@ impl ShaderState {
             .iter()
             .position(|scale| *scale == current)
             .unwrap_or(0) as i32;
-        let next = SHADER_SCALES
-            [(position + delta).rem_euclid(SHADER_SCALES.len() as i32) as usize];
+        let next =
+            SHADER_SCALES[(position + delta).rem_euclid(SHADER_SCALES.len() as i32) as usize];
         while self.scales.len() <= index {
             self.scales.push(1);
         }
@@ -519,13 +514,12 @@ fn parse_cfg(text: &str) -> Vec<PassMeta> {
         match prefix {
             "shader" => pass.path = value,
             "filter_linear" => {
-                pass.filter = if value.eq_ignore_ascii_case("true")
-                    || value.eq_ignore_ascii_case("1")
-                {
-                    ShaderFilter::Linear
-                } else {
-                    ShaderFilter::Nearest
-                };
+                pass.filter =
+                    if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("1") {
+                        ShaderFilter::Linear
+                    } else {
+                        ShaderFilter::Nearest
+                    };
             }
             "scale" => {
                 if let Some(scale) = number(&value) {
@@ -690,9 +684,7 @@ not a pragma
     #[test]
     fn parses_at_most_32_parameters() {
         let source: String = (0..40)
-            .map(|index| {
-                format!("#pragma parameter p{index} \"P{index}\" 0.0 0.0 1.0 0.1\n")
-            })
+            .map(|index| format!("#pragma parameter p{index} \"P{index}\" 0.0 0.0 1.0 0.1\n"))
             .collect();
         assert_eq!(ShaderPreset::parse_params(&source).len(), MAX_SHADER_PARAMS);
     }

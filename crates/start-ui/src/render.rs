@@ -265,6 +265,13 @@ fn selected_recent_has_resume(state: &AppState) -> bool {
     start_core::has_resume(&g.system_tag, &g.rom_path)
 }
 
+fn selected_all_game_has_resume(state: &AppState, catalog: &Catalog) -> bool {
+    let Some((system, game)) = state.selected_all_game(catalog) else {
+        return false;
+    };
+    start_core::has_resume(&system.tag, &game.path)
+}
+
 fn b_label(select_held: bool, is_root: bool) -> &'static str {
     if select_held && !is_root {
         "HOME"
@@ -328,6 +335,12 @@ fn footer_hints<'a>(
         }
         Route::Games => {
             let has_resume = selected_game_has_resume(state, catalog) && !select_held;
+            push("M", "MENU");
+            push("B", back);
+            push("A", if has_resume { "RESUME" } else { "LAUNCH" });
+        }
+        Route::AllGames => {
+            let has_resume = selected_all_game_has_resume(state, catalog) && !select_held;
             push("M", "MENU");
             push("B", back);
             push("A", if has_resume { "RESUME" } else { "LAUNCH" });
@@ -447,6 +460,7 @@ pub fn render(
         Route::Menu => draw_menu_screen(fb, text, state, layout, now),
         Route::Systems => draw_systems_screen(fb, text, state, catalog, layout, now),
         Route::Games => draw_games_screen(fb, text, state, catalog, layout, cover, now),
+        Route::AllGames => draw_all_games_screen(fb, text, state, catalog, layout, cover, now),
         Route::Customize => draw_customize_screen(fb, text, state, layout),
         Route::RecentGames => draw_recent_screen(fb, text, state, layout, cover, now),
         Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
@@ -495,7 +509,7 @@ pub fn render_overlays(
 
 /// Etiquetas del menú principal en el orden de la cuadrícula 4x4.
 pub const MENU_ITEM_LABELS: [&str; MENU_ITEMS] = [
-    "Games",
+    "All Games",
     "Recent Games",
     "Settings",
     "Customize",
@@ -1122,6 +1136,7 @@ fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
             .selected_system(catalog)
             .map(|system| system.name.as_str())
             .unwrap_or("GAMES"),
+        Route::AllGames => "ALL GAMES",
         Route::RecentGames => "RECENT GAMES",
         Route::Customize => "CUSTOMIZE",
         Route::Settings => "SETTINGS",
@@ -2683,11 +2698,118 @@ fn draw_games_screen(
     }
 }
 
-/// Full-screen main menu: a 4x4 invisible grid of 100 px cells centred between
-/// the header and the footer. Only the first eight cells are active; each one
-/// shows a 64 px Lucide icon tinted white when focused and grey otherwise. The
-/// selected name sits centred just below the header in plain 16 px type, with
-/// no outline, inner shadow, panel, fill or border anywhere.
+/// Global list of every game across systems. Same geometry, counter, cover and
+/// row style as `Games`; only the source list and its own cursor change.
+fn draw_all_games_screen(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    catalog: &Catalog,
+    layout: &Layout,
+    cover: Option<&crate::backdrop::CoverImage>,
+    now: Instant,
+) {
+    let total = catalog.all_games().len();
+    let count_y = layout.header.h + theme::PAD;
+    let mut count = StackBuf::<12>::new();
+    let _ = write!(count, "{total} GAMES");
+    let counter_right = layout.width - theme::PAD;
+    let raw_w = text.measure(TextStyle::Counter, count.as_str()) + 2 * GAMES_BADGE_PAD_X;
+    let raw_h = text.line_height(TextStyle::Counter) + 2 * GAMES_BADGE_PAD_Y;
+    let counter_w = (raw_w + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
+    let counter_h = (raw_h + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
+    let counter_rect = Rect::new(
+        counter_right - counter_w,
+        count_y + 2 - GAMES_BADGE_PAD_Y,
+        counter_w,
+        counter_h,
+    );
+    draw_games_counter(fb, text, counter_right, counter_rect.y, count.as_str());
+
+    let cover_rect = cover.map(|img| {
+        let w = img.width as i32;
+        let h = img.height as i32;
+        let x = counter_rect.x + counter_rect.w - w;
+        let y = (layout.height - h) / 2;
+        Rect::new(x, y, w, h)
+    });
+    if let (Some(img), Some(r)) = (cover, cover_rect) {
+        fb.blit_rgba(r.x, r.y, img.width, img.height, &img.rgba);
+    }
+    let list_w = if let Some(r) = cover_rect {
+        let right_margin = (layout.width - (r.x + r.w)).max(0);
+        let max_list_right = r.x - right_margin;
+        (max_list_right - layout.list.x).max(1)
+    } else {
+        layout.list.w
+    };
+
+    if total == 0 {
+        let center_x = layout.list.x + list_w / 2;
+        let center_y = layout.list.y + layout.list.h / 2;
+        text.draw_centered(
+            fb,
+            TextStyle::Body,
+            center_x,
+            center_y - 22,
+            "NO GAMES FOUND",
+            theme::MUTED,
+        );
+        text.draw_centered(
+            fb,
+            TextStyle::Small,
+            center_x,
+            center_y + 2,
+            "Copy ROMs into the Roms folder",
+            theme::DIM,
+        );
+        return;
+    }
+
+    let end = (state.allgame_scroll + layout.game_rows).min(total);
+    let text_max_w = (list_w - theme::ROW_TEXT_PAD * 2).max(0);
+    for (visible, index) in (state.allgame_scroll..end).enumerate() {
+        let Some((_, game)) = catalog.all_game(index) else {
+            continue;
+        };
+        let y = layout.list.y + visible as i32 * theme::GAME_ROW_HEIGHT;
+        let row = Rect::new(
+            layout.list.x,
+            y,
+            list_w,
+            theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET,
+        );
+        let selected = index == state.allgame_sel;
+        let color = if selected {
+            theme::SELECTED
+        } else {
+            theme::MUTED
+        };
+        let text_x = row.x + theme::ROW_TEXT_PAD;
+        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
+        draw_list_text(
+            fb,
+            text,
+            TextStyle::Body,
+            text_x,
+            text_y,
+            text_max_w,
+            &game.name,
+            color,
+            selected,
+            now,
+            state.marquee_started,
+            text_x,
+        );
+    }
+}
+
+/// Full-screen main menu: a 4x4 invisible grid of 100 px cells. Only the first
+/// two rows (200 px) hold active actions and that block is centred vertically
+/// between the header and the footer; the reserved rows draw nothing. Each
+/// active cell shows a 72 px pixel-art icon tinted white when focused and grey
+/// otherwise. The selected name sits centred above the grid in plain 32 px
+/// Display type, with no outline, inner shadow, panel, fill or border anywhere.
 fn draw_menu_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -2716,9 +2838,10 @@ fn draw_menu_screen(
     }
 
     if let Some(label) = MENU_ITEM_LABELS.get(state.menu_sel) {
-        let style = TextStyle::Body;
+        let style = TextStyle::Display;
         let x = (layout.width - text.measure(style, label)) / 2;
-        text.draw_plain(fb, style, x, layout.header.bottom(), label, theme::SELECTED);
+        let y = layout.menu_label_y(text.line_height(style));
+        text.draw_plain(fb, style, x, y, label, theme::SELECTED);
     }
 }
 
@@ -2877,6 +3000,8 @@ mod tests {
         assert_eq!(header_title(&state, &catalog), "SYSTEMS");
         state.route = Route::Games;
         assert_eq!(header_title(&state, &catalog), "Game Boy Advance");
+        state.route = Route::AllGames;
+        assert_eq!(header_title(&state, &catalog), "ALL GAMES");
         state.route = Route::Menu;
         assert_eq!(header_title(&state, &catalog), "START-UI");
         state.route = Route::Customize;
@@ -2887,6 +3012,64 @@ mod tests {
         assert_eq!(header_title(&state, &catalog), "ABOUT");
         state.route = Route::Clock;
         assert_eq!(header_title(&state, &catalog), "CLOCK");
+    }
+
+    #[test]
+    fn all_games_screen_renders_the_global_list_and_total_counter() {
+        let text = TextRenderer::embedded().unwrap();
+        let mut catalog = Catalog::default();
+        catalog.systems.push(start_core::System {
+            name: "Z System".into(),
+            tag: "ZS".into(),
+            dir: std::path::PathBuf::from("Z System"),
+            games: ["Zulu", "Alpha"]
+                .iter()
+                .map(|name| start_core::Game {
+                    name: (*name).into(),
+                    path: std::path::PathBuf::from(format!("Z System/{name}.rom")),
+                })
+                .collect(),
+        });
+        catalog.systems.push(start_core::System {
+            name: "A System".into(),
+            tag: "AS".into(),
+            dir: std::path::PathBuf::from("A System"),
+            games: vec![start_core::Game {
+                name: "Beta".into(),
+                path: std::path::PathBuf::from("A System/Beta.rom"),
+            }],
+        });
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::AllGames;
+        state.ensure_visible(layout.rows, layout.game_rows, &catalog);
+        assert_eq!(state.allgame_sel, 0);
+        assert_eq!(header_title(&state, &catalog), "ALL GAMES");
+
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        let row_has = |row: i32, color: Color| {
+            let y = layout.list.y + row * theme::GAME_ROW_HEIGHT;
+            (layout.list.x..layout.list.right())
+                .any(|x| (y..y + theme::GAME_ROW_HEIGHT).any(|py| px(x, py) == color.0))
+        };
+        assert!(
+            row_has(0, theme::SELECTED),
+            "first global row must be focused"
+        );
+        assert!(
+            row_has(1, theme::MUTED),
+            "second global row must be visible"
+        );
+        assert!(
+            (layout.width / 2..layout.width).any(|x| {
+                (layout.header.h + theme::PAD..layout.header.h + theme::PAD + 32)
+                    .any(|y| px(x, y) == theme::BADGE_LABEL.0)
+            }),
+            "the total-games counter must be drawn"
+        );
     }
 
     #[test]
@@ -3714,6 +3897,7 @@ mod tests {
         let cases = [
             (Route::Systems, false),
             (Route::Games, false),
+            (Route::AllGames, false),
             (Route::RecentGames, false),
             (Route::Settings, false),
             (Route::About, false),
@@ -5297,9 +5481,10 @@ mod tests {
             );
         };
 
-        for value in ["Systems", "Recent Games"] {
+        for value in ["Systems", "All Games", "Recent Games"] {
             state.startup_screen = match value {
                 "Systems" => start_core::StartupScreen::Systems,
+                "All Games" => start_core::StartupScreen::AllGames,
                 _ => start_core::StartupScreen::RecentGames,
             };
             fb.clear(Color::BLACK);
@@ -5366,11 +5551,19 @@ mod tests {
         state.status.bluetooth = Some(false);
 
         let (grid_x, grid_y) = layout.menu_grid_origin();
-        assert_eq!((grid_x, grid_y), (160, 50));
+        assert_eq!((grid_x, grid_y), (160, 148));
         assert_eq!(MENU_CELL_SIZE, 100);
-        assert_eq!(ICON_TILE_SIZE, 64);
+        assert_eq!(ICON_TILE_SIZE, 72);
         let icon_pad = (MENU_CELL_SIZE - ICON_TILE_SIZE as i32) / 2;
-        assert_eq!(icon_pad, 18);
+        assert_eq!(icon_pad, 14);
+
+        // Las dos filas activas (200 px) quedan centradas entre cabecera y
+        // footer, con el mismo aire arriba y abajo.
+        let active_h = 2 * MENU_CELL_SIZE;
+        assert_eq!(
+            grid_y - layout.header.bottom(),
+            layout.footer.y - (grid_y + active_h)
+        );
 
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
@@ -5379,7 +5572,7 @@ mod tests {
 
         assert_eq!(header_title(&state, &catalog), "START-UI");
 
-        // Los ocho iconos se pintan 64x64 en el origen exacto de su celda.
+        // Los ocho iconos se pintan 72x72 en el origen exacto de su celda.
         for index in 0..MENU_ITEMS {
             let col = index as i32 % 4;
             let row = index as i32 / 4;
@@ -5392,7 +5585,7 @@ mod tests {
             };
             let has_ink = (x..x + ICON_TILE_SIZE as i32)
                 .any(|sx| (y..y + ICON_TILE_SIZE as i32).any(|sy| px(sx, sy) == expected.0));
-            assert!(has_ink, "cell {index} must be a {expected:?} 64x64 icon");
+            assert!(has_ink, "cell {index} must be a {expected:?} 72x72 icon");
             assert_eq!(
                 px(grid_x + col * MENU_CELL_SIZE, grid_y + row * MENU_CELL_SIZE),
                 Color::BLACK.0,
@@ -5412,17 +5605,26 @@ mod tests {
             "the two reserved rows must not draw anything"
         );
 
-        // El nombre enfocado va centrado bajo la cabecera, en blanco y 16 px.
-        let label_y = layout.header.bottom();
+        // El nombre enfocado va centrado sobre la cuadrícula, en blanco y con
+        // el mismo Display de 32 px que la lista de sistemas.
+        let style = TextStyle::Display;
+        let line_h = text.line_height(style);
+        let label_y = layout.menu_label_y(line_h);
+        assert_eq!(label_y, 80);
+        assert!(label_y >= layout.header.bottom());
+        assert!(label_y + line_h <= grid_y);
+        assert_eq!(
+            label_y - layout.header.bottom(),
+            grid_y - (label_y + line_h),
+            "the label keeps symmetric air above the grid"
+        );
         let label = MENU_ITEM_LABELS[MENU_GAMES];
-        let label_w = text.measure(TextStyle::Body, label);
+        let label_w = text.measure(style, label);
         let label_x = (layout.width - label_w) / 2;
         assert!(
-            (label_x..label_x + label_w).any(|x| {
-                (label_y..label_y + text.line_height(TextStyle::Body))
-                    .any(|y| px(x, y) == Color::WHITE.0)
-            }),
-            "the focused name must be white and centred below the header"
+            (label_x..label_x + label_w)
+                .any(|x| { (label_y..label_y + line_h).any(|y| px(x, y) == Color::WHITE.0) }),
+            "the focused name must be white and centred above the grid"
         );
 
         // Al mover el foco cambia el nombre superior.
@@ -5431,11 +5633,11 @@ mod tests {
         recent_fb.clear(Color::BLACK);
         draw(&mut recent_fb, &text, &state, &catalog, &layout);
         let recent = MENU_ITEM_LABELS[MENU_RECENT_GAMES];
-        let recent_w = text.measure(TextStyle::Body, recent);
+        let recent_w = text.measure(style, recent);
         let recent_x = (layout.width - recent_w) / 2;
         assert!(
             (recent_x..recent_x + recent_w).any(|x| {
-                (label_y..label_y + text.line_height(TextStyle::Body))
+                (label_y..label_y + line_h)
                     .any(|y| recent_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
             }),
             "the focused name must follow the selection"
