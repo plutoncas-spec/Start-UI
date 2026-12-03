@@ -275,12 +275,17 @@ impl CoreOptionTable {
 /// Filas visibles de la raíz o de una categoría. La raíz muestra primero las
 /// opciones sin categoría y después las categorías disponibles. Las opciones
 /// `hidden` nunca aparecen en la UI, pero siguen respondiendo a `GET_VARIABLE`.
+/// Clave virtual de la fila `Show All Options`.
+pub const SHOW_ALL_OPTIONS_KEY: &str = "show_all_options";
+
 pub fn visible_rows(
     options: &[CoreOption],
     categories: &[CoreCategory],
     category: Option<&str>,
+    show_all: bool,
 ) -> Vec<OptionRow> {
     let visible = |option: &CoreOption| !option.hidden && !option.values.is_empty();
+    // En una categoría, se muestra todo (navegación V2); la curación aplica a la raíz.
     if let Some(key) = category {
         return options
             .iter()
@@ -288,11 +293,14 @@ pub fn visible_rows(
             .map(CoreOption::row)
             .collect();
     }
+    // Sin ocultamiento: se muestran todas las opciones/categorías normales
+    // (Video, Audio, Emulation Hacks, ...). Solo `hidden` y vacías se excluyen.
     let mut rows: Vec<OptionRow> = options
         .iter()
         .filter(|o| visible(o) && o.category_key.is_empty())
         .map(CoreOption::row)
         .collect();
+    // Categorías V2 se muestran siempre (navegación).
     for cat in categories {
         let count = options
             .iter()
@@ -307,6 +315,17 @@ pub fn visible_rows(
             });
         }
     }
+    // `Show All Options` al final: Off/On, default Off; no es una opción del core.
+    rows.push(OptionRow {
+        kind: OptionRowKind::Value,
+        key: SHOW_ALL_OPTIONS_KEY.to_owned(),
+        label: "Show All Options".to_owned(),
+        value: if show_all {
+            "On".to_owned()
+        } else {
+            "Off".to_owned()
+        },
+    });
     rows
 }
 
@@ -385,14 +404,16 @@ mod tests {
             desc: "Core tweaks".into(),
         }];
 
-        let rows = visible_rows(&options, &categories, None);
-        assert_eq!(rows.len(), 2);
+        let rows = visible_rows(&options, &categories, None, true);
+        // + `Show All Options` appended at end.
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].kind, OptionRowKind::Value);
         assert_eq!(rows[0].label, "Gamma");
         assert_eq!(rows[1].kind, OptionRowKind::Category);
         assert_eq!(rows[1].label, "Core tweaks");
+        assert_eq!(rows[2].label, "Show All Options");
 
-        let rows = visible_rows(&options, &categories, Some("core"));
+        let rows = visible_rows(&options, &categories, Some("core"), true);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].label, "Core tweaks · CPU");
     }
@@ -470,8 +491,76 @@ mod tests {
         assert!(table.set_display("secret", false));
         assert!(table.get("secret").is_some());
         assert!(table.map().is_empty());
-        assert!(visible_rows(table.options(), table.categories(), None).is_empty());
+        // Core oculto + `Show All Options` appended.
+        let rows = visible_rows(table.options(), table.categories(), None, true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, SHOW_ALL_OPTIONS_KEY);
     }
+    #[test]
+    fn fceumm_sndvolume_defaults_to_10_when_no_saved_override() {
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![CoreOption::new(
+                "fceumm_sndvolume".into(),
+                "Sound Volume".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                (0..=10).map(|n| (n.to_string(), n.to_string())).collect(),
+                "7".into(),
+            )],
+            None,
+        );
+        // `apply_saved` no inyecta; `saved` con 10 (insertado por Host) → 100 %.
+        let mut saved = BTreeMap::new();
+        saved.insert("fceumm_sndvolume".to_owned(), "10".to_owned());
+        table.apply_saved(&saved);
+        assert_eq!(table.get("fceumm_sndvolume"), Some("10"));
+        // sin override → default "7"
+        table.apply_saved(&BTreeMap::new());
+        assert_eq!(table.get("fceumm_sndvolume"), Some("7"));
+        // override guardado válido gana
+        let mut saved = BTreeMap::new();
+        saved.insert("fceumm_sndvolume".to_owned(), "3".to_owned());
+        table.apply_saved(&saved);
+        assert_eq!(table.get("fceumm_sndvolume"), Some("3"));
+    }
+
+    #[test]
+    fn show_all_options_toggles_curated_vs_full_view() {
+        let options = vec![
+            CoreOption::new(
+                "fceumm_palette".into(),
+                "Palette".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                vec![("default".into(), "default".into())],
+                "default".into(),
+            ),
+            CoreOption::new(
+                "fceumm_sndvolume".into(),
+                "Sound Volume".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                vec![("10".into(), "10".into())],
+                "10".into(),
+            ),
+        ];
+        let curated = visible_rows(&options, &[], None, false);
+        let full = visible_rows(&options, &[], None, true);
+        let key = SHOW_ALL_OPTIONS_KEY;
+        // Nada oculto: todas las opciones siempre; `Show All Options` appended.
+        assert!(curated.iter().any(|r| r.key == "fceumm_palette"));
+        assert!(curated.iter().any(|r| r.key == "fceumm_sndvolume"));
+        // `Show All Options` always appended; Off in curated, On when show_all
+        assert_eq!(curated.last().unwrap().key, key);
+        assert_eq!(curated.last().unwrap().value, "Off");
+        assert!(full.iter().any(|r| r.key == "fceumm_sndvolume"));
+        assert_eq!(full.last().unwrap().value, "On");
+    }
+
     #[test]
     fn left_and_right_cycle_core_values() {
         let option = CoreOption::new(

@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use libloading::Library;
 
-use crate::audio::{resample_and_push, Resampler, Sink, OUTPUT_HZ};
+use crate::audio::{resample_and_push_level, Resampler, Sink, OUTPUT_HZ};
 use crate::core::{AvInfo, ButtonMask, CoreError, Geometry, PixelFormat, RetroCore};
+use crate::drc::Level;
 use crate::ffi::{
     self, Api, AudioBufferStatusCallback, AudioBufferStatusFn, ControllerInfo,
     CoreOptionDefinition, CoreOptionDisplay, CoreOptionV2Category, CoreOptionV2Definition,
@@ -100,7 +101,22 @@ impl Default for RumbleInterface {
     }
 }
 
+/// Expansión de 5 bits a 8 bits, estilo unslot `expand5`: `(v<<3)|(v>>2)`.
+#[inline]
+fn expand5(v: u32) -> u32 {
+    (v << 3) | (v >> 2)
+}
+
+/// Expansión de 6 bits a 8 bits (G de RGB565), estilo unslot: `(v<<2)|(v>>4)`.
+#[inline]
+fn expand6(v: u32) -> u32 {
+    (v << 2) | (v >> 4)
+}
+
 /// Convierte un pixel del core a `0x00RRGGBB`, ignorando el alpha.
+///
+/// Conversión limpia estilo unslot `convert_row`: sin post-procesado de color,
+/// sin swap R/B extra aquí, sin sobre-ganancia de brillo/temperatura.
 fn pixel_rgb(format: PixelFormat, bytes: &[u8]) -> u32 {
     match format {
         PixelFormat::Xrgb8888 if bytes.len() >= 4 => {
@@ -108,17 +124,17 @@ fn pixel_rgb(format: PixelFormat, bytes: &[u8]) -> u32 {
         }
         PixelFormat::Rgb565 if bytes.len() >= 2 => {
             let p = u16::from_le_bytes([bytes[0], bytes[1]]);
-            let r = ((p >> 11) & 0x1f) as u32;
-            let g = ((p >> 5) & 0x3f) as u32;
-            let b = (p & 0x1f) as u32;
-            ((r * 255 / 31) << 16) | ((g * 255 / 63) << 8) | (b * 255 / 31)
+            let r = expand5(((p >> 11) & 0x1f) as u32);
+            let g = expand6(((p >> 5) & 0x3f) as u32);
+            let b = expand5((p & 0x1f) as u32);
+            (r << 16) | (g << 8) | b
         }
         PixelFormat::Rgb1555 if bytes.len() >= 2 => {
             let p = u16::from_le_bytes([bytes[0], bytes[1]]);
-            let r = ((p >> 10) & 0x1f) as u32;
-            let g = ((p >> 5) & 0x1f) as u32;
-            let b = (p & 0x1f) as u32;
-            ((r * 255 / 31) << 16) | ((g * 255 / 31) << 8) | (b * 255 / 31)
+            let r = expand5(((p >> 10) & 0x1f) as u32);
+            let g = expand5(((p >> 5) & 0x1f) as u32);
+            let b = expand5((p & 0x1f) as u32);
+            (r << 16) | (g << 8) | b
         }
         _ => 0,
     }
@@ -233,7 +249,13 @@ impl Host {
             save_dir: c_path(save)?,
             table: {
                 let mut table = CoreOptionTable::default();
-                table.apply_saved(saved);
+                // `fceumm_sndvolume` al 100 % por defecto si el usuario no tiene
+                // override guardado; insertado en `saved` (NO dentro de `reseed`).
+                let mut saved = saved.clone();
+                if !saved.contains_key("fceumm_sndvolume") {
+                    saved.insert("fceumm_sndvolume".to_owned(), "10".to_owned());
+                }
+                table.apply_saved(&saved);
                 table
             },
             value_cache: HashMap::new(),
@@ -272,7 +294,24 @@ impl Host {
         categories: Option<Vec<CoreCategory>>,
     ) {
         self.table.declare(options, categories);
+        // `sync_value_cache()` inmediatamente tras `table.declare(...)`: GET_VARIABLE nunca ve null.
         self.sync_value_cache();
+        // Diagnóstico NES/audio: loguea `fceumm_snd*` / `fceumm_apu*` recibidas.
+        for o in self.table.options() {
+            if o.key.starts_with("fceumm_snd") || o.key.starts_with("fceumm_apu") {
+                eprintln!(
+                    "start-player: core-option key={} current={} default={} values=[{}]",
+                    o.key,
+                    o.current_value,
+                    o.default_value,
+                    o.values
+                        .iter()
+                        .map(|(v, _)| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                );
+            }
+        }
     }
 
     fn set_display(&mut self, key: &str, visible: bool) {
@@ -560,24 +599,37 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             .is_some()
         }
         ffi::GET_VARIABLE => {
-            let var = &*(data as *const Variable);
-            if var.key.is_null() || var.value.is_null() {
+            // libretro `struct retro_variable { key; value; }`: el core envía
+            // `key` y `value == NULL`; el frontend DEBE rellenar `var.value`.
+            // (unslot `slot-retro/src/libretro.rs`: solo `var.key.is_null()`.)
+            let var = &mut *(data as *mut Variable);
+            if var.key.is_null() {
                 return false;
             }
             let Ok(key) = CStr::from_ptr(var.key).to_str() else {
                 return false;
             };
-            with_host(|h| match h.value_cache.get(key) {
+            // `out_slot`: NULL (libretro) O `&mut out` (tests). Rellenamos
+            // `var.value` (unslot) Y `*out_slot` si hay buffer, ambos.
+            let out_slot = var.value;
+            let result = with_host(|h| match h.value_cache.get(key) {
                 Some(value) => {
-                    *(var.value as *mut *const c_char) = value.as_ptr();
+                    var.value = value.as_ptr();
+                    if !out_slot.is_null() {
+                        *(out_slot as *mut *const c_char) = value.as_ptr();
+                    }
                     true
                 }
                 None => {
-                    *(var.value as *mut *const c_char) = ptr::null();
+                    var.value = ptr::null();
+                    if !out_slot.is_null() {
+                        *(out_slot as *mut *const c_char) = ptr::null();
+                    }
                     false
                 }
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+            result
         }
         ffi::SET_VARIABLES => {
             if data.is_null() {
@@ -828,6 +880,10 @@ pub struct LibretroCore {
     /// Tasa de muestreo actualmente usada por el `resampler`. Cambia si
     /// `SET_SYSTEM_AV_INFO` altera `host.av.sample_rate`.
     audio_rate: f64,
+    /// DRC `Level` portado de unslot; ±0.5% pitch-bounded + aprendido.
+    drc_level: Level,
+    /// Instante del último `pump_audio`, para `dt` del DRC.
+    last_pump: Option<std::time::Instant>,
 }
 
 impl LibretroCore {
@@ -916,6 +972,8 @@ impl LibretroCore {
             sink: Sink::new(),
             resampler: None,
             audio_rate: 0.0,
+            drc_level: Level::new(),
+            last_pump: None,
         })
     }
 
@@ -955,9 +1013,23 @@ impl LibretroCore {
         if samples.is_empty() {
             return;
         }
+        let now = std::time::Instant::now();
+        let dt = self
+            .last_pump
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .unwrap_or(1.0 / 60.0);
+        self.last_pump = Some(now);
         if let Some(resampler) = self.resampler.as_mut() {
-            resample_and_push(&self.sink.ring(), resampler, &samples, volume, dt_scale);
+            resample_and_push_level(
+                &self.sink.ring(),
+                resampler,
+                &mut self.drc_level,
+                &samples,
+                dt,
+                dt_scale,
+            );
         }
+        let _ = volume;
     }
 
     /// Cierra el hilo ALSA sin tocar el resampler ni el DRC. Se usa antes de
@@ -984,11 +1056,26 @@ impl LibretroCore {
             return;
         }
         self.host.store_value(key, value);
+        // Sincroniza `value_cache` + `table` de inmediato y deja `dirty=true`
+        // para que el core reciba `RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE`.
+        self.host.sync_value_cache();
     }
 
     /// Aplica un mapa completo de valores guardados y notifica el cambio.
     pub fn apply_saved_options(&mut self, saved: &BTreeMap<String, String>) {
-        self.host.table.apply_saved(saved);
+        // `fceumm_sndvolume` al 100 % si no hay override guardado (no pisa `saved` válido).
+        let mut saved = saved.clone();
+        if !saved.contains_key("fceumm_sndvolume")
+            && self
+                .host
+                .table
+                .options()
+                .iter()
+                .any(|o| o.key == "fceumm_sndvolume" && o.is_valid("10"))
+        {
+            saved.insert("fceumm_sndvolume".to_owned(), "10".to_owned());
+        }
+        self.host.table.apply_saved(&saved);
         self.host.sync_value_cache();
     }
 
@@ -1388,6 +1475,8 @@ mod tests {
             sink: Sink::new(),
             resampler: Some(Resampler::new(sample_rate, f64::from(OUTPUT_HZ))),
             audio_rate: sample_rate,
+            drc_level: Level::new(),
+            last_pump: None,
         }
     }
 
@@ -1751,8 +1840,9 @@ mod tests {
         assert_eq!(unsafe { get_variable(&host, &key) }.as_deref(), Some("1x"));
         assert_eq!(host.table.options()[0].category_key, "video");
         let rows =
-            crate::options::visible_rows(host.table.options(), host.table.categories(), None);
-        assert_eq!(rows.len(), 1);
+            crate::options::visible_rows(host.table.options(), host.table.categories(), None, true);
+        // Category + `Show All Options`.
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].kind, crate::options::OptionRowKind::Category);
 
         let display = CoreOptionDisplay {
@@ -1773,6 +1863,7 @@ mod tests {
             host.table.options(),
             host.table.categories(),
             Some("video"),
+            true,
         )
         .is_empty());
     }
@@ -1849,7 +1940,161 @@ mod tests {
             sink: Sink::new(),
             resampler: None,
             audio_rate: 0.0,
+            drc_level: Level::new(),
+            last_pump: None,
         }
+    }
+
+    #[test]
+    fn fceumm_sndvolume_is_10_before_first_run_unless_saved_override() {
+        // `apply_declaration` → `apply_saved_options` → sync → `GET_VARIABLE_UPDATE`.
+        let mut core = stub_core(stub_api());
+        core.host.apply_declaration(
+            vec![crate::options::CoreOption::from_legacy(
+                "fceumm_sndvolume",
+                "Master Volume; 0|1|2|3|4|5|6|7|8|9|10",
+            )],
+            None,
+        );
+        // `apply_declaration` tiene `default=0` en from_legacy; `apply_saved_options` injecta 10.
+        core.apply_saved_options(&BTreeMap::new());
+        assert_eq!(
+            core.host
+                .value_cache
+                .get("fceumm_sndvolume")
+                .and_then(|c| c.to_str().ok()),
+            Some("10")
+        );
+        assert_eq!(
+            core.host
+                .table
+                .values()
+                .get("fceumm_sndvolume")
+                .map(String::as_str),
+            Some("10")
+        );
+        // `dirty` queda para el primer `retro_run` / `GET_VARIABLE_UPDATE`.
+        assert!(core.host.table.take_update());
+        // `GET_VARIABLE` devuelve "10" desde el primer frame.
+        let key = std::ffi::CString::new("fceumm_sndvolume").unwrap();
+        let mut var = Variable {
+            key: key.as_ptr(),
+            value: std::ptr::null(),
+        };
+        let _active = unsafe { Active::new(&mut core.host as *mut Host) };
+        let ok =
+            unsafe { environment(ffi::GET_VARIABLE, &mut var as *mut Variable as *mut c_void) };
+        assert!(ok);
+        assert_eq!(unsafe { CStr::from_ptr(var.value) }.to_str().unwrap(), "10");
+        // override guardado válido gana
+        let mut saved = BTreeMap::new();
+        saved.insert("fceumm_sndvolume".to_owned(), "3".to_owned());
+        core.apply_saved_options(&saved);
+        assert_eq!(
+            core.host
+                .value_cache
+                .get("fceumm_sndvolume")
+                .and_then(|c| c.to_str().ok()),
+            Some("3")
+        );
+    }
+
+    #[test]
+    fn get_variable_fills_value_when_input_value_is_null() {
+        let mut core = stub_core(stub_api());
+        core.host.apply_declaration(
+            vec![crate::options::CoreOption::from_legacy(
+                "fceumm_palette",
+                "Palette; default|nes-classic|smooth-fbx|sony-cxa2025as-us",
+            )],
+            None,
+        );
+        core.set_option("fceumm_palette", "nes-classic");
+        // Drena `dirty`.
+        assert!(core.host.table.take_update());
+
+        // libretro: `key` seteado, `value` llega NULL de entrada.
+        let key = std::ffi::CString::new("fceumm_palette").unwrap();
+        let mut var = Variable {
+            key: key.as_ptr(),
+            value: std::ptr::null(),
+        };
+        let _active = unsafe { Active::new(&mut core.host as *mut Host) };
+        let ok =
+            unsafe { environment(ffi::GET_VARIABLE, &mut var as *mut Variable as *mut c_void) };
+        assert!(ok, "GET_VARIABLE debe tener éxito con var.value==NULL");
+        assert!(!var.value.is_null(), "frontend debe rellenar var.value");
+        let got = unsafe { CStr::from_ptr(var.value) }.to_str().unwrap();
+        assert_eq!(got, "nes-classic");
+        // `value_cache`/`table` siguen apuntando al mismo `CString`.
+        assert_eq!(
+            core.host
+                .value_cache
+                .get("fceumm_palette")
+                .map(|c| c.to_str().unwrap()),
+            Some("nes-classic")
+        );
+    }
+
+    #[test]
+    fn set_option_updates_value_cache_and_notifies_get_variable_update() {
+        let mut core = stub_core(stub_api());
+        // FCEUmm declara `fceumm_palette`; default sembrado; sin inyectar nada.
+        core.host.apply_declaration(
+            vec![crate::options::CoreOption::from_legacy(
+                "fceumm_palette",
+                "Palette; default|nes-classic|smooth-fbx|sony-cxa2025as-us",
+            )],
+            None,
+        );
+        // Drena el `dirty` inicial de la declaración.
+        assert!(core.host.table.take_update());
+
+        // Por defecto se sirve el valor declarado por el core (no uno lavado inyectado).
+        assert_eq!(
+            core.host
+                .value_cache
+                .get("fceumm_palette")
+                .and_then(|s| s.to_str().ok()),
+            Some("default")
+        );
+
+        // Cambiar la opción en el menú:
+        core.set_option("fceumm_palette", "nes-classic");
+
+        // `value_cache` se sincroniza de inmediato...
+        assert_eq!(
+            core.host
+                .value_cache
+                .get("fceumm_palette")
+                .and_then(|s| s.to_str().ok()),
+            Some("nes-classic")
+        );
+        assert_eq!(
+            core.host
+                .table
+                .values()
+                .get("fceumm_palette")
+                .map(String::as_str),
+            Some("nes-classic")
+        );
+        // ...y `RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE` notifica al core una vez.
+        assert!(
+            core.host.table.take_update(),
+            "GET_VARIABLE_UPDATE debe ser true"
+        );
+        assert!(!core.host.table.take_update(), "la señal es consumible");
+
+        // Valor inválido no cambia nada ni notifica.
+        core.set_option("fceumm_palette", "no-existe");
+        assert_eq!(
+            core.host
+                .value_cache
+                .get("fceumm_palette")
+                .and_then(|s| s.to_str().ok()),
+            Some("nes-classic")
+        );
+        assert!(!core.host.table.take_update());
     }
 
     #[test]
