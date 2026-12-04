@@ -54,7 +54,35 @@ pub fn run(
     let first = Instant::now();
     let boot_settled_until = first + Duration::from_millis(1200);
     session.draw(first);
-    if let Some(p) = presenter.as_mut() {
+    // === Zoom suave de encendido: 6 frames VSync ≈100 ms (ease cúbica) ===
+    // sube textura en negro (0.94,0.0), expande 0.94→1.00, termina 1.0.
+    if let Some(g) = gpu.as_mut() {
+        g.present_framebuffer_zoom(
+            session.fb.pixels(),
+            session.fb.width(),
+            session.fb.height(),
+            0.94,
+            0.0,
+        );
+        for step in 1..=6u8 {
+            let t = ease((step as f32) / 6.0);
+            let scale = 0.94 + 0.06 * t;
+            g.present_framebuffer_zoom(
+                session.fb.pixels(),
+                session.fb.width(),
+                session.fb.height(),
+                scale,
+                t,
+            );
+        }
+        g.present_framebuffer(
+            session.fb.pixels(),
+            session.fb.width(),
+            session.fb.height(),
+            1.0,
+        );
+    } else if let Some(p) = presenter.as_mut() {
+        // fallback `present_boot_handoff` solo si `gpu.is_none()`.
         p.present_boot_handoff(&session.fb)?;
     }
     session.state.dirty = false;
@@ -80,6 +108,9 @@ pub fn run(
         }
 
         let now = Instant::now();
+        // Snapshot antes de procesar input para detectar cambio de `Route`.
+        let prev_route = session.state.route;
+        let prev_fb = session.fb.clone();
         let input_outcome = if let Some(req) = pending_auto_resume.take() {
             Outcome::Launch(req)
         } else {
@@ -203,6 +234,63 @@ pub fn run(
             Outcome::None => {}
         }
 
+        // === Zoom suave de navegación entre vistas (Route), 4 out + 4 in ≈130 ms ===
+        // Systems↔Games/Settings/submenús, avanzar o retroceder. Sin render loop.
+        if session.state.route != prev_route {
+            if let Some(g) = gpu.as_mut() {
+                // avanza si prev==Systems; retrocede si nueva==Systems.
+                let advancing = prev_route == start_core::Route::Systems;
+                let retreating = session.state.route == start_core::Route::Systems;
+                session.draw(now);
+                // 4 frames out (prev_fb): advancing scale=1.0+0.05t / retreating scale=1.0-0.05t; brightness=1.0-t.
+                for step in 1..=4u8 {
+                    let t = ease((step as f32) / 4.0);
+                    let scale = if advancing {
+                        1.0 + 0.05 * t
+                    } else if retreating {
+                        1.0 - 0.05 * t
+                    } else {
+                        1.0
+                    };
+                    let brightness = 1.0 - t;
+                    g.present_framebuffer_zoom(
+                        prev_fb.pixels(),
+                        prev_fb.width(),
+                        prev_fb.height(),
+                        scale,
+                        brightness,
+                    );
+                }
+                // 4 frames in (session.fb): advancing scale=0.95+0.05t / retreating scale=1.05-0.05t; brightness=t.
+                for step in 1..=4u8 {
+                    let t = ease((step as f32) / 4.0);
+                    let scale = if advancing {
+                        0.95 + 0.05 * t
+                    } else if retreating {
+                        1.05 - 0.05 * t
+                    } else {
+                        1.0
+                    };
+                    let brightness = t;
+                    g.present_framebuffer_zoom(
+                        session.fb.pixels(),
+                        session.fb.width(),
+                        session.fb.height(),
+                        scale,
+                        brightness,
+                    );
+                }
+                // Termina session.fb a 1.0 + dirty=false.
+                g.present_framebuffer(
+                    session.fb.pixels(),
+                    session.fb.width(),
+                    session.fb.height(),
+                    1.0,
+                );
+                session.state.dirty = false;
+            }
+        }
+
         // El BaseOS puede repintar el bootlogo tarde durante el arranque.
         // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
         if !session.suspended
@@ -264,4 +352,10 @@ fn present(
         presenter.present(framebuffer)?;
     }
     Ok(())
+}
+
+/// Curva cúbica ease(t) = t*t*(3.0 - 2.0*t), 0..=1 (misma que start-player).
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
