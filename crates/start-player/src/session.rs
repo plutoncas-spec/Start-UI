@@ -738,8 +738,8 @@ pub fn run(
     // === Micro-paso 4: Fase A (entrada), 8 frames VSync 60 FPS, ANTES de RetroCore::load ===
     if let Some(g) = gpu.as_mut() {
         if let Some(ui_fb) = ui_frame.as_ref() {
-            for step in 1..=8u8 {
-                let brightness = 1.0 - crate::transition::ease((step as f32) / 8.0);
+            for step in 1..=5u8 {
+                let brightness = 1.0 - crate::transition::ease((step as f32) / 5.0);
                 g.present_framebuffer(ui_fb.pixels(), ui_fb.width(), ui_fb.height(), brightness);
             }
         }
@@ -911,8 +911,8 @@ pub fn run(
             // === Micro-paso 4: Fase B (entrada), 8 frames VSync 60 FPS ===
             // Subir textura del juego a GPU en negro antes de animar.
             g.present_with_active_shader(pixels, fw, fh, aspect, 0.0);
-            for step in 1..=8u8 {
-                let brightness = crate::transition::ease((step as f32) / 8.0);
+            for step in 1..=5u8 {
+                let brightness = crate::transition::ease((step as f32) / 5.0);
                 g.present_with_active_shader(pixels, fw, fh, aspect, brightness);
             }
         } else {
