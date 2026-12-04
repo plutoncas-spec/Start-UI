@@ -27,8 +27,8 @@ pub use power::{
 pub use resume::{clear_resume, has_resume, resume_state_path};
 pub use settings::{
     clock_with_timezone, days_in_month, leap_year, local_parts, posix_tz, utc_minutes,
-    BatteryPercentage, ClockSettings, ClockVisibility, ScreenTimeout, StartupScreen, UserSettings,
-    BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, COLOR_TEMPERATURE_NEUTRAL, TZ_MAX, TZ_MIN, VOLUME_MAX,
+    BatteryPercentage, ClockSettings, ClockVisibility, ScreenTimeout, UserSettings, BRIGHTNESS_MAX,
+    COLOR_TEMPERATURE_MAX, COLOR_TEMPERATURE_NEUTRAL, TZ_MAX, TZ_MIN, VOLUME_MAX,
 };
 pub use state::{
     menu_cell_active, wifi_osk_layout, AppState, Effect, Navigation, Overlay, Route, Toast,

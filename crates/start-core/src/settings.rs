@@ -19,46 +19,6 @@ pub const COLOR_TEMPERATURE_NEUTRAL: u8 = 50;
 pub const TZ_MIN: i8 = -12;
 pub const TZ_MAX: i8 = 14;
 
-/// Pantalla que se muestra al arrancar Start-UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StartupScreen {
-    #[default]
-    Systems,
-    #[serde(rename = "recent")]
-    RecentGames,
-    #[serde(rename = "all")]
-    AllGames,
-}
-
-impl StartupScreen {
-    pub const ALL: [Self; 3] = [Self::Systems, Self::RecentGames, Self::AllGames];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Systems => "Systems",
-            Self::RecentGames => "Recent Games",
-            Self::AllGames => "All Games",
-        }
-    }
-
-    /// Cycles through the three startup destinations. `Izquierda` and
-    /// `Derecha` move in opposite directions.
-    pub fn step(self, direction: i32) -> Self {
-        let index = Self::ALL
-            .iter()
-            .position(|value| *value == self)
-            .unwrap_or(0) as i32;
-        let count = Self::ALL.len() as i32;
-        Self::ALL[(index + direction).rem_euclid(count) as usize]
-    }
-
-    /// `A` advances to the next option.
-    pub fn toggle(self) -> Self {
-        self.step(1)
-    }
-}
-
 /// Visibilidad del porcentaje numérico junto al icono de la batería.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -192,9 +152,6 @@ pub struct UserSettings {
     /// field stays optional until `clamped()` resolves a representative zone.
     #[serde(default)]
     pub timezone: Option<String>,
-    /// Pantalla inicial elegida en `Customize`; ausente en archivos antiguos.
-    #[serde(default)]
-    pub startup_screen: StartupScreen,
     /// Mostrar u ocultar el porcentaje de batería; ausente en archivos antiguos.
     #[serde(default)]
     pub battery_percentage: BatteryPercentage,
@@ -216,7 +173,6 @@ impl Default for UserSettings {
             color_temperature: COLOR_TEMPERATURE_NEUTRAL,
             tz_offset: 0,
             timezone: None,
-            startup_screen: StartupScreen::Systems,
             battery_percentage: BatteryPercentage::Hidden,
             clock: ClockVisibility::Shown,
             screen_timeout: ScreenTimeout::OneMin,
@@ -285,7 +241,6 @@ impl UserSettings {
                 color_temperature: COLOR_TEMPERATURE_NEUTRAL,
                 tz_offset: 0,
                 timezone: None,
-                startup_screen: StartupScreen::Systems,
                 battery_percentage: BatteryPercentage::Hidden,
                 clock: ClockVisibility::Shown,
                 screen_timeout: ScreenTimeout::OneMin,
@@ -478,14 +433,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_screen_cycles_through_all_three_options() {
-        assert_eq!(StartupScreen::Systems.toggle(), StartupScreen::RecentGames);
-        assert_eq!(StartupScreen::RecentGames.toggle(), StartupScreen::AllGames);
-        assert_eq!(StartupScreen::AllGames.toggle(), StartupScreen::Systems);
-        assert_eq!(StartupScreen::AllGames.label(), "All Games");
-    }
-
-    #[test]
     fn settings_round_trip_and_clamp() {
         let dir = tempfile::tempdir().unwrap();
         let settings = UserSettings {
@@ -496,7 +443,6 @@ mod tests {
             color_temperature: 80,
             tz_offset: -5,
             timezone: None,
-            startup_screen: StartupScreen::RecentGames,
             battery_percentage: BatteryPercentage::Shown,
             clock: ClockVisibility::Hidden,
             screen_timeout: ScreenTimeout::TenMin,
@@ -504,10 +450,6 @@ mod tests {
         .clamped();
         settings.save(dir.path()).unwrap();
         assert_eq!(UserSettings::load(dir.path()), Some(settings.clone()));
-        assert_eq!(
-            UserSettings::load(dir.path()).unwrap().startup_screen,
-            StartupScreen::RecentGames
-        );
         assert_eq!(
             UserSettings::load(dir.path()).unwrap().battery_percentage,
             BatteryPercentage::Shown
@@ -539,13 +481,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(UserSettings::FILE),
-            "brightness = 7\nvolume = 12\n",
+            "brightness = 7\nvolume = 12\nstartup_screen = \"recent\"\n",
         )
         .unwrap();
         let loaded = UserSettings::load(dir.path()).unwrap();
         assert_eq!(loaded.battery_percentage, BatteryPercentage::Hidden);
         assert_eq!(loaded.clock, ClockVisibility::Shown);
-        assert_eq!(loaded.startup_screen, StartupScreen::Systems);
     }
 
     #[test]
@@ -560,7 +501,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(UserSettings::FILE),
-            "brightness = 7\nvolume = 12\n",
+            "brightness = 7\nvolume = 12\nstartup_screen = \"recent\"\n",
         )
         .unwrap();
         assert_eq!(

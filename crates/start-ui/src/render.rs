@@ -311,14 +311,6 @@ fn selected_recent_is_favorite(state: &AppState) -> bool {
     state.is_favorite(&g.system_tag, &g.rom_path)
 }
 
-fn b_label(select_held: bool, is_root: bool) -> &'static str {
-    if select_held && !is_root {
-        "HOME"
-    } else {
-        "BACK"
-    }
-}
-
 /// Active hints for the current view. M only on Systems/Games/RecentGames.
 fn footer_hints<'a>(
     state: &AppState,
@@ -326,8 +318,7 @@ fn footer_hints<'a>(
     select_held: bool,
     buf: &'a mut [Hint; 5],
 ) -> &'a [Hint] {
-    let is_root = state.is_root();
-    let back = b_label(select_held, is_root);
+    let back = "BACK";
     let mut n = 0usize;
     let mut push = |k: &'static str, a: &'static str| {
         buf[n] = Hint { key: k, action: a };
@@ -2147,7 +2138,7 @@ fn draw_systems_screen(
     }
 }
 
-/// `Customize`: cuatro filas, cada una con su valor justificado al margen derecho.
+/// `Customize`: tres filas, cada una con su valor justificado al margen derecho.
 /// La fila activa lleva el foco (blanco puro y sombra interior de 1 px); las
 /// demás quedan en gris. Arriba/Abajo cambian de fila e Izquierda/Derecha/A el valor.
 fn draw_customize_screen(
@@ -2163,7 +2154,6 @@ fn draw_customize_screen(
     let block_h = rows_count * line_h + (rows_count - 1) * row_gap;
     let top = layout.list.y + (layout.list.h - block_h) / 2;
     let rows = [
-        ("Startup Screen", state.startup_screen.label()),
         ("Battery Percentage", state.battery_percentage.label()),
         ("Clock", state.clock.label()),
         ("Sleep Timeout", state.screen_timeout.label()),
@@ -5839,40 +5829,34 @@ mod tests {
             );
         };
 
-        for value in ["Systems", "All Games", "Recent Games"] {
-            state.startup_screen = match value {
-                "Systems" => start_core::StartupScreen::Systems,
-                "All Games" => start_core::StartupScreen::AllGames,
-                _ => start_core::StartupScreen::RecentGames,
-            };
-            fb.clear(Color::BLACK);
-            draw(&mut fb, &text, &state, &catalog, &layout);
-            check_row(&fb, 0, value, true);
-            check_row(&fb, 1, state.battery_percentage.label(), false);
-            check_row(&fb, 2, state.clock.label(), false);
-            check_row(&fb, 3, state.screen_timeout.label(), false);
-        }
+        state.customize_sel = 0;
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+        check_row(&fb, 0, state.battery_percentage.label(), true);
+        check_row(&fb, 1, state.clock.label(), false);
+        check_row(&fb, 2, state.screen_timeout.label(), false);
+
         state.customize_sel = 1;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-        check_row(&fb, 0, state.startup_screen.label(), false);
-        check_row(&fb, 1, "Hidden", true);
-        check_row(&fb, 2, state.clock.label(), false);
-        check_row(&fb, 3, state.screen_timeout.label(), false);
+        check_row(&fb, 0, state.battery_percentage.label(), false);
+        check_row(&fb, 1, state.clock.label(), true);
+        check_row(&fb, 2, state.screen_timeout.label(), false);
 
         state.customize_sel = 2;
-        state.clock = start_core::ClockVisibility::Hidden;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-        check_row(&fb, 0, state.startup_screen.label(), false);
-        check_row(&fb, 1, state.battery_percentage.label(), false);
-        check_row(&fb, 2, "Hidden", true);
-        check_row(&fb, 3, state.screen_timeout.label(), false);
+        check_row(&fb, 0, state.battery_percentage.label(), false);
+        check_row(&fb, 1, state.clock.label(), false);
+        check_row(&fb, 2, state.screen_timeout.label(), true);
 
+        state.customize_sel = 1;
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
         let clock_label_x = HINT_SIDE_MARGIN;
         assert!(
             (clock_label_x..clock_label_x + text.measure(style, "Clock")).any(|x| {
-                (row_y(2)..row_y(2) + line_h)
+                (row_y(1)..row_y(1) + line_h)
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
             }),
             "the focused Clock label must be pure white"
@@ -6399,12 +6383,12 @@ mod tests {
         let layout = Layout::new(720, 480);
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 3;
+        state.customize_sel = 2;
         let style = TextStyle::Body;
         let line_h = text.line_height(style);
         let row_gap = line_h + 12;
         let block_h = CUSTOMIZE_ROWS as i32 * line_h + (CUSTOMIZE_ROWS as i32 - 1) * row_gap;
-        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_gap;
+        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 2 * row_gap;
 
         for value in start_core::ScreenTimeout::ALL {
             state.screen_timeout = value;
@@ -6435,7 +6419,7 @@ mod tests {
         let layout = Layout::new(720, 480);
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 3;
+        state.customize_sel = 2;
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
@@ -6444,7 +6428,7 @@ mod tests {
         let line_h = text.line_height(style);
         let row_gap = line_h + 12;
         let block_h = CUSTOMIZE_ROWS as i32 * line_h + (CUSTOMIZE_ROWS as i32 - 1) * row_gap;
-        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_gap;
+        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 2 * row_gap;
         let label_w = text.measure(style, "Sleep Timeout");
         assert!(
             (HINT_SIDE_MARGIN..HINT_SIDE_MARGIN + label_w).any(|x| {

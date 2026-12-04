@@ -11,7 +11,7 @@ use start_core::{
     countdown_for, countdown_seconds, hold_reached, in_resume_guard, is_short_power_release,
     move_selection, Action, AppState, BatteryPercentage, Button, Catalog, ClockVisibility, Config,
     Effect, Navigation, OsdKind, PowerChoice, Repeat, ResolvedPaths, Route, ScreenTimeout,
-    StartupScreen, UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, VOLUME_MAX,
+    UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
@@ -204,7 +204,6 @@ impl Session {
                 color_temperature: state.status.color_temperature,
                 tz_offset: state.status.tz_offset,
                 timezone: Some(state.status.timezone.to_string()),
-                startup_screen: StartupScreen::Systems,
                 battery_percentage: BatteryPercentage::Hidden,
                 clock: ClockVisibility::Shown,
                 screen_timeout: ScreenTimeout::OneMin,
@@ -226,7 +225,6 @@ impl Session {
             state.restore(nav, &catalog);
         }
         state.apply_customize_settings(
-            settings.startup_screen,
             settings.battery_percentage,
             settings.clock,
             settings.screen_timeout,
@@ -294,8 +292,7 @@ impl Session {
         self.menu_combo_used = false;
         self.menu_armed_in_ui = false;
         // `Select + A` lanza el juego, pero el soltar de Select llega después
-        // de que el player haya devuelto el control: sin esto, B se interpreta
-        // como Select+B (HOME) al volver.
+        // de que el player haya devuelto el control; no conservar un modificador obsoleto.
         self.select_held = false;
         self.repeat.clear();
     }
@@ -725,16 +722,8 @@ impl Session {
     }
 
     fn dispatch_press(&mut self, button: Button, now: Instant) -> Outcome {
-        // Select+B = HOME en todas las pantallas excepto Systems raíz.
-        if button == Button::B && self.select_held && !self.state.is_root() {
-            self.state.go_home();
-            let _ = self.state.navigation().save(&self.paths.userdata);
-            return Outcome::None;
-        }
         // Raíces del carrusel: B no hace nada; el cambio se hace con L1/R1.
-        // `Select+B` conserva HOME y se resuelve antes de este bloque.
         if button == Button::B
-            && !self.select_held
             && matches!(
                 self.state.route,
                 Route::AllGames | Route::Favorites | Route::RecentGames
@@ -1237,7 +1226,6 @@ impl Session {
     /// restaurar su `sim_state`.
     pub fn apply_startup_screen(&mut self) {
         self.state.apply_customize_settings(
-            self.settings.startup_screen,
             self.settings.battery_percentage,
             self.settings.clock,
             self.settings.screen_timeout,
@@ -1332,13 +1320,6 @@ impl Session {
             }
             Effect::ColorTemperature(value) => {
                 self.apply_color_temperature(value);
-                Outcome::None
-            }
-            Effect::StartupScreen(screen) => {
-                self.state.startup_screen = screen;
-                self.settings.startup_screen = screen;
-                self.save_settings();
-                self.state.dirty = true;
                 Outcome::None
             }
             Effect::BatteryPercentage(value) => {
@@ -1886,9 +1867,9 @@ impl Session {
 mod tests {
     use super::*;
     use start_core::{
-        BatteryPercentage, Catalog, Config, StartupScreen, UserSettings, MENU_BLUETOOTH,
-        MENU_CUSTOMIZE, MENU_GAMES, MENU_POWER_OFF, MENU_REBOOT, MENU_SETTINGS, MENU_WIFI,
-        POWER_HOLD, POWER_RELEASE_GUARD,
+        BatteryPercentage, Catalog, Config, UserSettings, MENU_BLUETOOTH, MENU_CUSTOMIZE,
+        MENU_GAMES, MENU_POWER_OFF, MENU_REBOOT, MENU_SETTINGS, MENU_WIFI, POWER_HOLD,
+        POWER_RELEASE_GUARD,
     };
     use start_gfx::TextRenderer;
     use start_platform::MockHal;
@@ -1995,7 +1976,7 @@ mod tests {
     }
 
     #[test]
-    fn y_opens_recent_games_from_systems_and_b_returns_to_systems() {
+    fn y_opens_recent_games_from_systems_and_b_is_noop() {
         let (_dir, mut session) = session();
         let now = Instant::now();
         session.state.recent_sel = 4;
@@ -2016,11 +1997,6 @@ mod tests {
             session.state.nav_stack.last().unwrap().route,
             Route::Systems
         );
-
-        session.select_held = true;
-        session.dispatch_press(Button::B, now);
-        assert_eq!(session.state.route, Route::Systems);
-        assert!(session.state.nav_stack.is_empty());
     }
 
     #[test]
@@ -2057,34 +2033,6 @@ mod tests {
     }
 
     #[test]
-    fn customize_persists_the_startup_screen_change() {
-        let (_dir, mut session) = session();
-        let now = Instant::now();
-
-        session.dispatch(Action::Menu, now);
-        assert_eq!(session.state.menu_sel, MENU_GAMES);
-        session.state.menu_sel = MENU_CUSTOMIZE;
-        session.dispatch(Action::Confirm, now);
-        assert_eq!(session.state.route, Route::Customize);
-        assert_eq!(session.state.startup_screen, StartupScreen::Systems);
-
-        session.dispatch(Action::Right, now);
-        assert_eq!(session.settings.startup_screen, StartupScreen::RecentGames);
-        let saved = UserSettings::load(&session.paths.userdata).unwrap();
-        assert_eq!(saved.startup_screen, StartupScreen::RecentGames);
-        let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
-        assert!(raw.contains("startup_screen = \"recent\""), "{raw}");
-
-        session.dispatch(Action::Left, now);
-        assert_eq!(
-            UserSettings::load(&session.paths.userdata)
-                .unwrap()
-                .startup_screen,
-            StartupScreen::Systems
-        );
-    }
-
-    #[test]
     fn customize_persists_the_battery_percentage_change() {
         let (_dir, mut session) = session();
         let now = Instant::now();
@@ -2095,7 +2043,6 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.battery_percentage, BatteryPercentage::Hidden);
 
-        session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
         assert_eq!(
             session.settings.battery_percentage,
@@ -2127,7 +2074,6 @@ mod tests {
         assert_eq!(session.state.clock, ClockVisibility::Shown);
 
         session.dispatch(Action::Down, now);
-        session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
         assert_eq!(session.settings.clock, ClockVisibility::Hidden);
         let saved = UserSettings::load(&session.paths.userdata).unwrap();
@@ -2143,15 +2089,13 @@ mod tests {
     }
 
     #[test]
-    fn saved_recent_startup_boots_into_recent_games() {
-        let (dir, mut session) = session();
-        let now = Instant::now();
-        session.dispatch(Action::Menu, now);
-        session.state.menu_sel = MENU_CUSTOMIZE;
-        session.dispatch(Action::Confirm, now);
-        session.dispatch(Action::Right, now);
-        assert_eq!(session.settings.startup_screen, StartupScreen::RecentGames);
-
+    fn legacy_startup_screen_is_ignored_and_boots_to_systems() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(UserSettings::FILE),
+            "startup_screen = \"recent\"\nstartup = \"all\"\n",
+        )
+        .unwrap();
         let mut config = Config::default();
         config.paths.userdata = dir.path().to_path_buf();
         let paths = config.resolved();
@@ -2163,49 +2107,8 @@ mod tests {
             Box::new(MockHal::new()),
             "test",
         );
-        assert_eq!(booted.state.route, Route::RecentGames);
-        assert_eq!(booted.state.nav_stack.last().unwrap().route, Route::Systems);
-
-        let mut booted = booted;
-        booted.dispatch_press(Button::B, now);
-        assert_eq!(booted.state.route, Route::RecentGames);
-        booted.select_held = true;
-        booted.dispatch_press(Button::B, now);
         assert_eq!(booted.state.route, Route::Systems);
-    }
-
-    #[test]
-    fn saved_all_games_startup_boots_into_the_global_list() {
-        let (dir, mut session) = session();
-        let now = Instant::now();
-        session.dispatch(Action::Menu, now);
-        session.state.menu_sel = MENU_CUSTOMIZE;
-        session.dispatch(Action::Confirm, now);
-        session.dispatch(Action::Right, now);
-        session.dispatch(Action::Right, now);
-        assert_eq!(session.settings.startup_screen, StartupScreen::AllGames);
-        let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
-        assert!(raw.contains("startup_screen = \"all\""), "{raw}");
-
-        let mut config = Config::default();
-        config.paths.userdata = dir.path().to_path_buf();
-        let paths = config.resolved();
-        let mut booted = Session::new(
-            config,
-            paths,
-            Catalog::default(),
-            TextRenderer::embedded().unwrap(),
-            Box::new(MockHal::new()),
-            "test",
-        );
-        assert_eq!(booted.state.route, Route::AllGames);
-        assert_eq!(booted.state.nav_stack.last().unwrap().route, Route::Systems);
-
-        booted.dispatch_press(Button::B, now);
-        assert_eq!(booted.state.route, Route::AllGames);
-        booted.select_held = true;
-        booted.dispatch_press(Button::B, now);
-        assert_eq!(booted.state.route, Route::Systems);
+        assert!(booted.state.nav_stack.is_empty());
     }
 
     #[test]
@@ -2532,8 +2435,7 @@ mod tests {
 
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
-        session.dispatch(Action::Down, now);
-        assert_eq!(session.state.customize_sel, 3);
+        assert_eq!(session.state.customize_sel, 2);
         session.dispatch(Action::Right, now);
         assert_eq!(session.settings.screen_timeout, ScreenTimeout::TwoMin);
         assert_eq!(session.state.screen_timeout, ScreenTimeout::TwoMin);

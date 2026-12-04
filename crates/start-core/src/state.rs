@@ -7,9 +7,7 @@ use crate::catalog::{Catalog, Game, System};
 use crate::input::Action;
 use crate::osd::Osd;
 use crate::power::PowerChoice;
-use crate::settings::{
-    BatteryPercentage, ClockSettings, ClockVisibility, ScreenTimeout, StartupScreen,
-};
+use crate::settings::{BatteryPercentage, ClockSettings, ClockVisibility, ScreenTimeout};
 use crate::status::PlatformSnapshot;
 
 /// Opciones activas del menú principal: las 8 primeras celdas de la cuadrícula.
@@ -26,8 +24,8 @@ pub const MENU_WIFI: usize = 4;
 pub const MENU_BLUETOOTH: usize = 5;
 pub const MENU_REBOOT: usize = 6;
 pub const MENU_POWER_OFF: usize = 7;
-/// Filas de `Customize`: Startup Screen, Battery Percentage, Clock, Screen Timeout.
-pub const CUSTOMIZE_ROWS: usize = 4;
+/// Filas de `Customize`: Battery Percentage, Clock, Screen Timeout.
+pub const CUSTOMIZE_ROWS: usize = 3;
 
 /// Full-screen destinations. Systems and Games are independent, single-column
 /// screens; Settings is a plugin module drawn over the same shell.
@@ -92,8 +90,6 @@ pub enum Effect {
     Wifi(bool),
     Bluetooth(bool),
     SetClock(ClockSettings),
-    /// Persistir la pantalla de arranque elegida en `Customize`.
-    StartupScreen(StartupScreen),
     /// Persistir la visibilidad del porcentaje de batería elegida en `Customize`.
     BatteryPercentage(BatteryPercentage),
     /// Persistir la visibilidad del reloj elegida en `Customize`.
@@ -508,10 +504,8 @@ pub struct AppState {
     pub favorite_scroll: usize,
     pub favorite_page: usize,
     pub recent_games: Vec<RecentGame>,
-    /// Valor mostrado/editado en `Customize` y aplicado en el próximo arranque.
-    pub startup_screen: StartupScreen,
-    /// Fila activa de `Customize` (0 = Startup Screen, 1 = Battery Percentage,
-    /// 2 = Clock, 3 = Screen Timeout).
+    /// Fila activa de `Customize` (0 = Battery Percentage, 1 = Clock,
+    /// 2 = Screen Timeout).
     pub customize_sel: usize,
     pub battery_percentage: BatteryPercentage,
     pub clock: ClockVisibility,
@@ -560,7 +554,6 @@ impl AppState {
             favorite_scroll: 0,
             favorite_page: 1,
             recent_games: Vec::new(),
-            startup_screen: StartupScreen::Systems,
             customize_sel: 0,
             battery_percentage: BatteryPercentage::Hidden,
             clock: ClockVisibility::Shown,
@@ -646,25 +639,13 @@ impl AppState {
             self.dirty = true;
             true
         } else {
-            self.go_home();
+            self.reset_to_systems();
             false
         }
     }
 
-    pub fn go_home(&mut self) {
-        self.nav_stack.clear();
-        self.overlay = Overlay::None;
-        self.power_modal = None;
-        self.route = Route::Systems;
-        self.settings_return = Route::Systems;
-        self.dirty = true;
-    }
-
-    /// Aplica la pantalla inicial persistida desde una raíz limpia. `RecentGames`
-    /// y `AllGames` apilan `Systems` para que `B` vuelva directamente a la
-    /// pantalla principal.
-    pub fn apply_startup_screen(&mut self, screen: StartupScreen) {
-        self.startup_screen = screen;
+    /// Reinicia navegación a `Systems`, primera pestaña del carrusel.
+    fn reset_to_systems(&mut self) {
         self.customize_sel = 0;
         self.route = Route::Systems;
         self.nav_stack.clear();
@@ -675,19 +656,14 @@ impl AppState {
         self.recent_scroll = 0;
         self.allgame_sel = 0;
         self.allgame_scroll = 0;
+        self.settings_return = Route::Systems;
         self.reset_marquee();
-        if screen == StartupScreen::RecentGames {
-            self.apply_effect(Effect::Route(Route::RecentGames));
-        } else if screen == StartupScreen::AllGames {
-            self.apply_effect(Effect::Route(Route::AllGames));
-        }
         self.dirty = true;
     }
 
-    /// Aplica las cuatro preferencias persistidas de `Customize` antes del primer frame.
+    /// Aplica las preferencias persistidas de `Customize` antes del primer frame.
     pub fn apply_customize_settings(
         &mut self,
-        screen: StartupScreen,
         battery_percentage: BatteryPercentage,
         clock: ClockVisibility,
         screen_timeout: ScreenTimeout,
@@ -695,7 +671,7 @@ impl AppState {
         self.battery_percentage = battery_percentage;
         self.clock = clock;
         self.screen_timeout = screen_timeout;
-        self.apply_startup_screen(screen);
+        self.reset_to_systems();
     }
 
     pub fn is_root(&self) -> bool {
@@ -1077,7 +1053,7 @@ impl AppState {
                 Effect::Back
             }
             Effect::Home => {
-                self.go_home();
+                self.reset_to_systems();
                 Effect::Home
             }
             Effect::Route(route) => {
@@ -1326,7 +1302,7 @@ impl AppState {
         }
     }
 
-    /// `Customize` tiene cuatro filas: arriba/abajo eligen la fila y
+    /// `Customize` tiene tres filas: arriba/abajo eligen la fila y
     /// izquierda/derecha/A alternan su valor.
     fn handle_customize(&mut self, action: Action) -> Effect {
         match action {
@@ -1340,15 +1316,10 @@ impl AppState {
             }
             Action::Left | Action::Right | Action::Confirm => match self.customize_sel {
                 0 => {
-                    let direction = if action == Action::Left { -1 } else { 1 };
-                    self.startup_screen = self.startup_screen.step(direction);
-                    Effect::StartupScreen(self.startup_screen)
-                }
-                1 => {
                     self.battery_percentage = self.battery_percentage.toggle();
                     Effect::BatteryPercentage(self.battery_percentage)
                 }
-                2 => {
+                1 => {
                     self.clock = self.clock.toggle();
                     Effect::Clock(self.clock)
                 }
@@ -2080,25 +2051,10 @@ mod tests {
             Effect::Route(Route::Customize)
         );
         assert_eq!(state.route, Route::Customize);
-        assert_eq!(state.startup_screen, StartupScreen::Systems);
+        assert_eq!(state.customize_sel, 0);
+        assert_eq!(CUSTOMIZE_ROWS, 3);
 
-        assert_eq!(
-            state.handle(Action::Right, &catalog, now),
-            Effect::StartupScreen(StartupScreen::RecentGames)
-        );
-        assert_eq!(state.startup_screen, StartupScreen::RecentGames);
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::StartupScreen(StartupScreen::Systems)
-        );
-        assert_eq!(
-            state.handle(Action::Confirm, &catalog, now),
-            Effect::StartupScreen(StartupScreen::RecentGames)
-        );
-
-        // Segunda fila: Hidden -> Shown con Izquierda/Derecha/A.
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 1);
+        // Primera fila: Battery Percentage, Hidden -> Shown -> Hidden.
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
             Effect::BatteryPercentage(BatteryPercentage::Shown)
@@ -2112,9 +2068,10 @@ mod tests {
             state.handle(Action::Confirm, &catalog, now),
             Effect::BatteryPercentage(BatteryPercentage::Shown)
         );
-        // Tercera fila: Shown -> Hidden con Izquierda/Derecha/A.
+
+        // Segunda fila: Clock, Shown -> Hidden con Izquierda/Derecha/A.
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 2);
+        assert_eq!(state.customize_sel, 1);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
             Effect::Clock(ClockVisibility::Hidden)
@@ -2128,6 +2085,17 @@ mod tests {
             state.handle(Action::Confirm, &catalog, now),
             Effect::Clock(ClockVisibility::Hidden)
         );
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 2);
+
+        // Tercera fila: Screen Timeout.
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::ScreenTimeout(ScreenTimeout::TwoMin)
+        );
+        assert_eq!(state.screen_timeout, ScreenTimeout::TwoMin);
+        state.handle(Action::Left, &catalog, now);
+        assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
         state.handle(Action::Up, &catalog, now);
         assert_eq!(state.customize_sel, 1);
         state.handle(Action::Up, &catalog, now);
@@ -2143,7 +2111,7 @@ mod tests {
         let now = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 3;
+        state.customize_sel = 2;
 
         assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
         for expected in [
@@ -2163,9 +2131,9 @@ mod tests {
             Effect::ScreenTimeout(ScreenTimeout::TenMin)
         );
         state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 2);
+        assert_eq!(state.customize_sel, 1);
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 3);
+        assert_eq!(state.customize_sel, 2);
     }
 
     #[test]
@@ -2282,37 +2250,28 @@ mod tests {
     }
 
     #[test]
-    fn startup_screen_recent_starts_there_and_back_returns_to_systems() {
+    fn applying_customize_settings_always_starts_on_systems() {
         let mut state = AppState::new(PlatformSnapshot::mock());
-        state.apply_startup_screen(StartupScreen::RecentGames);
-        assert_eq!(state.route, Route::RecentGames);
-        assert_eq!(state.nav_stack.last().unwrap().route, Route::Systems);
-        assert_eq!(state.recent_sel, 0);
-        assert_eq!(state.recent_scroll, 0);
-
-        assert_eq!(
-            state.handle(Action::Back, &Catalog::default(), Instant::now()),
-            Effect::Back
-        );
-        assert_eq!(state.route, Route::Systems);
-    }
-
-    #[test]
-    fn startup_screen_all_games_starts_there_and_back_returns_to_systems() {
-        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::AllGames;
         state.allgame_sel = 5;
         state.allgame_scroll = 3;
-        state.apply_startup_screen(StartupScreen::AllGames);
-        assert_eq!(state.route, Route::AllGames);
-        assert_eq!(state.nav_stack.last().unwrap().route, Route::Systems);
-        assert_eq!(state.allgame_sel, 0);
-        assert_eq!(state.allgame_scroll, 0);
-
-        assert_eq!(
-            state.handle(Action::Back, &Catalog::default(), Instant::now()),
-            Effect::Back
+        state.recent_games.push(RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("/roms/NES/recent.rom"),
+            name: "Recent".into(),
+        });
+        state.apply_customize_settings(
+            BatteryPercentage::Shown,
+            ClockVisibility::Hidden,
+            ScreenTimeout::FiveMin,
         );
         assert_eq!(state.route, Route::Systems);
+        assert!(state.nav_stack.is_empty());
+        assert_eq!(state.allgame_sel, 0);
+        assert_eq!(state.allgame_scroll, 0);
+        assert_eq!(state.battery_percentage, BatteryPercentage::Shown);
+        assert_eq!(state.clock, ClockVisibility::Hidden);
+        assert_eq!(state.screen_timeout, ScreenTimeout::FiveMin);
     }
 
     #[test]
@@ -2493,7 +2452,7 @@ mod tests {
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
 
         state.route = Route::Customize;
-        state.customize_sel = 3;
+        state.customize_sel = 2;
         let timeout = state.screen_timeout;
         assert_eq!(state.handle(Action::X, &catalog, now), Effect::None);
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
