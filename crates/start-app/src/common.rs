@@ -329,6 +329,7 @@ impl Session {
                 usize::MAX,
             )),
             Route::AllGames => Some((Route::AllGames, self.state.allgame_sel, 0, usize::MAX)),
+            Route::Favorites => Some((Route::Favorites, 0, 0, self.state.favorite_sel)),
             Route::RecentGames => Some((Route::RecentGames, 0, 0, self.state.recent_sel)),
             _ => None,
         };
@@ -349,6 +350,14 @@ impl Session {
                     .state
                     .selected_all_game(&self.catalog)
                     .and_then(|(_, g)| start_ui::find_cover(&g.path));
+                self.cover_cache.ensure(path);
+            }
+            Route::Favorites => {
+                let path = self
+                    .state
+                    .favorite_games
+                    .get(self.state.favorite_sel)
+                    .and_then(|g| start_ui::find_cover(&g.rom_path));
                 self.cover_cache.ensure(path);
             }
             Route::RecentGames => {
@@ -950,6 +959,15 @@ impl Session {
                     &game.name,
                     TextStyle::Body,
                     self.games_text_max_w(),
+                ))
+            }
+            Route::Favorites => {
+                let game = self.state.favorite_games.get(self.state.favorite_sel)?;
+                Some((
+                    (Route::Favorites, self.state.favorite_sel, 0),
+                    &game.name,
+                    TextStyle::Body,
+                    self.recent_text_max_w(),
                 ))
             }
             Route::RecentGames => {

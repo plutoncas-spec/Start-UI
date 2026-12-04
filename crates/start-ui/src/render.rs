@@ -265,11 +265,50 @@ fn selected_recent_has_resume(state: &AppState) -> bool {
     start_core::has_resume(&g.system_tag, &g.rom_path)
 }
 
+fn selected_favorite_has_resume(state: &AppState) -> bool {
+    let Some(g) = state.favorite_games.get(state.favorite_sel) else {
+        return false;
+    };
+    start_core::has_resume(&g.system_tag, &g.rom_path)
+}
+
 fn selected_all_game_has_resume(state: &AppState, catalog: &Catalog) -> bool {
     let Some((system, game)) = state.selected_all_game(catalog) else {
         return false;
     };
     start_core::has_resume(&system.tag, &game.path)
+}
+
+fn favorite_hint(is_favorite: bool) -> &'static str {
+    if is_favorite {
+        "Unfav"
+    } else {
+        "Fav"
+    }
+}
+
+fn selected_game_is_favorite(state: &AppState, catalog: &Catalog) -> bool {
+    let Some(system) = state.selected_system(catalog) else {
+        return false;
+    };
+    let Some(game) = state.selected_game(catalog) else {
+        return false;
+    };
+    state.is_favorite(&system.tag, &game.path)
+}
+
+fn selected_all_game_is_favorite(state: &AppState, catalog: &Catalog) -> bool {
+    let Some((system, game)) = state.selected_all_game(catalog) else {
+        return false;
+    };
+    state.is_favorite(&system.tag, &game.path)
+}
+
+fn selected_recent_is_favorite(state: &AppState) -> bool {
+    let Some(g) = state.selected_recent() else {
+        return false;
+    };
+    state.is_favorite(&g.system_tag, &g.rom_path)
 }
 
 fn b_label(select_held: bool, is_root: bool) -> &'static str {
@@ -336,17 +375,39 @@ fn footer_hints<'a>(
         Route::Games => {
             let has_resume = selected_game_has_resume(state, catalog) && !select_held;
             push("M", "MENU");
+            push(
+                "Y",
+                favorite_hint(selected_game_is_favorite(state, catalog)),
+            );
             push("B", back);
             push("A", if has_resume { "RESUME" } else { "LAUNCH" });
         }
         Route::AllGames => {
             let has_resume = selected_all_game_has_resume(state, catalog) && !select_held;
             push("M", "MENU");
+            push(
+                "Y",
+                favorite_hint(selected_all_game_is_favorite(state, catalog)),
+            );
             push("B", back);
             push("A", if has_resume { "RESUME" } else { "LAUNCH" });
         }
-        // Micro-paso mínimo para compilar; el render de Favoritos va después.
-        Route::Favorites => {}
+        Route::Favorites => {
+            if state.favorite_games.is_empty() {
+                push("B", back);
+            } else {
+                let has_resume = selected_favorite_has_resume(state);
+                let a = if select_held || !has_resume {
+                    "LAUNCH"
+                } else {
+                    "RESUME"
+                };
+                let x = if select_held { "CLEAR" } else { "REMOVE" };
+                push("Y", "Unfav");
+                push("X", x);
+                push("A", a);
+            }
+        }
         Route::Customize => {
             push("B", back);
             push("A", "SELECT");
@@ -363,6 +424,7 @@ fn footer_hints<'a>(
                 };
                 let x = if select_held { "CLEAR" } else { "QUIT" };
                 push("M", "MENU");
+                push("Y", favorite_hint(selected_recent_is_favorite(state)));
                 push("X", x);
                 push("B", back);
                 push("A", a);
@@ -465,8 +527,7 @@ pub fn render(
         Route::AllGames => draw_all_games_screen(fb, text, state, catalog, layout, cover, now),
         Route::Customize => draw_customize_screen(fb, text, state, layout),
         Route::RecentGames => draw_recent_screen(fb, text, state, layout, cover, now),
-        // Micro-paso mínimo para compilar; el render de Favoritos va después.
-        Route::Favorites => {}
+        Route::Favorites => draw_favorites_screen(fb, text, state, layout, cover, now),
         Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
         Route::WifiPassword => draw_wifi_password_screen(fb, text, state, layout),
         Route::WifiInfo => draw_wifi_info_screen(fb, text, state, layout),
@@ -1394,37 +1455,48 @@ fn draw_header(
     let cell_w = (HEADER_TITLE_CELL - x)
         .min(layout.width - HEADER_STATUS_CELL - x)
         .min((status_left_x(text, layout.width, &state.status, state.clock) - x).max(0));
-    let full_w = text.measure(title_style, title);
-
-    if full_w > cell_w && title != "START-UI" {
-        // Mismo marquee que las listas: pausa, desplazamiento y recorte estricto.
-        draw_list_text(
+    if AppState::is_carousel_route(state.route) {
+        draw_carousel_indicator(
             fb,
             text,
-            title_style,
+            state,
             x,
-            y,
+            y + (text.line_height(title_style) - text.line_height(TextStyle::Small)) / 2,
             cell_w,
-            title,
-            title_color,
-            true,
-            now,
-            state.marquee_started,
-            x,
         );
-    } else if title == "START-UI" {
-        let start_w = text.measure(title_style, "START");
-        let dash_w = text.measure(title_style, "-");
-        let ui_w = text.measure(title_style, "UI");
-        if cell_w < start_w + dash_w + ui_w {
-            text.draw_truncated(fb, title_style, x, y, cell_w, title, theme::HEADER);
-        } else {
-            let p = text.draw(fb, title_style, x, y, "START", Color::rgb(255, 255, 255));
-            let p = text.draw(fb, title_style, p, y, "-", theme::HEADER);
-            text.draw(fb, title_style, p, y, "UI", theme::HEADER_UI);
-        }
     } else {
-        text.draw_truncated(fb, title_style, x, y, cell_w, title, title_color);
+        let full_w = text.measure(title_style, title);
+
+        if full_w > cell_w && title != "START-UI" {
+            // Mismo marquee que las listas: pausa, desplazamiento y recorte estricto.
+            draw_list_text(
+                fb,
+                text,
+                title_style,
+                x,
+                y,
+                cell_w,
+                title,
+                title_color,
+                true,
+                now,
+                state.marquee_started,
+                x,
+            );
+        } else if title == "START-UI" {
+            let start_w = text.measure(title_style, "START");
+            let dash_w = text.measure(title_style, "-");
+            let ui_w = text.measure(title_style, "UI");
+            if cell_w < start_w + dash_w + ui_w {
+                text.draw_truncated(fb, title_style, x, y, cell_w, title, theme::HEADER);
+            } else {
+                let p = text.draw(fb, title_style, x, y, "START", Color::rgb(255, 255, 255));
+                let p = text.draw(fb, title_style, p, y, "-", theme::HEADER);
+                text.draw(fb, title_style, p, y, "UI", theme::HEADER_UI);
+            }
+        } else {
+            text.draw_truncated(fb, title_style, x, y, cell_w, title, title_color);
+        }
     }
 
     draw_status(
@@ -1434,6 +1506,60 @@ fn draw_header(
         state.battery_percentage,
         state.clock,
     );
+}
+
+/// Pestañas minimalistas del carrusel principal; solo rutas activas.
+fn draw_carousel_indicator(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    x: i32,
+    y: i32,
+    max_w: i32,
+) {
+    let routes = state.carousel_routes();
+    let style = TextStyle::Small;
+    let separator = " | ";
+    let separator_w = text.measure(style, separator);
+    let right = x + max_w.max(0);
+    let mut cursor = x;
+
+    for (index, route) in routes.iter().enumerate() {
+        let label = carousel_tab_label(*route);
+        let label_w = text.measure(style, label);
+        if index > 0 {
+            if cursor + separator_w > right {
+                break;
+            }
+            text.draw(fb, style, cursor, y, separator, theme::MUTED);
+            cursor += separator_w;
+        }
+        if cursor >= right {
+            break;
+        }
+        let available = (right - cursor).max(0);
+        let color = if *route == state.route {
+            theme::SELECTED
+        } else {
+            theme::MUTED
+        };
+        if *route == state.route {
+            text.draw_selected(fb, style, cursor, y, label, color);
+        } else {
+            text.draw_truncated(fb, style, cursor, y, available, label, color);
+        }
+        cursor += label_w;
+    }
+}
+
+fn carousel_tab_label(route: Route) -> &'static str {
+    match route {
+        Route::Systems => "Systems",
+        Route::AllGames => "All Games",
+        Route::Favorites => "Favorites",
+        Route::RecentGames => "Recents",
+        _ => "",
+    }
 }
 
 static WIFI_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
@@ -2110,8 +2236,117 @@ fn draw_status_pill(
     Rect::new(x, y, w, h)
 }
 
+fn game_row_text_max_w(text: &TextRenderer, max_w: i32, favorite: bool) -> i32 {
+    let reserved = if favorite {
+        text.measure(TextStyle::Small, "*") + 4
+    } else {
+        0
+    };
+    (max_w - reserved).max(0)
+}
+
+fn draw_favorite_marker(fb: &mut Framebuffer, text: &TextRenderer, right_x: i32, y: i32) {
+    let marker = "*";
+    let w = text.measure(TextStyle::Small, marker);
+    text.draw(
+        fb,
+        TextStyle::Small,
+        right_x - w,
+        y,
+        marker,
+        theme::SELECTED,
+    );
+}
+
 fn draw_games_counter(fb: &mut Framebuffer, text: &TextRenderer, right: i32, y: i32, label: &str) {
     let _ = draw_status_pill(fb, text, right, y, label);
+}
+
+/// Favorites: misma estructura visual que `Games`, `AllGames` y `RecentGames`.
+fn draw_favorites_screen(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    layout: &Layout,
+    cover: Option<&crate::backdrop::CoverImage>,
+    now: Instant,
+) {
+    let favorites = &state.favorite_games;
+    if favorites.is_empty() {
+        text.draw_centered(
+            fb,
+            TextStyle::Body,
+            layout.width / 2,
+            layout.list.y + layout.list.h / 2 - text.line_height(TextStyle::Body) / 2,
+            "NO FAVORITES",
+            theme::MUTED,
+        );
+        return;
+    }
+
+    let count_y = layout.header.h + theme::PAD;
+    let mut count = StackBuf::<12>::new();
+    let _ = write!(count, "{}/{}", state.favorite_sel + 1, favorites.len());
+    let counter_right = layout.width - theme::PAD;
+    let raw_w = text.measure(TextStyle::Counter, count.as_str()) + 2 * GAMES_BADGE_PAD_X;
+    let raw_h = text.line_height(TextStyle::Counter) + 2 * GAMES_BADGE_PAD_Y;
+    let counter_w = (raw_w + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
+    let counter_h = (raw_h + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
+    let counter_rect = Rect::new(
+        counter_right - counter_w,
+        count_y + 2 - GAMES_BADGE_PAD_Y,
+        counter_w,
+        counter_h,
+    );
+    draw_games_counter(fb, text, counter_right, counter_rect.y, count.as_str());
+
+    let cover_rect = cover.map(|img| {
+        let w = img.width as i32;
+        let h = img.height as i32;
+        let x = counter_rect.x + counter_rect.w - w;
+        let y = (layout.height - h) / 2;
+        Rect::new(x, y, w, h)
+    });
+    if let (Some(img), Some(rect)) = (cover, cover_rect) {
+        fb.blit_rgba(rect.x, rect.y, img.width, img.height, &img.rgba);
+    }
+
+    let list_w = cover_rect
+        .map(|r| (r.x - 16 - layout.list.x).max(80))
+        .unwrap_or(layout.list.w);
+    let end = (state.favorite_scroll + layout.game_rows).min(favorites.len());
+    let text_max_w = (list_w - theme::ROW_TEXT_PAD * 2).max(0);
+    for (visible, index) in (state.favorite_scroll..end).enumerate() {
+        let game = &favorites[index];
+        let y = layout.list.y + visible as i32 * theme::GAME_ROW_HEIGHT;
+        let row = Rect::new(
+            layout.list.x,
+            y,
+            list_w,
+            theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET,
+        );
+        let selected = index == state.favorite_sel;
+        let text_x = row.x + theme::ROW_TEXT_PAD;
+        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
+        draw_list_text(
+            fb,
+            text,
+            TextStyle::Body,
+            text_x,
+            text_y,
+            text_max_w,
+            &game.name,
+            if selected {
+                theme::SELECTED
+            } else {
+                theme::MUTED
+            },
+            selected,
+            now,
+            state.marquee_started,
+            text_x,
+        );
+    }
 }
 
 /// Screen Recent Games: estética idéntica a Games, con fuente en state.recent_games.
@@ -2180,6 +2415,8 @@ fn draw_recent_screen(
         let selected = index == state.recent_sel;
         let text_x = row.x + theme::ROW_TEXT_PAD;
         let max_w = (row.w - theme::ROW_TEXT_PAD * 2).max(0);
+        let favorite = state.is_favorite(&game.system_tag, &game.rom_path);
+        let max_w = game_row_text_max_w(text, max_w, favorite);
         draw_list_text(
             fb,
             text,
@@ -2198,6 +2435,14 @@ fn draw_recent_screen(
             state.marquee_started,
             text_x,
         );
+        if favorite {
+            draw_favorite_marker(
+                fb,
+                text,
+                row.x + row.w - theme::ROW_TEXT_PAD,
+                row.y + (row.h - text.line_height(TextStyle::Small)) / 2,
+            );
+        }
     }
 }
 fn draw_wifi_screen(
@@ -2686,13 +2931,17 @@ fn draw_games_screen(
         };
         let text_x = row.x + theme::ROW_TEXT_PAD;
         let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
+        let favorite = catalog
+            .system(state.system_sel)
+            .is_some_and(|system| state.is_favorite(&system.tag, &game.path));
+        let max_w = game_row_text_max_w(text, text_max_w, favorite);
         draw_list_text(
             fb,
             text,
             TextStyle::Body,
             text_x,
             text_y,
-            text_max_w,
+            max_w,
             &game.name,
             color,
             selected,
@@ -2700,6 +2949,14 @@ fn draw_games_screen(
             state.marquee_started,
             text_x,
         );
+        if favorite {
+            draw_favorite_marker(
+                fb,
+                text,
+                row.x + row.w - theme::ROW_TEXT_PAD,
+                row.y + (row.h - text.line_height(TextStyle::Small)) / 2,
+            );
+        }
     }
 }
 
@@ -2774,7 +3031,7 @@ fn draw_all_games_screen(
     let end = (state.allgame_scroll + layout.game_rows).min(total);
     let text_max_w = (list_w - theme::ROW_TEXT_PAD * 2).max(0);
     for (visible, index) in (state.allgame_scroll..end).enumerate() {
-        let Some((_, game)) = catalog.all_game(index) else {
+        let Some((system, game)) = catalog.all_game(index) else {
             continue;
         };
         let y = layout.list.y + visible as i32 * theme::GAME_ROW_HEIGHT;
@@ -2792,13 +3049,15 @@ fn draw_all_games_screen(
         };
         let text_x = row.x + theme::ROW_TEXT_PAD;
         let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
+        let favorite = state.is_favorite(&system.tag, &game.path);
+        let max_w = game_row_text_max_w(text, text_max_w, favorite);
         draw_list_text(
             fb,
             text,
             TextStyle::Body,
             text_x,
             text_y,
-            text_max_w,
+            max_w,
             &game.name,
             color,
             selected,
@@ -2806,6 +3065,14 @@ fn draw_all_games_screen(
             state.marquee_started,
             text_x,
         );
+        if favorite {
+            draw_favorite_marker(
+                fb,
+                text,
+                row.x + row.w - theme::ROW_TEXT_PAD,
+                row.y + (row.h - text.line_height(TextStyle::Small)) / 2,
+            );
+        }
     }
 }
 
@@ -3984,6 +4251,10 @@ mod tests {
                     action: "MENU"
                 },
                 Hint {
+                    key: "Y",
+                    action: "Fav"
+                },
+                Hint {
                     key: "B",
                     action: "BACK"
                 },
@@ -4625,8 +4896,8 @@ mod tests {
                 hint.action
             );
         }
-        // Con 3 medallones se usan las casillas 1, 2 y 3; la 0 queda vacía.
-        assert_eq!(used_slots, 1);
+        // Con 4 medallones se usan las casillas 0..3.
+        assert_eq!(used_slots, 0);
         assert_eq!(hint_cell_x(3, &layout), 532);
         assert_eq!(hint_cell_x(0, &layout), 16);
     }
