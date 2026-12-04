@@ -1403,7 +1403,7 @@ pub fn run(
 
         if menu_toggle && ui.power_modal.is_none() {
             if !ui.menu {
-                // === ABRIR menú in-game: Zoom GPU VSync 4 out + 4 in ≈130 ms ===
+                // ABRIR menú in-game: sin animación; apertura instantánea.
                 // Capturar frame del juego antes de que el menú UI toma fbdev.
                 let (pixels, fw, fh) = RetroCore::video(&core);
                 let aspect = RetroCore::geometry(&core).aspect_ratio;
@@ -1415,8 +1415,6 @@ pub fn run(
                     ui.frontend.screen_scaling,
                     &mut game_frame,
                 );
-                // prev_fb ya contiene el frame actual del juego bliteado en game_frame.
-                let prev_fb = game_frame.clone();
                 // Una sola copia del fondo limpio y una sola lectura de ajustes.
                 ui.menu_backdrop = game_frame.pixels().to_vec();
                 let prefs = UserSettings::load(&launch.userdata).unwrap_or_default();
@@ -1437,7 +1435,7 @@ pub fn run(
                 let (battery_percentage, clock, _) = ui.menu_prefs.unwrap_or_default();
                 let controls_view: Vec<(&str, &str)> =
                     ui.controls.iter().map(|(l, v)| (*l, v.as_str())).collect();
-                let mut menu = InGameMenu {
+                let menu = InGameMenu {
                     title: &launch.game,
                     system: &system_tag,
                     selected: ui.selected,
@@ -1459,48 +1457,10 @@ pub fn run(
                     options: None,
                 };
                 restore_menu_backdrop(&ui, &mut game_frame, &core);
-                render_in_game(&mut game_frame, text, &mut menu, &layout);
+                render_in_game(&mut game_frame, text, &menu, &layout);
                 game_frame.apply_color_temperature(ui.status.color_temperature);
-                let next_fb = game_frame.clone();
-                if let Some(g) = gpu.as_mut() {
-                    // 4 out (prev_fb): scale=1.0+0.05t, brightness=1.0-t.
-                    for step in 1..=4u8 {
-                        let t = crate::transition::ease((step as f32) / 4.0);
-                        let scale = 1.0 + 0.05 * t;
-                        let brightness = 1.0 - t;
-                        g.present_framebuffer_zoom(
-                            prev_fb.pixels(),
-                            prev_fb.width(),
-                            prev_fb.height(),
-                            scale,
-                            brightness,
-                        );
-                    }
-                    // 4 in (next_fb): scale=0.95+0.05t, brightness=t.
-                    for step in 1..=4u8 {
-                        let t = crate::transition::ease((step as f32) / 4.0);
-                        let scale = 0.95 + 0.05 * t;
-                        let brightness = t;
-                        g.present_framebuffer_zoom(
-                            next_fb.pixels(),
-                            next_fb.width(),
-                            next_fb.height(),
-                            scale,
-                            brightness,
-                        );
-                    }
-                    // termina en 1.0
-                    g.present_framebuffer_zoom(
-                        next_fb.pixels(),
-                        next_fb.width(),
-                        next_fb.height(),
-                        1.0,
-                        1.0,
-                    );
-                }
             } else {
-                // === CERRAR menú in-game: Zoom GPU VSync 4 out + 4 in ≈130 ms ===
-                let prev_fb = game_frame.clone();
+                // CERRAR menú in-game: sin animación; cierre instantáneo.
                 ui.menu = false;
                 ui.settings_mode = false;
                 ui.options.leave();
@@ -1509,35 +1469,6 @@ pub fn run(
                 pad.clear();
                 combos.clear();
                 core.set_input(0, ButtonMask::default());
-                if let Some(g) = gpu.as_mut() {
-                    // 4 out (prev_fb=menú): scale=1.0-0.05t, brightness=1.0-t.
-                    for step in 1..=4u8 {
-                        let t = crate::transition::ease((step as f32) / 4.0);
-                        let scale = 1.0 - 0.05 * t;
-                        let brightness = 1.0 - t;
-                        g.present_framebuffer_zoom(
-                            prev_fb.pixels(),
-                            prev_fb.width(),
-                            prev_fb.height(),
-                            scale,
-                            brightness,
-                        );
-                    }
-                    // 4 in (juego): scale=1.05-0.05t, brightness=t.
-                    let (px, fw, fh) = RetroCore::video(&core);
-                    let aspect = RetroCore::geometry(&core).aspect_ratio;
-                    if !px.is_empty() {
-                        for step in 1..=4u8 {
-                            let t = crate::transition::ease((step as f32) / 4.0);
-                            let scale = 1.05 - 0.05 * t;
-                            let brightness = t;
-                            g.present_with_active_shader_zoom(
-                                px, fw, fh, aspect, scale, brightness,
-                            );
-                        }
-                        g.present_with_active_shader(px, fw, fh, aspect, 1.0);
-                    }
-                }
             }
         }
 

@@ -108,9 +108,6 @@ pub fn run(
         }
 
         let now = Instant::now();
-        // Snapshot antes de procesar input para detectar cambio de `Route`.
-        let prev_route = session.state.route;
-        let prev_fb = session.fb.clone();
         let input_outcome = if let Some(req) = pending_auto_resume.take() {
             Outcome::Launch(req)
         } else {
@@ -234,63 +231,8 @@ pub fn run(
             Outcome::None => {}
         }
 
-        // === Zoom suave de navegación entre vistas (Route), 4 out + 4 in ≈130 ms ===
-        // Systems↔Games/Settings/submenús, avanzar o retroceder. Sin render loop.
-        if session.state.route != prev_route {
-            if let Some(g) = gpu.as_mut() {
-                // avanza si prev==Systems; retrocede si nueva==Systems.
-                let advancing = prev_route == start_core::Route::Systems;
-                let retreating = session.state.route == start_core::Route::Systems;
-                session.draw(now);
-                // 4 frames out (prev_fb): advancing scale=1.0+0.05t / retreating scale=1.0-0.05t; brightness=1.0-t.
-                for step in 1..=4u8 {
-                    let t = ease((step as f32) / 4.0);
-                    let scale = if advancing {
-                        1.0 + 0.05 * t
-                    } else if retreating {
-                        1.0 - 0.05 * t
-                    } else {
-                        1.0
-                    };
-                    let brightness = 1.0 - t;
-                    g.present_framebuffer_zoom(
-                        prev_fb.pixels(),
-                        prev_fb.width(),
-                        prev_fb.height(),
-                        scale,
-                        brightness,
-                    );
-                }
-                // 4 frames in (session.fb): advancing scale=0.95+0.05t / retreating scale=1.05-0.05t; brightness=t.
-                for step in 1..=4u8 {
-                    let t = ease((step as f32) / 4.0);
-                    let scale = if advancing {
-                        0.95 + 0.05 * t
-                    } else if retreating {
-                        1.05 - 0.05 * t
-                    } else {
-                        1.0
-                    };
-                    let brightness = t;
-                    g.present_framebuffer_zoom(
-                        session.fb.pixels(),
-                        session.fb.width(),
-                        session.fb.height(),
-                        scale,
-                        brightness,
-                    );
-                }
-                // Termina session.fb a 1.0 + dirty=false.
-                g.present_framebuffer(
-                    session.fb.pixels(),
-                    session.fb.width(),
-                    session.fb.height(),
-                    1.0,
-                );
-                session.state.dirty = false;
-            }
-        }
-
+        // Navegación entre vistas (Route): sin animación; el render normal
+        // presenta el cambio de forma instantánea. Systems↔Games/Settings/submenús.
         // El BaseOS puede repintar el bootlogo tarde durante el arranque.
         // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
         if !session.suspended
