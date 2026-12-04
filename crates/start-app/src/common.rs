@@ -17,6 +17,7 @@ use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
 use start_platform::Hal;
 use start_plugins::{AboutModule, ClockModule, ModuleCtx, Registry, SettingsModule};
+use start_ui::backdrop::list_general_backgrounds;
 use start_ui::{theme, Backdrops, CoverCache, Layout, POWER_ITEMS};
 
 /// A launch ready to be dispatched by the backend.
@@ -230,9 +231,29 @@ impl Session {
             settings.clock,
             settings.screen_timeout,
         );
+        // Fondos PNG disponibles: `<sdcard>/Wallpapers` o, en escritorio si no
+        // hay, `<sdcard>/assets/images/bg`; `.media/bg.png` va antepuesto.
+        let wallpaper_names = list_general_backgrounds(&paths.sdcard)
+            .iter()
+            .filter_map(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| name.to_string())
+            })
+            .collect::<Vec<_>>();
+        state.set_available_wallpapers(wallpaper_names);
+        // Restaurar la elección persistida, re-validando que el archivo sigue
+        // existiendo en disco (si no, `set_available_wallpapers` la limpia).
+        state.wallpaper = settings.wallpaper.clone();
+        state.set_available_wallpapers(state.available_wallpapers.clone());
         let fb = Framebuffer::new(config.ui.width, config.ui.height);
         let layout = Layout::new(fb.width(), fb.height());
-        let backdrops = Backdrops::load(&paths.sdcard, fb.width(), fb.height());
+        let backdrops = Backdrops::load_with_choice(
+            &paths.sdcard,
+            state.wallpaper.as_deref(),
+            fb.width(),
+            fb.height(),
+        );
         let cover_cache = CoverCache::none();
         let cover_lookup_key = None;
         let next_marquee_paint = None;
@@ -1377,9 +1398,20 @@ impl Session {
                 self.wifi_forget();
                 Outcome::None
             }
-            // Micro-paso 1: el efecto existe; la persistencia/ recarga de fondo
-            // se cablea aparte. No se silencia: se devuelve `Outcome::None`.
-            Effect::Wallpaper(_) => Outcome::None,
+            Effect::Wallpaper(choice) => {
+                // `AppState::handle_customize` ya sincroniza `state.wallpaper`.
+                self.state.wallpaper = choice.clone();
+                self.settings.wallpaper = choice.clone();
+                self.save_settings();
+                self.backdrops.reload_general(
+                    &self.paths.sdcard,
+                    choice.as_deref(),
+                    self.fb.width(),
+                    self.fb.height(),
+                );
+                self.state.dirty = true;
+                Outcome::None
+            }
         }
     }
 
@@ -2460,6 +2492,59 @@ mod tests {
 
         session.dispatch(Action::Left, now);
         assert_eq!(session.settings.screen_timeout, ScreenTimeout::OneMin);
+    }
+
+    #[test]
+    fn wallpaper_effect_updates_persists_and_survives_session_reload() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        // Un PNG en `Wallpapers` para que `foo.png` esté disponible; `sdcard`
+        // apunta a un tempdir escribible.
+        session.paths.sdcard = session.paths.userdata.clone();
+        let wallpapers = session.paths.sdcard.join("Wallpapers");
+        std::fs::create_dir_all(&wallpapers).unwrap();
+        std::fs::write(wallpapers.join("foo.png"), b"not-a-real-png").unwrap();
+        session
+            .state
+            .set_available_wallpapers(vec!["foo.png".into()]);
+
+        session.apply_effect(Effect::Wallpaper(Some("foo.png".into())), now);
+
+        // `settings.wallpaper` actualizado.
+        assert_eq!(session.settings.wallpaper, Some("foo.png".into()));
+        assert_eq!(session.state.wallpaper, Some("foo.png".into()));
+
+        // Persistido en `settings.toml`.
+        let settings_path = session.paths.userdata.join(UserSettings::FILE);
+        let raw = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(raw.contains("wallpaper = \"foo.png\""), "{raw}");
+        assert_eq!(
+            UserSettings::load(&session.paths.userdata)
+                .unwrap()
+                .wallpaper,
+            Some("foo.png".into())
+        );
+
+        // Sobrevive a recargar `Session` con el mismo userdata/sdcard.
+        let paths = session.paths.clone();
+        let mut config = Config::default();
+        config.paths.userdata = paths.userdata.clone();
+        let booted = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(MockHal::new()),
+            "test",
+        );
+        assert_eq!(booted.settings.wallpaper, Some("foo.png".into()));
+        assert_eq!(booted.state.wallpaper, Some("foo.png".into()));
+        assert!(booted
+            .state
+            .available_wallpapers
+            .iter()
+            .any(|name| name == "foo.png"));
     }
 
     #[test]

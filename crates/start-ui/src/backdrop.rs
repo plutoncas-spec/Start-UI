@@ -92,8 +92,28 @@ impl Backdrops {
 /// Todos los PNG de `<sdcard>/Wallpapers`, ordenados alfabéticamente por
 /// nombre de archivo; si existe `<sdcard>/.media/bg.png` y no está ya en la
 /// lista, va antepuesto. La extensión `.png` no distingue mayúsculas.
+///
+/// Soporte dual de carpeta: si `<sdcard>/Wallpapers` no tiene `.png` pero
+/// `<sdcard>/assets/images/bg` sí los tiene, se incluyen también esos `.png`
+/// (RG34XX prioriza `Wallpapers` y `.media/bg.png`; escritorio usa
+/// `assets/images/bg`).
 pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
-    let mut pngs: Vec<PathBuf> = match fs::read_dir(sdcard.join("Wallpapers")) {
+    let mut pngs = scan_pngs(&sdcard.join("Wallpapers"));
+    if pngs.is_empty() {
+        // Escritorio/PC sin `Wallpapers`: fondos del repo en `assets/images/bg`.
+        pngs = scan_pngs(&sdcard.join("assets").join("images").join("bg"));
+    }
+    pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let media = sdcard.join(".media").join("bg.png");
+    if media.is_file() && !pngs.iter().any(|existing| existing == &media) {
+        pngs.insert(0, media);
+    }
+    pngs
+}
+
+/// `.png` (case-insensitive) directamente dentro de `dir`, sin ordenar.
+fn scan_pngs(dir: &Path) -> Vec<PathBuf> {
+    match fs::read_dir(dir) {
         Ok(read_dir) => read_dir
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| {
@@ -105,13 +125,7 @@ pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
             })
             .collect(),
         Err(_) => Vec::new(),
-    };
-    pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    let media = sdcard.join(".media").join("bg.png");
-    if media.is_file() && !pngs.iter().any(|existing| existing == &media) {
-        pngs.insert(0, media);
     }
-    pngs
 }
 
 /// Fondo elegido: el archivo cuyo nombre coincide con `selected_name` dentro de
@@ -127,7 +141,7 @@ fn chosen_general_background(sdcard: &Path, selected_name: Option<&str>) -> Opti
             return Some(found.clone());
         }
     }
-    find_general_background(sdcard)
+    find_general_background(sdcard).or_else(|| list_general_backgrounds(sdcard).into_iter().next())
 }
 
 /// `<sdcard>/.media/bg.png`, then `Wallpapers/bg.png`, then the first PNG in
