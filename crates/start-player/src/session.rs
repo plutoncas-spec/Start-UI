@@ -735,6 +735,16 @@ pub fn run(
     // `apply_controller_devices` antes de `retro_load_game`: cores como
     // FCEUmm dejan los puertos de mando NULL hasta inicializar la máquina.
     let t_core = t0.elapsed();
+    // === Micro-paso 4: Fase A (entrada), 8 frames VSync 60 FPS, ANTES de RetroCore::load ===
+    if let Some(g) = gpu.as_mut() {
+        if let Some(ui_fb) = ui_frame.as_ref() {
+            for step in 1..=8u8 {
+                let brightness = 1.0 - crate::transition::ease((step as f32) / 8.0);
+                g.present_framebuffer(ui_fb.pixels(), ui_fb.width(), ui_fb.height(), brightness);
+            }
+        }
+        g.clear_all_black();
+    }
     let t0 = Instant::now();
     RetroCore::load(&mut core, &launch.rom)?;
     // Tras `retro_load_game` el core (FCEUmm) ya ejecutó `SET_CORE_OPTIONS_V2` y
@@ -898,7 +908,13 @@ pub fn run(
     let aspect = RetroCore::geometry(&core).aspect_ratio;
     if !pixels.is_empty() && fw > 0 && fh > 0 {
         if let Some(g) = gpu.as_mut() {
-            g.present(pixels, fw, fh, aspect);
+            // === Micro-paso 4: Fase B (entrada), 8 frames VSync 60 FPS ===
+            // Subir textura del juego a GPU en negro antes de animar.
+            g.present_with_active_shader(pixels, fw, fh, aspect, 0.0);
+            for step in 1..=8u8 {
+                let brightness = crate::transition::ease((step as f32) / 8.0);
+                g.present_with_active_shader(pixels, fw, fh, aspect, brightness);
+            }
         } else {
             crate::video::blit_frontend(
                 pixels,
