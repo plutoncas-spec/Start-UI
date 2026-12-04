@@ -38,6 +38,7 @@ pub enum Route {
     Systems,
     Games,
     AllGames,
+    Favorites,
     RecentGames,
     Customize,
     Settings,
@@ -502,6 +503,10 @@ pub struct AppState {
     pub allgame_sel: usize,
     pub allgame_scroll: usize,
     pub allgame_page: usize,
+    pub favorite_games: Vec<RecentGame>,
+    pub favorite_sel: usize,
+    pub favorite_scroll: usize,
+    pub favorite_page: usize,
     pub recent_games: Vec<RecentGame>,
     /// Valor mostrado/editado en `Customize` y aplicado en el próximo arranque.
     pub startup_screen: StartupScreen,
@@ -550,6 +555,10 @@ impl AppState {
             allgame_sel: 0,
             allgame_scroll: 0,
             allgame_page: 1,
+            favorite_games: Vec::new(),
+            favorite_sel: 0,
+            favorite_scroll: 0,
+            favorite_page: 1,
             recent_games: Vec::new(),
             startup_screen: StartupScreen::Systems,
             customize_sel: 0,
@@ -568,6 +577,16 @@ impl AppState {
             marquee_started: None,
             power_modal: None,
         }
+    }
+
+    /// Crea el estado y carga favoritos desde `favorites.json` en `userdata_dir`.
+    ///
+    /// Un archivo ausente, vacío o inválido produce una lista vacía. Los recientes
+    /// siguen cargándose por el camino actual de `start-app`.
+    pub fn new_with_userdata(status: PlatformSnapshot, userdata_dir: &Path) -> Self {
+        let mut state = Self::new(status);
+        state.favorite_games = Self::load_favorites(userdata_dir);
+        state
     }
 
     pub fn selected_system<'a>(&self, catalog: &'a Catalog) -> Option<&'a System> {
@@ -687,12 +706,171 @@ impl AppState {
     pub fn can_open_menu(&self) -> bool {
         matches!(
             self.route,
-            Route::Systems | Route::Games | Route::AllGames | Route::RecentGames
+            Route::Systems | Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
         )
     }
 
     pub fn is_text_input_route(&self) -> bool {
         matches!(self.route, Route::WifiPassword)
+    }
+
+    /// Nombre del archivo JSON de favoritos dentro del directorio `userdata`.
+    pub fn favorites_file() -> &'static str {
+        "favorites.json"
+    }
+
+    pub fn is_favorite(&self, system_id: &str, rom_path: &Path) -> bool {
+        self.favorite_games
+            .iter()
+            .any(|g| g.system_tag == system_id && g.rom_path.as_path() == rom_path)
+    }
+
+    /// Añade al inicio si no estaba o elimina si ya estaba.
+    ///
+    /// Devuelve `true` si el elemento quedó añadido. Ajusta selección y scroll
+    /// para que no apunten fuera de la lista y normaliza la ruta del carrusel.
+    pub fn toggle_favorite(&mut self, item: RecentGame) -> bool {
+        let system_tag = item.system_tag.as_str();
+        let rom_path = item.rom_path.as_path();
+        if let Some(index) = self
+            .favorite_games
+            .iter()
+            .position(|g| g.system_tag == system_tag && g.rom_path.as_path() == rom_path)
+        {
+            self.favorite_games.remove(index);
+            self.clamp_favorites();
+            self.normalize_carousel_route();
+            false
+        } else {
+            self.favorite_games.insert(0, item);
+            self.favorite_sel = 0;
+            self.favorite_scroll = 0;
+            true
+        }
+    }
+
+    pub fn remove_selected_favorite(&mut self) {
+        if self.favorite_sel < self.favorite_games.len() {
+            self.favorite_games.remove(self.favorite_sel);
+            self.clamp_favorites();
+            self.normalize_carousel_route();
+        }
+    }
+
+    pub fn clear_favorites(&mut self) {
+        self.favorite_games.clear();
+        self.favorite_sel = 0;
+        self.favorite_scroll = 0;
+        self.favorite_page = 1;
+        self.normalize_carousel_route();
+    }
+
+    pub fn save_favorites(&self, userdata_dir: &Path) -> std::io::Result<()> {
+        #[derive(Serialize)]
+        struct Wrap<'a> {
+            games: &'a [RecentGame],
+        }
+        let text = serde_json::to_string_pretty(&Wrap {
+            games: &self.favorite_games,
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let path = userdata_dir.join(Self::favorites_file());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, text)
+    }
+
+    /// Carga favoritos desde `favorites.json`. Archivo ausente, vacío o inválido
+    /// produce lista vacía. Se aceptan `{"games":[...]}`, `{"favorites":[...]}`
+    /// o un array JSON directo.
+    pub fn load_favorites(dir: &Path) -> Vec<RecentGame> {
+        let path = dir.join(Self::favorites_file());
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+
+        #[derive(Deserialize, Default)]
+        struct Wrap {
+            #[serde(default)]
+            games: Vec<RecentGame>,
+            #[serde(default)]
+            favorites: Vec<RecentGame>,
+        }
+
+        if let Ok(wrap) = serde_json::from_str::<Wrap>(&text) {
+            return if !wrap.games.is_empty() {
+                wrap.games
+            } else {
+                wrap.favorites
+            };
+        }
+
+        if let Ok(games) = serde_json::from_str::<Vec<RecentGame>>(&text) {
+            return games;
+        }
+
+        Vec::new()
+    }
+
+    /// Carrusel principal en orden fijo; oculta pestañas vacías.
+    pub fn carousel_routes(&self) -> Vec<Route> {
+        let mut routes = vec![Route::Systems, Route::AllGames];
+        if !self.favorite_games.is_empty() {
+            routes.push(Route::Favorites);
+        }
+        if !self.recent_games.is_empty() {
+            routes.push(Route::RecentGames);
+        }
+        routes
+    }
+
+    pub fn is_carousel_route(route: Route) -> bool {
+        matches!(
+            route,
+            Route::Systems | Route::AllGames | Route::Favorites | Route::RecentGames
+        )
+    }
+
+    /// Si la pestaña activa desaparece porque su lista quedó vacía, vuelve a la
+    /// pestaña válida anterior del carrusel.
+    pub fn normalize_carousel_route(&mut self) {
+        let invalid = match self.route {
+            Route::Favorites if self.favorite_games.is_empty() => Route::Favorites,
+            Route::RecentGames if self.recent_games.is_empty() => Route::RecentGames,
+            _ => return,
+        };
+        let invalid_pos = match invalid {
+            Route::Favorites => 2,
+            Route::RecentGames => 3,
+            _ => return,
+        };
+        let routes = self.carousel_routes();
+        self.route = routes
+            .iter()
+            .take(invalid_pos)
+            .next_back()
+            .copied()
+            .unwrap_or(Route::Systems);
+    }
+
+    fn clamp_favorites(&mut self) {
+        if self.favorite_games.is_empty() {
+            self.favorite_sel = 0;
+            self.favorite_scroll = 0;
+        } else {
+            self.favorite_sel = self.favorite_sel.min(self.favorite_games.len() - 1);
+            if self.favorite_scroll > self.favorite_sel {
+                self.favorite_scroll = self.favorite_sel;
+            }
+            let max_scroll = self.favorite_games.len().saturating_sub(1);
+            if self.favorite_scroll > max_scroll {
+                self.favorite_scroll = max_scroll;
+            }
+        }
     }
 
     pub fn push_recent(&mut self, system_tag: &str, rom_path: &Path, name: &str) {
@@ -832,6 +1010,7 @@ impl AppState {
             Route::Systems => self.handle_systems(action, catalog, now),
             Route::Games => self.handle_games(action, catalog),
             Route::AllGames => self.handle_all_games(action, catalog),
+            Route::Favorites => self.handle_favorites(action),
             Route::RecentGames => self.handle_recent(action),
             Route::Customize => self.handle_customize(action),
             Route::Wifi => self.handle_wifi(action),
@@ -1031,6 +1210,45 @@ impl AppState {
             }
             Action::Confirm => {
                 if self.selected_all_game(catalog).is_some() {
+                    Effect::Launch
+                } else {
+                    Effect::None
+                }
+            }
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => {
+                if self.can_open_menu() {
+                    Effect::Route(Route::Menu)
+                } else {
+                    Effect::None
+                }
+            }
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
+    fn handle_favorites(&mut self, action: Action) -> Effect {
+        let count = self.favorite_games.len();
+        match action {
+            Action::Up => {
+                self.move_favorite(-1, count);
+                Effect::None
+            }
+            Action::Down => {
+                self.move_favorite(1, count);
+                Effect::None
+            }
+            Action::L1 => {
+                self.move_favorite_page(-1, count);
+                Effect::None
+            }
+            Action::R1 => {
+                self.move_favorite_page(1, count);
+                Effect::None
+            }
+            Action::Confirm => {
+                if count > 0 {
                     Effect::Launch
                 } else {
                     Effect::None
@@ -1336,6 +1554,22 @@ impl AppState {
         self.marquee_started = None;
     }
 
+    fn move_favorite(&mut self, delta: i32, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.favorite_sel = wrap(self.favorite_sel, delta, count);
+    }
+
+    fn move_favorite_page(&mut self, delta: i32, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let page = self.favorite_page.max(1) as i32;
+        let next = self.favorite_sel as i32 + delta * page;
+        self.favorite_sel = next.clamp(0, count as i32 - 1) as usize;
+    }
+
     fn move_recent(&mut self, delta: i32, count: usize) {
         if count == 0 {
             return;
@@ -1361,6 +1595,7 @@ impl AppState {
         self.game_page = game_rows.max(1);
         self.recent_page = game_rows.max(1);
         self.allgame_page = game_rows.max(1);
+        self.favorite_page = game_rows.max(1);
         if catalog.systems.is_empty() {
             self.system_sel = 0;
             self.system_scroll = 0;
@@ -1378,6 +1613,15 @@ impl AppState {
                 self.game_sel = self.game_sel.min(games - 1);
                 self.game_scroll = scroll_to(self.game_sel, self.game_scroll, game_rows);
             }
+        }
+
+        let favorites = self.favorite_games.len();
+        if favorites == 0 {
+            self.favorite_sel = 0;
+            self.favorite_scroll = 0;
+        } else {
+            self.favorite_sel = self.favorite_sel.min(favorites - 1);
+            self.favorite_scroll = scroll_to(self.favorite_sel, self.favorite_scroll, game_rows);
         }
 
         let recents = self.recent_games.len();
@@ -1902,6 +2146,119 @@ mod tests {
         assert_eq!(state.customize_sel, 2);
         state.handle(Action::Down, &catalog, now);
         assert_eq!(state.customize_sel, 3);
+    }
+
+    #[test]
+    fn carousel_routes_order_and_hides_empty_favorites_and_recents() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        let favorite = RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("/roms/NES/favorite.rom"),
+            name: "Favorite".into(),
+        };
+        let recent = RecentGame {
+            system_tag: "SNES".into(),
+            rom_path: PathBuf::from("/roms/SNES/recent.rom"),
+            name: "Recent".into(),
+        };
+
+        assert_eq!(
+            state.carousel_routes(),
+            vec![Route::Systems, Route::AllGames]
+        );
+
+        state.favorite_games.push(favorite.clone());
+        assert_eq!(
+            state.carousel_routes(),
+            vec![Route::Systems, Route::AllGames, Route::Favorites]
+        );
+
+        state.favorite_games.clear();
+        state.recent_games.push(recent.clone());
+        assert_eq!(
+            state.carousel_routes(),
+            vec![Route::Systems, Route::AllGames, Route::RecentGames]
+        );
+
+        state.favorite_games.push(favorite);
+        assert_eq!(
+            state.carousel_routes(),
+            vec![
+                Route::Systems,
+                Route::AllGames,
+                Route::Favorites,
+                Route::RecentGames,
+            ]
+        );
+
+        assert!(AppState::is_carousel_route(Route::Systems));
+        assert!(AppState::is_carousel_route(Route::AllGames));
+        assert!(AppState::is_carousel_route(Route::Favorites));
+        assert!(AppState::is_carousel_route(Route::RecentGames));
+        assert!(!AppState::is_carousel_route(Route::Menu));
+        assert!(!AppState::is_carousel_route(Route::Games));
+    }
+
+    #[test]
+    fn normalize_carousel_route_returns_to_previous_valid_tab_when_list_empty() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::Favorites;
+        state.favorite_games.clear();
+        state.normalize_carousel_route();
+        assert_eq!(state.route, Route::AllGames);
+
+        state.route = Route::RecentGames;
+        state.recent_games.clear();
+        state.normalize_carousel_route();
+        assert_eq!(state.route, Route::AllGames);
+
+        state.route = Route::Favorites;
+        state.favorite_games.push(RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("/roms/NES/favorite.rom"),
+            name: "Favorite".into(),
+        });
+        state.normalize_carousel_route();
+        assert_eq!(state.route, Route::Favorites);
+
+        state.favorite_games.clear();
+        state.normalize_carousel_route();
+        assert_eq!(state.route, Route::AllGames);
+    }
+
+    #[test]
+    fn all_games_is_sorted_a_to_z_case_insensitive_across_systems() {
+        let mut catalog = Catalog::default();
+        for (name, tag, games) in [
+            ("Nintendo (NES)", "NES", &["zeta", "Alpha"][..]),
+            ("Super Nintendo (SNES)", "SNES", &["Beta", "apple"][..]),
+            ("Game Boy (GB)", "GB", &["ALPHA"][..]),
+        ] {
+            catalog.systems.push(System {
+                name: name.into(),
+                tag: tag.into(),
+                dir: PathBuf::from(name),
+                games: games
+                    .iter()
+                    .map(|game| Game {
+                        name: (*game).into(),
+                        path: PathBuf::from(format!("{name}/{game}.rom")),
+                    })
+                    .collect(),
+            });
+        }
+
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::AllGames;
+        let mut names = Vec::new();
+        for sel in 0..catalog.total_games() {
+            state.allgame_sel = sel;
+            let (_, game) = state.selected_all_game(&catalog).unwrap();
+            names.push(game.name.clone());
+        }
+
+        assert_eq!(names, ["ALPHA", "Alpha", "apple", "Beta", "zeta"]);
+        assert_eq!(names.len(), catalog.total_games());
     }
 
     #[test]
