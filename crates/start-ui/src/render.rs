@@ -1456,14 +1456,7 @@ fn draw_header(
         .min(layout.width - HEADER_STATUS_CELL - x)
         .min((status_left_x(text, layout.width, &state.status, state.clock) - x).max(0));
     if AppState::is_carousel_route(state.route) {
-        draw_carousel_indicator(
-            fb,
-            text,
-            state,
-            x,
-            y + (text.line_height(title_style) - text.line_height(TextStyle::Small)) / 2,
-            cell_w,
-        );
+        draw_carousel_indicator(fb, text, state, x, y, cell_w);
     } else {
         let full_w = text.measure(title_style, title);
 
@@ -1508,7 +1501,7 @@ fn draw_header(
     );
 }
 
-/// Pestañas minimalistas del carrusel principal; solo rutas activas.
+/// Título limpio de la única pestaña activa del carrusel principal.
 fn draw_carousel_indicator(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -1517,39 +1510,16 @@ fn draw_carousel_indicator(
     y: i32,
     max_w: i32,
 ) {
-    let routes = state.carousel_routes();
-    let style = TextStyle::Small;
-    let separator = " | ";
-    let separator_w = text.measure(style, separator);
-    let right = x + max_w.max(0);
-    let mut cursor = x;
-
-    for (index, route) in routes.iter().enumerate() {
-        let label = carousel_tab_label(*route);
-        let label_w = text.measure(style, label);
-        if index > 0 {
-            if cursor + separator_w > right {
-                break;
-            }
-            text.draw(fb, style, cursor, y, separator, theme::MUTED);
-            cursor += separator_w;
-        }
-        if cursor >= right {
-            break;
-        }
-        let available = (right - cursor).max(0);
-        let color = if *route == state.route {
-            theme::SELECTED
-        } else {
-            theme::MUTED
-        };
-        if *route == state.route {
-            text.draw_selected(fb, style, cursor, y, label, color);
-        } else {
-            text.draw_truncated(fb, style, cursor, y, available, label, color);
-        }
-        cursor += label_w;
-    }
+    let label = carousel_tab_label(state.route);
+    text.draw_truncated(
+        fb,
+        TextStyle::Title,
+        x,
+        y,
+        max_w.max(0),
+        label,
+        theme::HEADER,
+    );
 }
 
 fn carousel_tab_label(route: Route) -> &'static str {
@@ -3263,6 +3233,14 @@ mod tests {
             false,
             Instant::now(),
         );
+    }
+
+    #[test]
+    fn carousel_header_uses_only_the_active_title() {
+        assert_eq!(carousel_tab_label(Route::Systems), "Systems");
+        assert_eq!(carousel_tab_label(Route::AllGames), "All Games");
+        assert_eq!(carousel_tab_label(Route::Favorites), "Favorites");
+        assert_eq!(carousel_tab_label(Route::RecentGames), "Recents");
     }
 
     #[test]
