@@ -136,6 +136,7 @@ pub struct Gpu {
     u_tex: GLint,
     u_effect: GLint,
     u_temp: GLint,
+    u_bright: GLint,
     /// -1.0 = warm, 0.0 = neutral, 1.0 = cool.
     temp: f32,
     /// Modo de escalado elegido en `Frontend` (1 = Aspect, el histórico).
@@ -493,7 +494,7 @@ impl Gpu {
             );
 
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
-            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uEffect;uniform float uTemp;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=c.bgr;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*warm-0.12*cool,1.0-0.05*abs(uTemp),1.0-0.18*warm+0.15*cool);rgb=rgb*max(tint,vec3(0.0));gl_FragColor=vec4(clamp(rgb,0.0,1.0),1.0);}\0";
+            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uEffect;uniform float uTemp;uniform float uBright;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=c.bgr;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*warm-0.12*cool,1.0-0.05*abs(uTemp),1.0-0.18*warm+0.15*cool);rgb=rgb*max(tint,vec3(0.0));gl_FragColor=vec4(clamp(rgb*uBright,0.0,1.0),1.0);}\0";
             let prog = make_prog(
                 gl_create_shader,
                 gl_shader_source,
@@ -576,6 +577,7 @@ impl Gpu {
                 u_tex,
                 u_effect,
                 u_temp,
+                u_bright,
                 // no-op: clean shader, no color vars
                 temp: 0.0,
                 front_scaling: 1,
@@ -1524,9 +1526,10 @@ impl Gpu {
                     src.as_ptr().cast(),
                 );
             }
-            // shader limpio: solo temperatura multiplicativa `uTemp`.
-            // `uTex` (sampler2D) NO se sobrescribe con floats; brillo/fósforo neutros.
-            let _ = (brightness, phosphor);
+            // shader limpio: temperatura multiplicativa `uTemp` + brillo `uBright`.
+            // `uTex` (sampler2D) NO se sobrescribe con floats; `phosphor` sigue siendo no-op.
+            let _ = phosphor;
+            (self.gl_uniform1f)(self.u_bright, brightness.clamp(0.0, 1.5));
             (self.gl_uniform1f)(self.u_temp, self.temp);
             (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
             let fw = self.w as f32;
@@ -1565,6 +1568,40 @@ impl Gpu {
             }
             (self.egl_swap_buffers)(self.display, self.surface);
         }
+    }
+
+    /// Limpia el viewport con negro puro (0.0,0.0,0.0,1.0) y hace dos
+    /// `eglSwapBuffers` para dejar el swapchain negro limpio (sin restos de
+    /// la UI anterior en el back-buffer). No cierra EGL.
+    #[allow(dead_code)]
+    pub fn clear_all_black(&mut self) {
+        unsafe {
+            (self.gl_viewport)(0, 0, self.w as GLsizei, self.h as GLsizei);
+            (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
+            (self.gl_clear)(GL_COLOR_BUFFER_BIT);
+            (self.egl_swap_buffers)(self.display, self.surface);
+            // Segundo swap: asegurar que ambos buffers del swapchain queden negros.
+            (self.gl_clear)(GL_COLOR_BUFFER_BIT);
+            (self.egl_swap_buffers)(self.display, self.surface);
+        }
+    }
+
+    /// Presenta `pixels` (`0x00RRGGBB`, `sw`×`sh`) a pantalla completa
+    /// (0.0, 0.0, `self.w`, `self.h`) con `brightness` real (`uBright`,
+    /// clamp 0.0..=1.5; 1.0 = sin cambio). Sube con `glTexSubImage2D`
+    /// `GL_RGBA` + `GL_UNSIGNED_BYTE`; shader hace swap `c.bgr`.
+    #[allow(dead_code)]
+    pub fn present_framebuffer(&mut self, pixels: &[u32], sw: u32, sh: u32, brightness: f32) {
+        self.present_scaled_bright(
+            pixels,
+            sw,
+            sh,
+            0.0,
+            0.0,
+            self.w as f32,
+            self.h as f32,
+            brightness.clamp(0.0, 1.5),
+        );
     }
 
     pub fn close(&mut self) {
