@@ -32,10 +32,20 @@ pub fn run(
     );
     session.apply_startup_screen();
 
+    // Motor gráfico unificado: abrir EGL/GLESv2 una sola vez y prestarlo a
+    // start-player; FbdevPresenter se conserva como fallback. `gpu.is_some()`
+    // usa `(g.w, g.h)`; si `gpu.is_none()`, dimensiones de FbdevPresenter.
+    let mut gpu = start_player::gpu::Gpu::open().ok();
     let mut presenter = Some(FbdevPresenter::open()?);
     {
-        let current = presenter.as_ref().unwrap();
-        session.resize(current.width(), current.height());
+        let (w, h) = if let Some(g) = gpu.as_ref() {
+            (g.w, g.h)
+        } else if let Some(p) = presenter.as_ref() {
+            (p.width(), p.height())
+        } else {
+            (720, 480)
+        };
+        session.resize(w, h);
     }
 
     // Session::new has already decoded bg.png and scanned the catalog, so the
@@ -151,9 +161,7 @@ pub fn run(
                     userdata: session.paths.userdata.clone(),
                 };
                 let ui_frame = session.fb.clone();
-                if let Some(p) = presenter.as_mut() {
-                    p.clear_all_black();
-                }
+                // `gpu` prestado; NO se llama a `p.clear_all_black()`.
                 // El modificador M pertenece al juego mientras éste corre:
                 // no heredamos su estado al entrar ni al volver.
                 session.reset_menu_modifier();
@@ -163,6 +171,7 @@ pub fn run(
                     &mut presenter,
                     &mut input,
                     Some(ui_frame),
+                    &mut gpu,
                 ) {
                     Ok(()) => {
                         session.reset_menu_modifier();
@@ -170,8 +179,10 @@ pub fn run(
                             p.resync();
                         }
                         session.resync();
+                        // Resetear last_input_at; dibujar; presentar vía `present`.
+                        session.last_input_at = Instant::now();
                         session.draw(Instant::now());
-                        present(&mut presenter, &session.fb)?;
+                        present(&mut gpu, &mut presenter, &session.fb)?;
                         session.state.dirty = false;
                     }
                     Err(error) => {
@@ -182,8 +193,9 @@ pub fn run(
                         log::error!("start-player failed: {error}");
                         session.launch_failed(&error.to_string(), now);
                         session.resync();
+                        session.last_input_at = Instant::now();
                         session.draw(Instant::now());
-                        present(&mut presenter, &session.fb)?;
+                        present(&mut gpu, &mut presenter, &session.fb)?;
                         session.state.dirty = false;
                     }
                 }
@@ -200,7 +212,7 @@ pub fn run(
                 || session.state.osd.visible(now).is_some())
         {
             session.draw(now);
-            present(&mut presenter, &session.fb)?;
+            present(&mut gpu, &mut presenter, &session.fb)?;
             session.state.dirty = false;
         }
 
@@ -233,9 +245,21 @@ fn resolve_auto_resume(session: &Session) -> Option<LaunchRequest> {
     })
 }
 fn present(
+    gpu: &mut Option<start_player::gpu::Gpu>,
     presenter: &mut Option<FbdevPresenter>,
     framebuffer: &Framebuffer,
 ) -> Result<(), Box<dyn Error>> {
+    if let Some(g) = gpu.as_mut() {
+        // Motor unificado: presentar por GPU a pantalla completa, brillo 1.0.
+        g.present_framebuffer(
+            framebuffer.pixels(),
+            framebuffer.width(),
+            framebuffer.height(),
+            1.0,
+        );
+        return Ok(());
+    }
+    // Fallback: FbdevPresenter cuando `gpu.is_none()`.
     if let Some(presenter) = presenter.as_mut() {
         presenter.present(framebuffer)?;
     }

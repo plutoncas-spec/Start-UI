@@ -84,7 +84,7 @@ pub struct Session {
     pub suspended: bool,
     pub power_down_at_suspend: bool,
     /// Any button press restarts the `Screen Timeout` inactivity timer.
-    last_input_at: Instant,
+    pub(crate) last_input_at: Instant,
     /// M is a modifier: a short press opens Menu, M+D-pad adjusts OSD levels.
     pub menu_held: bool,
     pub menu_combo_used: bool,

@@ -660,6 +660,7 @@ pub fn run(
     presenter: &mut Option<FbdevPresenter>,
     input: &mut Option<EvdevInput>,
     ui_frame: Option<start_gfx::Framebuffer>,
+    gpu: &mut Option<crate::gpu::Gpu>,
 ) -> PlayerResult<()> {
     let t_boot = Instant::now();
     let caps = input
@@ -790,12 +791,12 @@ pub fn run(
     let dot_text = TextRenderer::start_font().ok();
     let mut game_frame = start_gfx::Framebuffer::new(width, height);
     let t0 = Instant::now();
-    let mut gpu = crate::gpu::Gpu::open().ok();
-    if let Some(g) = &mut gpu {
+    // `gpu` viene prestado desde start-app; NO se abre ni se cierra aquí.
+    if let Some(g) = gpu.as_mut() {
         g.set_color_temperature(launch.color_temperature);
     }
     let t_gpu = t0.elapsed();
-    if let Some(g) = &gpu {
+    if let Some(g) = gpu.as_ref() {
         eprintln!("start-player: gpu {}x{}", g.w, g.h);
     } else {
         eprintln!("start-player: gpu unavailable, using fbdev cpu");
@@ -830,8 +831,8 @@ pub fn run(
     ui.shaders = loaded.0.shaders;
     reload_shader_preset(&mut ui, &sdcard, system_path.as_deref());
     ui.options.loaded_from = loaded.1;
-    apply_frontend_live(&ui.frontend, &mut gpu);
-    apply_shader_live(&ui, &mut gpu, true);
+    apply_frontend_live(&ui.frontend, gpu);
+    apply_shader_live(&ui, gpu, true);
     core.apply_controller_devices();
     if resumed {
         ui.set_message("Reanudado", Instant::now());
@@ -859,7 +860,6 @@ pub fn run(
     let sdcard_root = sdcard.clone();
     let mut power_held_since: Option<Instant> = None;
     let mut power_modal_triggered = false;
-    let mut power_return_menu = false;
     // `M` es modificador: suelto abre el menú; con otro botón ejecuta un atajo.
     let mut combos = ComboEngine::new(ui.shortcuts.clone());
     // Un solo `swap` por ciclo del Pacer: FF ejecuta varios `retro_run` antes
@@ -897,7 +897,7 @@ pub fn run(
     }
     let aspect = RetroCore::geometry(&core).aspect_ratio;
     if !pixels.is_empty() && fw > 0 && fh > 0 {
-        if let Some(g) = &mut gpu {
+        if let Some(g) = gpu.as_mut() {
             g.present(pixels, fw, fh, aspect);
         } else {
             crate::video::blit_frontend(
@@ -913,7 +913,7 @@ pub fn run(
                 device.present(&game_frame)?;
             }
         }
-    } else if let Some(g) = &mut gpu {
+    } else if let Some(g) = gpu.as_mut() {
         // Sin frame de core: mantener negro (GPU ya limpió buffers en open).
         let black = [0u32; 4];
         g.present(&black, 2, 2, 3.0 / 2.0);
@@ -969,9 +969,7 @@ pub fn run(
                 if let Err(error) = core.start_audio() {
                     eprintln!("start-player: audio restart after wake failed: {error}");
                 }
-                if let Ok(g) = crate::gpu::Gpu::open() {
-                    gpu = Some(g);
-                }
+                // `gpu` prestado: no se reabre (lo gestiona start-app).
                 eprintln!("start-player: Power woke the console; audio and core resumed");
             } else {
                 std::thread::sleep(Duration::from_millis(16));
@@ -1023,9 +1021,7 @@ pub fn run(
                             combos.clear();
                             repeat = None;
                             core.set_input(0, ButtonMask::default());
-                            if !power_return_menu {
-                                gpu = crate::gpu::Gpu::open().ok();
-                            }
+                            // `gpu` prestado: no se reabre.
                         }
                         _ => {}
                     }
@@ -1067,7 +1063,7 @@ pub fn run(
                     &mut pad,
                     &mut core,
                     &store,
-                    &mut gpu,
+                    gpu,
                     &launch.userdata,
                     &sdcard_root,
                     &launch.system,
@@ -1183,7 +1179,7 @@ pub fn run(
                         &mut pad,
                         now,
                         &options_ctx,
-                        &mut gpu,
+                        gpu,
                         &mut core,
                         &mut combos,
                         &sdcard_root,
@@ -1204,7 +1200,7 @@ pub fn run(
                     &sdcard_root,
                     &system_tag,
                     &options_ctx,
-                    &mut gpu,
+                    gpu,
                     &mut combos,
                     &mut ff,
                     &cheat_defaults,
@@ -1232,9 +1228,7 @@ pub fn run(
             combos.clear();
             repeat = None;
             core.stop_audio();
-            if let Some(mut g) = gpu.take() {
-                g.close();
-            }
+            // `gpu` prestado: no se cierra entre menú/juego.
             unsafe {
                 libc::sync();
             }
@@ -1256,9 +1250,7 @@ pub fn run(
                     if let Err(error) = core.start_audio() {
                         eprintln!("start-player: audio restart after wake failed: {error}");
                     }
-                    if let Ok(g) = crate::gpu::Gpu::open() {
-                        gpu = Some(g);
-                    }
+                    // `gpu` prestado: no se reabre.
                     eprintln!("start-player: resumed from hardware sleep; Power release ignored");
                     continue 'main;
                 }
@@ -1269,9 +1261,7 @@ pub fn run(
                     if let Err(error) = core.start_audio() {
                         eprintln!("start-player: audio restart after failed suspend: {error}");
                     }
-                    if let Ok(g) = crate::gpu::Gpu::open() {
-                        gpu = Some(g);
-                    }
+                    // `gpu` prestado: no se reabre.
                 }
             }
         }
@@ -1332,7 +1322,7 @@ pub fn run(
                         ShortcutAction::TemperatureDown => Button::Left,
                         _ => active.button,
                     };
-                    apply_menu_combo(&mut ui, fake, now, &launch.userdata, &mut gpu);
+                    apply_menu_combo(&mut ui, fake, now, &launch.userdata, gpu);
                 } else if ui.menu && !ui.capturing {
                     let quit = if ui.controls_mode {
                         handle_controls_action(
@@ -1350,7 +1340,7 @@ pub fn run(
                             &mut pad,
                             now,
                             &options_ctx,
-                            &mut gpu,
+                            gpu,
                             &mut core,
                             &mut combos,
                             &sdcard_root,
@@ -1369,7 +1359,7 @@ pub fn run(
                             &sdcard_root,
                             &system_tag,
                             &options_ctx,
-                            &mut gpu,
+                            gpu,
                             &mut combos,
                             &mut ff,
                             &cheat_defaults,
@@ -1403,10 +1393,7 @@ pub fn run(
                 ui.screen_timeout = prefs.screen_timeout;
                 ui.last_input_at = now;
                 // Fase 1: sin autosave en apertura de menú; sólo suspensión síncrona.
-                if let Some(g) = &mut gpu {
-                    g.close();
-                    gpu = None;
-                }
+                // `gpu` prestado: NO se cierra; el menú in-game dibuja sobre game_frame CPU.
             }
             ui.menu = !ui.menu;
             ui.settings_mode = false;
@@ -1417,8 +1404,7 @@ pub fn run(
             combos.clear();
             core.set_input(0, ButtonMask::default());
             if !ui.menu {
-                // Reabrir GPU al volver al juego.
-                gpu = crate::gpu::Gpu::open().ok();
+                // `gpu` prestado: NO se reabre; sigue activa.
             }
         }
 
@@ -1436,7 +1422,6 @@ pub fn run(
             if now.duration_since(since) >= POWER_HOLD {
                 power_held_since = None;
                 power_modal_triggered = true;
-                power_return_menu = ui.menu;
                 if !ui.menu {
                     // Congelar el frame actual para dibujar el modal encima.
                     let (pixels, fw, fh) = RetroCore::video(&core);
@@ -1450,9 +1435,7 @@ pub fn run(
                         &mut game_frame,
                     );
                     ui.menu_backdrop = game_frame.pixels().to_vec();
-                    if let Some(mut g) = gpu.take() {
-                        g.close();
-                    }
+                    // `gpu` prestado: no se cierra.
                 }
                 ui.power_modal = Some(0);
                 ui.power_countdown = countdown_for(PowerChoice::PowerOff, now);
@@ -1667,7 +1650,16 @@ pub fn run(
                 start_ui::draw_osd(&mut game_frame, &layout, kind, value);
             }
             game_frame.apply_color_temperature(ui.status.color_temperature);
-            if let Some(device) = presenter.as_mut() {
+            // Menú in-game dibuja sobre game_frame CPU; `gpu` no se cierra.
+            if let Some(g) = gpu.as_mut() {
+                g.present_framebuffer(
+                    game_frame.pixels(),
+                    game_frame.width(),
+                    game_frame.height(),
+                    1.0,
+                );
+            } else if let Some(device) = presenter.as_mut() {
+                // Fallback fbdev si `gpu.is_none()`.
                 device.present(&game_frame)?;
             }
             std::thread::sleep(Duration::from_millis(16));
@@ -1712,7 +1704,7 @@ pub fn run(
                 persist_settings_dirty(&mut ui, &launch.userdata);
             }
             let osd = ui.osd.visible(now);
-            if let Some(g) = &mut gpu {
+            if let Some(g) = gpu.as_mut() {
                 g.set_color_temperature(ui.status.color_temperature);
                 if let Some((kind, value)) = osd {
                     // Fase 4: composición del OSD en GPU sin doble escalado.
@@ -1859,9 +1851,12 @@ pub fn run(
         }
     }
 
-    // Salida directa: cerrar GPU y devolver fbdev a UI sin transiciones.
-    if let Some(mut g) = gpu {
-        g.close();
+    // Salida directa: NO cerrar GPU (`gpu` prestado); presentar ui_frame y
+    // devolver `&mut gpu` intacto. Fallback fbdev si `gpu.is_none()`.
+    if let Some(g) = gpu.as_mut() {
+        if let Some(to_ui) = ui_frame.as_ref() {
+            g.present_framebuffer(to_ui.pixels(), to_ui.width(), to_ui.height(), 1.0);
+        }
     }
     if let Some(device) = presenter.as_mut() {
         device.resync();
