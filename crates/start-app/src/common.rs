@@ -821,14 +821,6 @@ impl Session {
             }
             return Outcome::None;
         }
-        // Y en Systems: acceso directo a Recent Games. Se reinicia el cursor
-        // como al abrirlo desde Menu y se apila Systems para que B vuelva ahí.
-        if button == Button::Y && self.state.route == Route::Systems {
-            self.state.recent_sel = 0;
-            self.state.recent_scroll = 0;
-            let effect = self.state.apply_effect(Effect::Route(Route::RecentGames));
-            return self.apply_effect(effect, now);
-        }
         // Select es modificador global (no abre Menu/Settings).
         if button == Button::Select {
             return Outcome::None;
@@ -2012,27 +2004,18 @@ mod tests {
     }
 
     #[test]
-    fn y_opens_recent_games_from_systems_and_b_is_noop() {
+    fn y_on_systems_no_longer_opens_recent_games() {
         let (_dir, mut session) = session();
         let now = Instant::now();
         session.state.recent_sel = 4;
         session.state.recent_scroll = 3;
 
+        // `Y RECENT` removido en Systems + bloque `Button::Y` obsoleto removido:
+        // ya no abre `Route::RecentGames`; el cursor de recientes no se reinicia.
         session.dispatch_press(Button::Y, now);
-        assert_eq!(session.state.route, Route::RecentGames);
-        assert_eq!(session.state.recent_sel, 0);
-        assert_eq!(session.state.recent_scroll, 0);
-        assert_eq!(
-            session.state.nav_stack.last().unwrap().route,
-            Route::Systems
-        );
-
-        session.dispatch_press(Button::B, now);
-        assert_eq!(session.state.route, Route::RecentGames);
-        assert_eq!(
-            session.state.nav_stack.last().unwrap().route,
-            Route::Systems
-        );
+        assert_ne!(session.state.route, Route::RecentGames);
+        assert_eq!(session.state.recent_sel, 4);
+        assert_eq!(session.state.recent_scroll, 3);
     }
 
     #[test]

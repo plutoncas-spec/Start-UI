@@ -69,10 +69,9 @@ const HINT_KEY_ACTION_GAP: i32 = 8;
 const HINT_SIDE_MARGIN: i32 = 16;
 /// Invisible four-cell grid shared by every bottom hint bar.
 const HINT_CELLS: i32 = 4;
-/// `LR` medallion: compact continuous pill. `L`/`R` are joined
-/// `LR_PAIR_SQUEEZE` px closer than two full `BADGE_DIAMETER` medallions.
-const LR_PAIR_SQUEEZE: i32 = 24;
-const LR_PAIR_WIDTH: i32 = 2 * BADGE_DIAMETER - LR_PAIR_SQUEEZE;
+/// `LR` medallion: continuous pill, same height/fill/outline as `KEY_BADGE`.
+/// `L` and `R` each sit in a full `BADGE_DIAMETER` cell with symmetric air.
+const LR_PAIR_WIDTH: i32 = 2 * BADGE_DIAMETER;
 /// Fixed `SWITCH` label drawn left of the dynamic hints.
 const LR_SWITCH_LABEL: &str = "SWITCH";
 /// RGBA exacto del fondo de la barra inferior de medallones del Menú In-Game:
@@ -366,7 +365,6 @@ fn footer_hints<'a>(
         }
         Route::Systems => {
             push("M", "MENU");
-            push("Y", "RECENT");
             push("A", "OPEN");
         }
         Route::Games => {
@@ -1876,73 +1874,93 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
     }
 }
 
-/// Píldora `L/R` continua y compacta: borde superior e inferior rectos,
-/// extremos izquierdo/derecho redondeados, **sin estrangulamiento ni muesca en
-/// el centro**, misma altura/colores/sombra que `draw_key_badge`. Las letras L y
-/// R se juntan un poco (`LR_PAIR_SQUEEZE`) con un divisor vertical fino.
+/// Píldora `L/R` continua: misma altura, relleno blanco, contorno negro
+/// pixel-art escalonado (`KEY_BADGE` `BADGE_SCALE`) que `draw_key_badge`.
+/// Bordes superior e inferior completamente rectos, extremos redondeados,
+/// **sin recortes ni muesca en el centro**. `L`/`R` en celdas de
+/// `BADGE_DIAMETER` con aire simétrico; línea gris `BADGE_INNER_SHADOW` 1 px
+/// exactamente en el centro entre L y R, con margen arriba/abajo.
 fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     let total_w = LR_PAIR_WIDTH;
     let total_h = BADGE_DIAMETER;
+    let scale = BADGE_SCALE;
     let r = total_h / 2;
+    let base_h = total_h / scale;
+    let base_w = total_w / scale;
+    let rb = r / scale;
+    let cx_left = rb;
+    let cx_right = base_w - rb;
 
-    // Cápsula/estadio: recta arriba/abajo; redondeados sólo en los extremos.
-    let is_white = |px: i32, py: i32| -> bool {
-        if px < 0 || px >= total_w || py < 0 || py >= total_h {
+    // Cápsula pixel-art escalonada: top/bottom rectos; redondeados sólo extremos.
+    let is_white = |col: i32, row: i32| -> bool {
+        if col < 0 || col >= base_w || row < 0 || row >= base_h {
             return false;
         }
-        if px >= r && px < total_w - r {
-            return true; // cuerpo recto; top/bottom completamente rectos
+        if col >= cx_left && col < cx_right {
+            return true;
         }
-        // Extremo redondeado: píxel dentro del círculo de radio `r`.
-        let cx = if px < r { r } else { total_w - r };
-        let pcx = px as f64 + 0.5;
-        let pcy = py as f64 + 0.5;
+        let cx = if col < cx_left { cx_left } else { cx_right };
+        let pcx = col as f64 + 0.5;
+        let pcy = row as f64 + 0.5;
         let dx = pcx - cx as f64;
-        let dy = pcy - r as f64;
-        dx * dx + dy * dy <= (r as f64) * (r as f64)
+        let dy = pcy - rb as f64;
+        dx * dx + dy * dy <= (rb as f64) * (rb as f64)
     };
 
-    // Contorno exterior unido; no se pinta ningún borde entre L y R.
-    for row in -1i32..=total_h {
-        for col in -1i32..=total_w {
+    // Contorno negro escalonado, contorno exterior unido; no hay borde L|R.
+    for row in -1i32..=base_h {
+        for col in -1i32..=base_w {
             if is_white(col, row) {
                 continue;
             }
             let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| is_white(col + dc, row + dr)));
             if touches {
-                fb.fill_rect_alpha(Rect::new(x + col, y + row, 1, 1), Color::rgb(0, 0, 0), 128);
+                fb.fill_rect_alpha(
+                    Rect::new(x + col * scale, y + row * scale, scale, scale),
+                    Color::rgb(0, 0, 0),
+                    128,
+                );
             }
         }
     }
 
     // Relleno blanco continuo.
-    for py in 0..total_h {
-        for px in 0..total_w {
-            if is_white(px, py) {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), Color::rgb(255, 255, 255));
+    for row in 0..base_h {
+        for col in 0..base_w {
+            if is_white(col, row) {
+                fb.fill_rect(
+                    Rect::new(x + col * scale, y + row * scale, scale, scale),
+                    Color::rgb(255, 255, 255),
+                );
             }
         }
     }
 
-    // Sombra interior; no corta la silueta exterior.
+    // Sombra interior interna; no corta la silueta exterior.
+    let white_at = |px: i32, py: i32| -> bool {
+        if !(0..total_w).contains(&px) || !(0..total_h).contains(&py) {
+            return false;
+        }
+        is_white(px / scale, py / scale)
+    };
     for py in 0..total_h {
         for px in 0..total_w {
-            if !is_white(px, py) {
+            if !white_at(px, py) {
                 continue;
             }
             let near_edge =
-                (1..=BADGE_INNER_SHADOW_PX).any(|d| !is_white(px - d, py) || !is_white(px, py + d));
+                (1..=BADGE_INNER_SHADOW_PX).any(|d| !white_at(px - d, py) || !white_at(px, py + d));
             if near_edge {
                 fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_INNER_SHADOW);
             }
         }
     }
 
-    // Divisor vertical fino y sutil en el centro, sin separación.
-    fb.fill_rect_alpha(
-        Rect::new(x + total_w / 2 - 1, y + r / 2, 1, total_h - r),
+    // Línea vertical gris fina 1 px exactamente en el centro entre L y R.
+    let inset = scale; // 3 px arriba/abajo respecto al borde interior blanco.
+    fb.fill_rect(
+        Rect::new(x + total_w / 2 - 1, y + inset, 1, total_h - 2 * inset),
         BADGE_INNER_SHADOW,
-        128,
     );
 }
 
@@ -2024,7 +2042,7 @@ fn draw_lr_switch(fb: &mut Framebuffer, text: &TextRenderer, badge_y: i32) {
     let x = HINT_SIDE_MARGIN;
     draw_key_badge_pair(fb, x, badge_y);
     draw_key_letter(fb, text, x, badge_y, "L");
-    draw_key_letter(fb, text, x + LR_PAIR_WIDTH - BADGE_DIAMETER, badge_y, "R");
+    draw_key_letter(fb, text, x + BADGE_DIAMETER, badge_y, "R");
     text.draw(
         fb,
         label_style,
@@ -2168,7 +2186,7 @@ fn draw_hint_in_cell(
     if is_pair {
         draw_key_badge_pair(fb, x, badge_y);
         draw_key_letter(fb, text, x, badge_y, "L");
-        draw_key_letter(fb, text, x + LR_PAIR_WIDTH - BADGE_DIAMETER, badge_y, "R");
+        draw_key_letter(fb, text, x + BADGE_DIAMETER, badge_y, "R");
     } else {
         draw_key_badge(fb, x, badge_y);
         draw_key_letter(fb, text, x, badge_y, hint.key);
@@ -4405,10 +4423,6 @@ mod tests {
                     action: "MENU"
                 },
                 Hint {
-                    key: "Y",
-                    action: "RECENT"
-                },
-                Hint {
                     key: "A",
                     action: "OPEN"
                 },
@@ -5200,10 +5214,6 @@ mod tests {
                 Hint {
                     key: "M",
                     action: "MENU"
-                },
-                Hint {
-                    key: "Y",
-                    action: "RECENT"
                 },
                 Hint {
                     key: "A",
