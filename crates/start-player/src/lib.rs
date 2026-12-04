@@ -7,6 +7,8 @@
 pub mod audio;
 pub mod combo;
 pub mod core;
+pub mod cpus;
+pub mod drc;
 pub mod emu;
 pub mod error;
 pub mod ffi;

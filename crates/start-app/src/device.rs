@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use start_core::{Catalog, Config, ResolvedPaths, Route};
+use start_core::{Catalog, Config, ResolvedPaths};
 use start_gfx::{Framebuffer, TextRenderer};
 use start_platform::device::{EvdevInput, FbdevPresenter};
 use start_platform::system::{self, PowerAction};
@@ -150,22 +150,7 @@ pub fn run(
                     color_temperature: session.settings.color_temperature,
                     userdata: session.paths.userdata.clone(),
                 };
-                // --- Fade-out real de 75 ms sobre framebuffer CPU ---
-                // 5 pasos × 15 ms aplicando apply_fade_brightness desde 255 a 0,
-                // con present() en cada paso para que el hardware vea la transición.
-                let mut fade_step: u8 = 255;
-                let step_duration = Duration::from_millis(15);
-                for _ in 0..5u32 {
-                    if let Some(p) = presenter.as_mut() {
-                        session.fb.apply_fade_brightness(fade_step);
-                        let _ = p.present(&session.fb);
-                    }
-                    fade_step = fade_step.saturating_sub(51); // 255/5 ≈ 51, rounded
-                    std::thread::sleep(step_duration);
-                }
-                // Asegurar que el último paso quede en 0 para clear_all_black.
-                session.fb.apply_fade_brightness(0);
-                // --- Fade-out completado, ahora sí limpiar y ceder a start-player ---
+                let ui_frame = session.fb.clone();
                 if let Some(p) = presenter.as_mut() {
                     p.clear_all_black();
                 }
@@ -187,11 +172,6 @@ pub fn run(
                         session.resync();
                         session.draw(Instant::now());
                         present(&mut presenter, &session.fb)?;
-                        // --- Resetear last_input_at y iniciar fade-in ---
-                        // Evita que poll_screen_timeout suspenda la pantalla 2 s después.
-                        session.last_input_at = Instant::now();
-                        session.state.dirty = true;
-                        session.fade.start_fade_in();
                         session.state.dirty = false;
                     }
                     Err(error) => {
@@ -203,11 +183,7 @@ pub fn run(
                         session.launch_failed(&error.to_string(), now);
                         session.resync();
                         session.draw(Instant::now());
-                        // --- Resetear last_input_at y iniciar fade-in ---
-                        // Evita que poll_screen_timeout suspenda la pantalla 2 s después.
-                        session.last_input_at = Instant::now();
-                        session.state.dirty = true;
-                        session.fade.start_fade_in();
+                        present(&mut presenter, &session.fb)?;
                         session.state.dirty = false;
                     }
                 }
@@ -217,16 +193,6 @@ pub fn run(
 
         // El BaseOS puede repintar el bootlogo tarde durante el arranque.
         // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
-        // Mientras haya un fade activo, forzamos repintado a ~16 ms para animarlo.
-        // Cuando termine, volvemos al reposo bajo demanda (sleep 10 ms).
-        let repaint_interval = if session.is_fading() {
-            // Fade activo: repintar cada ~16 ms (60 FPS equivalente para la animación).
-            Duration::from_millis(16)
-        } else {
-            // Sin fade: reposo bajo demanda, 0 % CPU.
-            Duration::from_millis(10)
-        };
-
         if !session.suspended
             && (session.state.dirty
                 || session.config.ui.always_redraw
@@ -238,7 +204,7 @@ pub fn run(
             session.state.dirty = false;
         }
 
-        std::thread::sleep(repaint_interval);
+        std::thread::sleep(Duration::from_millis(10));
     }
 
     Ok(())
