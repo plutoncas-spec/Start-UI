@@ -71,6 +71,28 @@ impl Framebuffer {
         }
     }
 
+    /// Fade de brightness sobre el framebuffer en sitio, sin allocaciones ni unsafe.
+    /// - brightness == 255: retorna inmediatamente (cero coste en reposo).
+    /// - brightness == 0: rellena los píxeles de negro.
+    /// - caso contrario: multiplica cada canal R, G, B por (brightness >> 8),
+    ///   equivaliendo a brightness / 256, sobre los canales 0x00RRGGBB.
+    pub fn apply_fade_brightness(&mut self, brightness: u8) {
+        if brightness == 255 {
+            return; // 0 % coste en reposo
+        }
+        if brightness == 0 {
+            self.pixels.fill(0);
+            return;
+        }
+        let factor = u32::from(brightness) >> 8; // brightness / 256
+        for pixel in &mut self.pixels {
+            let r = ((*pixel >> 16) & 0xFF) * factor;
+            let g = ((*pixel >> 8) & 0xFF) * factor;
+            let b = (*pixel & 0xFF) * factor;
+            *pixel = (r << 16) | (g << 8) | b;
+        }
+    }
+
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
         let area = Rect::new(0, 0, self.width as i32, self.height as i32);
         let r = rect.intersect(area);

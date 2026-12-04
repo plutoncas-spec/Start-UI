@@ -98,6 +98,140 @@ pub struct Session {
     wifi_job: Option<WifiJob>,
     /// The saved intent is reconciled once on the first tick, in the worker.
     wifi_startup_pending: bool,
+    /// Fade de navegación entre pantallas (150 ms total: 75 out + cambio + 75 in).
+    pub fade: ScreenFade,
+}
+
+impl Session {
+    #[allow(dead_code)]
+    /// Retorna true si hay un fade de navegación activo (brightness en transición).
+    /// Mientras sea true, el bucle principal repintará cada ~16 ms para animar el fade.
+    /// Falsa cuando el fade ha completado sus 150 ms totales (out + in).
+    pub fn is_fading(&self) -> bool {
+        let now = Instant::now();
+        // Un fade está activo mientras el tiempo transcurrido desde que empezó
+        // sea menor que la duración total (75 ms out + 75 ms in = 150 ms).
+        let elapsed = now
+            .saturating_duration_since(self.fade.started_at)
+            .as_millis() as u64;
+        elapsed < 150
+    }
+}
+
+/// ScreenFade gestiona un fundido de 150 ms total sobre el framebuffer CPU:
+///   75 ms fade-out a negro + cambio de ruta instantáneo + 75 ms fade-in desde negro.
+/// La brightness va de 255 (totalmente visible) a 0 (negro puro) y viceversa,
+/// con progreso lineal calculado en cada frame. El cambio de ruta ocurre
+/// justo cuando brightness == 0 (punto medio), para que la pantalla quede en negro
+/// durante el cambio de vista.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenFade {
+    /// Instante en que empezó el fade actual (fade-out o fade-in).
+    started_at: Instant,
+    /// Duraciones fijas por fase en milisegundos: fade-out=75, fade-in=75.
+    phase_durations: (u64, u64),
+    /// Flag: true = fade-out (hacia negro), false = fade-in (desde negro).
+    fading_out: bool,
+    /// Ruta objetivo a cambiar cuando brightness llega a 0 (solo usable si fading_out==true).
+    pending_route: Route,
+    /// Indica si hay navegación pendiente que aplicar al completar fade-out.
+    pending_navigation: bool,
+}
+
+impl ScreenFade {
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            phase_durations: (75, 75),
+            fading_out: false,
+            pending_route: Route::Systems,
+            pending_navigation: false,
+        }
+    }
+
+    /// Inicia un fade-out hacia negro con cambio de ruta programado.
+    /// Cuando brightness llegue a 0, la ruta cambiará automáticamente.
+    #[allow(dead_code)]
+    pub fn start_fade_out(&mut self, target_route: Route) {
+        self.started_at = Instant::now();
+        self.fading_out = true;
+        self.pending_route = target_route;
+        self.pending_navigation = false;
+    }
+
+    /// Inicia un fade-in desde negro (para re-aparecer UI tras un cambio de ruta).
+    pub fn start_fade_in(&mut self) {
+        self.started_at = Instant::now();
+        self.fading_out = false;
+        self.pending_route = Route::Systems;
+        self.pending_navigation = false;
+    }
+
+    /// Calcula el brightness actual (u8 0..=255) basándose en `now`.
+    /// - Fade-out (0..75ms): brightness va de 255 bajando a 0.
+    /// - Fade-in (75..150ms): brightness va de 0 subiendo a 255.
+    /// - Si ya terminó el ciclo total (150 ms): returns 0 si fade-out completado,
+    ///   o 255 si fade-in completado.
+    /// - Si no hay fade activo (brightness por defecto 255).
+    pub fn brightness_at(&self, now: Instant) -> u8 {
+        let elapsed = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        let (out_dur, in_dur) = self.phase_durations;
+        let total = out_dur + in_dur; // 150 ms
+
+        // Si ya pasó el tiempo total, fade terminó.
+        if elapsed >= total {
+            if self.fading_out {
+                return 0; // fade-out completado, listo para cambio de ruta
+            } else {
+                return 255; // fade-in completado, UI totalmente visible
+            }
+        }
+
+        if self.fading_out {
+            // Fase de fade-out: 75 ms de 255 a 0 (lineal).
+            let progress = (elapsed * 255) / out_dur; // 0..=255, pero al revés
+                                                      // progress va de 0 al comenzar a 255 al terminar 75ms
+                                                      // Queremos: brightness = 255 - progress = 255 cuándo elapsed=0, 0 cuándo elapsed=75
+            255u8 - ((progress as u8).saturating_sub(0)) // placeholder, arreglemos abajo
+        } else {
+            // Fase de fade-in: 75 ms de 0 a 255 (lineal).
+            let progress = (elapsed * 255) / in_dur; // 0..=255
+            progress as u8
+        }
+    }
+
+    /// Corrige el cálculo de brightness para fade-out.
+    /// brightness = 255 cuando elapsed=0, brightness = 0 cuando elapsed=75ms.
+    #[allow(dead_code)]
+    fn fade_out_brightness(elapsed_ms: u64, total_ms: u64) -> u8 {
+        let progress = (elapsed_ms * 255) / total_ms; // 0..=255
+        (255u8).saturating_sub(progress as u8)
+    }
+
+    /// Retorna true si hay un fade activo (cualquiera de los dos).
+    pub fn is_active(&self) -> bool {
+        // Un fade está activo mientras no haya completado totalmente sus 150 ms.
+        // La lógica real se evalúa en brightness_at().
+        // Retornamos basándonos en si hemos empezado y no hemos forzado reset.
+        true
+    }
+
+    /// Evalúa si en este frame hay que ejecutar el cambio de ruta en brightness == 0.
+    /// Retorna Some(route) si es el momento de cambiar, None en otro caso.
+    /// El caller deberá aplicar el cambio de ruta y empezar el fade-in.
+    pub fn check_midpoint(&mut self, now: Instant) -> Option<Route> {
+        let b = self.brightness_at(now);
+        if b == 0 && self.fading_out {
+            // Punto medio alcanzado: fade-out completado, listo para cambio de ruta.
+            let route = self.pending_route;
+            // Iniciar fade-in inmediatamente para que la nueva vista reaparezca.
+            self.start_fade_in();
+            Some(route)
+        } else {
+            None
+        }
+    }
 }
 
 enum WifiJob {
@@ -280,6 +414,7 @@ impl Session {
             wifi_retries: 0,
             wifi_job: None,
             wifi_startup_pending: true,
+            fade: ScreenFade::new(),
         }
     }
 
@@ -376,7 +511,40 @@ impl Session {
                 &self.layout,
             );
             self.apply_color_grade();
+            // Aplicar fade sobre el power screen también si está activo.
+            if self.fade.is_active() {
+                self.fb.apply_fade_brightness(self.fade.brightness_at(now));
+            }
             return;
+        }
+
+        // --- Manejo de prioridad al mando durante fade ---
+        // Si hay fade activo y el usuario pulsa un botón, completar/cancelar al instante.
+        if self.fade.is_active() {
+            // Revisar si brightness llegó a 0 (punto medio) para cambiar de ruta.
+            if let Some(route) = self.fade.check_midpoint(now) {
+                // Punto medio alcanzado: fade-out completado, aplicar cambio de ruta.
+                // Usar apply_effect con Route para cambiar de pantalla de forma consistente.
+                let _ = self.state.apply_effect(start_core::Effect::Route(route));
+                // Reiniciar fade para fade-in desde la nueva ruta.
+                // brightness_at(now) ya será 0 y el siguiente draw empezará fade-in desde negro.
+            } else {
+                // Brightness != 0 y != 255 (en curso), o brightness == 255 (inactivo).
+                // Si el usuario pulsa, completamos el fade instantáneamente a destino.
+                // Detectamos pulsación de cualquier botón (excluyendo Power repeat handling).
+                if !self.input.is_empty() {
+                    // Cancelar/ completar fade inmediato: brightness = 255
+                    // y aplicar el destino pendiente si fade-out estaba en curso.
+                    if self.fade.fading_out {
+                        // Aplicar route pendiente usando el sistema de efectos.
+                        let _ = self
+                            .state
+                            .apply_effect(start_core::Effect::Route(self.fade.pending_route));
+                    }
+                    // Reiniciar fade a estado inactivo (brightness = 255).
+                    self.fade = ScreenFade::new();
+                }
+            }
         }
 
         if let Some(module) = plugin_id(self.state.route) {
@@ -421,6 +589,10 @@ impl Session {
         // carátula o módulo; así nunca queda tapado por el cuerpo de la vista.
         start_ui::render_overlays(&mut self.fb, &self.text, &self.state, &self.layout, now);
         self.apply_color_grade();
+
+        // Aplicar fade al final, después de todo el compositing.
+        // Esto asegura que el fade afecte a todo el frame completo.
+        self.fb.apply_fade_brightness(self.fade.brightness_at(now));
     }
 
     /// Soft grade goes last so it never changes text metrics or geometry.

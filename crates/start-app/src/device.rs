@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use start_core::{Catalog, Config, ResolvedPaths};
+use start_core::{Catalog, Config, ResolvedPaths, Route};
 use start_gfx::{Framebuffer, TextRenderer};
 use start_platform::device::{EvdevInput, FbdevPresenter};
 use start_platform::system::{self, PowerAction};
@@ -150,6 +150,11 @@ pub fn run(
                     color_temperature: session.settings.color_temperature,
                     userdata: session.paths.userdata.clone(),
                 };
+                // --- Fade-out de 75 ms antes de ceder el framebuffer a start-player ---
+                // Esto hace que la pantalla se apague suavemente en lugar de limpiarse de golpe.
+                if !session.is_fading() {
+                    session.fade.start_fade_out(Route::Games); // ruta destino, se cambiará al midpoint
+                }
                 let ui_frame = session.fb.clone();
                 if let Some(p) = presenter.as_mut() {
                     p.clear_all_black();
@@ -173,6 +178,9 @@ pub fn run(
                         session.draw(Instant::now());
                         present(&mut presenter, &session.fb)?;
                         session.state.dirty = false;
+                        // --- Fade-in de 75 ms desde negro hacia la interfaz ---
+                        // El juego cedió el control; desvanecemos de vuelta a la UI.
+                        session.fade.start_fade_in();
                     }
                     Err(error) => {
                         session.reset_menu_modifier();
@@ -185,6 +193,9 @@ pub fn run(
                         session.draw(Instant::now());
                         present(&mut presenter, &session.fb)?;
                         session.state.dirty = false;
+                        // --- Fade-in de 75 ms desde negro hacia la interfaz ---
+                        // El juego falló; desvanecemos de vuelta a la UI.
+                        session.fade.start_fade_in();
                     }
                 }
             }
@@ -193,6 +204,16 @@ pub fn run(
 
         // El BaseOS puede repintar el bootlogo tarde durante el arranque.
         // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
+        // Mientras haya un fade activo, forzamos repintado a ~16 ms para animarlo.
+        // Cuando termine, volvemos al reposo bajo demanda (sleep 10 ms).
+        let repaint_interval = if session.is_fading() {
+            // Fade activo: repintar cada ~16 ms (60 FPS equivalente para la animación).
+            Duration::from_millis(16)
+        } else {
+            // Sin fade: reposo bajo demanda, 0 % CPU.
+            Duration::from_millis(10)
+        };
+
         if !session.suspended
             && (session.state.dirty
                 || session.config.ui.always_redraw
@@ -204,7 +225,7 @@ pub fn run(
             session.state.dirty = false;
         }
 
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(repaint_interval);
     }
 
     Ok(())
