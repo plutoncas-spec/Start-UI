@@ -31,10 +31,23 @@ impl Backdrops {
 
     /// Decode and scale the general wallpaper once, at startup.
     pub fn load(sdcard: &Path, width: u32, height: u32) -> Self {
+        Self::load_with_choice(sdcard, None, width, height)
+    }
+
+    /// Como [`Backdrops::load`], pero elige el fondo cuyo nombre de archivo
+    /// coincide con `selected_name` dentro de [`list_general_backgrounds`].
+    /// Si `selected_name` es `None` o el archivo ya no existe en disco, cae
+    /// back a [`find_general_background`].
+    pub fn load_with_choice(
+        sdcard: &Path,
+        selected_name: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let width = width.max(1) as usize;
         let height = height.max(1) as usize;
 
-        let general = find_general_background(sdcard).and_then(|path| {
+        let general = chosen_general_background(sdcard, selected_name).and_then(|path| {
             log::info!("loading wallpaper: {}", path.display());
             decode(&path).map(|image| {
                 let scaled = scale_nearest(&image.pixels, image.width, image.height, width, height);
@@ -53,6 +66,17 @@ impl Backdrops {
         backdrops
     }
 
+    /// Recarga el fondo general cacheado sin reconstruir `Backdrops`.
+    pub fn reload_general(
+        &mut self,
+        sdcard: &Path,
+        selected_name: Option<&str>,
+        width: u32,
+        height: u32,
+    ) {
+        *self = Self::load_with_choice(sdcard, selected_name, width, height);
+    }
+
     /// Copy the cached wallpaper into the display. The same frame is used by
     /// Systems, games, the modal and settings.
     pub fn draw(&self, fb: &mut Framebuffer) {
@@ -63,6 +87,47 @@ impl Backdrops {
         }
         fb.pixels_mut().copy_from_slice(&self.general);
     }
+}
+
+/// Todos los PNG de `<sdcard>/Wallpapers`, ordenados alfabéticamente por
+/// nombre de archivo; si existe `<sdcard>/.media/bg.png` y no está ya en la
+/// lista, va antepuesto. La extensión `.png` no distingue mayúsculas.
+pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
+    let mut pngs: Vec<PathBuf> = match fs::read_dir(sdcard.join("Wallpapers")) {
+        Ok(read_dir) => read_dir
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let media = sdcard.join(".media").join("bg.png");
+    if media.is_file() && !pngs.iter().any(|existing| existing == &media) {
+        pngs.insert(0, media);
+    }
+    pngs
+}
+
+/// Fondo elegido: el archivo cuyo nombre coincide con `selected_name` dentro de
+/// [`list_general_backgrounds`]; si `selected_name` es `None` o ya no existe en
+/// disco, fallback a [`find_general_background`].
+fn chosen_general_background(sdcard: &Path, selected_name: Option<&str>) -> Option<PathBuf> {
+    if let Some(name) = selected_name {
+        let list = list_general_backgrounds(sdcard);
+        if let Some(found) = list
+            .iter()
+            .find(|path| path.file_name().and_then(|n| n.to_str()) == Some(name))
+        {
+            return Some(found.clone());
+        }
+    }
+    find_general_background(sdcard)
 }
 
 /// `<sdcard>/.media/bg.png`, then `Wallpapers/bg.png`, then the first PNG in

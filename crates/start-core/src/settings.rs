@@ -161,6 +161,10 @@ pub struct UserSettings {
     /// Minutos de inactividad antes de suspender; ausente en archivos antiguos.
     #[serde(default)]
     pub screen_timeout: ScreenTimeout,
+    /// Nombre de archivo del fondo elegido en `Customize`; ausente en archivos
+    /// antiguos y `None` = fondo por defecto. Guardado en `settings.toml`.
+    #[serde(default)]
+    pub wallpaper: Option<String>,
 }
 
 impl Default for UserSettings {
@@ -176,6 +180,7 @@ impl Default for UserSettings {
             battery_percentage: BatteryPercentage::Hidden,
             clock: ClockVisibility::Shown,
             screen_timeout: ScreenTimeout::OneMin,
+            wallpaper: None,
         }
     }
 }
@@ -244,6 +249,7 @@ impl UserSettings {
                 battery_percentage: BatteryPercentage::Hidden,
                 clock: ClockVisibility::Shown,
                 screen_timeout: ScreenTimeout::OneMin,
+                wallpaper: None,
             }
             .clamped(),
         )
@@ -446,6 +452,7 @@ mod tests {
             battery_percentage: BatteryPercentage::Shown,
             clock: ClockVisibility::Hidden,
             screen_timeout: ScreenTimeout::TenMin,
+            wallpaper: None,
         }
         .clamped();
         settings.save(dir.path()).unwrap();

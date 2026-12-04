@@ -207,6 +207,7 @@ impl Session {
                 battery_percentage: BatteryPercentage::Hidden,
                 clock: ClockVisibility::Shown,
                 screen_timeout: ScreenTimeout::OneMin,
+                wallpaper: None,
             }
         };
         // The switch follows the persisted intent, not the lagging probe.
@@ -1376,6 +1377,9 @@ impl Session {
                 self.wifi_forget();
                 Outcome::None
             }
+            // Micro-paso 1: el efecto existe; la persistencia/ recarga de fondo
+            // se cablea aparte. No se silencia: se devuelve `Outcome::None`.
+            Effect::Wallpaper(_) => Outcome::None,
         }
     }
 
@@ -2043,6 +2047,8 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.battery_percentage, BatteryPercentage::Hidden);
 
+        // Fila 0 ahora es Background; bajar a Battery Percentage (fila 1).
+        session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
         assert_eq!(
             session.settings.battery_percentage,
@@ -2073,6 +2079,8 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.clock, ClockVisibility::Shown);
 
+        // Fila 0 Background, fila 1 Battery; Clock ahora es fila 2.
+        session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
         assert_eq!(session.settings.clock, ClockVisibility::Hidden);
@@ -2433,9 +2441,11 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.customize_sel, 0);
 
+        // Screen Timeout ahora es fila 3 (tras Background/Battery/Clock).
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
-        assert_eq!(session.state.customize_sel, 2);
+        session.dispatch(Action::Down, now);
+        assert_eq!(session.state.customize_sel, 3);
         session.dispatch(Action::Right, now);
         assert_eq!(session.settings.screen_timeout, ScreenTimeout::TwoMin);
         assert_eq!(session.state.screen_timeout, ScreenTimeout::TwoMin);

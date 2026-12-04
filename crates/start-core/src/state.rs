@@ -24,8 +24,8 @@ pub const MENU_WIFI: usize = 4;
 pub const MENU_BLUETOOTH: usize = 5;
 pub const MENU_REBOOT: usize = 6;
 pub const MENU_POWER_OFF: usize = 7;
-/// Filas de `Customize`: Battery Percentage, Clock, Screen Timeout.
-pub const CUSTOMIZE_ROWS: usize = 3;
+/// Filas de `Customize`: Background, Battery Percentage, Clock, Screen Timeout.
+pub const CUSTOMIZE_ROWS: usize = 4;
 
 /// Full-screen destinations. Systems and Games are independent, single-column
 /// screens; Settings is a plugin module drawn over the same shell.
@@ -72,7 +72,7 @@ pub struct NavFrame {
 }
 
 /// Side effect requested by the state machine. The app decides how to run it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     None,
     Launch,
@@ -96,6 +96,8 @@ pub enum Effect {
     Clock(ClockVisibility),
     /// Persistir los minutos de inactividad elegidos en `Customize`.
     ScreenTimeout(ScreenTimeout),
+    /// Persistir el fondo elegido en `Customize`; `None` = fondo por defecto.
+    Wallpaper(Option<String>),
     Route(Route),
     /// Retrocede un nivel en la pila de navegación.
     Back,
@@ -504,9 +506,13 @@ pub struct AppState {
     pub favorite_scroll: usize,
     pub favorite_page: usize,
     pub recent_games: Vec<RecentGame>,
-    /// Fila activa de `Customize` (0 = Battery Percentage, 1 = Clock,
-    /// 2 = Screen Timeout).
+    /// Fila activa de `Customize` (0 = Background, 1 = Battery Percentage,
+    /// 2 = Clock, 3 = Screen Timeout).
     pub customize_sel: usize,
+    /// Nombres de archivo PNG disponibles para el fondo `Background`.
+    pub available_wallpapers: Vec<String>,
+    /// Fondo elegido (`None` = por defecto); guardado como `wallpaper`.
+    pub wallpaper: Option<String>,
     pub battery_percentage: BatteryPercentage,
     pub clock: ClockVisibility,
     pub screen_timeout: ScreenTimeout,
@@ -555,6 +561,8 @@ impl AppState {
             favorite_page: 1,
             recent_games: Vec::new(),
             customize_sel: 0,
+            available_wallpapers: Vec::new(),
+            wallpaper: None,
             battery_percentage: BatteryPercentage::Hidden,
             clock: ClockVisibility::Shown,
             screen_timeout: ScreenTimeout::OneMin,
@@ -672,6 +680,20 @@ impl AppState {
         self.clock = clock;
         self.screen_timeout = screen_timeout;
         self.reset_to_systems();
+    }
+
+    /// Sustituye la lista de fondos disponibles (`*.png`) y sincroniza
+    /// `self.wallpaper`: si la selección actual no está en la lista, vuelve a
+    /// `None`; si la lista queda vacía, `wallpaper` también pasa a `None`.
+    pub fn set_available_wallpapers(&mut self, names: Vec<String>) {
+        self.available_wallpapers = names;
+        if self.available_wallpapers.is_empty() {
+            self.wallpaper = None;
+        } else if let Some(current) = self.wallpaper.as_ref() {
+            if !self.available_wallpapers.iter().any(|name| name == current) {
+                self.wallpaper = None;
+            }
+        }
     }
 
     pub fn is_root(&self) -> bool {
@@ -1302,8 +1324,8 @@ impl AppState {
         }
     }
 
-    /// `Customize` tiene tres filas: arriba/abajo eligen la fila y
-    /// izquierda/derecha/A alternan su valor.
+    /// `Customize` tiene cuatro filas: arriba/abajo eligen la fila y
+    /// izquierda/derecha/A cambian su valor.
     fn handle_customize(&mut self, action: Action) -> Effect {
         match action {
             Action::Up => {
@@ -1316,10 +1338,15 @@ impl AppState {
             }
             Action::Left | Action::Right | Action::Confirm => match self.customize_sel {
                 0 => {
+                    let direction = if action == Action::Left { -1 } else { 1 };
+                    self.cycle_wallpaper(direction);
+                    Effect::Wallpaper(self.wallpaper.clone())
+                }
+                1 => {
                     self.battery_percentage = self.battery_percentage.toggle();
                     Effect::BatteryPercentage(self.battery_percentage)
                 }
-                1 => {
+                2 => {
                     self.clock = self.clock.toggle();
                     Effect::Clock(self.clock)
                 }
@@ -1334,6 +1361,32 @@ impl AppState {
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
+    }
+
+    /// Cicla `wallpaper` por `available_wallpapers` (`direction` +1 adelante,
+    /// -1 atrás). Si la lista está vacía, `wallpaper` queda en `None`.
+    fn cycle_wallpaper(&mut self, direction: i32) {
+        if self.available_wallpapers.is_empty() {
+            self.wallpaper = None;
+            return;
+        }
+        let count = self.available_wallpapers.len() as i32;
+        let current = self
+            .wallpaper
+            .as_ref()
+            .and_then(|name| self.available_wallpapers.iter().position(|n| n == name))
+            .map(|index| index as i32);
+        let next = match current {
+            Some(index) => (index + direction).rem_euclid(count),
+            None => {
+                if direction < 0 {
+                    count - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.wallpaper = Some(self.available_wallpapers[next as usize].clone());
     }
 
     fn handle_wifi(&mut self, action: Action) -> Effect {
@@ -2052,9 +2105,24 @@ mod tests {
         );
         assert_eq!(state.route, Route::Customize);
         assert_eq!(state.customize_sel, 0);
-        assert_eq!(CUSTOMIZE_ROWS, 3);
+        assert_eq!(CUSTOMIZE_ROWS, 4);
 
-        // Primera fila: Battery Percentage, Hidden -> Shown -> Hidden.
+        // Fila 0: Background. Sin fondos disponibles, cicla a `None`
+        // y emite `Effect::Wallpaper(None)`.
+        assert!(state.available_wallpapers.is_empty());
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Wallpaper(None)
+        );
+        assert_eq!(state.wallpaper, None);
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::Wallpaper(None)
+        );
+
+        // Fila 1: Battery Percentage, Hidden -> Shown -> Hidden.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 1);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
             Effect::BatteryPercentage(BatteryPercentage::Shown)
@@ -2069,9 +2137,9 @@ mod tests {
             Effect::BatteryPercentage(BatteryPercentage::Shown)
         );
 
-        // Segunda fila: Clock, Shown -> Hidden con Izquierda/Derecha/A.
+        // Fila 2: Clock, Shown -> Hidden con Izquierda/Derecha/A.
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 1);
+        assert_eq!(state.customize_sel, 2);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
             Effect::Clock(ClockVisibility::Hidden)
@@ -2085,10 +2153,10 @@ mod tests {
             state.handle(Action::Confirm, &catalog, now),
             Effect::Clock(ClockVisibility::Hidden)
         );
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 2);
 
-        // Tercera fila: Screen Timeout.
+        // Fila 3: Screen Timeout.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 3);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
             Effect::ScreenTimeout(ScreenTimeout::TwoMin)
@@ -2097,12 +2165,68 @@ mod tests {
         state.handle(Action::Left, &catalog, now);
         assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
         state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 1);
+        assert_eq!(state.customize_sel, 2);
         state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 0);
+        assert_eq!(state.customize_sel, 1);
 
         assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
         assert_eq!(state.route, Route::Menu);
+    }
+
+    #[test]
+    fn customize_background_cycles_available_wallpapers() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::Customize;
+        state.customize_sel = 0;
+        state.set_available_wallpapers(vec!["a.png".into(), "b.png".into(), "c.png".into()]);
+
+        assert_eq!(state.wallpaper, None);
+        // Sin selección previa, adelante al primero y atrás al último.
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Wallpaper(Some("a.png".into()))
+        );
+        assert_eq!(state.wallpaper, Some("a.png".into()));
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::Wallpaper(Some("b.png".into()))
+        );
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Wallpaper(Some("c.png".into()))
+        );
+        // Cicla con wrap-around.
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Wallpaper(Some("a.png".into()))
+        );
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::Wallpaper(Some("c.png".into()))
+        );
+    }
+
+    #[test]
+    fn set_available_wallpapers_synchronizes_wallpaper() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.wallpaper = Some("gone.png".into());
+
+        // La selección actual desaparece de disco -> `None`.
+        state.set_available_wallpapers(vec!["a.png".into()]);
+        assert_eq!(state.available_wallpapers, vec!["a.png".to_string()]);
+        assert_eq!(state.wallpaper, None);
+
+        // Se conserva si sigue presente.
+        state.wallpaper = Some("a.png".into());
+        state.set_available_wallpapers(vec!["a.png".into(), "b.png".into()]);
+        assert_eq!(state.wallpaper, Some("a.png".into()));
+
+        // Lista vacía -> `None`.
+        state.set_available_wallpapers(Vec::new());
+        assert!(state.available_wallpapers.is_empty());
+        assert_eq!(state.wallpaper, None);
     }
 
     #[test]
@@ -2111,7 +2235,7 @@ mod tests {
         let now = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 2;
+        state.customize_sel = 3;
 
         assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
         for expected in [
@@ -2131,9 +2255,9 @@ mod tests {
             Effect::ScreenTimeout(ScreenTimeout::TenMin)
         );
         state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 1);
-        state.handle(Action::Down, &catalog, now);
         assert_eq!(state.customize_sel, 2);
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 3);
     }
 
     #[test]
@@ -2452,7 +2576,7 @@ mod tests {
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
 
         state.route = Route::Customize;
-        state.customize_sel = 2;
+        state.customize_sel = 3;
         let timeout = state.screen_timeout;
         assert_eq!(state.handle(Action::X, &catalog, now), Effect::None);
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
