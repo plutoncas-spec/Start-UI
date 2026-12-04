@@ -738,9 +738,18 @@ pub fn run(
     // === Micro-paso 4: Fase A (entrada), 8 frames VSync 60 FPS, ANTES de RetroCore::load ===
     if let Some(g) = gpu.as_mut() {
         if let Some(ui_fb) = ui_frame.as_ref() {
-            for step in 1..=5u8 {
-                let brightness = 1.0 - crate::transition::ease((step as f32) / 5.0);
-                g.present_framebuffer(ui_fb.pixels(), ui_fb.width(), ui_fb.height(), brightness);
+            // UI acercándose 1.00 -> 1.08 hacia negro, 6 frames.
+            for step in 1..=6u8 {
+                let t = crate::transition::ease((step as f32) / 6.0);
+                let scale = 1.0 + 0.08 * t;
+                let brightness = 1.0 - t;
+                g.present_framebuffer_zoom(
+                    ui_fb.pixels(),
+                    ui_fb.width(),
+                    ui_fb.height(),
+                    scale,
+                    brightness,
+                );
             }
         }
         g.clear_all_black();
@@ -909,11 +918,14 @@ pub fn run(
     if !pixels.is_empty() && fw > 0 && fh > 0 {
         if let Some(g) = gpu.as_mut() {
             // === Micro-paso 4: Fase B (entrada), 8 frames VSync 60 FPS ===
-            // Subir textura del juego a GPU en negro antes de animar.
-            g.present_with_active_shader(pixels, fw, fh, aspect, 0.0);
-            for step in 1..=5u8 {
-                let brightness = crate::transition::ease((step as f32) / 5.0);
-                g.present_with_active_shader(pixels, fw, fh, aspect, brightness);
+            // Subir textura del juego a GPU en negro (scale 0.92) antes de animar.
+            g.present_with_active_shader_zoom(pixels, fw, fh, aspect, 0.92, 0.0);
+            // Expandiéndose desde el centro 0.92 -> 1.00, 6 frames.
+            for step in 1..=6u8 {
+                let t = crate::transition::ease((step as f32) / 6.0);
+                let scale = 0.92 + 0.08 * t;
+                let brightness = t;
+                g.present_with_active_shader_zoom(pixels, fw, fh, aspect, scale, brightness);
             }
         } else {
             crate::video::blit_frontend(
@@ -1869,34 +1881,49 @@ pub fn run(
 
     // === Micro-paso 3: transición GPU VSync 60 FPS, salida === (mantener `gpu` abierto)
     if let Some(g) = gpu.as_mut() {
-        // Fase A (fade-out de salida, 6 frames ≈ 100 ms, VSync 60 FPS).
+        // Fase A (juego o menú in-game recogiéndose hacia el centro 1.00 -> 0.92, 6 frames).
         if ui.menu {
-            // Menú in-game activo: bajar brightness sobre `game_frame` CPU.
+            // Menú in-game activo: zoom-in + fade sobre `game_frame` CPU.
             for step in 1..=6u8 {
-                let brightness = 1.0 - crate::transition::ease((step as f32) / 6.0);
-                g.present_framebuffer(
+                let t = crate::transition::ease((step as f32) / 6.0);
+                let scale = 1.0 - 0.08 * t;
+                let brightness = 1.0 - t;
+                g.present_framebuffer_zoom(
                     game_frame.pixels(),
                     game_frame.width(),
                     game_frame.height(),
+                    scale,
                     brightness,
                 );
             }
         } else if !ui.menu {
-            // Sin menú: capturar último frame del core y bajar brightness.
+            // Sin menú: capturar último frame del core y recogerlo hacia el centro.
             let (last_px, lfw, lfh) = RetroCore::video(&core);
             let laspect = RetroCore::geometry(&core).aspect_ratio;
             if !last_px.is_empty() {
                 for step in 1..=6u8 {
-                    let brightness = 1.0 - crate::transition::ease((step as f32) / 6.0);
-                    g.present_with_active_shader(last_px, lfw, lfh, laspect, brightness);
+                    let t = crate::transition::ease((step as f32) / 6.0);
+                    let scale = 1.0 - 0.08 * t;
+                    let brightness = 1.0 - t;
+                    g.present_with_active_shader_zoom(
+                        last_px, lfw, lfh, laspect, scale, brightness,
+                    );
                 }
             }
         }
-        // Fase B (fade-in del menú `to_ui`, 6 frames ≈ 100 ms; último frame 1.0).
+        // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 6 frames; último frame 1.0).
         if let Some(to_ui) = ui_frame.as_ref() {
             for step in 1..=6u8 {
-                let brightness = crate::transition::ease((step as f32) / 6.0);
-                g.present_framebuffer(to_ui.pixels(), to_ui.width(), to_ui.height(), brightness);
+                let t = crate::transition::ease((step as f32) / 6.0);
+                let scale = 1.06 - 0.06 * t;
+                let brightness = t;
+                g.present_framebuffer_zoom(
+                    to_ui.pixels(),
+                    to_ui.width(),
+                    to_ui.height(),
+                    scale,
+                    brightness,
+                );
             }
             // Dejar un último frame en 1.0.
             g.present_framebuffer(to_ui.pixels(), to_ui.width(), to_ui.height(), 1.0);

@@ -1107,11 +1107,31 @@ impl Gpu {
         aspect: f32,
         brightness: f32,
     ) {
+        // `scale=1.0` reproduce exactamente el comportamiento actual.
+        self.present_with_active_shader_zoom(src, sw, sh, aspect, 1.0, brightness);
+    }
+
+    /// Igual que `present_with_active_shader` pero escala `(rw, rh)` por `scale`
+    /// centrado en `(x0 + rw*0.5, y0 + rh*0.5)`; `scale=1.0` = sin zoom.
+    /// `(x0,y0,rw,rh) = frontend_rect(self.front_scaling, aspect, sw, sh, self.w, self.h)`.
+    pub fn present_with_active_shader_zoom(
+        &mut self,
+        src: &[u32],
+        sw: u32,
+        sh: u32,
+        aspect: f32,
+        scale: f32,
+        brightness: f32,
+    ) {
         let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, sw, sh, self.w, self.h);
+        let zw = rw * scale;
+        let zh = rh * scale;
+        let zx = (x0 + rw * 0.5) - zw * 0.5;
+        let zy = (y0 + rh * 0.5) - zh * 0.5;
         if self.shader.is_some() {
-            self.present_with_shader(src, sw, sh, x0, y0, rw, rh, brightness);
+            self.present_with_shader(src, sw, sh, zx, zy, zw, zh, brightness.clamp(0.0, 1.5));
         } else {
-            self.present_scaled_bright(src, sw, sh, x0, y0, rw, rh, brightness);
+            self.present_scaled_bright(src, sw, sh, zx, zy, zw, zh, brightness.clamp(0.0, 1.5));
         }
     }
 
@@ -1602,6 +1622,24 @@ impl Gpu {
             self.h as f32,
             brightness.clamp(0.0, 1.5),
         );
+    }
+
+    /// Presenta `pixels` escalando `(self.w, self.h)` por `scale` centrado en
+    /// `(self.w*0.5, self.h*0.5)`; `scale=1.0` = pantalla completa sin zoom.
+    /// `brightness.clamp(0.0, 1.5)`. Delega en `present_scaled_bright`.
+    pub fn present_framebuffer_zoom(
+        &mut self,
+        pixels: &[u32],
+        sw: u32,
+        sh: u32,
+        scale: f32,
+        brightness: f32,
+    ) {
+        let zw = self.w as f32 * scale;
+        let zh = self.h as f32 * scale;
+        let zx = (self.w as f32 * 0.5) - zw * 0.5;
+        let zy = (self.h as f32 * 0.5) - zh * 0.5;
+        self.present_scaled_bright(pixels, sw, sh, zx, zy, zw, zh, brightness.clamp(0.0, 1.5));
     }
 
     pub fn close(&mut self) {
