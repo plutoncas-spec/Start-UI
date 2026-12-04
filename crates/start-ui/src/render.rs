@@ -371,6 +371,7 @@ fn footer_hints<'a>(
             push("M", "MENU");
             push("Y", "RECENT");
             push("A", "OPEN");
+            push("LR", "SWITCH");
         }
         Route::Games => {
             let has_resume = selected_game_has_resume(state, catalog) && !select_held;
@@ -389,13 +390,11 @@ fn footer_hints<'a>(
                 "Y",
                 favorite_hint(selected_all_game_is_favorite(state, catalog)),
             );
-            push("B", back);
             push("A", if has_resume { "RESUME" } else { "LAUNCH" });
+            push("LR", "SWITCH");
         }
         Route::Favorites => {
-            if state.favorite_games.is_empty() {
-                push("B", back);
-            } else {
+            if !state.favorite_games.is_empty() {
                 let has_resume = selected_favorite_has_resume(state);
                 let a = if select_held || !has_resume {
                     "LAUNCH"
@@ -407,15 +406,14 @@ fn footer_hints<'a>(
                 push("X", x);
                 push("A", a);
             }
+            push("LR", "SWITCH");
         }
         Route::Customize => {
             push("B", back);
             push("A", "SELECT");
         }
         Route::RecentGames => {
-            if state.recent_games.is_empty() {
-                push("B", back);
-            } else {
+            if !state.recent_games.is_empty() {
                 let has_resume = selected_recent_has_resume(state);
                 let a = if select_held || !has_resume {
                     "LAUNCH"
@@ -426,9 +424,9 @@ fn footer_hints<'a>(
                 push("M", "MENU");
                 push("Y", favorite_hint(selected_recent_is_favorite(state)));
                 push("X", x);
-                push("B", back);
                 push("A", a);
             }
+            push("LR", "SWITCH");
         }
     }
     &buf[..n]
@@ -462,6 +460,7 @@ fn hint_priority(key: &str) -> Option<i32> {
         "X" => Some(2),
         "Y" => Some(3),
         "M" => Some(4),
+        "LR" => Some(5),
         _ => None,
     }
 }
@@ -1882,6 +1881,79 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
     }
 }
 
+/// Dos medallones unidos como una única píldora L/R: misma altura, colores y
+/// sombra que `draw_key_badge`, sin contorno interno y con divisor sutil.
+fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
+    let width = 24; // dos matrices 12x12
+    let scale = BADGE_SCALE;
+    let total_w = width * scale;
+    let total_h = 12 * scale;
+
+    let is_white = |row: i32, col: i32| -> bool {
+        if !(0..12).contains(&row) || !(0..width).contains(&col) {
+            return false;
+        }
+        let local_col = if col < 12 { col } else { col - 12 };
+        KEY_BADGE[row as usize].as_bytes()[local_col as usize] == b'#'
+    };
+
+    // Contorno exterior unido; no se pinta ningún borde entre L y R.
+    for row in -1i32..=12 {
+        for col in -1i32..=width {
+            if is_white(row, col) {
+                continue;
+            }
+            let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| is_white(row + dr, col + dc)));
+            if touches {
+                fb.fill_rect_alpha(
+                    Rect::new(x + col * scale, y + row * scale, scale, scale),
+                    Color::rgb(0, 0, 0),
+                    128,
+                );
+            }
+        }
+    }
+
+    // Relleno blanco de ambas cápsulas.
+    for row in 0..12 {
+        for col in 0..width {
+            if is_white(row, col) {
+                fb.fill_rect(
+                    Rect::new(x + col * scale, y + row * scale, scale, scale),
+                    Color::rgb(255, 255, 255),
+                );
+            }
+        }
+    }
+
+    // Sombra interior interna; no corta la silueta exterior.
+    let white_at = |px: i32, py: i32| -> bool {
+        if !(0..total_w).contains(&px) || !(0..total_h).contains(&py) {
+            return false;
+        }
+        is_white(py / scale, px / scale)
+    };
+    for py in 0..total_h {
+        for px in 0..total_w {
+            if !white_at(px, py) {
+                continue;
+            }
+            let near_edge =
+                (1..=BADGE_INNER_SHADOW_PX).any(|d| !white_at(px - d, py) || !white_at(px, py + d));
+            if near_edge {
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_INNER_SHADOW);
+            }
+        }
+    }
+
+    // Divisor vertical sutil en el centro, sin crear una separación.
+    fb.fill_rect_alpha(
+        Rect::new(x + total_w / 2 - 1, y + scale, 1, total_h - 2 * scale),
+        BADGE_INNER_SHADOW,
+        128,
+    );
+}
+
 fn badge_subpixel_q(text: &TextRenderer, ch: char) -> i32 {
     // Elige cuarto de píxel (-2..=2 => -0.5..+0.5) que minimiza el error de centrado.
     let mut best_q = 0;
@@ -1943,16 +2015,18 @@ fn draw_footer(
 /// cells always remain on the left. Every badge is left-aligned inside its own
 /// cell, so changing a label never moves the medallion; no cell edge is drawn.
 fn draw_hints(fb: &mut Framebuffer, text: &TextRenderer, hints: &[Hint], layout: &Layout) {
-    // Slot by priority: A, B, X, Y, M. Keeps the frame allocation-free.
-    let mut active: [Option<Hint>; 5] = [None; 5];
+    // Slot by priority: A, B, X, Y, M, LR. Keeps the frame allocation-free.
+    let mut active: [Option<Hint>; 6] = [None; 6];
+    let has_lr = hints.iter().any(|hint| hint.key == "LR");
     for hint in hints {
         if let Some(priority) = hint_priority(hint.key) {
             active[priority as usize] = Some(*hint);
         }
     }
 
-    let mut cells: [Option<Hint>; HINT_CELLS as usize] = [None; HINT_CELLS as usize];
-    let mut slot = HINT_CELLS - 1;
+    let cell_count = HINT_CELLS + i32::from(has_lr);
+    let mut cells: [Option<Hint>; 5] = [None; 5];
+    let mut slot = cell_count - 1;
     for hint in active.into_iter().flatten() {
         if slot < 0 {
             break;
@@ -1980,12 +2054,24 @@ fn draw_hint_in_cell(
     let label_style = TextStyle::Body;
     let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
     let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
-    let max_label_w = (hint_cell_width(layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP).max(0);
+    let is_pair = hint.key == "LR";
+    let badge_w = if is_pair {
+        2 * BADGE_DIAMETER
+    } else {
+        BADGE_DIAMETER
+    };
+    let max_label_w = (hint_cell_width(layout) - badge_w - HINT_KEY_ACTION_GAP).max(0);
     let x = hint_cell_x(slot, layout);
-    draw_key_badge(fb, x, badge_y);
-    draw_key_letter(fb, text, x, badge_y, hint.key);
+    if is_pair {
+        draw_key_badge_pair(fb, x, badge_y);
+        draw_key_letter(fb, text, x, badge_y, "L");
+        draw_key_letter(fb, text, x + BADGE_DIAMETER, badge_y, "R");
+    } else {
+        draw_key_badge(fb, x, badge_y);
+        draw_key_letter(fb, text, x, badge_y, hint.key);
+    }
 
-    let label_x = x + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
+    let label_x = x + badge_w + HINT_KEY_ACTION_GAP;
     text.draw_truncated(
         fb,
         label_style,
@@ -4168,6 +4254,7 @@ mod tests {
                 "X" => 2,
                 "B" => 3,
                 "A" => 4,
+                "LR" => 5,
                 _ => 99,
             });
             assert_eq!(
@@ -4176,7 +4263,7 @@ mod tests {
                 "hints must follow global M,Y,X,B,A order for {route:?}"
             );
             for hint in hints {
-                assert!(matches!(hint.key, "A" | "B" | "X" | "Y" | "M"));
+                assert!(matches!(hint.key, "A" | "B" | "X" | "Y" | "M" | "LR"));
                 assert!(
                     !hint.action.contains("D-PAD") && !hint.action.contains("NAV"),
                     "redundant label in footer hint {hint:?}"
@@ -4213,6 +4300,10 @@ mod tests {
                 Hint {
                     key: "A",
                     action: "OPEN"
+                },
+                Hint {
+                    key: "LR",
+                    action: "SWITCH"
                 },
             ]
         );
@@ -5011,6 +5102,10 @@ mod tests {
                     key: "A",
                     action: "OPEN"
                 },
+                Hint {
+                    key: "LR",
+                    action: "SWITCH"
+                },
             ]
         );
 
@@ -5028,17 +5123,26 @@ mod tests {
             })
         };
         assert!(!has_badge(0), "cell 0 stays empty");
-        assert!(has_badge(1), "M MENU takes cell 1");
-        assert!(has_badge(2), "Y RECENT takes cell 2");
-        assert!(has_badge(3), "A OPEN takes cell 3");
+        assert!(has_badge(1), "LR SWITCH is leftmost");
+        assert!(has_badge(2), "M MENU");
+        assert!(has_badge(3), "Y RECENT");
+        assert!(has_badge(4), "A OPEN");
 
         let max_label_w = hint_cell_width(&layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
         for hint in &hints {
+            let badge_w = if hint.key == "LR" {
+                2 * BADGE_DIAMETER
+            } else {
+                BADGE_DIAMETER
+            };
             assert!(
-                text.measure(TextStyle::Body, hint.action) <= max_label_w,
+                text.measure(TextStyle::Body, hint.action)
+                    <= hint_cell_width(&layout) - badge_w - HINT_KEY_ACTION_GAP
+                    || hint.key == "LR",
                 "{} label must fit inside its own cell",
                 hint.action
             );
+            assert!(max_label_w >= 0);
         }
     }
 

@@ -731,6 +731,17 @@ impl Session {
             let _ = self.state.navigation().save(&self.paths.userdata);
             return Outcome::None;
         }
+        // Raíces del carrusel: B no hace nada; el cambio se hace con L1/R1.
+        // `Select+B` conserva HOME y se resuelve antes de este bloque.
+        if button == Button::B
+            && !self.select_held
+            && matches!(
+                self.state.route,
+                Route::AllGames | Route::Favorites | Route::RecentGames
+            )
+        {
+            return Outcome::None;
+        }
         // Carrusel principal con L/R. Se limpia la pila para volver siempre
         // como nivel principal, no como subnivel apilado.
         if AppState::is_carousel_route(self.state.route)
@@ -2000,6 +2011,14 @@ mod tests {
         );
 
         session.dispatch_press(Button::B, now);
+        assert_eq!(session.state.route, Route::RecentGames);
+        assert_eq!(
+            session.state.nav_stack.last().unwrap().route,
+            Route::Systems
+        );
+
+        session.select_held = true;
+        session.dispatch_press(Button::B, now);
         assert_eq!(session.state.route, Route::Systems);
         assert!(session.state.nav_stack.is_empty());
     }
@@ -2033,8 +2052,8 @@ mod tests {
         assert_eq!(session.state.nav_stack.last().unwrap().route, Route::Menu);
 
         session.dispatch_press(Button::B, now);
-        assert_eq!(session.state.route, Route::Menu);
-        assert_eq!(session.state.menu_sel, MENU_GAMES);
+        assert_eq!(session.state.route, Route::AllGames);
+        assert_eq!(session.state.nav_stack.last().unwrap().route, Route::Menu);
     }
 
     #[test]
@@ -2149,6 +2168,9 @@ mod tests {
 
         let mut booted = booted;
         booted.dispatch_press(Button::B, now);
+        assert_eq!(booted.state.route, Route::RecentGames);
+        booted.select_held = true;
+        booted.dispatch_press(Button::B, now);
         assert_eq!(booted.state.route, Route::Systems);
     }
 
@@ -2179,6 +2201,9 @@ mod tests {
         assert_eq!(booted.state.route, Route::AllGames);
         assert_eq!(booted.state.nav_stack.last().unwrap().route, Route::Systems);
 
+        booted.dispatch_press(Button::B, now);
+        assert_eq!(booted.state.route, Route::AllGames);
+        booted.select_held = true;
         booted.dispatch_press(Button::B, now);
         assert_eq!(booted.state.route, Route::Systems);
     }
