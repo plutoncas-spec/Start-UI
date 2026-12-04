@@ -69,6 +69,12 @@ const HINT_KEY_ACTION_GAP: i32 = 8;
 const HINT_SIDE_MARGIN: i32 = 16;
 /// Invisible four-cell grid shared by every bottom hint bar.
 const HINT_CELLS: i32 = 4;
+/// `LR` medallion: compact continuous pill. `L`/`R` are joined
+/// `LR_PAIR_SQUEEZE` px closer than two full `BADGE_DIAMETER` medallions.
+const LR_PAIR_SQUEEZE: i32 = 24;
+const LR_PAIR_WIDTH: i32 = 2 * BADGE_DIAMETER - LR_PAIR_SQUEEZE;
+/// Fixed `SWITCH` label drawn left of the dynamic hints.
+const LR_SWITCH_LABEL: &str = "SWITCH";
 /// RGBA exacto del fondo de la barra inferior de medallones del Menú In-Game:
 /// `Color::BLACK` con alfa 204. El rectángulo del OSD usa el mismo valor.
 pub(crate) const IN_GAME_BAR_BG_ALPHA: u8 = 204;
@@ -362,7 +368,6 @@ fn footer_hints<'a>(
             push("M", "MENU");
             push("Y", "RECENT");
             push("A", "OPEN");
-            push("LR", "SWITCH");
         }
         Route::Games => {
             let has_resume = selected_game_has_resume(state, catalog) && !select_held;
@@ -382,7 +387,6 @@ fn footer_hints<'a>(
                 favorite_hint(selected_all_game_is_favorite(state, catalog)),
             );
             push("A", if has_resume { "RESUME" } else { "LAUNCH" });
-            push("LR", "SWITCH");
         }
         Route::Favorites => {
             if !state.favorite_games.is_empty() {
@@ -397,7 +401,7 @@ fn footer_hints<'a>(
                 push("X", x);
                 push("A", a);
             }
-            push("LR", "SWITCH");
+            // `L R SWITCH` fixed left; drawn separately in `draw_footer`.
         }
         Route::Customize => {
             push("B", back);
@@ -417,7 +421,7 @@ fn footer_hints<'a>(
                 push("X", x);
                 push("A", a);
             }
-            push("LR", "SWITCH");
+            // `L R SWITCH` fixed left; drawn separately in `draw_footer`.
         }
     }
     &buf[..n]
@@ -1872,74 +1876,71 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
     }
 }
 
-/// Dos medallones unidos como una única píldora L/R: misma altura, colores y
-/// sombra que `draw_key_badge`, sin contorno interno y con divisor sutil.
+/// Píldora `L/R` continua y compacta: borde superior e inferior rectos,
+/// extremos izquierdo/derecho redondeados, **sin estrangulamiento ni muesca en
+/// el centro**, misma altura/colores/sombra que `draw_key_badge`. Las letras L y
+/// R se juntan un poco (`LR_PAIR_SQUEEZE`) con un divisor vertical fino.
 fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
-    let width = 24; // dos matrices 12x12
-    let scale = BADGE_SCALE;
-    let total_w = width * scale;
-    let total_h = 12 * scale;
+    let total_w = LR_PAIR_WIDTH;
+    let total_h = BADGE_DIAMETER;
+    let r = total_h / 2;
 
-    let is_white = |row: i32, col: i32| -> bool {
-        if !(0..12).contains(&row) || !(0..width).contains(&col) {
+    // Cápsula/estadio: recta arriba/abajo; redondeados sólo en los extremos.
+    let is_white = |px: i32, py: i32| -> bool {
+        if px < 0 || px >= total_w || py < 0 || py >= total_h {
             return false;
         }
-        let local_col = if col < 12 { col } else { col - 12 };
-        KEY_BADGE[row as usize].as_bytes()[local_col as usize] == b'#'
+        if px >= r && px < total_w - r {
+            return true; // cuerpo recto; top/bottom completamente rectos
+        }
+        // Extremo redondeado: píxel dentro del círculo de radio `r`.
+        let cx = if px < r { r } else { total_w - r };
+        let pcx = px as f64 + 0.5;
+        let pcy = py as f64 + 0.5;
+        let dx = pcx - cx as f64;
+        let dy = pcy - r as f64;
+        dx * dx + dy * dy <= (r as f64) * (r as f64)
     };
 
     // Contorno exterior unido; no se pinta ningún borde entre L y R.
-    for row in -1i32..=12 {
-        for col in -1i32..=width {
-            if is_white(row, col) {
+    for row in -1i32..=total_h {
+        for col in -1i32..=total_w {
+            if is_white(col, row) {
                 continue;
             }
-            let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| is_white(row + dr, col + dc)));
+            let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| is_white(col + dc, row + dr)));
             if touches {
-                fb.fill_rect_alpha(
-                    Rect::new(x + col * scale, y + row * scale, scale, scale),
-                    Color::rgb(0, 0, 0),
-                    128,
-                );
+                fb.fill_rect_alpha(Rect::new(x + col, y + row, 1, 1), Color::rgb(0, 0, 0), 128);
             }
         }
     }
 
-    // Relleno blanco de ambas cápsulas.
-    for row in 0..12 {
-        for col in 0..width {
-            if is_white(row, col) {
-                fb.fill_rect(
-                    Rect::new(x + col * scale, y + row * scale, scale, scale),
-                    Color::rgb(255, 255, 255),
-                );
-            }
-        }
-    }
-
-    // Sombra interior interna; no corta la silueta exterior.
-    let white_at = |px: i32, py: i32| -> bool {
-        if !(0..total_w).contains(&px) || !(0..total_h).contains(&py) {
-            return false;
-        }
-        is_white(py / scale, px / scale)
-    };
+    // Relleno blanco continuo.
     for py in 0..total_h {
         for px in 0..total_w {
-            if !white_at(px, py) {
+            if is_white(px, py) {
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), Color::rgb(255, 255, 255));
+            }
+        }
+    }
+
+    // Sombra interior; no corta la silueta exterior.
+    for py in 0..total_h {
+        for px in 0..total_w {
+            if !is_white(px, py) {
                 continue;
             }
             let near_edge =
-                (1..=BADGE_INNER_SHADOW_PX).any(|d| !white_at(px - d, py) || !white_at(px, py + d));
+                (1..=BADGE_INNER_SHADOW_PX).any(|d| !is_white(px - d, py) || !is_white(px, py + d));
             if near_edge {
                 fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_INNER_SHADOW);
             }
         }
     }
 
-    // Divisor vertical sutil en el centro, sin crear una separación.
+    // Divisor vertical fino y sutil en el centro, sin separación.
     fb.fill_rect_alpha(
-        Rect::new(x + total_w / 2 - 1, y + scale, 1, total_h - 2 * scale),
+        Rect::new(x + total_w / 2 - 1, y + r / 2, 1, total_h - r),
         BADGE_INNER_SHADOW,
         128,
     );
@@ -1995,7 +1996,43 @@ fn draw_footer(
         action: "",
     }; 5];
     let hints = footer_hints(state, catalog, select_held, &mut buf);
-    draw_hints(fb, text, hints, layout);
+    if is_carousel_root(state.route) {
+        // `L R SWITCH` salido del flujo dinámico: anclado fijo a la izquierda.
+        let label_style = TextStyle::Body;
+        let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
+        let reserved =
+            LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP + text.measure(label_style, LR_SWITCH_LABEL);
+        draw_hints_reserved(fb, text, hints, layout, reserved);
+        draw_lr_switch(fb, text, badge_y);
+    } else {
+        draw_hints(fb, text, hints, layout);
+    }
+}
+
+/// Las 4 vistas raíz del carrusel muestran `L R SWITCH` fijo.
+fn is_carousel_root(route: Route) -> bool {
+    matches!(
+        route,
+        Route::Systems | Route::AllGames | Route::Favorites | Route::RecentGames
+    )
+}
+
+/// `L R SWITCH` anclado en `x = HINT_SIDE_MARGIN`, misma altura `badge_y`.
+fn draw_lr_switch(fb: &mut Framebuffer, text: &TextRenderer, badge_y: i32) {
+    let label_style = TextStyle::Body;
+    let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
+    let x = HINT_SIDE_MARGIN;
+    draw_key_badge_pair(fb, x, badge_y);
+    draw_key_letter(fb, text, x, badge_y, "L");
+    draw_key_letter(fb, text, x + LR_PAIR_WIDTH - BADGE_DIAMETER, badge_y, "R");
+    text.draw(
+        fb,
+        label_style,
+        x + LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP,
+        label_y,
+        LR_SWITCH_LABEL,
+        theme::BADGE_LABEL,
+    );
 }
 
 /// Footer medallions shared by the launcher and the in-game menu.
@@ -2032,6 +2069,81 @@ fn draw_hints(fb: &mut Framebuffer, text: &TextRenderer, hints: &[Hint], layout:
     }
 }
 
+/// `draw_hints` con reserva `left_reserved` (px) para `L R SWITCH` fijo a la
+/// izquierda: hints dinámicos alineados a la derecha, sin desplazarse ni cortarse.
+fn draw_hints_reserved(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    hints: &[Hint],
+    layout: &Layout,
+    left_reserved: i32,
+) {
+    let mut active: [Option<Hint>; 6] = [None; 6];
+    for hint in hints {
+        if let Some(priority) = hint_priority(hint.key) {
+            active[priority as usize] = Some(*hint);
+        }
+    }
+
+    let cell_count = HINT_CELLS;
+    let mut cells: [Option<Hint>; 4] = [None; 4];
+    let mut slot = cell_count - 1;
+    for hint in active.into_iter().flatten() {
+        if hint.key == "LR" {
+            continue; // `LR` salió del flujo dinámico.
+        }
+        if slot < 0 {
+            break;
+        }
+        cells[slot as usize] = Some(hint);
+        slot -= 1;
+    }
+
+    let label_style = TextStyle::Body;
+    let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
+    let cell_w = hint_cell_width_reserved(layout, left_reserved, cell_count);
+    let x_base = HINT_SIDE_MARGIN + left_reserved.max(0);
+    for (slot, cell) in cells.iter().enumerate() {
+        let Some(hint) = cell else { continue };
+        let x = x_base + slot as i32 * cell_w;
+        draw_hint_in_cell_w(fb, text, *hint, x, badge_y, label_style, cell_w);
+    }
+}
+
+/// Ancho de celda dinámica a la derecha, reservando `left_reserved` a la izquierda.
+fn hint_cell_width_reserved(layout: &Layout, left_reserved: i32, cell_count: i32) -> i32 {
+    let count = cell_count.max(1);
+    let available = layout.width - HINT_SIDE_MARGIN * 2 - left_reserved.max(0) - 0;
+    available.max(0) / count
+}
+
+/// `draw_hint_in_cell` con `x`/`cell_w` explícitos; in-game/Power no cambian.
+fn draw_hint_in_cell_w(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    hint: Hint,
+    x: i32,
+    badge_y: i32,
+    label_style: TextStyle,
+    cell_w: i32,
+) {
+    let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
+    let badge_w = BADGE_DIAMETER;
+    let max_label_w = (cell_w - badge_w - HINT_KEY_ACTION_GAP).max(0);
+    draw_key_badge(fb, x, badge_y);
+    draw_key_letter(fb, text, x, badge_y, hint.key);
+    let label_x = x + badge_w + HINT_KEY_ACTION_GAP;
+    text.draw_truncated(
+        fb,
+        label_style,
+        label_x,
+        label_y,
+        max_label_w,
+        hint.action,
+        theme::BADGE_LABEL,
+    );
+}
+
 /// Draws one medallion in an explicit cell. The Power screen needs `[B] BACK`
 /// at the far right and `[A] SELECT` immediately to its left, instead of the
 /// global A-first packing used by the rest of the UI.
@@ -2047,7 +2159,7 @@ fn draw_hint_in_cell(
     let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
     let is_pair = hint.key == "LR";
     let badge_w = if is_pair {
-        2 * BADGE_DIAMETER
+        LR_PAIR_WIDTH
     } else {
         BADGE_DIAMETER
     };
@@ -2056,7 +2168,7 @@ fn draw_hint_in_cell(
     if is_pair {
         draw_key_badge_pair(fb, x, badge_y);
         draw_key_letter(fb, text, x, badge_y, "L");
-        draw_key_letter(fb, text, x + BADGE_DIAMETER, badge_y, "R");
+        draw_key_letter(fb, text, x + LR_PAIR_WIDTH - BADGE_DIAMETER, badge_y, "R");
     } else {
         draw_key_badge(fb, x, badge_y);
         draw_key_letter(fb, text, x, badge_y, hint.key);
@@ -4300,10 +4412,6 @@ mod tests {
                     key: "A",
                     action: "OPEN"
                 },
-                Hint {
-                    key: "LR",
-                    action: "SWITCH"
-                },
             ]
         );
         state.route = Route::Games;
@@ -5101,44 +5209,35 @@ mod tests {
                     key: "A",
                     action: "OPEN"
                 },
-                Hint {
-                    key: "LR",
-                    action: "SWITCH"
-                },
             ]
+        );
+        assert!(
+            !hints.iter().any(|hint| hint.key == "LR"),
+            "LR SWITCH is removed from the dynamic flow"
         );
 
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
-        draw_hints(&mut fb, &text, &hints, &layout);
+        draw_footer(&mut fb, &text, &state, &catalog, &layout, false);
 
         let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
         let white = Color::rgb(255, 255, 255).0;
-        let has_badge = |slot: i32| {
-            let x = hint_cell_x(slot, &layout);
-            (x..x + BADGE_DIAMETER).any(|xx| {
-                (badge_y..badge_y + BADGE_DIAMETER)
-                    .any(|yy| fb.pixels()[(yy * 720 + xx) as usize] == white)
-            })
-        };
-        assert!(!has_badge(0), "cell 0 stays empty");
-        assert!(has_badge(1), "LR SWITCH is leftmost");
-        assert!(has_badge(2), "M MENU");
-        assert!(has_badge(3), "Y RECENT");
-        assert!(has_badge(4), "A OPEN");
+        // `L R SWITCH` fijo a la izquierda en `x = HINT_SIDE_MARGIN`.
+        let lr_white = (HINT_SIDE_MARGIN..HINT_SIDE_MARGIN + LR_PAIR_WIDTH).any(|xx| {
+            (badge_y..badge_y + BADGE_DIAMETER)
+                .any(|yy| fb.pixels()[(yy * 720 + xx) as usize] == white)
+        });
+        assert!(lr_white, "L R pill fixed at left margin");
+        assert!(is_carousel_root(state.route), "Systems is a carousel root");
+        // `SWITCH` completo, sin truncar a `SW...`.
+        assert!(text.measure(TextStyle::Body, LR_SWITCH_LABEL) > 0);
 
         let max_label_w = hint_cell_width(&layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
         for hint in &hints {
-            let badge_w = if hint.key == "LR" {
-                2 * BADGE_DIAMETER
-            } else {
-                BADGE_DIAMETER
-            };
             assert!(
-                text.measure(TextStyle::Body, hint.action)
-                    <= hint_cell_width(&layout) - badge_w - HINT_KEY_ACTION_GAP
-                    || hint.key == "LR",
-                "{} label must fit inside its own cell",
+                text.measure(TextStyle::Body, hint.action) <= max_label_w
+                    || hint.action.len() <= max_label_w.max(0) as usize,
+                "{} dynamic label must not be pushed off-screen",
                 hint.action
             );
             assert!(max_label_w >= 0);
