@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use start_platform::{netlink, wpa_ctrl};
 
+use start_core::state::RecentGame;
 use start_core::{
     countdown_for, countdown_seconds, hold_reached, in_resume_guard, is_short_power_release,
     move_selection, Action, AppState, BatteryPercentage, Button, Catalog, ClockVisibility, Config,
@@ -151,6 +152,7 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         Route::Systems
         | Route::Games
         | Route::AllGames
+        | Route::Favorites
         | Route::RecentGames
         | Route::Customize
         | Route::Wifi
@@ -212,6 +214,8 @@ impl Session {
         state.wifi_intent = settings.wifi;
         state.demo = catalog.demo;
         state.recent_games = AppState::load_recent(&paths.userdata);
+        // Favoritos persistentes junto a `recent_games.toml`.
+        state.favorite_games = AppState::load_favorites(&paths.userdata);
         if let Some(nav) = Navigation::load(&paths.userdata) {
             log::info!(
                 "restoring navigation: {:?} system={} game={}",
@@ -718,15 +722,40 @@ impl Session {
             let _ = self.state.navigation().save(&self.paths.userdata);
             return Outcome::None;
         }
-        // Select+A en Games/AllGames/RecentGames: borra solo resume.state (slot 0)+thumb y lanza desde cero.
+        // Carrusel principal con L/R. Se limpia la pila para volver siempre
+        // como nivel principal, no como subnivel apilado.
+        if AppState::is_carousel_route(self.state.route)
+            && matches!(button, Button::L1 | Button::R1)
+        {
+            let direction = if button == Button::L1 { -1 } else { 1 };
+            self.state.step_carousel(direction);
+            self.state.nav_stack.clear();
+            self.state.dirty = true;
+            return Outcome::None;
+        }
+        // Select+A en Games/AllGames/Favorites/RecentGames: borra solo resume.state (slot 0)+thumb y lanza desde cero.
         if button == Button::A
             && self.select_held
             && matches!(
                 self.state.route,
-                Route::Games | Route::AllGames | Route::RecentGames
+                Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
             )
         {
             return self.launch_request(now, true);
+        }
+        // X en Favorites: Remove / Select+X Remove All.
+        if button == Button::X && self.state.route == Route::Favorites {
+            if self.select_held {
+                self.state.clear_favorites();
+            } else {
+                self.state.remove_selected_favorite();
+            }
+            if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
+                log::warn!("cannot persist favorites: {error}");
+            }
+            self.state.normalize_carousel_route();
+            self.state.dirty = true;
+            return Outcome::None;
         }
         // X en RecentGames: Remove / Select+X Remove All.
         if button == Button::X && self.state.route == Route::RecentGames {
@@ -736,7 +765,27 @@ impl Session {
                 } else {
                     self.state.remove_selected_recent();
                 }
-                let _ = self.state.save_recent(&self.paths.userdata);
+                if let Err(error) = self.state.save_recent(&self.paths.userdata) {
+                    log::warn!("cannot persist recent games: {error}");
+                }
+                self.state.normalize_carousel_route();
+                self.state.dirty = true;
+            }
+            return Outcome::None;
+        }
+        // Y en rutas de juegos: marcar/desmarcar favorito persistente.
+        if button == Button::Y
+            && matches!(
+                self.state.route,
+                Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
+            )
+        {
+            if let Some(item) = self.selected_carousel_game() {
+                self.state.toggle_favorite(item);
+                if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
+                    log::warn!("cannot persist favorites: {error}");
+                }
+                self.state.normalize_carousel_route();
                 self.state.dirty = true;
             }
             return Outcome::None;
@@ -1690,9 +1739,46 @@ impl Session {
         }
     }
 
+    fn selected_carousel_game(&self) -> Option<RecentGame> {
+        match self.state.route {
+            Route::Games => {
+                let system = self.state.selected_system(&self.catalog)?;
+                let game = self.state.selected_game(&self.catalog)?;
+                Some(RecentGame {
+                    system_tag: system.tag.clone(),
+                    rom_path: game.path.clone(),
+                    name: game.name.clone(),
+                })
+            }
+            Route::AllGames => {
+                let (system, game) = self.state.selected_all_game(&self.catalog)?;
+                Some(RecentGame {
+                    system_tag: system.tag.clone(),
+                    rom_path: game.path.clone(),
+                    name: game.name.clone(),
+                })
+            }
+            Route::Favorites => self
+                .state
+                .favorite_games
+                .get(self.state.favorite_sel)
+                .cloned(),
+            Route::RecentGames => self.state.selected_recent().cloned(),
+            _ => None,
+        }
+    }
+
     fn launch_request(&mut self, now: Instant, clear_resume: bool) -> Outcome {
-        let (system, game) = if self.state.route == Route::RecentGames {
-            let Some(recent) = self.state.selected_recent().cloned() else {
+        let (system, game) = if matches!(self.state.route, Route::RecentGames | Route::Favorites) {
+            let recent = if self.state.route == Route::Favorites {
+                self.state
+                    .favorite_games
+                    .get(self.state.favorite_sel)
+                    .cloned()
+            } else {
+                self.state.selected_recent().cloned()
+            };
+            let Some(recent) = recent else {
                 return Outcome::None;
             };
             let Some(system) = self
@@ -2645,5 +2731,81 @@ mod tests {
         session.apply_wifi(true);
         assert!(session.wifi_job.is_none());
         assert!(session.settings.wifi);
+    }
+
+    fn test_recent(name: &str) -> RecentGame {
+        RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from(format!("/roms/NES/{name}.rom")),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn carousel_l_and_r_navigate_dynamic_routes_and_clear_nav_stack() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        // Con Favoritos y Recientes vacíos: Systems ↔ AllGames.
+        session.state.route = Route::Systems;
+        session.state.push_nav();
+        session.dispatch_press(Button::R1, now);
+        assert_eq!(session.state.route, Route::AllGames);
+        assert!(session.state.nav_stack.is_empty());
+        session.dispatch_press(Button::R1, now);
+        assert_eq!(session.state.route, Route::Systems);
+        session.dispatch_press(Button::L1, now);
+        assert_eq!(session.state.route, Route::AllGames);
+
+        // Con ambos populados: Systems → AllGames → Favorites → RecentGames.
+        session.state.favorite_games.push(test_recent("fav"));
+        session.state.recent_games.push(test_recent("recent"));
+        session.state.route = Route::Systems;
+        session.state.push_nav();
+        session.dispatch_press(Button::R1, now);
+        assert_eq!(session.state.route, Route::AllGames);
+        assert!(session.state.nav_stack.is_empty());
+        session.dispatch_press(Button::R1, now);
+        assert_eq!(session.state.route, Route::Favorites);
+        session.dispatch_press(Button::R1, now);
+        assert_eq!(session.state.route, Route::RecentGames);
+        session.dispatch_press(Button::R1, now);
+        assert_eq!(session.state.route, Route::Systems);
+
+        session.dispatch_press(Button::L1, now);
+        assert_eq!(session.state.route, Route::RecentGames);
+        session.dispatch_press(Button::L1, now);
+        assert_eq!(session.state.route, Route::Favorites);
+    }
+
+    #[test]
+    fn carousel_auto_hides_when_last_favorite_is_removed() {
+        let (_dir, mut session) = session();
+        session.state.route = Route::Favorites;
+        session.state.favorite_games.push(test_recent("fav"));
+        session.state.favorite_sel = 0;
+
+        session.dispatch_press(Button::X, Instant::now());
+
+        assert!(session.state.favorite_games.is_empty());
+        assert_eq!(session.state.route, Route::AllGames);
+        assert!(!session.state.carousel_routes().contains(&Route::Favorites));
+    }
+
+    #[test]
+    fn carousel_auto_hides_when_last_recent_is_removed() {
+        let (_dir, mut session) = session();
+        session.state.route = Route::RecentGames;
+        session.state.recent_games.push(test_recent("recent"));
+        session.state.recent_sel = 0;
+
+        session.dispatch_press(Button::X, Instant::now());
+
+        assert!(session.state.recent_games.is_empty());
+        assert_ne!(session.state.route, Route::RecentGames);
+        assert!(!session
+            .state
+            .carousel_routes()
+            .contains(&Route::RecentGames));
     }
 }

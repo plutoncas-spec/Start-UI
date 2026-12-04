@@ -835,6 +835,26 @@ impl AppState {
         )
     }
 
+    /// Mueve la selección por el carrusel con wrap. `direction < 0` retrocede y
+    /// `direction > 0` avanza. Las rutas vacías no están incluidas.
+    pub fn step_carousel(&mut self, direction: i32) {
+        self.normalize_carousel_route();
+        let routes = self.carousel_routes();
+        if routes.is_empty() {
+            return;
+        }
+        let current = routes
+            .iter()
+            .position(|route| *route == self.route)
+            .unwrap_or(0) as i32;
+        let len = routes.len() as i32;
+        let next = (current + direction).rem_euclid(len) as usize;
+        if let Some(route) = routes.get(next).copied() {
+            self.route = route;
+            self.dirty = true;
+        }
+    }
+
     /// Si la pestaña activa desaparece porque su lista quedó vacía, vuelve a la
     /// pestaña válida anterior del carrusel.
     pub fn normalize_carousel_route(&mut self) {

@@ -345,6 +345,8 @@ fn footer_hints<'a>(
             push("B", back);
             push("A", if has_resume { "RESUME" } else { "LAUNCH" });
         }
+        // Micro-paso mínimo para compilar; el render de Favoritos va después.
+        Route::Favorites => {}
         Route::Customize => {
             push("B", back);
             push("A", "SELECT");
@@ -463,6 +465,8 @@ pub fn render(
         Route::AllGames => draw_all_games_screen(fb, text, state, catalog, layout, cover, now),
         Route::Customize => draw_customize_screen(fb, text, state, layout),
         Route::RecentGames => draw_recent_screen(fb, text, state, layout, cover, now),
+        // Micro-paso mínimo para compilar; el render de Favoritos va después.
+        Route::Favorites => {}
         Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
         Route::WifiPassword => draw_wifi_password_screen(fb, text, state, layout),
         Route::WifiInfo => draw_wifi_info_screen(fb, text, state, layout),
@@ -1137,6 +1141,7 @@ fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
             .map(|system| system.name.as_str())
             .unwrap_or("GAMES"),
         Route::AllGames => "ALL GAMES",
+        Route::Favorites => "FAVORITES",
         Route::RecentGames => "RECENT GAMES",
         Route::Customize => "CUSTOMIZE",
         Route::Settings => "SETTINGS",
