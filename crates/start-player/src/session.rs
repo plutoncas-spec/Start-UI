@@ -1851,10 +1851,38 @@ pub fn run(
         }
     }
 
-    // Salida directa: NO cerrar GPU (`gpu` prestado); presentar ui_frame y
-    // devolver `&mut gpu` intacto. Fallback fbdev si `gpu.is_none()`.
+    // === Micro-paso 3: transición GPU VSync 60 FPS, salida === (mantener `gpu` abierto)
     if let Some(g) = gpu.as_mut() {
+        // Fase A (fade-out de salida, 6 frames ≈ 100 ms, VSync 60 FPS).
+        if ui.menu {
+            // Menú in-game activo: bajar brightness sobre `game_frame` CPU.
+            for step in 1..=6u8 {
+                let brightness = 1.0 - crate::transition::ease((step as f32) / 6.0);
+                g.present_framebuffer(
+                    game_frame.pixels(),
+                    game_frame.width(),
+                    game_frame.height(),
+                    brightness,
+                );
+            }
+        } else if !ui.menu {
+            // Sin menú: capturar último frame del core y bajar brightness.
+            let (last_px, lfw, lfh) = RetroCore::video(&core);
+            let laspect = RetroCore::geometry(&core).aspect_ratio;
+            if !last_px.is_empty() {
+                for step in 1..=6u8 {
+                    let brightness = 1.0 - crate::transition::ease((step as f32) / 6.0);
+                    g.present_with_active_shader(last_px, lfw, lfh, laspect, brightness);
+                }
+            }
+        }
+        // Fase B (fade-in del menú `to_ui`, 6 frames ≈ 100 ms; último frame 1.0).
         if let Some(to_ui) = ui_frame.as_ref() {
+            for step in 1..=6u8 {
+                let brightness = crate::transition::ease((step as f32) / 6.0);
+                g.present_framebuffer(to_ui.pixels(), to_ui.width(), to_ui.height(), brightness);
+            }
+            // Dejar un último frame en 1.0.
             g.present_framebuffer(to_ui.pixels(), to_ui.width(), to_ui.height(), 1.0);
         }
     }
