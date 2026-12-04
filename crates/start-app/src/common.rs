@@ -533,16 +533,27 @@ impl Session {
                 // Si el usuario pulsa, completamos el fade instantáneamente a destino.
                 // Detectamos pulsación de cualquier botón (excluyendo Power repeat handling).
                 if !self.input.is_empty() {
-                    // Cancelar/ completar fade inmediato: brightness = 255
-                    // y aplicar el destino pendiente si fade-out estaba en curso.
-                    if self.fade.fading_out {
-                        // Aplicar route pendiente usando el sistema de efectos.
-                        let _ = self
-                            .state
-                            .apply_effect(start_core::Effect::Route(self.fade.pending_route));
+                    // **Botones de navegación (A, B, Up, Down): no autocancelar fade.
+                    // Dejar que el fade continúe su curso (75ms out + cambio + 75ms in).
+                    // Sólo cancelamos fade para controles de sistema (Vol+, Vol-, Temp, etc.).
+                    // Obtener el último botón pulsado y verificar si es de navegación.
+                    if let Some((last_btn, _)) = self.input.last() {
+                        let is_nav =
+                            matches!(last_btn, Button::A | Button::B | Button::Up | Button::Down);
+                        if !is_nav {
+                            // Cancelar/ completar fade inmediato: brightness = 255
+                            // y aplicar el destino pendiente si fade-out estaba en curso.
+                            if self.fade.fading_out {
+                                // Aplicar route pendiente usando el sistema de efectos.
+                                let _ = self.state.apply_effect(start_core::Effect::Route(
+                                    self.fade.pending_route,
+                                ));
+                            }
+                            // Reiniciar fade a estado inactivo (brightness = 255).
+                            self.fade = ScreenFade::new();
+                        }
                     }
-                    // Reiniciar fade a estado inactivo (brightness = 255).
-                    self.fade = ScreenFade::new();
+                    // Si es botón de navegación, simplemente proseguimos sin cancelar el fade.
                 }
             }
         }

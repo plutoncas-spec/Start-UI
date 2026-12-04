@@ -150,12 +150,22 @@ pub fn run(
                     color_temperature: session.settings.color_temperature,
                     userdata: session.paths.userdata.clone(),
                 };
-                // --- Fade-out de 75 ms antes de ceder el framebuffer a start-player ---
-                // Esto hace que la pantalla se apague suavemente en lugar de limpiarse de golpe.
-                if !session.is_fading() {
-                    session.fade.start_fade_out(Route::Games); // ruta destino, se cambiará al midpoint
+                // --- Fade-out real de 75 ms sobre framebuffer CPU ---
+                // 5 pasos × 15 ms aplicando apply_fade_brightness desde 255 a 0,
+                // con present() en cada paso para que el hardware vea la transición.
+                let mut fade_step: u8 = 255;
+                let step_duration = Duration::from_millis(15);
+                for _ in 0..5u32 {
+                    if let Some(p) = presenter.as_mut() {
+                        session.fb.apply_fade_brightness(fade_step);
+                        let _ = p.present(&session.fb);
+                    }
+                    fade_step = fade_step.saturating_sub(51); // 255/5 ≈ 51, rounded
+                    std::thread::sleep(step_duration);
                 }
-                let ui_frame = session.fb.clone();
+                // Asegurar que el último paso quede en 0 para clear_all_black.
+                session.fb.apply_fade_brightness(0);
+                // --- Fade-out completado, ahora sí limpiar y ceder a start-player ---
                 if let Some(p) = presenter.as_mut() {
                     p.clear_all_black();
                 }
@@ -177,10 +187,12 @@ pub fn run(
                         session.resync();
                         session.draw(Instant::now());
                         present(&mut presenter, &session.fb)?;
-                        session.state.dirty = false;
-                        // --- Fade-in de 75 ms desde negro hacia la interfaz ---
-                        // El juego cedió el control; desvanecemos de vuelta a la UI.
+                        // --- Resetear last_input_at y iniciar fade-in ---
+                        // Evita que poll_screen_timeout suspenda la pantalla 2 s después.
+                        session.last_input_at = Instant::now();
+                        session.state.dirty = true;
                         session.fade.start_fade_in();
+                        session.state.dirty = false;
                     }
                     Err(error) => {
                         session.reset_menu_modifier();
@@ -191,11 +203,12 @@ pub fn run(
                         session.launch_failed(&error.to_string(), now);
                         session.resync();
                         session.draw(Instant::now());
-                        present(&mut presenter, &session.fb)?;
-                        session.state.dirty = false;
-                        // --- Fade-in de 75 ms desde negro hacia la interfaz ---
-                        // El juego falló; desvanecemos de vuelta a la UI.
+                        // --- Resetear last_input_at y iniciar fade-in ---
+                        // Evita que poll_screen_timeout suspenda la pantalla 2 s después.
+                        session.last_input_at = Instant::now();
+                        session.state.dirty = true;
                         session.fade.start_fade_in();
+                        session.state.dirty = false;
                     }
                 }
             }
