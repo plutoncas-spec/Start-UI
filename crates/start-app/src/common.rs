@@ -805,6 +805,21 @@ impl Session {
             }
             return Outcome::None;
         }
+        // Y sin Select es inerte en todas las vistas del carrusel: `PIN/UNPIN`
+        // sólo existe en la Capa 2 con Select. Evita que caiga en `Action::Y`.
+        if button == Button::Y
+            && !self.select_held
+            && matches!(
+                self.state.route,
+                Route::Systems
+                    | Route::Games
+                    | Route::AllGames
+                    | Route::Favorites
+                    | Route::RecentGames
+            )
+        {
+            return Outcome::None;
+        }
         // Select+A en Games/AllGames/Favorites/RecentGames: borra solo resume.state (slot 0)+thumb y lanza desde cero.
         if button == Button::A
             && self.select_held
@@ -2027,6 +2042,24 @@ mod tests {
         let saved = UserSettings::load(&session.paths.userdata).unwrap();
         assert!(saved.wifi);
         assert!(saved.bluetooth);
+    }
+
+    #[test]
+    fn y_without_select_is_inert_in_every_carousel_view() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        for route in [
+            Route::Systems,
+            Route::Games,
+            Route::AllGames,
+            Route::Favorites,
+            Route::RecentGames,
+        ] {
+            session.state.route = route;
+            let outcome = session.dispatch_press(Button::Y, now);
+            assert!(matches!(outcome, Outcome::None), "Y is inert on {route:?}");
+            assert_eq!(session.state.route, route, "Y must not open Menu");
+        }
     }
 
     #[test]

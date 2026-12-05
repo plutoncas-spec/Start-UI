@@ -342,6 +342,11 @@ impl ApplicationHandler for App {
         if self.session.state.active_toast(now).is_some() {
             next = next.min(now + Duration::from_millis(100));
         }
+        // El icono de Pin debe desaparecer exactamente a los 3 s también en
+        // escritorio: despierta en el deadline para limpiarlo y repintar.
+        if let Some(until) = self.session.state.pin_indicator_until {
+            next = next.min(until);
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
 }

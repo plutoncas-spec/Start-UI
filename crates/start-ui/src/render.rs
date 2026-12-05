@@ -74,6 +74,8 @@ const HINT_CELLS: i32 = 4;
 const LR_PAIR_WIDTH: i32 = 2 * BADGE_DIAMETER;
 /// Fixed `SWITCH` label drawn left of the dynamic hints.
 const LR_SWITCH_LABEL: &str = "SWITCH";
+/// 4 px gap so `[L | R] SWITCH` fits exactly inside the 172 px cell 0.
+const LR_LABEL_GAP: i32 = 4;
 /// RGBA exacto del fondo de la barra inferior de medallones del Menú In-Game:
 /// `Color::BLACK` con alfa 204. El rectángulo del OSD usa el mismo valor.
 pub(crate) const IN_GAME_BAR_BG_ALPHA: u8 = 204;
@@ -292,6 +294,21 @@ fn favorite_hint(is_favorite: bool) -> &'static str {
     }
 }
 
+fn pin_hint(state: &AppState) -> &'static str {
+    if state.pinned_route == Some(state.route) {
+        "UNPIN"
+    } else {
+        "PIN"
+    }
+}
+
+fn selected_favorite_is_favorite(state: &AppState) -> bool {
+    let Some(g) = state.favorite_games.get(state.favorite_sel) else {
+        return false;
+    };
+    state.is_favorite(&g.system_tag, &g.rom_path)
+}
+
 fn selected_game_is_favorite(state: &AppState, catalog: &Catalog) -> bool {
     let Some(system) = state.selected_system(catalog) else {
         return false;
@@ -364,62 +381,70 @@ fn footer_hints<'a>(
             push("B", back);
         }
         Route::Systems => {
-            push("M", "MENU");
-            push("A", "OPEN");
+            if select_held {
+                push("Y", pin_hint(state));
+            } else {
+                push("M", "MENU");
+                push("A", "OPEN");
+            }
         }
         Route::Games => {
-            let has_resume = selected_game_has_resume(state, catalog) && !select_held;
-            push("M", "MENU");
-            push(
-                "Y",
-                favorite_hint(selected_game_is_favorite(state, catalog)),
-            );
-            push("B", back);
-            push("A", if has_resume { "RESUME" } else { "LAUNCH" });
+            if select_held {
+                push("M", "MENU");
+                push(
+                    "X",
+                    favorite_hint(selected_game_is_favorite(state, catalog)),
+                );
+                push("B", back);
+            } else {
+                let has_resume = selected_game_has_resume(state, catalog);
+                push("M", "MENU");
+                push("B", back);
+                push("A", if has_resume { "RESUME" } else { "LAUNCH" });
+            }
         }
         Route::AllGames => {
-            let has_resume = selected_all_game_has_resume(state, catalog) && !select_held;
-            push("M", "MENU");
-            push(
-                "Y",
-                favorite_hint(selected_all_game_is_favorite(state, catalog)),
-            );
-            push("A", if has_resume { "RESUME" } else { "LAUNCH" });
+            if select_held {
+                push("Y", pin_hint(state));
+                push(
+                    "X",
+                    favorite_hint(selected_all_game_is_favorite(state, catalog)),
+                );
+            } else {
+                let has_resume = selected_all_game_has_resume(state, catalog);
+                push("M", "MENU");
+                push("A", if has_resume { "RESUME" } else { "LAUNCH" });
+            }
         }
         Route::Favorites => {
-            if !state.favorite_games.is_empty() {
+            if select_held {
+                if !state.favorite_games.is_empty() {
+                    push("Y", pin_hint(state));
+                    push("X", favorite_hint(selected_favorite_is_favorite(state)));
+                }
+            } else if !state.favorite_games.is_empty() {
                 let has_resume = selected_favorite_has_resume(state);
-                let a = if select_held || !has_resume {
-                    "LAUNCH"
-                } else {
-                    "RESUME"
-                };
-                let x = if select_held { "CLEAR" } else { "REMOVE" };
-                push("Y", "Unfav");
-                push("X", x);
-                push("A", a);
+                push("M", "MENU");
+                push("X", "REMOVE");
+                push("A", if has_resume { "RESUME" } else { "LAUNCH" });
             }
-            // `L R SWITCH` fixed left; drawn separately in `draw_footer`.
         }
         Route::Customize => {
             push("B", back);
             push("A", "SELECT");
         }
         Route::RecentGames => {
-            if !state.recent_games.is_empty() {
+            if select_held {
+                if !state.recent_games.is_empty() {
+                    push("Y", pin_hint(state));
+                    push("X", favorite_hint(selected_recent_is_favorite(state)));
+                }
+            } else if !state.recent_games.is_empty() {
                 let has_resume = selected_recent_has_resume(state);
-                let a = if select_held || !has_resume {
-                    "LAUNCH"
-                } else {
-                    "RESUME"
-                };
-                let x = if select_held { "CLEAR" } else { "QUIT" };
                 push("M", "MENU");
-                push("Y", favorite_hint(selected_recent_is_favorite(state)));
-                push("X", x);
-                push("A", a);
+                push("X", "QUIT");
+                push("A", if has_resume { "RESUME" } else { "LAUNCH" });
             }
-            // `L R SWITCH` fixed left; drawn separately in `draw_footer`.
         }
     }
     &buf[..n]
@@ -1484,6 +1509,8 @@ fn draw_header(
         }
     }
 
+    draw_pin_indicator(fb, text, state, layout, now);
+
     draw_status(
         fb,
         text,
@@ -1491,6 +1518,28 @@ fn draw_header(
         state.battery_percentage,
         state.clock,
     );
+}
+
+/// Icono `pin.png` 24x24 en la cabecera de las vistas del carrusel: sólo el
+/// icono, sin etiqueta, centrado sobre el ancho completo y alineado con la
+/// línea del título. Visible únicamente durante los 3 s del indicador.
+fn draw_pin_indicator(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    layout: &Layout,
+    now: Instant,
+) {
+    if !AppState::is_carousel_route(state.route) || !state.pin_icon_visible(now) {
+        return;
+    }
+    let icon = pin_rgba();
+    let icon_w = icon.width as i32;
+    let icon_h = icon.height as i32;
+    let x = (layout.width - icon_w) / 2;
+    let line_h = text.line_height(TextStyle::Title);
+    let y = HEADER_LINE_Y + (line_h - icon_h).max(0) / 2;
+    draw_rgba_icon(fb, x, y, icon, theme::HEADER);
 }
 
 /// Título limpio de la única pestaña activa del carrusel principal.
@@ -1526,11 +1575,15 @@ fn carousel_tab_label(route: Route) -> &'static str {
 
 static WIFI_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 static BT_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static PIN_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 fn wifi_rgba() -> &'static start_gfx::RgbaIcon {
     WIFI_RGBA.get_or_init(|| rgba_icon(ICON_WIFI_PNG))
 }
 fn bt_rgba() -> &'static start_gfx::RgbaIcon {
     BT_RGBA.get_or_init(|| rgba_icon(ICON_BT_PNG))
+}
+fn pin_rgba() -> &'static start_gfx::RgbaIcon {
+    PIN_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pin.png")))
 }
 
 fn draw_status(
@@ -2009,21 +2062,66 @@ fn draw_footer(
     layout: &Layout,
     select_held: bool,
 ) {
+    if is_carousel_root(state.route) {
+        draw_carousel_footer(fb, text, state, catalog, layout, select_held);
+    } else {
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
+        let hints = footer_hints(state, catalog, select_held, &mut buf);
+        draw_hints(fb, text, hints, layout);
+    }
+}
+
+/// Footer estricto de 4 casillas para las vistas raíz del carrusel.
+///
+/// La casilla 0 es el medallón doble `L | R` + `SWITCH`; las casillas 1..3
+/// empaquetan las pistas dinámicas desde la derecha (A, B, X, Y, M). Nunca se
+/// crea una quinta casilla. En Capa 1 el `L | R` se oculta con pantalla fijada;
+/// en Capa 2 (Select) vuelve a mostrarse siempre.
+fn draw_carousel_footer(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    catalog: &Catalog,
+    layout: &Layout,
+    select_held: bool,
+) {
     let mut buf = [Hint {
         key: "",
         action: "",
     }; 5];
     let hints = footer_hints(state, catalog, select_held, &mut buf);
-    if is_carousel_root(state.route) {
-        // `L R SWITCH` salido del flujo dinámico: anclado fijo a la izquierda.
-        let label_style = TextStyle::Body;
-        let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
-        let reserved =
-            LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP + text.measure(label_style, LR_SWITCH_LABEL);
-        draw_hints_reserved(fb, text, hints, layout, reserved);
-        draw_lr_switch(fb, text, badge_y);
-    } else {
-        draw_hints(fb, text, hints, layout);
+
+    let mut active: [Option<Hint>; 6] = [None; 6];
+    for hint in hints {
+        if let Some(priority) = hint_priority(hint.key) {
+            active[priority as usize] = Some(*hint);
+        }
+    }
+
+    // Casillas dinámicas 3, 2 y 1 (la 0 queda para `L | R SWITCH`).
+    let mut slot = HINT_CELLS - 1;
+    for hint in active.into_iter().flatten() {
+        if slot <= 0 {
+            break;
+        }
+        draw_hint_in_cell(fb, text, hint, slot, layout);
+        slot -= 1;
+    }
+
+    if select_held || state.pinned_route.is_none() {
+        draw_hint_in_cell(
+            fb,
+            text,
+            Hint {
+                key: "LR",
+                action: LR_SWITCH_LABEL,
+            },
+            0,
+            layout,
+        );
     }
 }
 
@@ -2033,24 +2131,6 @@ fn is_carousel_root(route: Route) -> bool {
         route,
         Route::Systems | Route::AllGames | Route::Favorites | Route::RecentGames
     )
-}
-
-/// `L R SWITCH` anclado en `x = HINT_SIDE_MARGIN`, misma altura `badge_y`.
-fn draw_lr_switch(fb: &mut Framebuffer, text: &TextRenderer, badge_y: i32) {
-    let label_style = TextStyle::Body;
-    let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
-    let x = HINT_SIDE_MARGIN;
-    draw_key_badge_pair(fb, x, badge_y);
-    draw_key_letter(fb, text, x, badge_y, "L");
-    draw_key_letter(fb, text, x + BADGE_DIAMETER, badge_y, "R");
-    text.draw(
-        fb,
-        label_style,
-        x + LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP,
-        label_y,
-        LR_SWITCH_LABEL,
-        theme::BADGE_LABEL,
-    );
 }
 
 /// Footer medallions shared by the launcher and the in-game menu.
@@ -2087,81 +2167,6 @@ fn draw_hints(fb: &mut Framebuffer, text: &TextRenderer, hints: &[Hint], layout:
     }
 }
 
-/// `draw_hints` con reserva `left_reserved` (px) para `L R SWITCH` fijo a la
-/// izquierda: hints dinámicos alineados a la derecha, sin desplazarse ni cortarse.
-fn draw_hints_reserved(
-    fb: &mut Framebuffer,
-    text: &TextRenderer,
-    hints: &[Hint],
-    layout: &Layout,
-    left_reserved: i32,
-) {
-    let mut active: [Option<Hint>; 6] = [None; 6];
-    for hint in hints {
-        if let Some(priority) = hint_priority(hint.key) {
-            active[priority as usize] = Some(*hint);
-        }
-    }
-
-    let cell_count = HINT_CELLS;
-    let mut cells: [Option<Hint>; 4] = [None; 4];
-    let mut slot = cell_count - 1;
-    for hint in active.into_iter().flatten() {
-        if hint.key == "LR" {
-            continue; // `LR` salió del flujo dinámico.
-        }
-        if slot < 0 {
-            break;
-        }
-        cells[slot as usize] = Some(hint);
-        slot -= 1;
-    }
-
-    let label_style = TextStyle::Body;
-    let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
-    let cell_w = hint_cell_width_reserved(layout, left_reserved, cell_count);
-    let x_base = HINT_SIDE_MARGIN + left_reserved.max(0);
-    for (slot, cell) in cells.iter().enumerate() {
-        let Some(hint) = cell else { continue };
-        let x = x_base + slot as i32 * cell_w;
-        draw_hint_in_cell_w(fb, text, *hint, x, badge_y, label_style, cell_w);
-    }
-}
-
-/// Ancho de celda dinámica a la derecha, reservando `left_reserved` a la izquierda.
-fn hint_cell_width_reserved(layout: &Layout, left_reserved: i32, cell_count: i32) -> i32 {
-    let count = cell_count.max(1);
-    let available = layout.width - HINT_SIDE_MARGIN * 2 - left_reserved.max(0);
-    available.max(0) / count
-}
-
-/// `draw_hint_in_cell` con `x`/`cell_w` explícitos; in-game/Power no cambian.
-fn draw_hint_in_cell_w(
-    fb: &mut Framebuffer,
-    text: &TextRenderer,
-    hint: Hint,
-    x: i32,
-    badge_y: i32,
-    label_style: TextStyle,
-    cell_w: i32,
-) {
-    let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
-    let badge_w = BADGE_DIAMETER;
-    let max_label_w = (cell_w - badge_w - HINT_KEY_ACTION_GAP).max(0);
-    draw_key_badge(fb, x, badge_y);
-    draw_key_letter(fb, text, x, badge_y, hint.key);
-    let label_x = x + badge_w + HINT_KEY_ACTION_GAP;
-    text.draw_truncated(
-        fb,
-        label_style,
-        label_x,
-        label_y,
-        max_label_w,
-        hint.action,
-        theme::BADGE_LABEL,
-    );
-}
-
 /// Draws one medallion in an explicit cell. The Power screen needs `[B] BACK`
 /// at the far right and `[A] SELECT` immediately to its left, instead of the
 /// global A-first packing used by the rest of the UI.
@@ -2181,7 +2186,12 @@ fn draw_hint_in_cell(
     } else {
         BADGE_DIAMETER
     };
-    let max_label_w = (hint_cell_width(layout) - badge_w - HINT_KEY_ACTION_GAP).max(0);
+    let gap = if is_pair {
+        LR_LABEL_GAP
+    } else {
+        HINT_KEY_ACTION_GAP
+    };
+    let max_label_w = (hint_cell_width(layout) - badge_w - gap).max(0);
     let x = hint_cell_x(slot, layout);
     if is_pair {
         draw_key_badge_pair(fb, x, badge_y);
@@ -2192,7 +2202,7 @@ fn draw_hint_in_cell(
         draw_key_letter(fb, text, x, badge_y, hint.key);
     }
 
-    let label_x = x + badge_w + HINT_KEY_ACTION_GAP;
+    let label_x = x + badge_w + gap;
     text.draw_truncated(
         fb,
         label_style,
@@ -3388,6 +3398,14 @@ mod tests {
         catalog
     }
 
+    fn recent_game(name: &str) -> start_core::state::RecentGame {
+        start_core::state::RecentGame {
+            system_tag: "GBA".into(),
+            rom_path: std::path::PathBuf::from(format!("{name}.gba")),
+            name: name.into(),
+        }
+    }
+
     /// Columnas con tinta blanca del cluster. Los glifos de una misma palabra
     /// se fusionan cuando su separación es menor que el GAP del cluster, de modo
     /// que cada grupo resultante corresponde a un elemento visible.
@@ -4441,10 +4459,6 @@ mod tests {
                     action: "MENU"
                 },
                 Hint {
-                    key: "Y",
-                    action: "Fav"
-                },
-                Hint {
                     key: "B",
                     action: "BACK"
                 },
@@ -5086,10 +5100,18 @@ mod tests {
                 hint.action
             );
         }
-        // Con 4 medallones se usan las casillas 0..3.
-        assert_eq!(used_slots, 0);
+        // Games no usa `L | R`: 3 pistas ocupan las casillas 1..3 y la 0 queda
+        // vacía. Nunca se dibuja una quinta casilla.
+        assert_eq!(used_slots, 1);
         assert_eq!(hint_cell_x(3, &layout), 532);
         assert_eq!(hint_cell_x(0, &layout), 16);
+        let empty_x = hint_cell_x(0, &layout);
+        assert!(
+            (empty_x..empty_x + BADGE_DIAMETER).all(|xx| {
+                (badge_y..badge_y + BADGE_DIAMETER).all(|yy| px(xx, yy) == Color::BLACK.0)
+            }),
+            "cell 0 stays empty when the view has no L | R hint"
+        );
     }
 
     #[test]
@@ -5252,6 +5274,249 @@ mod tests {
             );
             assert!(max_label_w >= 0);
         }
+    }
+
+    #[test]
+    fn carousel_footer_keeps_four_cells_and_two_layers() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Systems;
+
+        let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
+        let white = Color::rgb(255, 255, 255).0;
+        assert_eq!(
+            text.measure(TextStyle::Body, LR_SWITCH_LABEL),
+            hint_cell_width(&layout) - LR_PAIR_WIDTH - LR_LABEL_GAP,
+            "the full SWITCH label must fit inside cell 0"
+        );
+        let cell_has_white = |fb: &Framebuffer, slot: i32| {
+            let x = hint_cell_x(slot, &layout);
+            (x..x + hint_cell_width(&layout)).any(|xx| {
+                (badge_y..badge_y + BADGE_DIAMETER)
+                    .any(|yy| fb.pixels()[(yy * 720 + xx) as usize] == white)
+            })
+        };
+
+        // Capa 1 sin pin: L | R en la casilla 0, M en la 2 y A en la 3.
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_footer(&mut fb, &text, &state, &catalog, &layout, false);
+        assert!(cell_has_white(&fb, 0), "L | R must use cell 0");
+        assert!(!cell_has_white(&fb, 1), "cell 1 stays empty in Systems");
+        assert!(cell_has_white(&fb, 2), "M must use cell 2");
+        assert!(cell_has_white(&fb, 3), "A must use cell 3");
+
+        // Capa 1 con pin: L | R se oculta y las demás casillas no se mueven.
+        state.pinned_route = Some(Route::Systems);
+        fb.clear(Color::BLACK);
+        draw_footer(&mut fb, &text, &state, &catalog, &layout, false);
+        assert!(!cell_has_white(&fb, 0), "pinned hides L | R in layer 1");
+        assert!(cell_has_white(&fb, 2) && cell_has_white(&fb, 3));
+
+        // Capa 2: L | R vuelve siempre y Y PIN/UNPIN ocupa la casilla 3.
+        fb.clear(Color::BLACK);
+        draw_footer(&mut fb, &text, &state, &catalog, &layout, true);
+        assert!(cell_has_white(&fb, 0), "layer 2 always shows L | R");
+        assert!(!cell_has_white(&fb, 2), "A and M leave layer 2");
+        assert!(cell_has_white(&fb, 3), "Y PIN/UNPIN uses cell 3");
+    }
+
+    #[test]
+    fn footer_hints_change_with_the_select_layer() {
+        let catalog = catalog_with_system("Game Boy Advance");
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
+
+        state.route = Route::AllGames;
+        assert_eq!(
+            footer_hints(&state, &catalog, false, &mut buf),
+            &[
+                Hint {
+                    key: "M",
+                    action: "MENU"
+                },
+                Hint {
+                    key: "A",
+                    action: "LAUNCH"
+                },
+            ]
+        );
+        assert_eq!(
+            footer_hints(&state, &catalog, true, &mut buf),
+            &[
+                Hint {
+                    key: "Y",
+                    action: "PIN"
+                },
+                Hint {
+                    key: "X",
+                    action: "Fav"
+                },
+            ]
+        );
+
+        state.route = Route::Favorites;
+        state.favorite_games.push(recent_game("favorite"));
+        assert_eq!(
+            footer_hints(&state, &catalog, false, &mut buf),
+            &[
+                Hint {
+                    key: "M",
+                    action: "MENU"
+                },
+                Hint {
+                    key: "X",
+                    action: "REMOVE"
+                },
+                Hint {
+                    key: "A",
+                    action: "LAUNCH"
+                },
+            ]
+        );
+        assert_eq!(
+            footer_hints(&state, &catalog, true, &mut buf),
+            &[
+                Hint {
+                    key: "Y",
+                    action: "PIN"
+                },
+                Hint {
+                    key: "X",
+                    action: "Unfav"
+                },
+            ]
+        );
+        state.pinned_route = Some(Route::Favorites);
+        assert_eq!(
+            footer_hints(&state, &catalog, true, &mut buf),
+            &[
+                Hint {
+                    key: "Y",
+                    action: "UNPIN"
+                },
+                Hint {
+                    key: "X",
+                    action: "Unfav"
+                },
+            ]
+        );
+
+        state.route = Route::RecentGames;
+        state.recent_games.push(recent_game("recent"));
+        assert_eq!(
+            footer_hints(&state, &catalog, false, &mut buf),
+            &[
+                Hint {
+                    key: "M",
+                    action: "MENU"
+                },
+                Hint {
+                    key: "X",
+                    action: "QUIT"
+                },
+                Hint {
+                    key: "A",
+                    action: "LAUNCH"
+                },
+            ]
+        );
+
+        state.route = Route::Games;
+        assert_eq!(
+            footer_hints(&state, &catalog, false, &mut buf),
+            &[
+                Hint {
+                    key: "M",
+                    action: "MENU"
+                },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+                Hint {
+                    key: "A",
+                    action: "LAUNCH"
+                },
+            ]
+        );
+        assert_eq!(
+            footer_hints(&state, &catalog, true, &mut buf),
+            &[
+                Hint {
+                    key: "M",
+                    action: "MENU"
+                },
+                Hint {
+                    key: "X",
+                    action: "Fav"
+                },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pin_icon_is_centered_in_the_header_only_during_three_seconds() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Systems;
+        let now = Instant::now();
+        state.pinned_route = Some(Route::Systems);
+        state.pin_indicator_until = Some(now + Duration::from_secs(3));
+
+        let icon_x = (layout.width - 24) / 2;
+        let band_y = HEADER_LINE_Y..HEADER_LINE_Y + text.line_height(TextStyle::Title);
+        let pin_ink = |fb: &Framebuffer| {
+            (icon_x..icon_x + 24).any(|x| {
+                band_y
+                    .clone()
+                    .any(|y| fb.pixels()[(y * 720 + x) as usize] != Color::BLACK.0)
+            })
+        };
+
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        render(
+            &mut fb,
+            &text,
+            &state,
+            &catalog,
+            &layout,
+            &Backdrops::none(),
+            None,
+            false,
+            now,
+        );
+        assert!(pin_ink(&fb), "pin.png must paint the centered header box");
+
+        // Justo al expirar, el indicador desaparece y no deja texto alguno.
+        fb.clear(Color::BLACK);
+        render(
+            &mut fb,
+            &text,
+            &state,
+            &catalog,
+            &layout,
+            &Backdrops::none(),
+            None,
+            false,
+            now + Duration::from_secs(3),
+        );
+        assert!(
+            !pin_ink(&fb),
+            "the pin icon must disappear exactly after 3 s"
+        );
     }
 
     #[test]
