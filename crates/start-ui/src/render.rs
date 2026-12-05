@@ -939,7 +939,7 @@ fn render_settings(
     let row_h = theme::GAME_ROW_HEIGHT;
     let block_h = SETTINGS_ITEMS.len() as i32 * row_h;
     let top = (layout.height - block_h) / 2;
-    let style = TextStyle::Body;
+    let style = TextStyle::List;
     let line_h = text.line_height(style);
     for (index, item) in SETTINGS_ITEMS.iter().enumerate() {
         let center_y = top + index as i32 * row_h + row_h / 2;
@@ -2304,7 +2304,7 @@ fn draw_customize_screen(
     state: &AppState,
     layout: &Layout,
 ) {
-    let style = TextStyle::Body;
+    let style = TextStyle::List;
     let line_h = text.line_height(style);
     let row_gap = line_h + 12;
     let rows_count = CUSTOMIZE_ROWS as i32;
@@ -2489,7 +2489,7 @@ fn draw_favorites_screen(
             fb,
             TextStyle::Body,
             layout.width / 2,
-            layout.list.y + layout.list.h / 2 - text.line_height(TextStyle::Body) / 2,
+            layout.list.y + layout.list.h / 2 - text.line_height(TextStyle::List) / 2,
             "NO FAVORITES",
             theme::MUTED,
         );
@@ -2539,11 +2539,11 @@ fn draw_favorites_screen(
         );
         let selected = index == state.favorite_sel;
         let text_x = row.x + theme::ROW_TEXT_PAD;
-        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
+        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
         draw_list_text(
             fb,
             text,
-            TextStyle::Body,
+            TextStyle::List,
             text_x,
             text_y,
             text_max_w,
@@ -2632,9 +2632,9 @@ fn draw_recent_screen(
         draw_list_text(
             fb,
             text,
-            TextStyle::Body,
+            TextStyle::List,
             text_x,
-            row.y + (row.h - text.line_height(TextStyle::Body)) / 2,
+            row.y + (row.h - text.line_height(TextStyle::List)) / 2,
             max_w,
             &game.name,
             if selected {
@@ -2679,7 +2679,7 @@ fn draw_wifi_screen(
             fb,
             TextStyle::Body,
             layout.width / 2,
-            list.y + (list.h - text.line_height(TextStyle::Body)) / 2,
+            list.y + (list.h - text.line_height(TextStyle::List)) / 2,
             msg,
             theme::MUTED,
         );
@@ -2701,7 +2701,7 @@ fn draw_wifi_screen(
         // Misma regla que el Menu: foco blanco; sin foco, la red conectada
         // usa el violeta global y las demás el gris estándar.
         let fg = theme::focus_color(selected, net.connected);
-        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
+        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
         let left_x = row.x + theme::ROW_TEXT_PAD;
         let right_x = row.right() - theme::ROW_TEXT_PAD;
 
@@ -2731,7 +2731,7 @@ fn draw_wifi_screen(
             draw_icon_24_styled(
                 fb,
                 lock_x,
-                text_y + (text.line_height(TextStyle::Body) - lock_w) / 2,
+                text_y + (text.line_height(TextStyle::List) - lock_w) / 2,
                 &ICON_LOCK_24,
                 fg,
                 icon_scale(),
@@ -2746,7 +2746,7 @@ fn draw_wifi_screen(
         draw_list_text(
             fb,
             text,
-            TextStyle::Body,
+            TextStyle::List,
             left_x,
             text_y,
             name_w,
@@ -2897,7 +2897,7 @@ fn draw_wifi_password_screen(
         wifi.status.as_str()
     };
     if !status.is_empty() {
-        let y = layout.list.bottom() - text.line_height(TextStyle::Body) - 8;
+        let y = layout.list.bottom() - text.line_height(TextStyle::List) - 8;
         text.draw_centered(
             fb,
             TextStyle::Body,
@@ -2916,7 +2916,7 @@ fn draw_wifi_info_screen(
     layout: &Layout,
 ) {
     let info = &state.wifi.info;
-    let lh = text.line_height(TextStyle::Body) + 10;
+    let lh = text.line_height(TextStyle::List) + 10;
     let label_w = 150;
     let rows: [(&str, String); 6] = [
         ("STATUS", "Connected".to_string()),
@@ -3142,7 +3142,7 @@ fn draw_games_screen(
             theme::MUTED
         };
         let text_x = row.x + theme::ROW_TEXT_PAD;
-        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
+        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
         let favorite = catalog
             .system(state.system_sel)
             .is_some_and(|system| state.is_favorite(&system.tag, &game.path));
@@ -3150,7 +3150,7 @@ fn draw_games_screen(
         draw_list_text(
             fb,
             text,
-            TextStyle::Body,
+            TextStyle::List,
             text_x,
             text_y,
             max_w,
@@ -3260,13 +3260,13 @@ fn draw_all_games_screen(
             theme::MUTED
         };
         let text_x = row.x + theme::ROW_TEXT_PAD;
-        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
+        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
         let favorite = state.is_favorite(&system.tag, &game.path);
         let max_w = game_row_text_max_w(text, text_max_w, favorite);
         draw_list_text(
             fb,
             text,
-            TextStyle::Body,
+            TextStyle::List,
             text_x,
             text_y,
             max_w,
@@ -5678,13 +5678,13 @@ mod tests {
         let row_h = theme::MENU_ROW_HEIGHT - 2 * theme::ROW_INSET;
         let y0 = row_y + (row_h - text.line_height(TextStyle::List)) / 2;
         let label_w = text.measure(TextStyle::List, "Save State");
-        assert_eq!(text.line_height(TextStyle::List), 32);
+        assert_eq!(text.line_height(TextStyle::List), 24);
         assert!(
-            (text_x..text_x + label_w).any(|x| (y0..y0 + 32).any(|y| px(x, y) == white)),
-            "selected item must be white 32 px text"
+            (text_x..text_x + label_w).any(|x| (y0..y0 + 24).any(|y| px(x, y) == white)),
+            "selected item must be white 24 px text"
         );
         assert!(
-            (0..text_x).all(|x| (y0..y0 + 32).all(|y| px(x, y) != white)),
+            (0..text_x).all(|x| (y0..y0 + 24).all(|y| px(x, y) != white)),
             "the list must start at the same X margin as Games"
         );
     }
@@ -6162,8 +6162,8 @@ mod tests {
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
 
-        let style = TextStyle::Body;
-        assert_eq!(text.measure(style, "M"), 16, "Customize must use 2x type");
+        let style = TextStyle::List;
+        assert_eq!(text.measure(style, "M"), 24, "Customize must use list type");
         assert_eq!(theme::ACTIVE.0, Color::rgb(0x87, 0x4B, 0xFF).0);
 
         // Header: CUSTOMIZE in pure white at 16 px.
@@ -6533,7 +6533,7 @@ mod tests {
         let name_w = text.measure(TextStyle::Body, "Home");
         let left = layout.list.x + theme::ROW_TEXT_PAD;
         let row_h = theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET;
-        let text_y = layout.list.y + (row_h - text.line_height(TextStyle::Body)) / 2;
+        let text_y = layout.list.y + (row_h - text.line_height(TextStyle::List)) / 2;
         let has_color = |fb: &Framebuffer, color: Color| {
             (left..left + name_w).any(|x| {
                 (text_y..text_y + text.line_height(TextStyle::Body))
@@ -6589,9 +6589,9 @@ mod tests {
         assert_ne!(ICON_LOCK_24[10] & (1u32 << (23 - 4)), 0);
         assert_eq!(px(lock_x + 4, icon_y + 10), Color::WHITE);
         // The old "LOCK" label is gone: no ink between the SSID and the glyph.
-        let name_end = left_x + text.measure(TextStyle::Body, "Home");
+        let name_end = left_x + text.measure(TextStyle::List, "Home");
         assert!((name_end + 8..lock_x - 4).all(|x| {
-            (text_y..text_y + text.line_height(TextStyle::Body)).all(|y| px(x, y) == Color::BLACK)
+            (text_y..text_y + text.line_height(TextStyle::List)).all(|y| px(x, y) == Color::BLACK)
         }));
         // The signal percentage is still drawn at the right edge.
         assert!((right_draw_x..right_x).any(|x| {

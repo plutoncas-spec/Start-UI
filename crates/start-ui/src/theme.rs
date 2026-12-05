@@ -52,7 +52,7 @@ pub const ROW_HEIGHT: i32 = 64;
 pub const MENU_ROW_HEIGHT: i32 = 48;
 /// Compact game rows, sized for the 16 px Press Start 2P glyphs so more games
 /// fit on screen and long titles stay readable.
-pub const GAME_ROW_HEIGHT: i32 = 32;
+pub const GAME_ROW_HEIGHT: i32 = 40;
 /// Vertical inset of the selection bar inside a row.
 pub const ROW_INSET: i32 = 4;
 /// Horizontal inset of the row text from the selection bar edges.
