@@ -27,9 +27,9 @@ const COVERAGE_THRESHOLD: u8 = 128;
 /// needs one extra mask blit per glyph and never allocates.
 const OUTLINE_PX: usize = 2;
 pub const TEXT_OUTLINE_PX: i32 = OUTLINE_PX as i32;
-/// Contorno/sombra de texto: negro con 50% de transparencia.
+/// Contorno de texto: negro puro opaco.
 pub const TEXT_OUTLINE_COLOR: Color = Color::rgb(0, 0, 0);
-pub const TEXT_OUTLINE_ALPHA: u8 = 128;
+pub const TEXT_OUTLINE_ALPHA: u8 = 255;
 /// The eight pixel-art neighbours used for the silhouette: (±2, ±2), (±2, 0)
 /// and (0, ±2). No intermediate coverage values are ever generated.
 pub const TEXT_OUTLINE_OFFSETS: [(i32, i32); 8] = [

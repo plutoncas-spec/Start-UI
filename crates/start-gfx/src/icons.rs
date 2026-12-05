@@ -513,7 +513,9 @@ pub fn draw_icon_24_styled(
             }
             let index = dest_y as usize * fb_width as usize + dest_x as usize;
             let dst = Color(fb.pixels()[index]);
-            fb.pixels_mut()[index] = OUTLINE.blend(dst, OUTLINE.a()).0;
+            let blended = OUTLINE.blend(dst, OUTLINE.a());
+            // Nunca propagar el byte de alfa al framebuffer: contorno opaco.
+            fb.pixels_mut()[index] = Color::rgb(blended.r(), blended.g(), blended.b()).0;
         }
     }
 
@@ -821,7 +823,13 @@ mod tests {
         let mut clipped = Framebuffer::new(8, 8);
         clipped.clear(bg);
         draw_icon_24(&mut clipped, -5, -5, &ICON_LOCK_24, fill, 2);
-        let outline = OUTLINE.blend(bg, OUTLINE.a()).0;
+        let blended_outline = OUTLINE.blend(bg, OUTLINE.a());
+        let outline = Color::rgb(
+            blended_outline.r(),
+            blended_outline.g(),
+            blended_outline.b(),
+        )
+        .0;
         assert!(
             clipped.pixels().iter().all(|px| {
                 *px == bg.0 || *px == fill.0 || *px == outline || *px == TEXT_SELECTED_SHADOW.0

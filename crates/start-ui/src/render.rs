@@ -3670,7 +3670,7 @@ mod tests {
         assert_eq!(px(x - 1, terminal_y + 4), theme::SELECTED.0);
         assert_eq!(px(x - 2, terminal_y), theme::SELECTED.0);
         assert_eq!(px(x - 1, terminal_y + 7), theme::SELECTED.0);
-        let outline = Color::rgb(0, 0, 0).blend(background, 128).0;
+        let outline = Color::rgb(0, 0, 0).blend(background, TEXT_OUTLINE_ALPHA).0;
         assert_eq!(px(x - 3, terminal_y + 4), outline);
         assert_eq!(px(x - 5, terminal_y + 4), background.0);
         assert_eq!(px(x - 1, terminal_y - TEXT_OUTLINE_PX), outline);
