@@ -74,7 +74,7 @@ const HINT_CELLS: i32 = 4;
 const LR_PAIR_WIDTH: i32 = 2 * BADGE_DIAMETER;
 /// Fixed `SWITCH` label drawn left of the dynamic hints.
 const LR_SWITCH_LABEL: &str = "SWITCH";
-/// 4 px gap so `[L | R] SWITCH` fits exactly inside the 172 px cell 0.
+/// 4 px gap so `[L | R] SWITCH` fits inside the wider 192 px cell 0.
 const LR_LABEL_GAP: i32 = 4;
 /// RGBA exacto del fondo de la barra inferior de medallones del Menú In-Game:
 /// `Color::BLACK` con alfa 204. El rectángulo del OSD usa el mismo valor.
@@ -449,13 +449,35 @@ fn footer_hints<'a>(
 }
 
 /// Width of one of the four equal, invisible cells of the footer grid.
-fn hint_cell_width(layout: &Layout) -> i32 {
+/// Ancho base de la rejilla de 4 casillas dentro de los márgenes laterales.
+fn hint_cell_base_width(layout: &Layout) -> i32 {
     (layout.width - HINT_SIDE_MARGIN * 2).max(0) / HINT_CELLS
+}
+
+/// Desplazamiento de 20 px desde la casilla derecha hacia la izquierda, sin
+/// superar la mitad del ancho base para pantallas estrechas.
+fn hint_cell_delta(layout: &Layout) -> i32 {
+    20.min(hint_cell_base_width(layout) / 2)
+}
+
+/// Ancho real por casilla: slot 0 gana `delta`, slot 3 lo cede y 1/2 conservan
+/// el ancho base. La suma siempre equivale al ancho útil total.
+fn hint_cell_width_for(slot: i32, layout: &Layout) -> i32 {
+    let base = hint_cell_base_width(layout);
+    let delta = hint_cell_delta(layout);
+    match slot {
+        0 => base + delta,
+        s if s == HINT_CELLS - 1 => (base - delta).max(0),
+        _ => base,
+    }
 }
 
 /// Left edge of a cell: 0 is leftmost, 3 is the rightmost (A).
 fn hint_cell_x(slot: i32, layout: &Layout) -> i32 {
-    HINT_SIDE_MARGIN + slot * hint_cell_width(layout)
+    if slot <= 0 {
+        return HINT_SIDE_MARGIN;
+    }
+    HINT_SIDE_MARGIN + slot * hint_cell_base_width(layout) + hint_cell_delta(layout)
 }
 
 /// Fondo de la barra inferior de medallones. Lo comparten el Menú In-Game y
@@ -2133,8 +2155,9 @@ fn is_carousel_root(route: Route) -> bool {
 
 /// Footer medallions shared by the launcher and the in-game menu.
 ///
-/// The bar is split into four equal invisible cells across the standard side
-/// margins. Active hints are packed from the right in global priority order
+/// The bar is split into four invisible cells across the standard side margins;
+/// the leftmost is 20 px wider and the rightmost 20 px narrower than the base.
+/// Active hints are packed from the right in global priority order
 /// (A, B, X, Y/M): the first takes cell 3, the next cell 2, and so on. Empty
 /// cells always remain on the left. Every badge is left-aligned inside its own
 /// cell, so changing a label never moves the medallion; no cell edge is drawn.
@@ -2189,7 +2212,7 @@ fn draw_hint_in_cell(
     } else {
         HINT_KEY_ACTION_GAP
     };
-    let max_label_w = (hint_cell_width(layout) - badge_w - gap).max(0);
+    let max_label_w = (hint_cell_width_for(slot, layout) - badge_w - gap).max(0);
     let x = hint_cell_x(slot, layout);
     if is_pair {
         draw_key_badge_pair(fb, x, badge_y);
@@ -4368,12 +4391,27 @@ mod tests {
         let catalog = catalog_with_system("Game Boy Advance");
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         let layout = Layout::new(720, 480);
-        assert_eq!(hint_cell_width(&layout), 172);
+        // Con HINT_SIDE_MARGIN = 16 el ancho útil es 688 px y la base 172 px.
+        // Transferir 20 px de la casilla derecha a la izquierda da
+        // 192/172/172/152 (suma 688). Los 200/180/180/160 del enunciado
+        // corresponden al mismo reparto sobre un grid de 720 px sin márgenes.
+        assert_eq!(hint_cell_base_width(&layout), 172);
+        assert_eq!(hint_cell_delta(&layout), 20);
+        assert_eq!(hint_cell_width_for(0, &layout), 192);
+        assert_eq!(hint_cell_width_for(1, &layout), 172);
+        assert_eq!(hint_cell_width_for(2, &layout), 172);
+        assert_eq!(hint_cell_width_for(3, &layout), 152);
+        assert_eq!(
+            (0..HINT_CELLS)
+                .map(|s| hint_cell_width_for(s, &layout))
+                .sum::<i32>(),
+            layout.width - HINT_SIDE_MARGIN * 2
+        );
         assert_eq!(
             (0..HINT_CELLS)
                 .map(|s| hint_cell_x(s, &layout))
                 .collect::<Vec<_>>(),
-            [16, 188, 360, 532]
+            [16, 208, 380, 552]
         );
         let cases = [
             (Route::Systems, false),
@@ -4626,7 +4664,9 @@ mod tests {
         let badge_y = layout.height - BADGE_DIAMETER - 8;
         let label_x = hint_cell_x(HINT_CELLS - 1, &layout) + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
         let label_y = badge_y + (BADGE_DIAMETER - text.line_height(TextStyle::Body)) / 2;
-        let label_w = (hint_cell_width(&layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP).max(0);
+        let label_w =
+            (hint_cell_width_for(HINT_CELLS - 1, &layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP)
+                .max(0);
         let label_h = text.line_height(TextStyle::Body);
         for py in label_y..label_y + label_h {
             for px in label_x..label_x + label_w {
@@ -5087,7 +5127,8 @@ mod tests {
             assert!(!black.is_empty(), "{} letter must be drawn", hint.key);
 
             let label_x = x + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
-            let max_label_w = hint_cell_width(&layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
+            let max_label_w =
+                hint_cell_width_for(slot, &layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
             let label_color = (label_x..label_x + max_label_w).any(|px_x| {
                 (label_y..label_y + text.line_height(TextStyle::Body))
                     .any(|py| px(px_x, py) == theme::BADGE_LABEL.0)
@@ -5101,7 +5142,7 @@ mod tests {
         // Games no usa `L | R`: 3 pistas ocupan las casillas 1..3 y la 0 queda
         // vacía. Nunca se dibuja una quinta casilla.
         assert_eq!(used_slots, 1);
-        assert_eq!(hint_cell_x(3, &layout), 532);
+        assert_eq!(hint_cell_x(3, &layout), 552);
         assert_eq!(hint_cell_x(0, &layout), 16);
         let empty_x = hint_cell_x(0, &layout);
         assert!(
@@ -5262,7 +5303,7 @@ mod tests {
         // `SWITCH` completo, sin truncar a `SW...`.
         assert!(text.measure(TextStyle::Body, LR_SWITCH_LABEL) > 0);
 
-        let max_label_w = hint_cell_width(&layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
+        let max_label_w = hint_cell_width_for(3, &layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
         for hint in &hints {
             assert!(
                 text.measure(TextStyle::Body, hint.action) <= max_label_w
@@ -5284,14 +5325,14 @@ mod tests {
 
         let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
         let white = Color::rgb(255, 255, 255).0;
-        assert_eq!(
-            text.measure(TextStyle::Body, LR_SWITCH_LABEL),
-            hint_cell_width(&layout) - LR_PAIR_WIDTH - LR_LABEL_GAP,
+        assert!(
+            text.measure(TextStyle::Body, LR_SWITCH_LABEL)
+                <= hint_cell_width_for(0, &layout) - LR_PAIR_WIDTH - LR_LABEL_GAP,
             "the full SWITCH label must fit inside cell 0"
         );
         let cell_has_white = |fb: &Framebuffer, slot: i32| {
             let x = hint_cell_x(slot, &layout);
-            (x..x + hint_cell_width(&layout)).any(|xx| {
+            (x..x + hint_cell_width_for(slot, &layout)).any(|xx| {
                 (badge_y..badge_y + BADGE_DIAMETER)
                     .any(|yy| fb.pixels()[(yy * 720 + xx) as usize] == white)
             })
@@ -5785,7 +5826,7 @@ mod tests {
         let line_h = text.line_height(TextStyle::Body);
         let x0 = hint_cell_x(1, layout) + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
         let y0 = badge_y + (BADGE_DIAMETER - line_h) / 2;
-        let w = hint_cell_width(layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
+        let w = hint_cell_width_for(1, layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
         (x0..x0 + w)
             .rev()
             .find(|&x| {
@@ -6707,9 +6748,10 @@ mod tests {
             assert!(has_badge(2), "[A] SELECT must sit next to [B] BACK");
             assert!(has_badge(3), "[B] BACK must sit at the rightmost cell");
             let label_y = badge_y + (BADGE_DIAMETER - text.line_height(TextStyle::Body)) / 2;
-            let max_label_w = hint_cell_width(&layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
             let has_label = |slot: i32| {
                 let x = hint_cell_x(slot, &layout) + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
+                let max_label_w =
+                    hint_cell_width_for(slot, &layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
                 (x..x + max_label_w).any(|xx| {
                     (label_y..label_y + text.line_height(TextStyle::Body)).any(|yy| {
                         fb.pixels()[(yy * layout.width + xx) as usize] == theme::BADGE_LABEL.0
