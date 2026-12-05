@@ -98,9 +98,31 @@ impl Backdrops {
 /// (RG34XX prioriza `Wallpapers` y `.media/bg.png`; escritorio usa
 /// `assets/images/bg`).
 pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
+    let mut pngs = list_general_backgrounds_sdcard(sdcard);
+    // Modo escritorio (no `device`): si `<sdcard>/Wallpapers` está vacío, añadir
+    // SIEMPRE los `.png` del repo en `<CARGO_MANIFEST_DIR>/../../assets/images/bg`.
+    #[cfg(not(feature = "device"))]
+    {
+        let sdcard_has_wallpapers = !scan_pngs(&sdcard.join("Wallpapers")).is_empty();
+        if !sdcard_has_wallpapers {
+            let repo_bg =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/images/bg");
+            for path in scan_pngs(&repo_bg) {
+                if !pngs.iter().any(|existing| *existing == path) {
+                    pngs.push(path);
+                }
+            }
+            pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        }
+    }
+    pngs
+}
+
+/// Variante sin fallback al repo: solo `<sdcard>` (`Wallpapers`, `assets/images/bg`, `.media`).
+fn list_general_backgrounds_sdcard(sdcard: &Path) -> Vec<PathBuf> {
     let mut pngs = scan_pngs(&sdcard.join("Wallpapers"));
     if pngs.is_empty() {
-        // Escritorio/PC sin `Wallpapers`: fondos del repo en `assets/images/bg`.
+        // `<sdcard>/Wallpapers` vacío: fondos en `<sdcard>/assets/images/bg`.
         pngs = scan_pngs(&sdcard.join("assets").join("images").join("bg"));
     }
     pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
@@ -141,7 +163,8 @@ fn chosen_general_background(sdcard: &Path, selected_name: Option<&str>) -> Opti
             return Some(found.clone());
         }
     }
-    find_general_background(sdcard).or_else(|| list_general_backgrounds(sdcard).into_iter().next())
+    find_general_background(sdcard)
+        .or_else(|| list_general_backgrounds_sdcard(sdcard).into_iter().next())
 }
 
 /// `<sdcard>/.media/bg.png`, then `Wallpapers/bg.png`, then the first PNG in
