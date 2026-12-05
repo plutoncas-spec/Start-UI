@@ -5678,13 +5678,13 @@ mod tests {
         let row_h = theme::MENU_ROW_HEIGHT - 2 * theme::ROW_INSET;
         let y0 = row_y + (row_h - text.line_height(TextStyle::List)) / 2;
         let label_w = text.measure(TextStyle::List, "Save State");
-        assert_eq!(text.line_height(TextStyle::List), 24);
+        assert_eq!(text.line_height(TextStyle::List), 32);
         assert!(
-            (text_x..text_x + label_w).any(|x| (y0..y0 + 24).any(|y| px(x, y) == white)),
-            "selected item must be white 24 px text"
+            (text_x..text_x + label_w).any(|x| (y0..y0 + 32).any(|y| px(x, y) == white)),
+            "selected item must be white 32 px text"
         );
         assert!(
-            (0..text_x).all(|x| (y0..y0 + 24).all(|y| px(x, y) != white)),
+            (0..text_x).all(|x| (y0..y0 + 32).all(|y| px(x, y) != white)),
             "the list must start at the same X margin as Games"
         );
     }

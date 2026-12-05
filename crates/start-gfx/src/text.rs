@@ -56,7 +56,7 @@ const SIZES: [(f32, f32); 9] = [
     (32.0, 1.0),
     (10.0, 1.0),
     (23.0, 1.0),
-    (24.0, 1.0),
+    (32.0, 1.0),
     (32.0, 1.0),
     (32.0, 1.0),
 ];
@@ -1053,7 +1053,7 @@ mod tests {
         assert!(text.glyph_ink(TextStyle::Body, '.').width > 0);
         assert!(text.glyph_ink(TextStyle::List, '.').width > 0);
         assert_eq!(text.line_height(TextStyle::Body), 16);
-        assert_eq!(text.line_height(TextStyle::List), 24);
+        assert_eq!(text.line_height(TextStyle::List), 32);
     }
 
     #[test]
