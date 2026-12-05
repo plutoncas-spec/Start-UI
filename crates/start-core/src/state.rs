@@ -487,6 +487,10 @@ pub struct AppState {
     pub route: Route,
     pub settings_return: Route,
     pub nav_stack: Vec<NavFrame>,
+    /// Ruta fijada con `Select + Y`; `None` = carrusel libre.
+    pub pinned_route: Option<Route>,
+    /// Deadline del icono de pin visible tras fijarlo o pulsar `L1/R1`.
+    pub pin_indicator_until: Option<Instant>,
     pub overlay: Overlay,
     pub system_sel: usize,
     pub game_sel: usize,
@@ -541,6 +545,8 @@ impl AppState {
             route: Route::Systems,
             settings_return: Route::Systems,
             nav_stack: Vec::new(),
+            pinned_route: None,
+            pin_indicator_until: None,
             overlay: Overlay::None,
             system_sel: 0,
             game_sel: 0,
@@ -833,6 +839,34 @@ impl AppState {
         )
     }
 
+    /// `Select + Y`: fija la ruta actual o la libera si ya estaba fijada.
+    ///
+    /// Devuelve `true` cuando la ruta queda fijada. Al fijar (o volver a fijar
+    /// otra), el icono de pin es visible durante 3 s.
+    pub fn toggle_pin_current(&mut self, now: Instant) -> bool {
+        if self.pinned_route == Some(self.route) {
+            self.pinned_route = None;
+            self.pin_indicator_until = None;
+            false
+        } else {
+            self.pinned_route = Some(self.route);
+            self.pin_indicator_until = Some(now + Duration::from_secs(3));
+            true
+        }
+    }
+
+    /// Reabre el indicador 3 s si hay una ruta fijada.
+    pub fn trigger_pin_indicator(&mut self, now: Instant) {
+        if self.pinned_route.is_some() {
+            self.pin_indicator_until = Some(now + Duration::from_secs(3));
+        }
+    }
+
+    /// El icono sólo se dibuja durante la ventana de 3 s; el pin sigue activo.
+    pub fn pin_icon_visible(&self, now: Instant) -> bool {
+        self.pinned_route.is_some() && self.pin_indicator_until.is_some_and(|until| now < until)
+    }
+
     /// Mueve la selección por el carrusel con wrap. `direction < 0` retrocede y
     /// `direction > 0` avanza. Las rutas vacías no están incluidas.
     pub fn step_carousel(&mut self, direction: i32) {
@@ -856,6 +890,17 @@ impl AppState {
     /// Si la pestaña activa desaparece porque su lista quedó vacía, vuelve a la
     /// pestaña válida anterior del carrusel.
     pub fn normalize_carousel_route(&mut self) {
+        // Un pin sobre una pestaña que acaba de vaciarse deja de tener sentido.
+        let pinned_invalid = match self.pinned_route {
+            Some(Route::Favorites) => self.favorite_games.is_empty(),
+            Some(Route::RecentGames) => self.recent_games.is_empty(),
+            _ => false,
+        };
+        if pinned_invalid {
+            self.pinned_route = None;
+            self.pin_indicator_until = None;
+        }
+
         let invalid = match self.route {
             Route::Favorites if self.favorite_games.is_empty() => Route::Favorites,
             Route::RecentGames if self.recent_games.is_empty() => Route::RecentGames,
@@ -2309,6 +2354,59 @@ mod tests {
         assert!(AppState::is_carousel_route(Route::RecentGames));
         assert!(!AppState::is_carousel_route(Route::Menu));
         assert!(!AppState::is_carousel_route(Route::Games));
+    }
+
+    #[test]
+    fn pin_toggles_current_route_and_shows_indicator_for_three_seconds() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        let now = Instant::now();
+        state.route = Route::AllGames;
+
+        assert!(state.toggle_pin_current(now));
+        assert_eq!(state.pinned_route, Some(Route::AllGames));
+        assert!(state.pin_icon_visible(now));
+        assert!(state.pin_icon_visible(now + Duration::from_millis(2999)));
+        assert!(!state.pin_icon_visible(now + Duration::from_secs(3)));
+        // El pin sigue fijado aunque el icono ya se haya apagado.
+        assert_eq!(state.pinned_route, Some(Route::AllGames));
+
+        state.trigger_pin_indicator(now + Duration::from_secs(4));
+        assert!(state.pin_icon_visible(now + Duration::from_secs(5)));
+        assert!(!state.pin_icon_visible(now + Duration::from_secs(7)));
+
+        assert!(!state.toggle_pin_current(now + Duration::from_secs(8)));
+        assert_eq!(state.pinned_route, None);
+        assert_eq!(state.pin_indicator_until, None);
+        assert!(!state.pin_icon_visible(now + Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn trigger_pin_indicator_is_a_noop_without_a_pinned_route() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        let now = Instant::now();
+        state.trigger_pin_indicator(now);
+        assert_eq!(state.pinned_route, None);
+        assert_eq!(state.pin_indicator_until, None);
+    }
+
+    #[test]
+    fn normalize_carousel_route_clears_pin_on_emptied_pinned_tab() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        let now = Instant::now();
+
+        state.pinned_route = Some(Route::Favorites);
+        state.pin_indicator_until = Some(now + Duration::from_secs(3));
+        state.favorite_games.clear();
+        state.normalize_carousel_route();
+        assert_eq!(state.pinned_route, None);
+        assert_eq!(state.pin_indicator_until, None);
+
+        state.pinned_route = Some(Route::RecentGames);
+        state.pin_indicator_until = Some(now + Duration::from_secs(3));
+        state.recent_games.clear();
+        state.normalize_carousel_route();
+        assert_eq!(state.pinned_route, None);
+        assert_eq!(state.pin_indicator_until, None);
     }
 
     #[test]

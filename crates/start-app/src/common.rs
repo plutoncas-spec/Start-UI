@@ -753,15 +753,56 @@ impl Session {
         {
             return Outcome::None;
         }
-        // Carrusel principal con L/R. Se limpia la pila para volver siempre
-        // como nivel principal, no como subnivel apilado.
+        // Carrusel principal con L/R.
+        // - Con Select: navegación libre, conservando el pin.
+        // - Sin Select y con pin: vuelve a la ruta fijada y muestra el icono.
+        // - Sin Select y sin pin: navegación normal.
+        // La pila se limpia para volver siempre como nivel principal.
         if AppState::is_carousel_route(self.state.route)
             && matches!(button, Button::L1 | Button::R1)
         {
             let direction = if button == Button::L1 { -1 } else { 1 };
-            self.state.step_carousel(direction);
-            self.state.nav_stack.clear();
+            if self.select_held {
+                self.state.step_carousel(direction);
+                self.state.nav_stack.clear();
+                self.state.dirty = true;
+            } else if let Some(pinned) = self.state.pinned_route {
+                if self.state.route != pinned {
+                    self.state.route = pinned;
+                }
+                self.state.nav_stack.clear();
+                self.state.trigger_pin_indicator(now);
+                self.state.dirty = true;
+            } else {
+                self.state.step_carousel(direction);
+                self.state.nav_stack.clear();
+                self.state.dirty = true;
+            }
+            return Outcome::None;
+        }
+        // Select + Y: fija/libera la ruta actual del carrusel (Pin).
+        if self.select_held && button == Button::Y && AppState::is_carousel_route(self.state.route)
+        {
+            self.state.toggle_pin_current(now);
             self.state.dirty = true;
+            return Outcome::None;
+        }
+        // Select + X: alterna favorito en las vistas de juegos.
+        if self.select_held
+            && button == Button::X
+            && matches!(
+                self.state.route,
+                Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
+            )
+        {
+            if let Some(item) = self.selected_carousel_game() {
+                self.state.toggle_favorite(item);
+                if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
+                    log::warn!("cannot persist favorites: {error}");
+                }
+                self.state.normalize_carousel_route();
+                self.state.dirty = true;
+            }
             return Outcome::None;
         }
         // Select+A en Games/AllGames/Favorites/RecentGames: borra solo resume.state (slot 0)+thumb y lanza desde cero.
@@ -774,13 +815,10 @@ impl Session {
         {
             return self.launch_request(now, true);
         }
-        // X en Favorites: Remove / Select+X Remove All.
-        if button == Button::X && self.state.route == Route::Favorites {
-            if self.select_held {
-                self.state.clear_favorites();
-            } else {
-                self.state.remove_selected_favorite();
-            }
+        // X en Favorites sin Select: elimina el favorito seleccionado.
+        // `Select + X` ya se atendió arriba como FAV / UNFAV.
+        if button == Button::X && !self.select_held && self.state.route == Route::Favorites {
+            self.state.remove_selected_favorite();
             if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
                 log::warn!("cannot persist favorites: {error}");
             }
@@ -788,33 +826,12 @@ impl Session {
             self.state.dirty = true;
             return Outcome::None;
         }
-        // X en RecentGames: Remove / Select+X Remove All.
-        if button == Button::X && self.state.route == Route::RecentGames {
+        // X en RecentGames sin Select: elimina el reciente seleccionado.
+        if button == Button::X && !self.select_held && self.state.route == Route::RecentGames {
             if !self.state.recent_games.is_empty() {
-                if self.select_held {
-                    self.state.clear_recent();
-                } else {
-                    self.state.remove_selected_recent();
-                }
+                self.state.remove_selected_recent();
                 if let Err(error) = self.state.save_recent(&self.paths.userdata) {
                     log::warn!("cannot persist recent games: {error}");
-                }
-                self.state.normalize_carousel_route();
-                self.state.dirty = true;
-            }
-            return Outcome::None;
-        }
-        // Y en rutas de juegos: marcar/desmarcar favorito persistente.
-        if button == Button::Y
-            && matches!(
-                self.state.route,
-                Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
-            )
-        {
-            if let Some(item) = self.selected_carousel_game() {
-                self.state.toggle_favorite(item);
-                if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
-                    log::warn!("cannot persist favorites: {error}");
                 }
                 self.state.normalize_carousel_route();
                 self.state.dirty = true;
@@ -897,6 +914,15 @@ impl Session {
 
     pub fn tick(&mut self, now: Instant) {
         self.state.tick(now);
+        // El icono de Pin se apaga a los 3 s aunque el pin siga activo.
+        if self
+            .state
+            .pin_indicator_until
+            .is_some_and(|until| now >= until)
+        {
+            self.state.pin_indicator_until = None;
+            self.state.dirty = true;
+        }
         if self.wifi_startup_pending && self.wifi_job.is_none() {
             self.wifi_startup_pending = false;
             // Force: the intent already equals the saved value. Quiet: boot
@@ -2799,6 +2825,126 @@ mod tests {
         assert_eq!(session.state.route, Route::RecentGames);
         session.dispatch_press(Button::L1, now);
         assert_eq!(session.state.route, Route::Favorites);
+    }
+
+    #[test]
+    fn select_y_pins_and_unpins_the_current_carousel_route() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.state.route = Route::AllGames;
+        session.select_held = true;
+
+        session.dispatch_press(Button::Y, now);
+        assert_eq!(session.state.pinned_route, Some(Route::AllGames));
+        assert!(session.state.pin_icon_visible(now));
+        assert!(session.state.dirty);
+
+        session.state.dirty = false;
+        session.dispatch_press(Button::Y, now + Duration::from_secs(1));
+        assert_eq!(session.state.pinned_route, None);
+        assert_eq!(session.state.pin_indicator_until, None);
+        assert!(session.state.dirty);
+    }
+
+    #[test]
+    fn l_or_r_without_select_jumps_to_pinned_route_and_restarts_indicator() {
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        session.state.route = Route::AllGames;
+        session.select_held = true;
+        session.dispatch_press(Button::Y, t0);
+        assert_eq!(session.state.pinned_route, Some(Route::AllGames));
+
+        // Sin Select, L/R no navega: vuelve a la pantalla fijada.
+        session.select_held = false;
+        session.state.route = Route::Systems;
+        session.state.dirty = false;
+        let t1 = t0 + Duration::from_secs(1);
+        session.dispatch_press(Button::L1, t1);
+        assert_eq!(session.state.route, Route::AllGames);
+        assert_eq!(session.state.pinned_route, Some(Route::AllGames));
+        assert!(session.state.pin_icon_visible(t1));
+        assert!(session.state.dirty);
+
+        // Aunque ya esté en la ruta fijada, el indicador se reabre 3 s.
+        let t2 = t1 + Duration::from_secs(1);
+        session.dispatch_press(Button::R1, t2);
+        assert_eq!(session.state.route, Route::AllGames);
+        assert!(session.state.pin_icon_visible(t2));
+        assert!(!session.state.pin_icon_visible(t2 + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn select_l_or_r_navigates_freely_while_keeping_the_pin() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.state.route = Route::AllGames;
+        session.select_held = true;
+        session.dispatch_press(Button::Y, now);
+        assert_eq!(session.state.pinned_route, Some(Route::AllGames));
+
+        session.dispatch_press(Button::R1, now);
+        assert_eq!(session.state.route, Route::Systems);
+        assert_eq!(session.state.pinned_route, Some(Route::AllGames));
+
+        session.dispatch_press(Button::L1, now);
+        assert_eq!(session.state.route, Route::AllGames);
+        assert_eq!(session.state.pinned_route, Some(Route::AllGames));
+    }
+
+    #[test]
+    fn pin_indicator_expires_after_three_seconds_in_tick() {
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.select_held = true;
+        session.dispatch_press(Button::Y, t0);
+        assert!(session.state.pin_icon_visible(t0));
+        session.state.dirty = false;
+
+        session.tick(t0 + Duration::from_millis(2999));
+        assert_eq!(
+            session.state.pin_indicator_until,
+            Some(t0 + Duration::from_secs(3))
+        );
+        assert!(session
+            .state
+            .pin_icon_visible(t0 + Duration::from_millis(2999)));
+
+        session.tick(t0 + Duration::from_secs(3));
+        assert_eq!(session.state.pin_indicator_until, None);
+        assert_eq!(session.state.pinned_route, Some(Route::Systems));
+        assert!(session.state.dirty);
+    }
+
+    #[test]
+    fn select_x_toggles_favorites_in_game_views() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        let mut catalog = Catalog::default();
+        catalog.systems.push(start_core::System {
+            name: "Nintendo (NES)".into(),
+            tag: "NES".into(),
+            dir: PathBuf::from("Nintendo (NES)"),
+            games: vec![start_core::Game {
+                name: "Game".into(),
+                path: PathBuf::from("/roms/NES/Game.rom"),
+            }],
+        });
+        session.catalog = catalog;
+        session.state.route = Route::AllGames;
+        session.state.allgame_sel = 0;
+        session.select_held = true;
+
+        session.dispatch_press(Button::X, now);
+        assert_eq!(session.state.favorite_games.len(), 1);
+        assert_eq!(
+            session.state.favorite_games[0].rom_path,
+            PathBuf::from("/roms/NES/Game.rom")
+        );
+
+        session.dispatch_press(Button::X, now + Duration::from_secs(1));
+        assert!(session.state.favorite_games.is_empty());
     }
 
     #[test]
