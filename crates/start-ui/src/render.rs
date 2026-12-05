@@ -2131,7 +2131,7 @@ fn draw_hints_reserved(
 /// Ancho de celda dinámica a la derecha, reservando `left_reserved` a la izquierda.
 fn hint_cell_width_reserved(layout: &Layout, left_reserved: i32, cell_count: i32) -> i32 {
     let count = cell_count.max(1);
-    let available = layout.width - HINT_SIDE_MARGIN * 2 - left_reserved.max(0) - 0;
+    let available = layout.width - HINT_SIDE_MARGIN * 2 - left_reserved.max(0);
     available.max(0) / count
 }
 
