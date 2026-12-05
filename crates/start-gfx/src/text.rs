@@ -22,25 +22,26 @@ const FALLBACK: usize = '?' as usize - FIRST_CHAR;
 /// antialiasing or blending ever reaches the framebuffer.
 const COVERAGE_THRESHOLD: u8 = 128;
 
-/// Every UI glyph gets a 2 px silhouette before its own colour is drawn.
+/// Every UI glyph gets a 1 px silhouette before its own colour is drawn.
 /// The expanded masks are baked into a second atlas at startup, so a frame only
 /// needs one extra mask blit per glyph and never allocates.
-const OUTLINE_PX: usize = 2;
+const OUTLINE_PX: usize = 1;
 pub const TEXT_OUTLINE_PX: i32 = OUTLINE_PX as i32;
 /// Contorno de texto: negro puro opaco.
 pub const TEXT_OUTLINE_COLOR: Color = Color::rgb(0, 0, 0);
 pub const TEXT_OUTLINE_ALPHA: u8 = 255;
-/// The eight pixel-art neighbours used for the silhouette: (±2, ±2), (±2, 0)
-/// and (0, ±2). No intermediate coverage values are ever generated.
+/// The eight pixel-art neighbours used for the silhouette: the eight 1 px
+/// neighbours (±1, ±1), (±1, 0) and (0, ±1). No intermediate coverage values
+/// are ever generated.
 pub const TEXT_OUTLINE_OFFSETS: [(i32, i32); 8] = [
-    (-2, -2),
-    (-2, 0),
-    (-2, 2),
-    (0, -2),
-    (0, 2),
-    (2, -2),
-    (2, 0),
-    (2, 2),
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+    (0, -1),
+    (0, 1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
 ];
 
 /// Integer sizes keep every glyph pixel aligned to the 720x480 grid.
@@ -133,7 +134,7 @@ struct Atlas {
     line_height: i32,
 }
 
-/// Union of the eight 2 px-shifted copies of a glyph. The result is a strict
+/// Union of the eight 1 px-shifted copies of a glyph. The result is a strict
 /// 1-bit mask, exactly like the glyph itself, and is packed into its own atlas
 /// beside the original so drawing stays a pair of `draw_mask` calls.
 fn outline_bitmap(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
@@ -626,8 +627,9 @@ impl TextRenderer {
         pen
     }
 
-    /// Draw at `(x, y)` where `y` is the top of the line, with the 2 px pure
-    /// black silhouette behind every glyph. Returns the pen x.
+    /// Draw at `(x, y)` where `y` is the top of the line, with the
+    /// `TEXT_OUTLINE_PX` pure-black opaque silhouette behind every glyph.
+    /// Returns the pen x.
     pub fn draw(
         &self,
         fb: &mut Framebuffer,
@@ -1129,7 +1131,7 @@ mod tests {
         assert_eq!(
             px(left - TEXT_OUTLINE_PX - 1, edge_row),
             background.0,
-            "the silhouette stops after exactly 2 px"
+            "the silhouette stops after exactly TEXT_OUTLINE_PX (1 px)"
         );
         assert_eq!(px(edge_col, top - TEXT_OUTLINE_PX - 1), background.0);
     }
