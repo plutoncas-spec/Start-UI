@@ -425,7 +425,6 @@ fn footer_hints<'a>(
             } else if !state.favorite_games.is_empty() {
                 let has_resume = selected_favorite_has_resume(state);
                 push("M", "MENU");
-                push("X", "REMOVE");
                 push("A", if has_resume { "RESUME" } else { "LAUNCH" });
             }
         }
@@ -442,7 +441,6 @@ fn footer_hints<'a>(
             } else if !state.recent_games.is_empty() {
                 let has_resume = selected_recent_has_resume(state);
                 push("M", "MENU");
-                push("X", "QUIT");
                 push("A", if has_resume { "RESUME" } else { "LAUNCH" });
             }
         }
@@ -5370,10 +5368,6 @@ mod tests {
                     action: "MENU"
                 },
                 Hint {
-                    key: "X",
-                    action: "REMOVE"
-                },
-                Hint {
                     key: "A",
                     action: "LAUNCH"
                 },
@@ -5415,10 +5409,6 @@ mod tests {
                 Hint {
                     key: "M",
                     action: "MENU"
-                },
-                Hint {
-                    key: "X",
-                    action: "QUIT"
                 },
                 Hint {
                     key: "A",

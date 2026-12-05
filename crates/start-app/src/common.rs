@@ -830,27 +830,12 @@ impl Session {
         {
             return self.launch_request(now, true);
         }
-        // X en Favorites sin Select: elimina el favorito seleccionado.
-        // `Select + X` ya se atendió arriba como FAV / UNFAV.
-        if button == Button::X && !self.select_held && self.state.route == Route::Favorites {
-            self.state.remove_selected_favorite();
-            if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
-                log::warn!("cannot persist favorites: {error}");
-            }
-            self.state.normalize_carousel_route();
-            self.state.dirty = true;
-            return Outcome::None;
-        }
-        // X en RecentGames sin Select: elimina el reciente seleccionado.
-        if button == Button::X && !self.select_held && self.state.route == Route::RecentGames {
-            if !self.state.recent_games.is_empty() {
-                self.state.remove_selected_recent();
-                if let Err(error) = self.state.save_recent(&self.paths.userdata) {
-                    log::warn!("cannot persist recent games: {error}");
-                }
-                self.state.normalize_carousel_route();
-                self.state.dirty = true;
-            }
+        // X sin Select es inerte en Favorites/RecentGames: X sólo actúa en la
+        // Capa 2 con Select como FAV / UNFAV. `Select + X` ya se atendió arriba.
+        if button == Button::X
+            && !self.select_held
+            && matches!(self.state.route, Route::Favorites | Route::RecentGames)
+        {
             return Outcome::None;
         }
         // Select es modificador global (no abre Menu/Settings).
@@ -2986,6 +2971,8 @@ mod tests {
         session.state.route = Route::Favorites;
         session.state.favorite_games.push(test_recent("fav"));
         session.state.favorite_sel = 0;
+        // X sólo borra en Capa 2: con Select alterna FAV/UNFAV.
+        session.select_held = true;
 
         session.dispatch_press(Button::X, Instant::now());
 
@@ -2995,19 +2982,25 @@ mod tests {
     }
 
     #[test]
-    fn carousel_auto_hides_when_last_recent_is_removed() {
+    fn x_without_select_is_inert_in_favorites_and_recent_games() {
         let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.state.route = Route::Favorites;
+        session.state.favorite_games.push(test_recent("fav"));
+        session.state.favorite_sel = 0;
+
+        let outcome = session.dispatch_press(Button::X, now);
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(session.state.favorite_games.len(), 1);
+        assert_eq!(session.state.route, Route::Favorites);
+
         session.state.route = Route::RecentGames;
         session.state.recent_games.push(test_recent("recent"));
         session.state.recent_sel = 0;
 
-        session.dispatch_press(Button::X, Instant::now());
-
-        assert!(session.state.recent_games.is_empty());
-        assert_ne!(session.state.route, Route::RecentGames);
-        assert!(!session
-            .state
-            .carousel_routes()
-            .contains(&Route::RecentGames));
+        let outcome = session.dispatch_press(Button::X, now);
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(session.state.recent_games.len(), 1);
+        assert_eq!(session.state.route, Route::RecentGames);
     }
 }
