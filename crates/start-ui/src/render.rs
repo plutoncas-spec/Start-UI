@@ -74,8 +74,6 @@ const HINT_CELLS: i32 = 4;
 const LR_PAIR_WIDTH: i32 = 2 * BADGE_DIAMETER;
 /// Fixed `SWITCH` label drawn left of the dynamic hints.
 const LR_SWITCH_LABEL: &str = "SWITCH";
-/// 4 px gap so `[L | R] SWITCH` fits inside the wider 192 px cell 0.
-const LR_LABEL_GAP: i32 = 4;
 /// RGBA exacto del fondo de la barra inferior de medallones del Menú In-Game:
 /// `Color::BLACK` con alfa 204. El rectángulo del OSD usa el mismo valor.
 pub(crate) const IN_GAME_BAR_BG_ALPHA: u8 = 204;
@@ -288,9 +286,9 @@ fn selected_all_game_has_resume(state: &AppState, catalog: &Catalog) -> bool {
 
 fn favorite_hint(is_favorite: bool) -> &'static str {
     if is_favorite {
-        "Unfav"
+        "UNFAV"
     } else {
-        "Fav"
+        "FAV"
     }
 }
 
@@ -454,10 +452,10 @@ fn hint_cell_base_width(layout: &Layout) -> i32 {
     (layout.width - HINT_SIDE_MARGIN * 2).max(0) / HINT_CELLS
 }
 
-/// Desplazamiento de 20 px desde la casilla derecha hacia la izquierda, sin
+/// Desplazamiento de 30 px desde la casilla derecha hacia la izquierda, sin
 /// superar la mitad del ancho base para pantallas estrechas.
 fn hint_cell_delta(layout: &Layout) -> i32 {
-    20.min(hint_cell_base_width(layout) / 2)
+    30.min(hint_cell_base_width(layout) / 2)
 }
 
 /// Ancho real por casilla: slot 0 gana `delta`, slot 3 lo cede y 1/2 conservan
@@ -2156,7 +2154,7 @@ fn is_carousel_root(route: Route) -> bool {
 /// Footer medallions shared by the launcher and the in-game menu.
 ///
 /// The bar is split into four invisible cells across the standard side margins;
-/// the leftmost is 20 px wider and the rightmost 20 px narrower than the base.
+/// the leftmost is 30 px wider and the rightmost 30 px narrower than the base.
 /// Active hints are packed from the right in global priority order
 /// (A, B, X, Y/M): the first takes cell 3, the next cell 2, and so on. Empty
 /// cells always remain on the left. Every badge is left-aligned inside its own
@@ -2207,11 +2205,9 @@ fn draw_hint_in_cell(
     } else {
         BADGE_DIAMETER
     };
-    let gap = if is_pair {
-        LR_LABEL_GAP
-    } else {
-        HINT_KEY_ACTION_GAP
-    };
+    // `L | R SWITCH` usa exactamente el mismo espaciado que los medallones
+    // individuales: el hueco depende del badge, no del tipo de pista.
+    let gap = HINT_KEY_ACTION_GAP;
     let max_label_w = (hint_cell_width_for(slot, layout) - badge_w - gap).max(0);
     let x = hint_cell_x(slot, layout);
     if is_pair {
@@ -4392,15 +4388,15 @@ mod tests {
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         let layout = Layout::new(720, 480);
         // Con HINT_SIDE_MARGIN = 16 el ancho útil es 688 px y la base 172 px.
-        // Transferir 20 px de la casilla derecha a la izquierda da
-        // 192/172/172/152 (suma 688). Los 200/180/180/160 del enunciado
+        // Transferir 30 px de la casilla derecha a la izquierda da
+        // 202/172/172/142 (suma 688). Los 210/180/180/150 del enunciado
         // corresponden al mismo reparto sobre un grid de 720 px sin márgenes.
         assert_eq!(hint_cell_base_width(&layout), 172);
-        assert_eq!(hint_cell_delta(&layout), 20);
-        assert_eq!(hint_cell_width_for(0, &layout), 192);
+        assert_eq!(hint_cell_delta(&layout), 30);
+        assert_eq!(hint_cell_width_for(0, &layout), 202);
         assert_eq!(hint_cell_width_for(1, &layout), 172);
         assert_eq!(hint_cell_width_for(2, &layout), 172);
-        assert_eq!(hint_cell_width_for(3, &layout), 152);
+        assert_eq!(hint_cell_width_for(3, &layout), 142);
         assert_eq!(
             (0..HINT_CELLS)
                 .map(|s| hint_cell_width_for(s, &layout))
@@ -4411,7 +4407,7 @@ mod tests {
             (0..HINT_CELLS)
                 .map(|s| hint_cell_x(s, &layout))
                 .collect::<Vec<_>>(),
-            [16, 208, 380, 552]
+            [16, 218, 390, 562]
         );
         let cases = [
             (Route::Systems, false),
@@ -5142,7 +5138,7 @@ mod tests {
         // Games no usa `L | R`: 3 pistas ocupan las casillas 1..3 y la 0 queda
         // vacía. Nunca se dibuja una quinta casilla.
         assert_eq!(used_slots, 1);
-        assert_eq!(hint_cell_x(3, &layout), 552);
+        assert_eq!(hint_cell_x(3, &layout), 562);
         assert_eq!(hint_cell_x(0, &layout), 16);
         let empty_x = hint_cell_x(0, &layout);
         assert!(
@@ -5327,7 +5323,7 @@ mod tests {
         let white = Color::rgb(255, 255, 255).0;
         assert!(
             text.measure(TextStyle::Body, LR_SWITCH_LABEL)
-                <= hint_cell_width_for(0, &layout) - LR_PAIR_WIDTH - LR_LABEL_GAP,
+                <= hint_cell_width_for(0, &layout) - LR_PAIR_WIDTH - HINT_KEY_ACTION_GAP,
             "the full SWITCH label must fit inside cell 0"
         );
         let cell_has_white = |fb: &Framebuffer, slot: i32| {
@@ -5394,7 +5390,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "Fav"
+                    action: "FAV"
                 },
             ]
         );
@@ -5423,7 +5419,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "Unfav"
+                    action: "UNFAV"
                 },
             ]
         );
@@ -5437,7 +5433,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "Unfav"
+                    action: "UNFAV"
                 },
             ]
         );
@@ -5485,7 +5481,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "Fav"
+                    action: "FAV"
                 },
                 Hint {
                     key: "B",
