@@ -85,6 +85,9 @@ const GAME_META_LIST_LEFT_PAD: i32 = 22;
 const GAME_META_ICON_SIZE_PX: i32 = 24;
 /// Gris del divisor vertical central del medallón doble `L | R`.
 const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
+/// Estilo único de las etiquetas de los medallones inferiores y de las
+/// 4 etiquetas de la tarjeta superior de juegos (16 px, contorno de 1 px).
+const HINT_LABEL_STYLE: TextStyle = TextStyle::Body;
 /// Clean gap between the badge and its 16 px label.
 const HINT_KEY_ACTION_GAP: i32 = 8;
 /// Standard left/right margin of the interface on a 720 px screen.
@@ -2125,7 +2128,7 @@ fn draw_hint_in_cell(
     slot: i32,
     layout: &Layout,
 ) {
-    let label_style = TextStyle::Body;
+    let label_style = HINT_LABEL_STYLE;
     let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
     let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
     let is_pair = hint.key == "LR";
@@ -2986,12 +2989,12 @@ fn draw_meta_label_plain(
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
-    let full_w = text.measure(TextStyle::Body, label);
+    let full_w = text.measure(HINT_LABEL_STYLE, label);
     if full_w > max_w {
         let start = marquee_started.unwrap_or(now);
         let elapsed = now.saturating_duration_since(start).as_millis() as i32;
         let sep = "   ";
-        let sep_w = text.measure(TextStyle::Body, sep);
+        let sep_w = text.measure(HINT_LABEL_STYLE, sep);
         let cycle = (full_w + sep_w).max(1);
         let pause_ms = 800i32;
         let speed_px_per_s = 40i32;
@@ -3007,7 +3010,7 @@ fn draw_meta_label_plain(
         for _ in 0..2 {
             text.draw_clipped(
                 fb,
-                TextStyle::Body,
+                HINT_LABEL_STYLE,
                 draw_x,
                 text_y,
                 clip_x,
@@ -3018,7 +3021,7 @@ fn draw_meta_label_plain(
             draw_x += full_w;
             text.draw_clipped(
                 fb,
-                TextStyle::Body,
+                HINT_LABEL_STYLE,
                 draw_x,
                 text_y,
                 clip_x,
@@ -3032,7 +3035,7 @@ fn draw_meta_label_plain(
             }
         }
     } else {
-        text.draw_truncated(fb, TextStyle::Body, text_x, text_y, max_w, label, color);
+        text.draw_truncated(fb, HINT_LABEL_STYLE, text_x, text_y, max_w, label, color);
     }
 }
 
@@ -3055,11 +3058,12 @@ fn draw_game_meta_row(
     let text_max_w = (available_w - icon_w - GAME_META_ICON_GAP).max(0);
     // Todos los iconos comparten la misma x (columna vertical); justificación izquierda.
     let row_x = x;
-    // Icono nativo 24 px; etiqueta Body de 16 px centrada respecto al icono.
+    // Icono nativo 24 px; etiqueta de 16 px centrada respecto al icono.
     let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
     draw_meta_icon_outlined(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
-    let text_y = icon_y + (GAME_META_ICON_SIZE_PX - text.line_height(TextStyle::Body)).max(0) / 2;
+    let text_h = text.line_height(HINT_LABEL_STYLE);
+    let text_y = icon_y + (GAME_META_ICON_SIZE_PX - text_h).max(0) / 2;
     // Etiqueta blanco puro como el icono; `draw_truncated`/`draw_clipped`, sin sombra interior `TEXT_SELECTED_SHADOW`.
     draw_meta_label_plain(
         fb,
@@ -4791,6 +4795,22 @@ mod tests {
         // El interior conserva exactamente el frosted glass, sin el anillo.
         assert_eq!(px(180, 20), Color::rgb(51, 51, 51).0);
         assert_eq!(px(180, 42), Color::rgb(51, 51, 51).0);
+    }
+
+    #[test]
+    fn metadata_labels_share_the_bottom_hint_style() {
+        let text = TextRenderer::embedded().unwrap();
+        assert_eq!(HINT_LABEL_STYLE, TextStyle::Body);
+        assert_eq!(text.line_height(HINT_LABEL_STYLE), 16);
+        assert_eq!(
+            text.line_height(HINT_LABEL_STYLE),
+            text.line_height(TextStyle::Body)
+        );
+        // Centrado respecto al icono de 24 px: `(24 - 16) / 2 = 4`.
+        assert_eq!(
+            (GAME_META_ICON_SIZE_PX - text.line_height(HINT_LABEL_STYLE)) / 2,
+            4
+        );
     }
 
     #[test]
