@@ -1302,8 +1302,10 @@ mod tests {
         let fb = frame(&catalog, &state, &backdrops);
         assert_eq!(
             fb.pixels()[0],
-            Color::rgb(9, 8, 12).0,
-            "the menu reuses the same general wallpaper"
+            Color::BLACK
+                .blend(Color::rgb(9, 8, 12), crate::render::MENU_CURTAIN_ALPHA)
+                .0,
+            "the menu reuses the same wallpaper under the dark curtain"
         );
     }
 
