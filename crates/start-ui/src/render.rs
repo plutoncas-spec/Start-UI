@@ -832,20 +832,20 @@ pub fn draw_splash_screen(
     }
 }
 
-/// Alfa de la cortina oscura de las vistas del menú: negro puro al 69 %
-/// (`RGBA(0,0,0,176)`), exactamente el mismo velo que `start-player`
+/// Alfa de la cortina oscura de las subpantallas del menú: negro puro al
+/// 69 % (`RGBA(0,0,0,176)`), exactamente el mismo velo que `start-player`
 /// aplica sobre el frame del juego al abrir su menú in-game
 /// (`render_in_game`) y el de la pantalla de apagado.
 pub(crate) const MENU_CURTAIN_ALPHA: u8 = 176;
 
-/// ¿Ruta perteneciente a la familia del menú (principal y subpantallas)?
-/// A esas vistas se les aplica la cortina oscura; Splash, el carrusel de
-/// sistemas y las listas de juegos quedan sin ella.
-fn is_menu_family_route(route: Route) -> bool {
+/// ¿Ruta de una subpantalla/submenú del menú principal (no el propio menú
+/// de tarjetitas)? Solo a esas vistas se les aplica la cortina oscura:
+/// `Route::Menu` muestra el fondo de pantalla completo sin oscurecer, y
+/// Splash, el carrusel de sistemas y las listas de juegos tampoco la llevan.
+fn is_menu_subscreen_route(route: Route) -> bool {
     matches!(
         route,
-        Route::Menu
-            | Route::Settings
+        Route::Settings
             | Route::About
             | Route::Clock
             | Route::Customize
@@ -866,9 +866,10 @@ fn draw_menu_curtain(fb: &mut Framebuffer) {
 
 /// Background, header and footer. Used by plugin screens that draw their own body.
 ///
-/// En las vistas del menú la cortina oscura se dibuja justo tras el fondo
-/// y antes de cabecera/pie, de modo que tarjetas, textos y módulos quedan
-/// siempre por encima de ella.
+/// En las subpantallas del menú la cortina oscura se dibuja justo tras el
+/// fondo y antes de cabecera/pie, de modo que textos y módulos quedan
+/// siempre por encima de ella. La pantalla principal (`Route::Menu`), con
+/// sus tarjetitas frosted, va sin cortina sobre el fondo completo.
 #[allow(clippy::too_many_arguments)]
 pub fn render_shell(
     fb: &mut Framebuffer,
@@ -881,7 +882,7 @@ pub fn render_shell(
     now: Instant,
 ) {
     backdrops.draw(fb);
-    if is_menu_family_route(state.route) {
+    if is_menu_subscreen_route(state.route) {
         draw_menu_curtain(fb);
     }
     draw_header(fb, text, state, catalog, layout, now);
@@ -8191,12 +8192,11 @@ mod tests {
     }
 
     #[test]
-    fn menu_family_routes_get_the_player_curtain_and_carousel_routes_do_not() {
+    fn menu_subscreen_routes_get_the_player_curtain_and_the_main_menu_does_not() {
         // El tono es el exacto del menú in-game de `start-player`:
         // `RGBA(0,0,0,176)`, es decir, negro al 69 %.
         assert_eq!(MENU_CURTAIN_ALPHA, 176);
         for route in [
-            Route::Menu,
             Route::Settings,
             Route::About,
             Route::Clock,
@@ -8206,9 +8206,10 @@ mod tests {
             Route::WifiPassword,
             Route::WifiInfo,
         ] {
-            assert!(is_menu_family_route(route), "{route:?} lleva cortina");
+            assert!(is_menu_subscreen_route(route), "{route:?} lleva cortina");
         }
         for route in [
+            Route::Menu,
             Route::Splash,
             Route::Systems,
             Route::Games,
@@ -8216,11 +8217,11 @@ mod tests {
             Route::Favorites,
             Route::RecentGames,
         ] {
-            assert!(!is_menu_family_route(route), "{route:?} sin cortina");
+            assert!(!is_menu_subscreen_route(route), "{route:?} sin cortina");
         }
 
-        // Integración sobre un fondo de color: el menú lo atenúa con la
-        // cortina y el carrusel lo deja intacto.
+        // Integración sobre un fondo de color: las subpantallas lo atenúan
+        // con la cortina; el menú principal y el carrusel lo dejan intacto.
         let dir = tempfile::tempdir().unwrap();
         let media = dir.path().join(".media");
         std::fs::create_dir_all(&media).unwrap();
@@ -8252,8 +8253,13 @@ mod tests {
             fb.pixels()[(430 * 720 + 10) as usize]
         };
         let dimmed = Color::BLACK.blend(bg, MENU_CURTAIN_ALPHA).0;
-        assert_eq!(sample(Route::Menu), dimmed);
+        assert_eq!(
+            sample(Route::Menu),
+            bg.0,
+            "el menú principal va sin cortina"
+        );
         assert_eq!(sample(Route::Customize), dimmed);
+        assert_eq!(sample(Route::Settings), dimmed);
         assert_eq!(sample(Route::Systems), bg.0);
         assert_eq!(sample(Route::RecentGames), bg.0);
     }

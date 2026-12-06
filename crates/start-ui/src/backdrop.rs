@@ -1298,14 +1298,14 @@ mod tests {
             assert_eq!(fb.pixels()[0], Color::rgb(9, 8, 12).0, "{route:?}");
         }
 
+        // El menú principal no lleva cortina: reutiliza el mismo fondo
+        // completo sin oscurecer, igual que Systems y Games.
         state.route = start_core::Route::Menu;
         let fb = frame(&catalog, &state, &backdrops);
         assert_eq!(
             fb.pixels()[0],
-            Color::BLACK
-                .blend(Color::rgb(9, 8, 12), crate::render::MENU_CURTAIN_ALPHA)
-                .0,
-            "the menu reuses the same wallpaper under the dark curtain"
+            Color::rgb(9, 8, 12).0,
+            "the main menu reuses the same wallpaper undimmed"
         );
     }
 
