@@ -1360,9 +1360,9 @@ fn clock_ink_bounds(text: &TextRenderer, time: &str) -> (i32, i32) {
     let first_ch = time.chars().next().unwrap_or('0');
     let last_ch = time.chars().last().unwrap_or('0');
     let last_at = time.len() - last_ch.len_utf8();
-    let first = text.glyph_ink(TextStyle::Body, first_ch);
-    let last = text.glyph_ink(TextStyle::Body, last_ch);
-    let pen = text.measure(TextStyle::Body, &time[..last_at]);
+    let first = text.glyph_ink(TextStyle::List, first_ch);
+    let last = text.glyph_ink(TextStyle::List, last_ch);
+    let pen = text.measure(TextStyle::List, &time[..last_at]);
     (first.offset_x, pen + last.offset_x + last.width)
 }
 
@@ -1453,9 +1453,9 @@ fn status_left_x(
 /// Centra la caja del icono sobre la tinta visible del reloj, para que el
 /// relleno y el contorno queden a la misma altura que el texto de la cabecera.
 fn status_icon_y(text: &TextRenderer, line_y: i32) -> i32 {
-    let clock_ink = text.glyph_ink(TextStyle::Body, '0');
+    let clock_ink = text.glyph_ink(TextStyle::List, '0');
     let ink_center = line_y + clock_ink.offset_y + clock_ink.height / 2;
-    (ink_center - icon_box() / 2).max(0)
+    (ink_center - GAME_META_ICON_SIZE_PX / 2).max(0)
 }
 
 fn draw_header(
@@ -1815,7 +1815,7 @@ fn draw_status(
         status_time(status, &mut time);
         text.draw(
             fb,
-            TextStyle::Body,
+            TextStyle::List,
             clock_x,
             line_y,
             time.as_str(),
@@ -3945,12 +3945,13 @@ mod tests {
         let (ink_left, ink_right) = clock_ink_bounds(&text, &time);
         let time_x = geom.clock_x.unwrap() + ink_left;
         let time_w = ink_right - ink_left;
+        assert_eq!(text.line_height(TextStyle::List), 24);
         let has_white_clock = (time_x..time_x + time_w).any(|xx| {
-            (8..8 + text.line_height(TextStyle::Body)).any(|yy| px(xx, yy) == theme::SELECTED.0)
+            (8..8 + text.line_height(TextStyle::List)).any(|yy| px(xx, yy) == theme::SELECTED.0)
         });
-        assert!(has_white_clock, "the clock must be pure white");
+        assert!(has_white_clock, "the clock must be pure white at 24 px");
         let has_old_gray = (time_x..time_x + time_w).any(|xx| {
-            (8..8 + text.line_height(TextStyle::Body)).any(|yy| px(xx, yy) == theme::FG.0)
+            (8..8 + text.line_height(TextStyle::List)).any(|yy| px(xx, yy) == theme::FG.0)
         });
         assert!(!has_old_gray, "the old gray clock must be gone");
 
