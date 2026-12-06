@@ -2816,6 +2816,7 @@ fn draw_game_meta_row(
 ) {
     let icon_w = GAME_META_ICON_SIZE_PX;
     let icon_h = GAME_META_ICON_SIZE_PX;
+    // Centra icono + etiqueta: icono `row_h`, texto 24 px verticalmente con icono.
     let icon_y = y + (row_h - icon_h).max(0) / 2;
     draw_meta_icon_outlined(fb, x, icon_y, icon, theme::SELECTED);
     let text_x = x + icon_w + GAME_META_ICON_GAP;
@@ -2851,7 +2852,11 @@ fn draw_game_metadata_card(
 ) {
     draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, 160);
 
-    let row_h = text.line_height(TextStyle::List).max(24);
+    // Conjunto icono+etiqueta centrado en la fila; justificación izquierda (`x` fijo).
+    let row_h = text
+        .line_height(TextStyle::List)
+        .max(24)
+        .max(GAME_META_ICON_SIZE_PX);
     let x = rect.x + GAME_META_CARD_PAD_X;
     let mut y = rect.y + GAME_META_CARD_PAD_Y;
     let max_w = (rect.w - GAME_META_CARD_PAD_X * 2).max(0);
@@ -2936,7 +2941,7 @@ fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 32]) -> &'a str {
 }
 
 fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
-    let row_h = 24; // TextStyle::List = 24 px
+    let row_h = 24.max(GAME_META_ICON_SIZE_PX); // TextStyle::List=24; icono `row_h`.
     let row_gap = GAME_META_ROW_GAP;
     let pad_y = GAME_META_CARD_PAD_Y;
     // Compacta: 4 filas + padding simétrico, sin espacio vacío inferior.
