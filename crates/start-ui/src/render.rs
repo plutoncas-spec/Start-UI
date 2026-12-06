@@ -4167,7 +4167,7 @@ fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 32]) -> &'a str {
     std::str::from_utf8(&buf[..len]).unwrap_or("-")
 }
 
-fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
+fn game_meta_card_rect(layout: &Layout) -> Rect {
     let row_h = 32;
     let row_gap = GAME_META_ROW_GAP;
     let pad_y = GAME_META_CARD_PAD_Y;
@@ -4176,13 +4176,12 @@ fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
     let h = (content_h + 2 * pad_y).max(24);
     let x = layout.list.x + GAME_CARD_RIGHT_SHIFT_PX;
     let w = GAME_META_CARD_WIDTH_PX;
-    // Centra el grupo TARJETA + CONTADOR verticalmente sobre la portada.
-    let (cover_top, cover_h) = if let Some(r) = cover_rect {
-        (r.y, r.h)
-    } else {
-        let nominal_h = 300;
-        (cover_bottom_y(layout, nominal_h), nominal_h)
-    };
+    // Anclaje vertical fijo a la caja de portada de 300×300, presente o no
+    // haya portada cargada: el grupo TARJETA + CONTADOR se centra siempre
+    // sobre esa misma caja, así que las tarjetas nunca se desplazan cuando
+    // un juego no tiene portada.
+    let cover_h = crate::backdrop::COVER_SIZE_PX as i32;
+    let cover_top = cover_bottom_y(layout, cover_h) - GAME_CARDS_LIFT_PX;
     let group_h = h + GAME_CARDS_GAP_PX + GAME_POSITION_COUNTER_HEIGHT;
     let y = cover_top + (cover_h - group_h) / 2;
     Rect::new(x, y, w, h)
@@ -4255,7 +4254,7 @@ fn draw_favorites_screen(
     }
 
     if let Some(game) = favorites.get(state.favorite_sel) {
-        let card = game_meta_card_rect(layout, cover_rect);
+        let card = game_meta_card_rect(layout);
         let meta = state.game_meta(&game.system_tag, &game.rom_path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
         let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("Auto");
@@ -4311,7 +4310,7 @@ fn draw_recent_screen(
     }
 
     if let Some(game) = recents.get(state.recent_sel) {
-        let card = game_meta_card_rect(layout, cover_rect);
+        let card = game_meta_card_rect(layout);
         let favorite = state.is_favorite(&game.system_tag, &game.rom_path);
         let meta = state
             .game_meta(&game.system_tag, &game.rom_path)
@@ -4901,7 +4900,7 @@ fn draw_games_screen(
     if let (Some(game), Some(system)) =
         (games.get(state.game_sel), catalog.system(state.system_sel))
     {
-        let card = game_meta_card_rect(layout, cover_rect);
+        let card = game_meta_card_rect(layout);
         let favorite = state.is_favorite(&system.tag, &game.path);
         let meta = state.game_meta(&system.tag, &game.path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
@@ -4969,7 +4968,7 @@ fn draw_all_games_screen(
     }
 
     if let Some((system, game)) = catalog.all_game(state.allgame_sel) {
-        let card = game_meta_card_rect(layout, cover_rect);
+        let card = game_meta_card_rect(layout);
         let favorite = state.is_favorite(&system.tag, &game.path);
         let meta = state.game_meta(&system.tag, &game.path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
@@ -5871,6 +5870,88 @@ mod tests {
         assert!(
             !old_top_counter,
             "old top-right games counter must be removed"
+        );
+    }
+
+    #[test]
+    fn metadata_and_counter_card_y_are_identical_with_and_without_cover() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Games;
+        state.ensure_visible(5, 5, &catalog);
+        let layout = Layout::new(720, 480);
+        let backdrops = Backdrops::none();
+
+        // Interior frosted sobre fondo negro: tinte [0,0,0,160] + velo claro
+        // blanco 38 sobre negros -> gris 38 exacto, como en el test de
+        // tarjeta con fondo 40 (allí 51). Sirve para localizar las tarjetas.
+        let interior = Color::rgb(38, 38, 38).0;
+        let card = game_meta_card_rect(&layout);
+        let render_with = |cover: Option<&CoverImage>| {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            render(
+                &mut fb,
+                &text,
+                &state,
+                &catalog,
+                &layout,
+                &backdrops,
+                cover,
+                false,
+                Instant::now(),
+            );
+            fb
+        };
+        // Tramos verticales de interior de tarjeta en el centro de la
+        // columna izquierda (x = centro de la tarjeta).
+        let card_runs = |fb: &Framebuffer| {
+            let x = (card.x + card.w / 2) as usize;
+            let mut runs: Vec<(i32, i32)> = Vec::new();
+            let mut start: Option<i32> = None;
+            for y in layout.header.bottom()..layout.footer.y {
+                let inside = fb.pixels()[y as usize * 720 + x] == interior;
+                match (inside, start) {
+                    (true, None) => start = Some(y),
+                    (false, Some(s)) => {
+                        runs.push((s, y));
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(s) = start {
+                runs.push((s, layout.footer.y));
+            }
+            runs
+        };
+
+        let solid_cover = CoverImage {
+            width: 300,
+            height: 300,
+            rgba: vec![90, 90, 90, 255].repeat(300 * 300),
+        };
+        let without_cover = render_with(None);
+        let with_cover = render_with(Some(&solid_cover));
+
+        let runs_without = card_runs(&without_cover);
+        let runs_with = card_runs(&with_cover);
+        assert_eq!(
+            runs_without, runs_with,
+            "both cards must sit at identical y with and without a cover"
+        );
+        assert!(
+            runs_without.len() >= 2,
+            "metadata card + counter card: {runs_without:?}"
+        );
+        assert_eq!(runs_without[0].0, card.y, "metadata card top is anchored");
+        // El texto del contador puede partir su tramo en la columna central;
+        // lo que se fija es dónde empieza la tarjeta del contador.
+        let counter_top = card.bottom() + GAME_CARDS_GAP_PX;
+        assert!(
+            runs_without.iter().any(|(start, _)| *start == counter_top),
+            "counter card top is anchored under the metadata card: {runs_without:?}"
         );
     }
 
