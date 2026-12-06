@@ -65,7 +65,7 @@ pub const GAMES_LIST_GAP: i32 = 24;
 /// Ancho fijo de la tarjeta de metadatos (`TARJETA` + `CONTADOR`).
 const GAME_META_CARD_WIDTH_PX: i32 = 340;
 /// Separación vertical entre `TARJETA` y `CONTADOR`.
-const GAME_CARDS_GAP_PX: i32 = 20;
+const GAME_CARDS_GAP_PX: i32 = 10;
 /// Desplazamiento horizontal de las tarjetas respecto al margen izquierdo.
 const GAME_CARD_RIGHT_SHIFT_PX: i32 = 10;
 /// Desplazamiento vertical en conjunto de portada + tarjetas.
@@ -76,13 +76,13 @@ const GAME_POSITION_COUNTER_HEIGHT: i32 = 44;
 const GAME_POSITION_TRI_HEIGHT: i32 = 11;
 /// Padding interno de la tarjeta de metadatos.
 const GAME_META_CARD_PAD_X: i32 = 14;
-const GAME_META_CARD_PAD_Y: i32 = 14;
-const GAME_META_ROW_GAP: i32 = 10;
+const GAME_META_CARD_PAD_Y: i32 = 12;
+const GAME_META_ROW_GAP: i32 = 8;
 const GAME_META_ICON_GAP: i32 = 15;
 /// Margen izquierdo interno del bloque 4 filas; derecho usa `GAME_META_CARD_PAD_X`.
 const GAME_META_LIST_LEFT_PAD: i32 = 22;
 /// Iconos de la tarjeta: `GAME_META_ICON_SIZE_PX`, nearest.
-const GAME_META_ICON_SIZE_PX: i32 = 32;
+const GAME_META_ICON_SIZE_PX: i32 = 48;
 /// Sombra interior opaca del círculo: equivalente a
 /// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
 const BADGE_INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
@@ -2830,14 +2830,17 @@ fn draw_meta_label_plain(
             ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle
         };
         let mut draw_x = text_x - offset;
+        // Permite el contorno exterior de 1 px sin mover la posición visual del texto.
+        let clip_x = text_x - TEXT_OUTLINE_PX;
+        let clip_w = max_w + 2 * TEXT_OUTLINE_PX;
         for _ in 0..2 {
             text.draw_clipped(
                 fb,
                 TextStyle::List,
                 draw_x,
                 text_y,
-                text_x,
-                max_w,
+                clip_x,
+                clip_w,
                 label,
                 color,
             );
@@ -2847,8 +2850,8 @@ fn draw_meta_label_plain(
                 TextStyle::List,
                 draw_x,
                 text_y,
-                text_x,
-                max_w,
+                clip_x,
+                clip_w,
                 sep,
                 color,
             );
@@ -2886,7 +2889,7 @@ fn draw_game_meta_row(
     let icon_y = y + (row_h - icon_h).max(0) / 2;
     draw_meta_icon_outlined(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
-    let text_y = y + (row_h - text.line_height(TextStyle::List)).max(0) / 2;
+    let text_y = y + (row_h - 24) / 2;
     // Etiqueta blanco puro como el icono; `draw_truncated`/`draw_clipped`, sin sombra interior `TEXT_SELECTED_SHADOW`.
     draw_meta_label_plain(
         fb,
@@ -2916,10 +2919,7 @@ fn draw_game_metadata_card(
     draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, 160);
 
     // Bloque 4 filas centrado horiz/vertical; justificación izquierda (`x` fijo, sin centrado por fila).
-    let row_h = text
-        .line_height(TextStyle::List)
-        .max(24)
-        .max(GAME_META_ICON_SIZE_PX);
+    let row_h = GAME_META_ICON_SIZE_PX;
     let total_rows_h = 4 * row_h + 3 * GAME_META_ROW_GAP;
     let x = rect.x + GAME_META_LIST_LEFT_PAD;
     let mut y = rect.y + (rect.h - total_rows_h).max(0) / 2;
@@ -3005,7 +3005,7 @@ fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 32]) -> &'a str {
 }
 
 fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
-    let row_h = 24.max(GAME_META_ICON_SIZE_PX); // TextStyle::List=24; icono `row_h`.
+    let row_h = GAME_META_ICON_SIZE_PX; // TextStyle::List=24; icono `row_h`.
     let row_gap = GAME_META_ROW_GAP;
     let pad_y = GAME_META_CARD_PAD_Y;
     // Compacta: 4 filas + padding simétrico, sin espacio vacío inferior.
@@ -3489,6 +3489,9 @@ fn draw_marquee_clipped(
     let full_w = text.measure(style, label);
     let sep_w = text.measure(style, sep);
     let cycle = (full_w + sep_w).max(1);
+    // Permite el contorno exterior de 1 px sin mover la posición visual del texto.
+    let clip_x = clip_x - TEXT_OUTLINE_PX;
+    let max_w = max_w + 2 * TEXT_OUTLINE_PX;
     let mut draw_x = x - (offset % cycle);
     // dibuja dos ciclos para cubrir el área visible durante el loop
     for _ in 0..2 {
