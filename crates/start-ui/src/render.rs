@@ -61,9 +61,11 @@ const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Gap horizontal entre tarjeta de metadatos y portada.
-pub const GAMES_LIST_GAP: i32 = 10;
-/// Reserva inferior para el contador de la Fase 4 (`▲ X / Y ▼` en 24 px).
-const GAME_META_COUNTER_RESERVE_H: i32 = 44;
+pub const GAMES_LIST_GAP: i32 = 24;
+/// Altura del contador de posición (`1 / N` + `▲▼`) sobre la barra inferior.
+const GAME_POSITION_COUNTER_HEIGHT: i32 = 44;
+/// Alto de triángulos pixel-art `▲/▼`.
+const GAME_POSITION_TRI_HEIGHT: i32 = 11;
 /// Padding interno de la tarjeta de metadatos.
 const GAME_META_CARD_PAD_X: i32 = 14;
 const GAME_META_CARD_PAD_Y: i32 = 14;
@@ -90,6 +92,7 @@ const LR_SWITCH_LABEL: &str = "SWITCH";
 pub(crate) const IN_GAME_BAR_BG_ALPHA: u8 = 204;
 /// The `N GAMES` counter is a 2 px-block rectangle with one chamfered corner
 /// block on each end, not an oval and not a plain text run.
+#[allow(dead_code)]
 const GAMES_BADGE_PAD_X: i32 = 10;
 const GAMES_BADGE_PAD_Y: i32 = 6;
 pub(crate) const GAMES_BADGE_BLOCK: i32 = 2;
@@ -1297,6 +1300,9 @@ fn is_game_list_route(route: Route) -> bool {
     )
 }
 
+/// Desplazamiento vertical del título respecto a la cabecera (px).
+const GAME_TITLE_STRIP_TOP_OFFSET: i32 = 8;
+
 /// Franja debajo de la cabecera: título del juego seleccionado (32 px, 1 línea, marquee).
 fn draw_game_title_strip(
     fb: &mut Framebuffer,
@@ -1307,9 +1313,10 @@ fn draw_game_title_strip(
     now: Instant,
 ) {
     let title = selected_game_header_title(state, catalog);
-    let x = theme::PAD;
-    let y = layout.header.h + 2;
-    let max_w = (layout.width - theme::PAD * 2).max(0);
+    let x = layout.list.x;
+    let y = layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET;
+    // Título plano (sin caja de fondo): izquierdo=card.x, derecho=cover_rect.right().
+    let max_w = (layout.width - theme::PAD - x).max(0);
     draw_list_text(
         fb,
         text,
@@ -1327,7 +1334,7 @@ fn draw_game_title_strip(
 }
 
 fn game_list_content_top(layout: &Layout, text: &TextRenderer) -> i32 {
-    layout.header.h + 2 + text.line_height(TextStyle::Display) + 8
+    layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET + text.line_height(TextStyle::Display) + 8
 }
 
 /// Cabecera dividida en dos casillas invisibles: 480 px para el título y
@@ -2554,8 +2561,7 @@ pub(crate) fn draw_chamfered_panel(
     }
 }
 
-/// Píldora de estado con margen perimetral uniforme: pad = (h-text_h)/2, w = text_w + 2*pad.
-/// Misma estética que numerador de juegos: chamfer 2px, relleno negro 160, contorno negro 50%.
+#[allow(dead_code)]
 fn draw_status_pill(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -2609,8 +2615,92 @@ fn draw_favorite_marker(fb: &mut Framebuffer, text: &TextRenderer, right_x: i32,
     );
 }
 
-fn draw_games_counter(fb: &mut Framebuffer, text: &TextRenderer, right: i32, y: i32, label: &str) {
-    let _ = draw_status_pill(fb, text, right, y, label);
+fn draw_pixel_triangle_up(fb: &mut Framebuffer, cx: i32, top_y: i32, height: i32, color: Color) {
+    // Triángulo pixel-art nítido (sin unicode): filas escalonadas.
+    let height = height.max(3);
+    for row in 0..height {
+        let half = row;
+        let y = top_y + row;
+        let w = 1 + half * 2;
+        fb.fill_rect(Rect::new(cx - half, y, w, 1), color);
+    }
+}
+
+fn draw_pixel_triangle_down(fb: &mut Framebuffer, cx: i32, top_y: i32, height: i32, color: Color) {
+    let height = height.max(3);
+    for row in 0..height {
+        let half = height - 1 - row;
+        let y = top_y + row;
+        let w = 1 + half * 2;
+        fb.fill_rect(Rect::new(cx - half, y, w, 1), color);
+    }
+}
+
+fn draw_game_position_counter(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    layout: &Layout,
+    card: Rect,
+    cover_rect: Option<Rect>,
+    selected: usize,
+    total: usize,
+) {
+    if total == 0 {
+        return;
+    }
+    let panel_h = GAME_POSITION_COUNTER_HEIGHT;
+    let panel_x = card.x;
+    let panel_w = card.w;
+    // Mismo x/w que TARJETA; borde inferior = portada.bottom.
+    let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
+    let cover_bottom = cover_rect
+        .map(|r| r.bottom())
+        .unwrap_or(badge_top - COVER_MEDALLONES_GAP_PX);
+    let panel_y = cover_bottom - panel_h;
+    draw_chamfered_panel(fb, panel_x, panel_y, panel_w, panel_h, 160);
+
+    let mut label = StackBuf::<16>::new();
+    let _ = write!(label, "{} / {}", selected + 1, total);
+    let text_w = text.measure(TextStyle::List, label.as_str());
+    let text_h = text.line_height(TextStyle::List);
+    let text_x = panel_x + (panel_w - text_w) / 2;
+    let text_y = panel_y + (panel_h - text_h) / 2;
+    text.draw_plain(
+        fb,
+        TextStyle::List,
+        text_x,
+        text_y,
+        label.as_str(),
+        theme::BADGE_LABEL,
+    );
+
+    let arrow_color_up = if selected > 0 {
+        theme::BADGE_LABEL
+    } else {
+        theme::MUTED
+    };
+    let arrow_color_down = if selected + 1 < total {
+        theme::BADGE_LABEL
+    } else {
+        theme::MUTED
+    };
+    let tri_top = panel_y + (panel_h - GAME_POSITION_TRI_HEIGHT) / 2;
+    let left_cx = panel_x + GAME_META_CARD_PAD_X + GAME_POSITION_TRI_HEIGHT / 2 + 1;
+    let right_cx = panel_x + panel_w - GAME_META_CARD_PAD_X - GAME_POSITION_TRI_HEIGHT / 2 - 2;
+    draw_pixel_triangle_up(
+        fb,
+        left_cx,
+        tri_top,
+        GAME_POSITION_TRI_HEIGHT,
+        arrow_color_up,
+    );
+    draw_pixel_triangle_down(
+        fb,
+        right_cx,
+        tri_top,
+        GAME_POSITION_TRI_HEIGHT,
+        arrow_color_down,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2649,6 +2739,7 @@ fn draw_game_meta_row(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_game_metadata_card(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -2747,6 +2838,13 @@ fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 32]) -> &'a str {
 }
 
 fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
+    let row_h = 24; // TextStyle::List = 24 px
+    let row_gap = GAME_META_ROW_GAP;
+    let pad_y = GAME_META_CARD_PAD_Y;
+    let pad_x = GAME_META_CARD_PAD_X;
+    // Compacta: 4 filas + padding simétrico, sin espacio vacío inferior.
+    let content_h = 4 * row_h + 3 * row_gap;
+    let h = (content_h + 2 * pad_y).max(24);
     let (right_edge, y) = if let Some(r) = cover_rect {
         (r.x - GAMES_LIST_GAP, r.y)
     } else {
@@ -2760,10 +2858,7 @@ fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
     };
     let x = layout.list.x;
     let w = (right_edge - x).max(120);
-    let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
-    let bottom_limit =
-        (badge_top - GAME_META_COUNTER_RESERVE_H - COVER_MEDALLONES_GAP_PX).max(y + 80);
-    let h = (bottom_limit - y).max(96);
+    let _ = pad_x;
     Rect::new(x, y, w, h)
 }
 
@@ -2799,26 +2894,10 @@ fn draw_favorites_screen(
         return;
     }
 
-    let count_y = list_y;
-    let mut count = StackBuf::<12>::new();
-    let _ = write!(count, "{}/{}", state.favorite_sel + 1, favorites.len());
-    let counter_right = layout.width - theme::PAD;
-    let raw_w = text.measure(TextStyle::Counter, count.as_str()) + 2 * GAMES_BADGE_PAD_X;
-    let raw_h = text.line_height(TextStyle::Counter) + 2 * GAMES_BADGE_PAD_Y;
-    let counter_w = (raw_w + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let counter_h = (raw_h + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let counter_rect = Rect::new(
-        counter_right - counter_w,
-        count_y + 2 - GAMES_BADGE_PAD_Y,
-        counter_w,
-        counter_h,
-    );
-    draw_games_counter(fb, text, counter_right, counter_rect.y, count.as_str());
-
     let cover_rect = cover.map(|img| {
         let w = img.width as i32;
         let h = img.height as i32;
-        let x = counter_rect.x + counter_rect.w - w;
+        let x = layout.width - theme::PAD - w;
         let y = cover_bottom_y(layout, h);
         Rect::new(x, y, w, h)
     });
@@ -2842,6 +2921,15 @@ fn draw_favorites_screen(
             now,
             state.marquee_started,
         );
+        draw_game_position_counter(
+            fb,
+            text,
+            layout,
+            card,
+            cover_rect,
+            state.favorite_sel,
+            favorites.len(),
+        );
     }
 }
 
@@ -2856,7 +2944,7 @@ fn draw_recent_screen(
     now: Instant,
 ) {
     draw_game_title_strip(fb, text, state, catalog, layout, now);
-    let list_y = game_list_content_top(layout, text);
+    let _list_y = game_list_content_top(layout, text);
     let recents = &state.recent_games;
     if recents.is_empty() {
         text.draw_centered(
@@ -2870,26 +2958,10 @@ fn draw_recent_screen(
         return;
     }
 
-    let count_y = list_y;
-    let mut count = StackBuf::<12>::new();
-    let _ = write!(count, "{}/{}", state.recent_sel + 1, recents.len());
-    let counter_right = layout.width - theme::PAD;
-    let raw_w = text.measure(TextStyle::Counter, count.as_str()) + 2 * GAMES_BADGE_PAD_X;
-    let raw_h = text.line_height(TextStyle::Counter) + 2 * GAMES_BADGE_PAD_Y;
-    let counter_w = (raw_w + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let counter_h = (raw_h + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let counter_rect = Rect::new(
-        counter_right - counter_w,
-        count_y + 2 - GAMES_BADGE_PAD_Y,
-        counter_w,
-        counter_h,
-    );
-    draw_games_counter(fb, text, counter_right, counter_rect.y, count.as_str());
-
     let cover_rect = cover.map(|img| {
         let w = img.width as i32;
         let h = img.height as i32;
-        let x = counter_rect.x + counter_rect.w - w;
+        let x = layout.width - theme::PAD - w;
         let y = cover_bottom_y(layout, h);
         Rect::new(x, y, w, h)
     });
@@ -2915,6 +2987,15 @@ fn draw_recent_screen(
             core_label,
             now,
             state.marquee_started,
+        );
+        draw_game_position_counter(
+            fb,
+            text,
+            layout,
+            card,
+            cover_rect,
+            state.recent_sel,
+            recents.len(),
         );
     }
 }
@@ -3326,31 +3407,11 @@ fn draw_games_screen(
 ) {
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let list_y = game_list_content_top(layout, text);
-    // The header shows only the system name; its game total sits under it,
-    // right-aligned, as it did before the header count was introduced.
     let games = catalog.games(state.system_sel);
-    let count_y = list_y;
-    let mut count = StackBuf::<12>::new();
-    let _ = write!(count, "{} GAMES", games.len());
-    let counter_right = layout.width - theme::PAD;
-    let raw_w = text.measure(TextStyle::Counter, count.as_str()) + 2 * GAMES_BADGE_PAD_X;
-    let raw_h = text.line_height(TextStyle::Counter) + 2 * GAMES_BADGE_PAD_Y;
-    let counter_w = (raw_w + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let counter_h = (raw_h + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let counter_rect = Rect::new(
-        counter_right - counter_w,
-        count_y + 2 - GAMES_BADGE_PAD_Y,
-        counter_w,
-        counter_h,
-    );
-    draw_games_counter(fb, text, counter_right, counter_rect.y, count.as_str());
-
-    // Carátula solo en Games, 1:1 RGBA, centrada verticalmente y alineada al borde
-    // derecho del contador. La lista se recorta a la izquierda de la carátula.
     let cover_rect = cover.map(|img| {
         let w = img.width as i32;
         let h = img.height as i32;
-        let x = counter_rect.x + counter_rect.w - w;
+        let x = layout.width - theme::PAD - w;
         let y = cover_bottom_y(layout, h);
         Rect::new(x, y, w, h)
     });
@@ -3399,6 +3460,15 @@ fn draw_games_screen(
             now,
             state.marquee_started,
         );
+        draw_game_position_counter(
+            fb,
+            text,
+            layout,
+            card,
+            cover_rect,
+            state.game_sel,
+            games.len(),
+        );
     }
 }
 
@@ -3416,26 +3486,10 @@ fn draw_all_games_screen(
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let list_y = game_list_content_top(layout, text);
     let total = catalog.all_games().len();
-    let count_y = list_y;
-    let mut count = StackBuf::<12>::new();
-    let _ = write!(count, "{total} GAMES");
-    let counter_right = layout.width - theme::PAD;
-    let raw_w = text.measure(TextStyle::Counter, count.as_str()) + 2 * GAMES_BADGE_PAD_X;
-    let raw_h = text.line_height(TextStyle::Counter) + 2 * GAMES_BADGE_PAD_Y;
-    let counter_w = (raw_w + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let counter_h = (raw_h + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let counter_rect = Rect::new(
-        counter_right - counter_w,
-        count_y + 2 - GAMES_BADGE_PAD_Y,
-        counter_w,
-        counter_h,
-    );
-    draw_games_counter(fb, text, counter_right, counter_rect.y, count.as_str());
-
     let cover_rect = cover.map(|img| {
         let w = img.width as i32;
         let h = img.height as i32;
-        let x = counter_rect.x + counter_rect.w - w;
+        let x = layout.width - theme::PAD - w;
         let y = cover_bottom_y(layout, h);
         Rect::new(x, y, w, h)
     });
@@ -3482,6 +3536,7 @@ fn draw_all_games_screen(
             now,
             state.marquee_started,
         );
+        draw_game_position_counter(fb, text, layout, card, cover_rect, state.allgame_sel, total);
     }
 }
 
@@ -3749,19 +3804,14 @@ mod tests {
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
-        let count_y = game_list_content_top(&layout, &text);
-        assert!(
-            (layout.width / 2..layout.width)
-                .any(|x| { (count_y..count_y + 40).any(|y| px(x, y) == theme::BADGE_LABEL.0) }),
-            "the total-games counter must be drawn"
-        );
-        let has_meta = (layout.list.x..layout.width / 2).any(|x| {
-            (count_y + 20..layout.height - 60).any(|y| {
-                let p = px(x, y);
-                p != Color::BLACK.0
-            })
-        });
+        let content_top = game_list_content_top(&layout, &text);
+        let has_meta = (layout.list.x..layout.width / 2)
+            .any(|x| (content_top + 20..layout.height - 60).any(|y| px(x, y) != Color::BLACK.0));
         assert!(has_meta, "metadata card area must render pixels");
+        let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
+        let has_counter = (layout.list.x..layout.width / 2)
+            .any(|x| (badge_top - 90..badge_top - 8).any(|y| px(x, y) == theme::BADGE_LABEL.0));
+        assert!(has_counter, "bottom-left position counter must be drawn");
     }
 
     #[test]
@@ -4417,7 +4467,7 @@ mod tests {
     }
 
     #[test]
-    fn games_counter_is_right_aligned_below_the_header() {
+    fn games_position_counter_is_bottom_left_under_metadata_card() {
         let text = TextRenderer::embedded().unwrap();
         let catalog = catalog_with_system("Game Boy Advance");
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
@@ -4426,82 +4476,24 @@ mod tests {
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-
-        let label = "2 GAMES";
-        let text_w = text.measure(TextStyle::Counter, label);
-        let capsule_w = text_w + 2 * GAMES_BADGE_PAD_X;
-        let capsule_h = text.line_height(TextStyle::Counter) + 2 * GAMES_BADGE_PAD_Y;
-        let right = layout.width - theme::PAD;
-        let left = right - capsule_w;
-        let count_y = game_list_content_top(&layout, &text);
-        let top = count_y + 2 - GAMES_BADGE_PAD_Y;
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
-        assert_eq!(GAMES_BADGE_PAD_X, 10);
-        assert_eq!(GAMES_BADGE_PAD_Y, 6);
-        assert_eq!(GAMES_BADGE_BLOCK, 2);
+        let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
+        let has_counter = (layout.list.x..layout.width / 2)
+            .any(|x| (badge_top - 90..badge_top - 8).any(|y| px(x, y) == theme::BADGE_LABEL.0));
+        assert!(
+            has_counter,
+            "position counter must render in the bottom-left metadata column"
+        );
 
-        // Relleno semitransparente oscuro para legibilidad.
-        let fill = Color::BLACK.blend(Color::BLACK, 160).0;
-        assert_eq!(px(left, top + capsule_h / 2), fill);
-        assert_eq!(px(right - 1, top + capsule_h / 2), fill);
-
-        // El texto usa el color de etiquetas de medallones.
-        let has_label = (left + GAMES_BADGE_PAD_X..left + GAMES_BADGE_PAD_X + text_w).any(|x| {
-            (top + GAMES_BADGE_PAD_Y
-                ..top + GAMES_BADGE_PAD_Y + text.line_height(TextStyle::Counter))
-                .any(|y| px(x, y) == theme::BADGE_LABEL.0)
-        });
-        assert!(has_label, "games counter text must use badge label color");
-        let has_white =
-            (left..right).any(|x| (top..top + capsule_h).any(|y| px(x, y) == theme::SELECTED.0));
-        assert!(!has_white, "the old white counter must be gone");
-    }
-
-    #[test]
-    fn games_counter_label_is_a_rectangle_with_one_block_chamfers() {
-        let text = TextRenderer::embedded().unwrap();
-        let background = Color::rgb(40, 40, 40);
-        let label = "2 GAMES";
-        let pad = GAMES_BADGE_PAD_Y;
-        let raw_w = text.measure(TextStyle::Counter, label) + 2 * pad;
-        let raw_h = text.line_height(TextStyle::Counter) + 2 * pad;
-        let w = (raw_w + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-        let h = (raw_h + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-        let right = 100;
-        let x = right - w;
-        let y = 40;
-        let mut fb = Framebuffer::new(200, 100);
-        fb.clear(background);
-        draw_games_counter(&mut fb, &text, right, y, label);
-        let px = |x: i32, y: i32| fb.pixels()[(y * 200 + x) as usize];
-        let mid = y + h / 2;
-        let bottom = y + h - GAMES_BADGE_BLOCK;
-        let fill = Color::BLACK.blend(background, 160).0;
-        let outline = Color::rgb(0, 0, 0).blend(background, 128).0;
-
-        // Top edge: exactly one 2x2 corner block is cut; the next row is full.
-        assert_eq!(px(x + GAMES_BADGE_BLOCK, y), fill);
-        assert_eq!(px(x, y), outline);
-        assert_eq!(px(x + GAMES_BADGE_BLOCK, y - 2), outline);
-        assert_eq!(px(x + GAMES_BADGE_BLOCK, y - 4), background.0);
-        assert_eq!(px(x, y + GAMES_BADGE_BLOCK), fill);
-        assert_eq!(px(right - 4, y), fill);
-        assert_eq!(px(right - 2, y), outline);
-
-        // Middle rows are a clean rectangle with outline on each side.
-        assert_eq!(px(x, mid), fill);
-        assert_eq!(px(x - 2, mid), outline);
-        assert_eq!(px(x - 4, mid), background.0);
-        assert_eq!(px(right - 1, mid), fill);
-        assert_eq!(px(right + 1, mid), outline);
-        assert_eq!(px(right + 3, mid), background.0);
-
-        // Bottom edge mirrors the top: one block, not a stepped oval.
-        assert_eq!(px(x + GAMES_BADGE_BLOCK, bottom), fill);
-        assert_eq!(px(x, bottom), outline);
-        assert_eq!(px(right - 4, bottom), fill);
-        assert_eq!(px(right - 2, bottom), outline);
+        // No debe quedar el contador viejo en la zona superior derecha.
+        let list_y = game_list_content_top(&layout, &text);
+        let old_top_counter = (layout.width / 2..layout.width)
+            .any(|x| (list_y..list_y + 30).any(|y| px(x, y) == theme::BADGE_LABEL.0));
+        assert!(
+            !old_top_counter,
+            "old top-right games counter must be removed"
+        );
     }
 
     #[test]
