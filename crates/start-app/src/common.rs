@@ -276,7 +276,15 @@ impl Session {
             fb.width(),
             fb.height(),
         );
-        let cover_cache = CoverCache::none();
+        // Caché persistente de portadas procesadas: en dispositivo vive en
+        // la microSD bajo `.system/res/cover_cache/` (sobrevive reinicios,
+        // nunca en `/tmp`); en escritorio/tests, bajo los datos de la app.
+        let cover_cache_dir = if backend.starts_with("device") {
+            paths.sdcard.join(".system/res/cover_cache")
+        } else {
+            paths.userdata.join("cover_cache")
+        };
+        let cover_cache = CoverCache::none().with_disk_cache_dir(cover_cache_dir);
         let cover_lookup_key = None;
         let next_marquee_paint = None;
         let mut modules = Registry::new();

@@ -304,11 +304,13 @@ pub struct CoverTelemetry {
     pub name: String,
     pub orig_w: u32,
     pub orig_h: u32,
-    /// `RAM_HIT`, `DISK_CACHE_HIT` o `DISK_CACHE_MISS`.
+    /// `RAM_HIT`, `SD_CACHE_HIT` o `SD_CACHE_MISS`.
     pub source: &'static str,
-    /// Motivo exacto del miss (`no_cache_file`, `stamp_mtime_mismatch`…)
+    /// Motivo exacto del miss (`no_cache_file`, `size_mismatch`…)
     /// o vacío en los hits.
     pub miss_reason: &'static str,
+    /// Directorio de caché persistente usado (ruta en la microSD).
+    pub cache_dir: String,
     pub queue_wait_ms: u128,
     pub disk_read_decode_ms: u128,
     pub resize_ms: u128,
@@ -325,8 +327,9 @@ impl CoverTelemetry {
             name,
             orig_w: 0,
             orig_h: 0,
-            source: "DISK_CACHE_MISS",
+            source: "SD_CACHE_MISS",
             miss_reason: "",
+            cache_dir: "-".to_string(),
             queue_wait_ms: 0,
             disk_read_decode_ms: 0,
             resize_ms: 0,
@@ -339,7 +342,9 @@ impl CoverTelemetry {
 }
 
 /// Escribe una línea de telemetría en `stderr` y, en builds de dispositivo,
-/// también en `/tmp/start-ui-covers.log`.
+/// también en `/tmp/start-ui-covers.log`. El archivo se trunca al superar
+/// 64 KB para quedarse solo con los eventos más recientes sin crecer sin
+/// límite en la tmpfs del dispositivo.
 fn log_cover_line(line: &str) {
     eprintln!("{line}");
     #[cfg(feature = "device")]
@@ -350,6 +355,11 @@ fn log_cover_line(line: &str) {
             .append(true)
             .open("/tmp/start-ui-covers.log")
         {
+            if file.metadata().map(|meta| meta.len()).unwrap_or(0) > 64 * 1024 {
+                if let Err(error) = file.set_len(0) {
+                    log::debug!("cannot truncate cover log: {error}");
+                }
+            }
             let _ = writeln!(file, "{line}");
         }
     }
@@ -365,7 +375,7 @@ pub fn log_cover_telemetry(telemetry: &CoverTelemetry, present_latency_ms: Optio
         None => "-1".to_string(),
     };
     log_cover_line(&format!(
-        "cover name={} source={} miss_reason={} orig={}x{} queue_wait_ms={} disk_read_decode_ms={} resize_ms={} mask_ms={} cache_write_ms={} total_worker_ms={} present_latency_ms={}",
+        "cover name={} source={} miss_reason={} cache_dir={} orig={}x{} queue_wait_ms={} disk_read_decode_ms={} read_decode_ms={} resize_ms={} mask_ms={} resize_mask_ms={} cache_write_ms={} total_worker_ms={} present_latency_ms={} present_ms={}",
         telemetry.name,
         telemetry.source,
         if telemetry.miss_reason.is_empty() {
@@ -373,14 +383,18 @@ pub fn log_cover_telemetry(telemetry: &CoverTelemetry, present_latency_ms: Optio
         } else {
             telemetry.miss_reason
         },
+        telemetry.cache_dir,
         telemetry.orig_w,
         telemetry.orig_h,
         telemetry.queue_wait_ms,
         telemetry.disk_read_decode_ms,
+        telemetry.disk_read_decode_ms,
         telemetry.resize_ms,
         telemetry.mask_ms,
+        telemetry.resize_ms + telemetry.mask_ms,
         telemetry.cache_write_ms,
         telemetry.total_worker_ms,
+        present,
         present,
     ));
 }
@@ -427,7 +441,7 @@ fn lock_cover_queue(shared: &SharedCoverQueue) -> MutexGuard<'_, CoverWorkQueue>
 /// primero y las peticiones viejas se descartan. El prefetch de vecinas se
 /// difiere hasta que la selección actual ha terminado, y las portadas ya
 /// procesadas se reutilizan desde una caché persistente en disco
-/// (`.media/.cache/`, ver `load_cover_cached`).
+/// (directorio fijado con `with_disk_cache_dir`, ver `load_cover_timed`).
 ///
 /// Las ausencias (`None`) solo se conservan mientras el juego sigue
 /// seleccionado: al volver a seleccionarlo se reintentan, y la invalidación
@@ -454,6 +468,9 @@ pub struct CoverCache {
     /// compartido con el trabajador para cerrar su latencia al terminar
     /// de escribir la caché en disco.
     presented_at: Arc<Mutex<Option<(Instant, Instant)>>>,
+    /// Directorio persistente de la caché en disco (microSD en device).
+    /// `None` desactiva la caché persistente y siempre se decodifica.
+    disk_cache_dir: Option<PathBuf>,
 }
 
 impl Drop for CoverCache {
@@ -477,7 +494,16 @@ impl CoverCache {
             result_rx: None,
             current_telemetry: None,
             presented_at: Arc::new(Mutex::new(None)),
+            disk_cache_dir: None,
         }
+    }
+
+    /// Fija el directorio persistente donde el trabajador guarda/lee las
+    /// portadas ya procesadas. Debe llamarse antes de la primera petición
+    /// (la sesión lo hace al construirse); sin él no hay caché en disco.
+    pub fn with_disk_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.disk_cache_dir = Some(dir);
+        self
     }
 
     pub fn image(&self) -> Option<&CoverImage> {
@@ -813,6 +839,7 @@ impl CoverCache {
             Arc::new((Mutex::new(CoverWorkQueue::default()), Condvar::new()));
         let worker_queue = shared.clone();
         let presented_at = self.presented_at.clone();
+        let disk_cache_dir = self.disk_cache_dir.clone();
         let (result_tx, result_rx) =
             channel::<(CoverKey, Option<CoverImage>, Option<CoverTelemetry>)>();
         thread::spawn(move || loop {
@@ -833,10 +860,10 @@ impl CoverCache {
             };
             let popped_at = Instant::now();
             let (image, mut telemetry, write_payload) =
-                process_cover_key(&key, enqueued_at, popped_at);
+                process_cover_key(&key, enqueued_at, popped_at, disk_cache_dir.as_deref());
             telemetry.finished_at = Instant::now();
             // La portada se envía al hilo principal ANTES de escribir el
-            // `.bin` en la microSD: la escritura (con su `sync`) nunca
+            // `.rgba` en la microSD: la escritura (con su `sync`) nunca
             // retrasa la aparición en pantalla.
             if result_tx
                 .send((key, image, Some(telemetry.clone())))
@@ -845,11 +872,13 @@ impl CoverCache {
                 return;
             }
             if let Some((path, write_image)) = write_payload {
-                let write_start = Instant::now();
-                if let Err(error) = write_cover_disk_cache(&path, &write_image) {
-                    log::debug!("cannot persist cover cache for {}: {error}", path.display());
+                if let Some(cache_dir) = disk_cache_dir.as_deref() {
+                    let write_start = Instant::now();
+                    if let Err(error) = write_cover_disk_cache(&path, cache_dir, &write_image) {
+                        log::debug!("cannot persist cover cache for {}: {error}", path.display());
+                    }
+                    telemetry.cache_write_ms = write_start.elapsed().as_millis();
                 }
-                telemetry.cache_write_ms = write_start.elapsed().as_millis();
             }
             telemetry.total_worker_ms = popped_at.elapsed().as_millis();
             let present_latency_ms = {
@@ -1111,38 +1140,39 @@ pub(crate) fn box_blur_alpha(src: &[u8], width: usize, height: usize, radius: i3
     out
 }
 
-/// Cabecera de la caché persistente de portadas: magic, `mtime` (s + ns) y
-/// tamaño del archivo original, y dimensiones del raster cacheado.
-const COVER_DISK_CACHE_MAGIC: &[u8; 4] = b"SCOV";
-const COVER_DISK_CACHE_HEADER_LEN: usize = 32;
+/// Cabecera de la caché persistente de portadas (16 bytes): firma mágica
+/// `SUICOV01` + tamaño exacto en bytes (`u64` little-endian) del archivo de
+/// imagen original. La validación es solo por tamaño, nunca por `mtime`:
+/// en FAT32/exFAT el `mtime` cambia entre arranques por zona horaria y
+/// redondeo a 2 s y provocaba falsos misses tras reiniciar.
+const COVER_DISK_CACHE_MAGIC: &[u8; 8] = b"SUICOV01";
+const COVER_DISK_CACHE_HEADER_LEN: usize = 16;
 /// Bytes RGBA crudos de una portada ya procesada: `300 × 300 × 4`.
 const COVER_DISK_CACHE_BYTES: usize = (COVER_SIZE_PX * COVER_SIZE_PX * 4) as usize;
 
-/// Sello del archivo original para validar la caché en disco: `mtime`
-/// redondeado a 2 segundos (la precisión de FAT32/exFAT en la microSD:
-/// DOS time guarda los segundos en pasos de 2) y tamaño. Redondear aquí
-/// hace que el mismo archivo produzca siempre el mismo sello en FAT y en
-/// ext4, sin falsos misses por diferencias sub-segundo entre sistemas de
-/// archivos, y las entradas ya escritas en FAT (segundos pares, nanos 0)
-/// siguen validando tal cual.
-fn cover_original_stamp(path: &Path) -> Option<(u64, u32, u64)> {
-    let metadata = fs::metadata(path).ok()?;
-    let since = metadata
-        .modified()
-        .ok()?
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()?;
-    let secs = since.as_secs();
-    Some((secs - (secs % 2), 0, metadata.len()))
+/// Tamaño en bytes del archivo original, única validación de la caché.
+fn cover_original_len(path: &Path) -> Option<u64> {
+    fs::metadata(path).ok().map(|metadata| metadata.len())
 }
 
-/// Ruta de la entrada persistente: `<media>/.cache/<stem>.bin`.
-fn cover_disk_cache_path(path: &Path) -> Option<PathBuf> {
-    let stem = path.file_stem()?.to_string_lossy();
-    Some(path.parent()?.join(".cache").join(format!("{stem}.bin")))
+/// Hash FNV-1a de 64 bits sobre la ruta de la imagen: estable entre
+/// arranques y plataformas (a diferencia de `DefaultHasher`, con semilla
+/// aleatoria por proceso), para nombrar la entrada persistente.
+fn cover_cache_hash(path: &Path) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in path.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
-/// Ruta del temporal de escritura: `<media>/.cache/<stem>.bin.tmp`.
+/// Ruta de la entrada persistente: `<cache_dir>/<hash>.rgba`.
+fn cover_disk_cache_path(path: &Path, cache_dir: &Path) -> PathBuf {
+    cache_dir.join(format!("{:016x}.rgba", cover_cache_hash(path)))
+}
+
+/// Ruta del temporal de escritura: `<cache_dir>/<hash>.rgba.tmp`.
 fn cover_disk_cache_tmp_path(cache_path: &Path) -> PathBuf {
     let mut tmp_name = cache_path.to_path_buf().into_os_string();
     tmp_name.push(".tmp");
@@ -1160,24 +1190,29 @@ fn remove_file_best_effort(path: &Path, what: &str) {
     }
 }
 
-/// Lee la portada ya procesada de `.media/.cache/` si la cabecera coincide
-/// con el `mtime`/tamaño actuales del original. Solo lee el raster crudo
+/// Lee la portada ya procesada de la caché persistente si la cabecera
+/// coincide con el tamaño actual del original. Solo lee el raster crudo
 /// (360 KB) directamente al buffer destino, sin decodificar ni copiarlo.
 #[cfg(test)]
-fn read_cover_disk_cache(path: &Path) -> Option<CoverImage> {
-    read_cover_disk_cache_reason(path).0
+fn read_cover_disk_cache(path: &Path, cache_dir: &Path) -> Option<CoverImage> {
+    read_cover_disk_cache_reason(path, Some(cache_dir)).0
 }
 
 /// Como [`read_cover_disk_cache`], pero devuelve también el motivo exacto
 /// del miss para la telemetría (`no_cache_file`, `bad_magic`,
-/// `stamp_mtime_mismatch`, `stamp_size_mismatch`, …; vacío en acierto).
-fn read_cover_disk_cache_reason(path: &Path) -> (Option<CoverImage>, &'static str) {
-    let Some((secs, nanos, original_len)) = cover_original_stamp(path) else {
+/// `size_mismatch`, …; vacío en acierto). Sin directorio de caché
+/// configurado siempre es miss con motivo `no_disk_cache_dir`.
+fn read_cover_disk_cache_reason(
+    path: &Path,
+    cache_dir: Option<&Path>,
+) -> (Option<CoverImage>, &'static str) {
+    let Some(original_len) = cover_original_len(path) else {
         return (None, "original_missing");
     };
-    let Some(cache_path) = cover_disk_cache_path(path) else {
-        return (None, "no_cache_path");
+    let Some(cache_dir) = cache_dir else {
+        return (None, "no_disk_cache_dir");
     };
+    let cache_path = cover_disk_cache_path(path, cache_dir);
     let mut file = match fs::File::open(&cache_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1194,32 +1229,14 @@ fn read_cover_disk_cache_reason(path: &Path) -> (Option<CoverImage>, &'static st
     if file.read_exact(&mut header).is_err() {
         return (None, "cache_read_error");
     }
-    if &header[0..4] != COVER_DISK_CACHE_MAGIC {
+    if &header[0..8] != COVER_DISK_CACHE_MAGIC {
         return (None, "bad_magic");
     }
-    let Some(cached_secs) = header[4..12].try_into().ok().map(u64::from_le_bytes) else {
+    let Some(cached_len) = header[8..16].try_into().ok().map(u64::from_le_bytes) else {
         return (None, "bad_header");
     };
-    let Some(cached_nanos) = header[12..16].try_into().ok().map(u32::from_le_bytes) else {
-        return (None, "bad_header");
-    };
-    let Some(cached_len) = header[16..24].try_into().ok().map(u64::from_le_bytes) else {
-        return (None, "bad_header");
-    };
-    let Some(width) = header[24..28].try_into().ok().map(u32::from_le_bytes) else {
-        return (None, "bad_header");
-    };
-    let Some(height) = header[28..32].try_into().ok().map(u32::from_le_bytes) else {
-        return (None, "bad_header");
-    };
-    if (cached_secs, cached_nanos) != (secs, nanos) {
-        return (None, "stamp_mtime_mismatch");
-    }
     if cached_len != original_len {
-        return (None, "stamp_size_mismatch");
-    }
-    if width != COVER_SIZE_PX || height != COVER_SIZE_PX {
-        return (None, "bad_dims");
+        return (None, "size_mismatch");
     }
     let mut rgba = vec![0u8; COVER_DISK_CACHE_BYTES];
     if file.read_exact(&mut rgba).is_err() {
@@ -1227,21 +1244,25 @@ fn read_cover_disk_cache_reason(path: &Path) -> (Option<CoverImage>, &'static st
     }
     (
         Some(CoverImage {
-            width,
-            height,
+            width: COVER_SIZE_PX,
+            height: COVER_SIZE_PX,
             rgba,
         }),
         "",
     )
 }
 
-/// Guarda la portada ya procesada junto a su original con escritura segura
-/// ante apagones: primero se limpia cualquier `.bin.tmp` huérfano de un
-/// corte anterior, se escribe el temporal completo y se hace `sync_all`,
-/// y solo entonces se renombra atómicamente al `.bin` definitivo en el
-/// mismo directorio. Si algo falla a medias, el temporal se borra y el
-/// `.bin` anterior (si lo había) queda intacto.
-fn write_cover_disk_cache(path: &Path, image: &CoverImage) -> std::io::Result<()> {
+/// Guarda la portada ya procesada en la caché persistente con escritura
+/// segura ante apagones: primero se limpia cualquier `.rgba.tmp` huérfano
+/// de un corte anterior, se escribe el temporal completo y se hace
+/// `sync_all`, y solo entonces se renombra atómicamente al `.rgba`
+/// definitivo en el mismo directorio. Si algo falla a medias, el temporal
+/// se borra y el `.rgba` anterior (si lo había) queda intacto.
+fn write_cover_disk_cache(
+    path: &Path,
+    cache_dir: &Path,
+    image: &CoverImage,
+) -> std::io::Result<()> {
     if image.width != COVER_SIZE_PX
         || image.height != COVER_SIZE_PX
         || image.rgba.len() != COVER_DISK_CACHE_BYTES
@@ -1251,22 +1272,14 @@ fn write_cover_disk_cache(path: &Path, image: &CoverImage) -> std::io::Result<()
             "cover image is not the pre-processed 300x300 raster",
         ));
     }
-    let (secs, nanos, original_len) = cover_original_stamp(path).ok_or_else(|| {
+    let original_len = cover_original_len(path).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "cover metadata unavailable")
     })?;
-    let cache_path = cover_disk_cache_path(path).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "cover has no cache path")
-    })?;
-    if let Some(dir) = cache_path.parent() {
-        fs::create_dir_all(dir)?;
-    }
+    let cache_path = cover_disk_cache_path(path, cache_dir);
+    fs::create_dir_all(cache_dir)?;
     let mut header = [0u8; COVER_DISK_CACHE_HEADER_LEN];
-    header[0..4].copy_from_slice(COVER_DISK_CACHE_MAGIC);
-    header[4..12].copy_from_slice(&secs.to_le_bytes());
-    header[12..16].copy_from_slice(&nanos.to_le_bytes());
-    header[16..24].copy_from_slice(&original_len.to_le_bytes());
-    header[24..28].copy_from_slice(&image.width.to_le_bytes());
-    header[28..32].copy_from_slice(&image.height.to_le_bytes());
+    header[0..8].copy_from_slice(COVER_DISK_CACHE_MAGIC);
+    header[8..16].copy_from_slice(&original_len.to_le_bytes());
 
     let tmp_path = cover_disk_cache_tmp_path(&cache_path);
     remove_file_best_effort(&tmp_path, "stale temporary cover cache");
@@ -1276,7 +1289,7 @@ fn write_cover_disk_cache(path: &Path, image: &CoverImage) -> std::io::Result<()
         file.write_all(&header)?;
         file.write_all(&image.rgba)?;
         // El temporal debe estar en disco antes del rename: si la consola
-        // se apaga justo después, el `.bin` renombrado no puede quedar
+        // se apaga justo después, el `.rgba` renombrado no puede quedar
         // con datos perdidos en la caché de páginas.
         file.sync_all()
     })();
@@ -1318,14 +1331,15 @@ struct TimedCoverLoad {
 }
 
 /// Carga una portada reutilizando la caché persistente si sigue vigente;
-/// si no, la decodifica cronometrando cada fase. No escribe el `.bin`:
+/// si no, la decodifica cronometrando cada fase. No escribe el `.rgba`:
 /// devuelve `needs_write` para que el trabajador lo haga tras enviar la
 /// imagen al hilo principal.
-fn load_cover_timed(path: &Path) -> Option<TimedCoverLoad> {
-    if cover_original_stamp(path).is_none() {
+fn load_cover_timed(path: &Path, cache_dir: Option<&Path>) -> Option<TimedCoverLoad> {
+    if cover_original_len(path).is_none() {
         // El original ya no existe: su entrada en disco nunca podrá
         // validar otra vez, así que se limpia en vez de dejarla huérfana.
-        if let Some(cache_path) = cover_disk_cache_path(path) {
+        if let Some(cache_dir) = cache_dir {
+            let cache_path = cover_disk_cache_path(path, cache_dir);
             remove_file_best_effort(
                 &cover_disk_cache_tmp_path(&cache_path),
                 "orphaned temp cover cache",
@@ -1334,11 +1348,15 @@ fn load_cover_timed(path: &Path) -> Option<TimedCoverLoad> {
         }
         return None;
     }
-    // Un `.bin.tmp` presente aquí solo puede venir de una escritura
-    // interrumpida por un apagón: el `.bin` vigente (si lo hay) es el
+    // Un `.rgba.tmp` presente aquí solo puede venir de una escritura
+    // interrumpida por un apagón: el `.rgba` vigente (si lo hay) es el
     // único que manda, y el temporal se borra antes de seguir.
-    if let Some(tmp_path) = cover_disk_cache_path(path).map(|p| cover_disk_cache_tmp_path(&p)) {
-        remove_file_best_effort(&tmp_path, "orphaned temporary cover cache");
+    if let Some(cache_dir) = cache_dir {
+        let cache_path = cover_disk_cache_path(path, cache_dir);
+        remove_file_best_effort(
+            &cover_disk_cache_tmp_path(&cache_path),
+            "orphaned temporary cover cache",
+        );
     }
 
     let read_start = Instant::now();
@@ -1347,13 +1365,13 @@ fn load_cover_timed(path: &Path) -> Option<TimedCoverLoad> {
         .ok()
         .and_then(|reader| reader.into_dimensions().ok())
         .unwrap_or((0, 0));
-    let (cached, miss_reason) = read_cover_disk_cache_reason(path);
+    let (cached, miss_reason) = read_cover_disk_cache_reason(path, cache_dir);
     if let Some(image) = cached {
         return Some(TimedCoverLoad {
             image,
             orig_w,
             orig_h,
-            source: "DISK_CACHE_HIT",
+            source: "SD_CACHE_HIT",
             miss_reason: "",
             disk_read_decode_ms: read_start.elapsed().as_millis(),
             resize_ms: 0,
@@ -1367,12 +1385,12 @@ fn load_cover_timed(path: &Path) -> Option<TimedCoverLoad> {
         image,
         orig_w: decoded_w,
         orig_h: decoded_h,
-        source: "DISK_CACHE_MISS",
+        source: "SD_CACHE_MISS",
         miss_reason,
         disk_read_decode_ms: cache_attempt_ms + decode_ms,
         resize_ms,
         mask_ms,
-        needs_write: true,
+        needs_write: cache_dir.is_some(),
     })
 }
 
@@ -1381,15 +1399,17 @@ fn load_cover_timed(path: &Path) -> Option<TimedCoverLoad> {
 /// (Ruta completa para tests; el trabajador usa `load_cover_timed` para
 /// enviar al hilo principal antes de escribir la caché.)
 #[cfg(test)]
-fn load_cover_cached(path: &Path) -> Option<CoverImage> {
-    let timed = load_cover_timed(path)?;
+fn load_cover_cached(path: &Path, cache_dir: Option<&Path>) -> Option<CoverImage> {
+    let timed = load_cover_timed(path, cache_dir)?;
     let image = timed.image;
     if timed.needs_write {
         // La caché es oportunista: si el disco no admite escritura se
         // sigue usando la portada recién decodificada y simplemente se
         // reintentará la próxima vez, sin perder la imagen por este fallo.
-        if let Err(error) = write_cover_disk_cache(path, &image) {
-            log::debug!("cannot persist cover cache for {}: {error}", path.display());
+        if let Some(cache_dir) = cache_dir {
+            if let Err(error) = write_cover_disk_cache(path, cache_dir, &image) {
+                log::debug!("cannot persist cover cache for {}: {error}", path.display());
+            }
         }
     }
     Some(image)
@@ -1404,12 +1424,16 @@ fn process_cover_key(
     key: &CoverKey,
     enqueued_at: Instant,
     popped_at: Instant,
+    cache_dir: Option<&Path>,
 ) -> (
     Option<CoverImage>,
     CoverTelemetry,
     Option<(PathBuf, CoverImage)>,
 ) {
     let mut telemetry = CoverTelemetry::blank(cover_key_name(key), popped_at);
+    telemetry.cache_dir = cache_dir
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|| "-".to_string());
     telemetry.queue_wait_ms = popped_at.saturating_duration_since(enqueued_at).as_millis();
 
     let resolve_start = Instant::now();
@@ -1425,7 +1449,7 @@ fn process_cover_key(
         return (None, telemetry, None);
     };
 
-    match load_cover_timed(&cover_path) {
+    match load_cover_timed(&cover_path, cache_dir) {
         Some(timed) => {
             telemetry.orig_w = timed.orig_w;
             telemetry.orig_h = timed.orig_h;
@@ -1791,14 +1815,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rom = temp_rom_with_cover(dir.path(), "game");
         let cover_path = rom.parent().unwrap().join(".media").join("game.png");
-        let cache_path = rom
-            .parent()
-            .unwrap()
-            .join(".media")
-            .join(".cache")
-            .join("game.bin");
+        let cache_dir = dir.path().join(".system/res/cover_cache");
+        let cache_path = cover_disk_cache_path(&cover_path, &cache_dir);
+        assert!(
+            cache_path.starts_with(&cache_dir),
+            "la entrada vive en el directorio persistente, nunca junto al `.media` ni en `/tmp`"
+        );
 
-        let first = load_cover_cached(&cover_path).expect("first decode");
+        let first = load_cover_cached(&cover_path, Some(&cache_dir)).expect("first decode");
         assert_eq!(center_rgba(&first), [200, 30, 30, 255]);
         assert!(cache_path.is_file(), "la primera decodificación persiste");
         assert_eq!(
@@ -1806,35 +1830,35 @@ mod tests {
             (COVER_DISK_CACHE_HEADER_LEN + COVER_DISK_CACHE_BYTES) as u64
         );
 
-        // La cabecera lleva el `mtime`/tamaño del original vigente.
+        // Cabecera de 16 bytes: firma `SUICOV01` + tamaño del original.
         let bytes = fs::read(&cache_path).unwrap();
-        let (secs, nanos, len) = cover_original_stamp(&cover_path).unwrap();
-        assert_eq!(&bytes[0..4], COVER_DISK_CACHE_MAGIC);
-        assert_eq!(u64::from_le_bytes(bytes[4..12].try_into().unwrap()), secs);
-        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), nanos);
-        assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), len);
+        assert_eq!(&bytes[0..8], COVER_DISK_CACHE_MAGIC);
+        assert_eq!(
+            u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            cover_original_len(&cover_path).unwrap()
+        );
 
         // La lectura directa de la caché devuelve el mismo raster 300×300.
-        let cached = read_cover_disk_cache(&cover_path).expect("disk cache hit");
+        let cached = read_cover_disk_cache(&cover_path, &cache_dir).expect("disk cache hit");
         assert_eq!(
             (cached.width, cached.height),
             (COVER_SIZE_PX, COVER_SIZE_PX)
         );
         assert_eq!(cached.rgba, first.rgba);
 
-        // Reemplazar el original invalida por `mtime`/tamaño: se decodifica
-        // la imagen nueva y la caché se sobrescribe con ella.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Reemplazar el original por otra imagen de distinto tamaño invalida
+        // por tamaño: se decodifica la nueva y la caché se sobrescribe.
         let green = image::RgbaImage::from_pixel(30, 15, image::Rgba([0, 200, 0, 255]));
         green.save(&cover_path).unwrap();
 
-        let reloaded = load_cover_cached(&cover_path).expect("re-decode after replace");
+        let reloaded =
+            load_cover_cached(&cover_path, Some(&cache_dir)).expect("re-decode after replace");
         assert_eq!(
             center_rgba(&reloaded),
             [0, 200, 0, 255],
-            "el sello viejo no debe servir la portada anterior"
+            "el tamaño viejo no debe servir la portada anterior"
         );
-        let recached = read_cover_disk_cache(&cover_path).expect("cache rewritten");
+        let recached = read_cover_disk_cache(&cover_path, &cache_dir).expect("cache rewritten");
         assert_eq!(center_rgba(&recached), [0, 200, 0, 255]);
     }
 
@@ -1844,25 +1868,26 @@ mod tests {
         let rom = temp_rom_with_cover(dir.path(), "game");
         let media = rom.parent().unwrap().join(".media");
         let cover_path = media.join("game.png");
-        let cache_dir = media.join(".cache");
-        let cache_path = cache_dir.join("game.bin");
-        let tmp_path = cache_dir.join("game.bin.tmp");
+        let cache_dir = dir.path().join(".system/res/cover_cache");
+        let cache_path = cover_disk_cache_path(&cover_path, &cache_dir);
+        let tmp_path = cover_disk_cache_tmp_path(&cache_path);
 
         // Un apagón a mitad de escritura dejó un temporal huérfano: la
-        // carga lo limpia, decodifica y publica el `.bin` por rename.
+        // carga lo limpia, decodifica y publica el `.rgba` por rename.
         fs::create_dir_all(&cache_dir).unwrap();
         fs::write(&tmp_path, b"basura a medias").unwrap();
-        let first = load_cover_cached(&cover_path).expect("decode despite orphan tmp");
+        let first =
+            load_cover_cached(&cover_path, Some(&cache_dir)).expect("decode despite orphan tmp");
         assert_eq!(center_rgba(&first), [200, 30, 30, 255]);
         assert!(!tmp_path.exists(), "el temporal huérfano debe limpiarse");
-        assert!(cache_path.is_file(), "queda el `.bin` definitivo");
+        assert!(cache_path.is_file(), "queda el `.rgba` definitivo");
 
         // Otro huérfano posterior tampoco se sirve nunca como caché, y al
         // borrar el original la entrada persistente se elimina con él.
         fs::write(&tmp_path, b"otra basura").unwrap();
         fs::remove_file(&cover_path).unwrap();
         assert!(
-            load_cover_cached(&cover_path).is_none(),
+            load_cover_cached(&cover_path, Some(&cache_dir)).is_none(),
             "sin original no hay portada que servir"
         );
         assert!(!tmp_path.exists(), "el temporal huérfano debe limpiarse");

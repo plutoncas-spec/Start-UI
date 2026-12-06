@@ -338,10 +338,10 @@ pub fn run(
             session.state.dirty = false;
         }
 
-        // Con portadas pendientes se sondea el trabajador cada 2 ms para
+        // Con portadas pendientes se sondea el trabajador cada 4 ms para
         // presentarlas en cuanto llegan; sin pendientes se ahorra CPU.
         let sleep_ms = if session.cover_cache.has_pending() {
-            2
+            4
         } else {
             10
         };
