@@ -2,7 +2,7 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use start_core::{Catalog, Config, ResolvedPaths, Route, UserSettings};
-use start_gfx::{Framebuffer, TextRenderer};
+use start_gfx::{Color, Framebuffer, TextRenderer};
 use start_platform::device::{EvdevInput, FbdevPresenter};
 use start_platform::system::{self, PowerAction};
 use start_platform::LinuxHal;
@@ -240,18 +240,15 @@ pub fn run(
                 }
             }
             Outcome::Reset => {
-                log::info!("power screen: Reset selected; syncing and rebooting");
-                match system::perform(PowerAction::Reset) {
-                    Ok(()) => std::process::exit(0),
-                    Err(error) => log::error!("reboot failed: {error}; keeping the UI alive"),
-                }
+                run_power_action(&mut session, &mut gpu, &mut presenter, PowerAction::Reset)?;
             }
             Outcome::PowerOff => {
-                log::info!("power screen: Power Off selected; syncing and powering off");
-                match system::perform(PowerAction::PowerOff) {
-                    Ok(()) => std::process::exit(0),
-                    Err(error) => log::error!("power off failed: {error}; keeping the UI alive"),
-                }
+                run_power_action(
+                    &mut session,
+                    &mut gpu,
+                    &mut presenter,
+                    PowerAction::PowerOff,
+                )?;
             }
             Outcome::Launch(request) => {
                 session.state.dirty = false;
@@ -387,6 +384,40 @@ fn resolve_auto_resume(session: &Session) -> Option<LaunchRequest> {
         core_name,
     })
 }
+/// Ejecuta Reset/Power directo: oscurece el framebuffer a negro y lo
+/// presenta como último frame (para que no quede una imagen congelada),
+/// sincroniza vía `system::perform` y sale del proceso si init acepta. Si
+/// la acción falla y el hardware sigue vivo, la UI se repinta tal cual
+/// estaba antes de volver al bucle.
+fn run_power_action(
+    session: &mut Session,
+    gpu: &mut Option<start_player::gpu::Gpu>,
+    presenter: &mut Option<FbdevPresenter>,
+    action: PowerAction,
+) -> Result<(), Box<dyn Error>> {
+    log::info!(
+        "{} selected; blacking the framebuffer and acting",
+        action.as_str()
+    );
+    session.fb.clear(Color::BLACK);
+    if let Err(error) = present(gpu, presenter, &session.fb) {
+        log::warn!(
+            "cannot present the black frame before {}: {error}",
+            action.as_str()
+        );
+    }
+    match system::perform(action) {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            log::error!("{} failed: {error}; restoring the UI", action.as_str());
+            session.draw(Instant::now());
+            present(gpu, presenter, &session.fb)?;
+            session.state.dirty = false;
+            Ok(())
+        }
+    }
+}
+
 fn present(
     gpu: &mut Option<start_player::gpu::Gpu>,
     presenter: &mut Option<FbdevPresenter>,

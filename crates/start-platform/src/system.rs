@@ -4,7 +4,8 @@
 //! hand the request to `/usr/bin/busybox` **without** `-f`, so BusyBox `init`
 //! runs `rcK` and drives the H700 PMIC. Calling `reboot -f` or
 //! `libc::reboot(RB_AUTOBOOT)` directly skips that path and can leave the SOC
-//! alive with a blank framebuffer.
+//! alive with a blank framebuffer, so the forced syscall is only a last
+//! resort when the standard binary is absent or fails.
 
 use std::io;
 use std::path::Path;
@@ -254,8 +255,10 @@ pub fn power_command(action: PowerAction) -> &'static str {
 }
 
 /// Flush storage, then ask `init` to reboot or power off directly.
-/// `libc::reboot` is only a last resort when the standard binaries are absent.
-/// Minimal `launch.sh` only execs the UI, so no `/tmp` sentinel is involved.
+/// If the standard binary is absent or fails, falls back to the forced
+/// `libc::reboot` syscall (after another `sync`) so the hardware action
+/// still happens. Minimal `launch.sh` only execs the UI, so no `/tmp`
+/// sentinel is involved.
 pub fn perform(action: PowerAction) -> io::Result<()> {
     // Native flush: the old `sync` subprocess added a fork on every power action.
     #[cfg(unix)]
@@ -265,20 +268,23 @@ pub fn perform(action: PowerAction) -> io::Result<()> {
 
     let program = power_command(action);
     if Path::new(program).exists() {
-        return match Command::new(program).status() {
+        match Command::new(program).status() {
             Ok(status) if status.success() => {
                 log::info!(
                     "{} via {program} accepted; waiting for init",
                     action.as_str()
                 );
-                Ok(())
+                return Ok(());
             }
-            Ok(status) => Err(io::Error::other(format!(
-                "{} via {program} returned {status}",
-                action.as_str()
-            ))),
-            Err(error) => Err(error),
-        };
+            Ok(status) => {
+                log::warn!("{program} returned {status}; falling back to the forced reboot");
+            }
+            Err(error) => {
+                log::warn!("cannot run {program}: {error}; falling back to the forced reboot");
+            }
+        }
+    } else {
+        log::warn!("{program} is missing; falling back to the forced reboot");
     }
 
     #[cfg(target_os = "linux")]
@@ -287,7 +293,10 @@ pub fn perform(action: PowerAction) -> io::Result<()> {
             PowerAction::Reset => libc::RB_AUTOBOOT as libc::c_int,
             PowerAction::PowerOff => libc::RB_POWER_OFF as libc::c_int,
         };
-        log::warn!("{program} is missing; falling back to libc::reboot");
+        // Último recurso: el reinicio/apagado forzado del kernel tras otro
+        // `sync`. No depende de cerrar fds de video/audio desde el espacio
+        // de usuario (los datos ya están volcados), y solo se alcanza si la
+        // vía estándar vía `init` no estaba o falló.
         unsafe {
             libc::sync();
             libc::reboot(how);

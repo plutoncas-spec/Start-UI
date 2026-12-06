@@ -1493,8 +1493,10 @@ impl AppState {
                 MENU_BLUETOOTH => Effect::Bluetooth(self.status.bluetooth != Some(true)),
                 MENU_HELP => Effect::Route(Route::Help),
                 MENU_ABOUT => Effect::Route(Route::About),
-                MENU_RESET => Effect::PowerScreen(PowerChoice::Reset),
-                MENU_POWER_OFF => Effect::PowerScreen(PowerChoice::PowerOff),
+                // Reset/Power actúan directo, sin pantalla intermedia de
+                // apagado: el backend oscurece el framebuffer y ejecuta.
+                MENU_RESET => Effect::Reset,
+                MENU_POWER_OFF => Effect::PowerOff,
                 _ => Effect::None,
             },
             Action::Back => Effect::Back,
@@ -2455,17 +2457,17 @@ mod tests {
         );
         assert_eq!(state.route, Route::Menu);
 
-        // Reset y Power reutilizan la pantalla de apagado existente.
+        // Reset y Power actúan directo desde el menú, sin pasar por la
+        // pantalla intermedia de apagado.
         state.menu_sel = MENU_RESET;
-        assert_eq!(
-            state.handle(Action::Confirm, &catalog, now),
-            Effect::PowerScreen(PowerChoice::Reset)
-        );
+        assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Reset);
+        assert_eq!(state.route, Route::Menu);
         state.menu_sel = MENU_POWER_OFF;
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
-            Effect::PowerScreen(PowerChoice::PowerOff)
+            Effect::PowerOff
         );
+        assert_eq!(state.route, Route::Menu);
     }
 
     #[test]

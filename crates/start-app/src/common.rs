@@ -2844,29 +2844,26 @@ mod tests {
     }
 
     #[test]
-    fn menu_reboot_and_power_off_open_the_power_screen() {
+    fn menu_reboot_and_power_off_act_directly_without_the_power_screen() {
         let (_dir, mut session) = session();
         let now = Instant::now();
         session.dispatch(Action::Menu, now);
 
         session.state.menu_sel = MENU_RESET;
-        session.dispatch(Action::Confirm, now);
-        assert_eq!(
-            session.state.power_modal,
-            Some(PowerChoice::Reset.index()),
-            "Reset must preselect Reset in the existing power screen"
+        assert!(
+            matches!(session.dispatch(Action::Confirm, now), Outcome::Reset),
+            "Reset must act directly from the main menu"
         );
+        assert_eq!(session.state.power_modal, None);
         assert!(session.power_countdown.is_none());
 
-        session.state.power_modal = None;
-        session.power_countdown = None;
         session.state.menu_sel = MENU_POWER_OFF;
-        session.dispatch(Action::Confirm, now);
-        assert_eq!(
-            session.state.power_modal,
-            Some(PowerChoice::PowerOff.index())
+        assert!(
+            matches!(session.dispatch(Action::Confirm, now), Outcome::PowerOff),
+            "Power must act directly from the main menu"
         );
-        assert!(session.power_countdown.is_some());
+        assert_eq!(session.state.power_modal, None);
+        assert!(session.power_countdown.is_none());
         assert_eq!(session.state.route, Route::Menu);
     }
 
