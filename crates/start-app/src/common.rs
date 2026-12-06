@@ -441,8 +441,9 @@ impl Session {
         self.cover_cache.invalidate_changed_media_dirs(&roms);
 
         if let Some((first, neighbors)) = roms.split_first() {
-            // La selección va primero en la cola FIFO del trabajador; sus
-            // vecinas (`+1`, `-1`, `+2`) se solicitan después, como prefetch.
+            // La selección tiene prioridad máxima en la cola LIFO del
+            // trabajador (cancelando lo obsoleto); sus vecinas (`+1`, `-1`,
+            // `+2`) solo se precargan cuando ella ya ha terminado.
             self.cover_cache.ensure_rom(Some(first));
             self.cover_cache.prefetch_roms(neighbors);
         } else if key.is_some() {
