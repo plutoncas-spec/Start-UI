@@ -1562,6 +1562,28 @@ fn draw_header(
     );
 }
 
+/// Sombra difuminada del pin precalculada una sola vez desde su silueta alfa,
+/// incluyendo el contorno negro opaco de 1 px con el que se dibuja.
+fn pin_shadow_texture(icon: &start_gfx::RgbaIcon) -> &'static crate::backdrop::CoverImage {
+    static TEXTURE: OnceLock<crate::backdrop::CoverImage> = OnceLock::new();
+    TEXTURE.get_or_init(|| {
+        let margin = DROP_SHADOW_MARGIN_PX as usize;
+        let width = icon.width as usize + 2 * margin;
+        let height = icon.height as usize + 2 * margin;
+        let mut mask = vec![0u8; width * height];
+        for py in 0..icon.height as usize {
+            for px in 0..icon.width as usize {
+                let si = (py * icon.width as usize + px) * 4;
+                if icon.rgba.get(si + 3).copied().unwrap_or(0) > 0 {
+                    mask[(py + margin) * width + px + margin] = 255;
+                }
+            }
+        }
+        let mask = dilate_mask(&mask, width, height, TEXT_OUTLINE_PX);
+        shadow_texture_from_mask(&mask, width, height)
+    })
+}
+
 /// Icono `pin.png` 24x24 en la cabecera de las vistas del carrusel: sólo el
 /// icono, sin etiqueta, centrado sobre el ancho completo y alineado con la
 /// línea del título. Visible únicamente durante los 3 s del indicador.
@@ -1577,12 +1599,18 @@ fn draw_pin_indicator(
     }
     let icon = pin_rgba();
     let icon_w = icon.width as i32;
-    let icon_h = icon.height as i32;
     let x = (layout.width - icon_w) / 2;
-    let line_h = text.line_height(TextStyle::Title);
-    let y = HEADER_LINE_Y + (line_h - icon_h).max(0) / 2;
-    draw_icon_drop_shadow(fb, x, y, icon, 0);
-    draw_rgba_icon(fb, x, y, icon, theme::HEADER);
+    // Mismo eje vertical que los iconos de estado de la cabecera.
+    let y = status_icon_y(text, HEADER_LINE_Y);
+    let shadow = pin_shadow_texture(icon);
+    fb.blit_rgba(
+        x - DROP_SHADOW_MARGIN_PX,
+        y - DROP_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y,
+        shadow.width,
+        shadow.height,
+        &shadow.rgba,
+    );
+    draw_meta_icon_outlined(fb, x, y, icon, theme::HEADER);
 }
 
 /// Título limpio de la única pestaña activa del carrusel principal.
@@ -2663,9 +2691,10 @@ fn draw_customize_screen(
 /// `draw_blurred_card_bg(canvas, rect, radius, tint_rgba)`:
 ///  1. extrae SOLO `rect` del framebuffer ya dibujado (`0x00RRGGBB`, acotado);
 ///  2. downsample box a 1/4 escala; `radius` = box blur separable en escala reducida (2 pasadas);
-///  3. bilinear smooth upscale; compone `tint_rgba`; recorta con la cobertura
-///     SDF suavizada `CARD_CORNER_RADIUS_PX` y dibuja el anillo exterior
-///     blanco translúcido de 2 px, sin invadir el interior.
+///  3. bilinear smooth upscale; compone `tint_rgba`; dibuja detrás la sombra
+///     difuminada SDF cacheada, recorta con la cobertura SDF suavizada
+///     `CARD_CORNER_RADIUS_PX` y dibuja el anillo exterior blanco translúcido
+///     de 2 px, sin invadir el interior.
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
@@ -2732,6 +2761,7 @@ pub(crate) fn draw_blurred_card_bg(
         rgba
     };
 
+    draw_card_drop_shadow(canvas, rect, CARD_CORNER_RADIUS_PX);
     canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &rgba);
     draw_card_outer_ring(canvas, rect, CARD_CORNER_RADIUS_PX);
 }
@@ -2894,6 +2924,60 @@ fn draw_card_outer_ring(fb: &mut Framebuffer, rect: Rect, radius: f32) {
             }
         }
     }
+}
+
+/// Margen de la sombra de tarjeta: blur 6 + desplazamiento `y+2` al dibujar.
+const CARD_SHADOW_MARGIN_PX: i32 = 8;
+const CARD_SHADOW_CACHE_CAPACITY: usize = 8;
+
+thread_local! {
+    static CARD_SHADOW_CACHE:
+        std::cell::RefCell<Vec<(i32, i32, u32, crate::backdrop::CoverImage)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Sombra paralela difuminada de una tarjeta, cacheada por `(w, h, radius)`:
+/// silueta SDF suavizada del rectángulo redondeado, difuminada una sola vez.
+fn draw_card_drop_shadow(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
+    let margin = CARD_SHADOW_MARGIN_PX;
+    CARD_SHADOW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = (rect.w, rect.h, radius.to_bits());
+        let pos = cache.iter().position(|(w, h, r, _)| (*w, *h, *r) == key);
+        let idx = if let Some(pos) = pos {
+            let entry = cache.remove(pos);
+            cache.insert(0, entry);
+            0
+        } else {
+            let width = (rect.w + 2 * margin).max(1) as usize;
+            let height = (rect.h + 2 * margin).max(1) as usize;
+            let bounds = Rect::new(0, 0, rect.w, rect.h);
+            let mut mask = vec![0u8; width * height];
+            for cy in 0..height {
+                for cx in 0..width {
+                    let lx = cx as i32 - margin;
+                    let ly = cy as i32 - margin;
+                    if lx < 0 || ly < 0 || lx >= rect.w || ly >= rect.h {
+                        continue;
+                    }
+                    mask[cy * width + cx] =
+                        (rounded_rect_coverage(lx, ly, bounds, radius) * 255.0).round() as u8;
+                }
+            }
+            let texture = shadow_texture_from_mask(&mask, width, height);
+            cache.insert(0, (rect.w, rect.h, radius.to_bits(), texture));
+            cache.truncate(CARD_SHADOW_CACHE_CAPACITY);
+            0
+        };
+        let texture = &cache[idx].3;
+        canvas.blit_rgba(
+            rect.x - margin,
+            rect.y - margin + DROP_SHADOW_OFFSET_Y,
+            texture.width,
+            texture.height,
+            &texture.rgba,
+        );
+    });
 }
 
 fn extract_u32_region(canvas: &Framebuffer, work: Rect) -> Vec<u32> {
@@ -5297,10 +5381,24 @@ mod tests {
         // el tercero ya está fuera del anillo.
         assert_eq!(rounded_rect_outer_ring_coverage(180, 19, rect, 14.0), 1.0);
         assert_eq!(rounded_rect_outer_ring_coverage(180, 17, rect, 14.0), 0.0);
-        assert_eq!(px(180, 19), Color::rgb(92, 92, 92).0);
-        assert_eq!(px(180, 18), Color::rgb(92, 92, 92).0);
-        assert_eq!(px(180, 17), background.0);
-        assert_eq!(px(12, 22), Color::rgb(53, 53, 53).0, "corner AA fade");
+        assert_eq!(
+            px(180, 19),
+            Color::rgb(88, 88, 88).0,
+            "ring over drop shadow"
+        );
+        assert!(
+            px(180, 18) < Color::rgb(92, 92, 92).0 && px(180, 18) > background.0,
+            "second ring pixel over drop shadow"
+        );
+        assert!(
+            px(180, 17) < background.0,
+            "only the drop shadow reaches here"
+        );
+        assert_eq!(px(180, 12), background.0, "drop shadow support ends");
+        assert!(
+            px(12, 22) < Color::rgb(53, 53, 53).0 && px(12, 22) > background.0,
+            "corner AA fade over drop shadow"
+        );
 
         // El interior conserva exactamente el frosted glass, sin el anillo.
         assert_eq!(px(180, 20), Color::rgb(51, 51, 51).0);
@@ -6025,13 +6123,17 @@ mod tests {
         let center_x = rect.x + rect.w / 2;
         assert_eq!(
             ring_fb.pixels()[((rect.y - 1) * 720 + center_x) as usize],
-            Color::rgb(92, 92, 92).0,
-            "outer ring must match the card ring"
+            Color::rgb(88, 88, 88).0,
+            "outer ring over the drop shadow must match the card ring"
+        );
+        assert!(
+            ring_fb.pixels()[((rect.y - 3) * 720 + center_x) as usize] < Color::rgb(40, 40, 40).0,
+            "only the drop shadow reaches 3 px above the panel"
         );
         assert_eq!(
-            ring_fb.pixels()[((rect.y - 3) * 720 + center_x) as usize],
+            ring_fb.pixels()[((rect.y - 8) * 720 + center_x) as usize],
             Color::rgb(40, 40, 40).0,
-            "outer ring is only 2 px thick"
+            "drop shadow support ends above the panel"
         );
     }
 
