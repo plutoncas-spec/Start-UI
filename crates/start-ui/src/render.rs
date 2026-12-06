@@ -80,7 +80,7 @@ const GAME_META_CARD_PAD_Y: i32 = 14;
 const GAME_META_ROW_GAP: i32 = 10;
 const GAME_META_ICON_GAP: i32 = 10;
 /// Iconos de la tarjeta: 24 px -> siguiente entero 25 px, nearest.
-const GAME_META_ICON_SIZE_PX: i32 = 25;
+const GAME_META_ICON_SIZE_PX: i32 = 32;
 /// Sombra interior opaca del círculo: equivalente a
 /// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
 const BADGE_INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
@@ -2751,8 +2751,8 @@ fn draw_meta_icon_outlined(
 ) {
     let src_w = (icon.width as i32).max(1);
     let src_h = (icon.height as i32).max(1);
-    let out_w = src_w.saturating_add(1);
-    let out_h = src_h.saturating_add(1);
+    let out_w = GAME_META_ICON_SIZE_PX;
+    let out_h = GAME_META_ICON_SIZE_PX;
     let radius = start_gfx::TEXT_OUTLINE_PX;
     let fb_w = fb.width() as i32;
     let fb_h = fb.height() as i32;
