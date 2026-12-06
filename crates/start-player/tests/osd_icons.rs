@@ -27,8 +27,8 @@ fn osd_rect_is_centered_in_the_header() {
     assert_eq!(r.x, (layout.width - r.w) / 2, "x centred on screen width");
     assert_eq!(
         r.y,
-        (layout.header.y + (layout.header.h - r.h) / 2).max(layout.header.y),
-        "y centred in header (clamped to header top)"
+        (layout.header.y + (layout.header.h - r.h) / 2).max(layout.header.y) + 10,
+        "y centred in header (clamped) and lowered 10 px"
     );
     assert!(
         r.w <= HEADER_STATUS_CELL,

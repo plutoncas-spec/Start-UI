@@ -27,6 +27,8 @@ pub(crate) const OSD_GAP: i32 = 8;
 pub(crate) const OSD_PAD_X: i32 = 8;
 /// Relleno vertical del panel, medido desde las siluetas con contorno.
 pub(crate) const OSD_PAD_Y: i32 = 4;
+/// Bajada vertical del OSD respecto a su posición centrada en la cabecera.
+pub(crate) const OSD_Y_OFFSET_PX: i32 = 10;
 /// Barra más larga para aprovechar la zona superior derecha.
 pub(crate) const OSD_BAR_WIDTH: i32 = 144;
 /// Marco de 1 px + relleno de 4 px + marco de 1 px.
@@ -144,8 +146,9 @@ fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u
 /// Rectángulo del OSD: 8 px de relleno a los lados y 4 px arriba y abajo,
 /// medidos desde la silueta real del icono más ancho (brillo) y desde la del
 /// icono de temperatura. El conjunto se centra horizontalmente en la pantalla
-/// y verticalmente en la cabecera; si el panel alto que la cabecera, el
-/// borde superior se fija a la cabecera para no cortar el icono.
+/// y verticalmente en la cabecera (con `OSD_Y_OFFSET_PX` hacia abajo para
+/// no tocar el borde superior); si el panel es más alto que la cabecera, el
+/// borde superior se fija a la cabecera antes de aplicar esa bajada.
 /// El icono de 48 px (silueta de ~42 px) queda dentro de la franja superior
 /// a la tira del título del juego.
 pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
@@ -155,7 +158,8 @@ pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
     let rect_w = OSD_PAD_X + wide.width() + OSD_GAP + osd_bar_silhouette_width() + OSD_PAD_X;
     let rect_h = OSD_PAD_Y + tall.height() + OSD_PAD_Y;
     let x = (layout.width - rect_w) / 2;
-    let y = (layout.header.y + (layout.header.h - rect_h) / 2).max(layout.header.y);
+    let y =
+        (layout.header.y + (layout.header.h - rect_h) / 2).max(layout.header.y) + OSD_Y_OFFSET_PX;
     Rect::new(x, y, rect_w, rect_h)
 }
 

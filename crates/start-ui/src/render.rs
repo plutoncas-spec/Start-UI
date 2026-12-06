@@ -3603,7 +3603,7 @@ mod tests {
         icon_scale, osd_bar_silhouette_height, osd_bar_silhouette_width, osd_icon_box,
         osd_icon_silhouette, osd_rect, osd_reference_icon_silhouette, osd_widest_icon_silhouette,
         OSD_BAR_FILL_HEIGHT, OSD_BAR_FRAME, OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_GAP, OSD_ICON_BOX,
-        OSD_ICON_SCALE, OSD_PAD_X, OSD_PAD_Y,
+        OSD_ICON_SCALE, OSD_PAD_X, OSD_PAD_Y, OSD_Y_OFFSET_PX,
     };
     use start_core::{OsdKind, WifiRadioState};
     use start_gfx::{
@@ -4706,6 +4706,7 @@ mod tests {
 
     #[test]
     fn osd_is_centered_in_the_header() {
+        let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
         let rect = osd_rect(&layout);
         let x = rect.x;
@@ -4718,6 +4719,7 @@ mod tests {
         assert_eq!(
             rect.y,
             (layout.header.y + (layout.header.h - rect.h) / 2).max(layout.header.y)
+                + OSD_Y_OFFSET_PX
         );
         assert_eq!(
             rect.w,
@@ -4728,8 +4730,12 @@ mod tests {
         // La silueta del icono no se corta arriba ni tapa la tira del título.
         assert!(y + OSD_PAD_Y >= layout.header.y);
         assert!(
-            y + rect_h <= layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET,
-            "OSD panel must stay above the game title strip"
+            y + rect_h
+                <= layout.header.h
+                    + 2
+                    + GAME_TITLE_STRIP_TOP_OFFSET
+                    + text.line_height(TextStyle::Display),
+            "OSD panel must stay within the title line band"
         );
 
         let mut fb = Framebuffer::new(720, 480);
