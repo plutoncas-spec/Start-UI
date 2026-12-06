@@ -98,12 +98,10 @@ fn systems_games_and_back_use_full_width_rows() {
         false,
         now,
     );
-    assert_only_text_selection(
-        &fb,
-        &layout,
-        layout.list.y,
-        start_ui::theme::GAME_ROW_HEIGHT - 2 * start_ui::theme::ROW_INSET,
-    );
+    // Fase 3: la vista de juegos muestra tarjeta de metadatos (no filas de lista).
+    let white = Color::WHITE.0;
+    let has_white = fb.pixels().iter().any(|p| *p == white);
+    assert!(has_white, "games screen must render selected metadata/text");
 
     assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
     assert_eq!(state.game_sel, 1);

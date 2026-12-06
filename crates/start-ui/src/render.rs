@@ -60,6 +60,15 @@ const BADGE_SCALE: i32 = 3;
 const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
+/// Gap horizontal entre tarjeta de metadatos y portada.
+pub const GAMES_LIST_GAP: i32 = 10;
+/// Reserva inferior para el contador de la Fase 4 (`▲ X / Y ▼` en 24 px).
+const GAME_META_COUNTER_RESERVE_H: i32 = 44;
+/// Padding interno de la tarjeta de metadatos.
+const GAME_META_CARD_PAD_X: i32 = 14;
+const GAME_META_CARD_PAD_Y: i32 = 14;
+const GAME_META_ROW_GAP: i32 = 10;
+const GAME_META_ICON_GAP: i32 = 10;
 /// Sombra interior opaca del círculo: equivalente a
 /// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
 const BADGE_INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
@@ -1280,6 +1289,7 @@ fn selected_game_header_title<'a>(state: &'a AppState, catalog: &'a Catalog) -> 
     }
 }
 
+#[allow(dead_code)]
 fn is_game_list_route(route: Route) -> bool {
     matches!(
         route,
@@ -2575,6 +2585,7 @@ fn draw_status_pill(
     Rect::new(x, y, w, h)
 }
 
+#[allow(dead_code)]
 fn game_row_text_max_w(text: &TextRenderer, max_w: i32, favorite: bool) -> i32 {
     let reserved = if favorite {
         text.measure(TextStyle::Small, "*") + 4
@@ -2584,6 +2595,7 @@ fn game_row_text_max_w(text: &TextRenderer, max_w: i32, favorite: bool) -> i32 {
     (max_w - reserved).max(0)
 }
 
+#[allow(dead_code)]
 fn draw_favorite_marker(fb: &mut Framebuffer, text: &TextRenderer, right_x: i32, y: i32) {
     let marker = "*";
     let w = text.measure(TextStyle::Small, marker);
@@ -2599,6 +2611,157 @@ fn draw_favorite_marker(fb: &mut Framebuffer, text: &TextRenderer, right_x: i32,
 
 fn draw_games_counter(fb: &mut Framebuffer, text: &TextRenderer, right: i32, y: i32, label: &str) {
     let _ = draw_status_pill(fb, text, right, y, label);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_game_meta_row(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    icon: &start_gfx::RgbaIcon,
+    x: i32,
+    y: i32,
+    row_h: i32,
+    max_w: i32,
+    label: &str,
+    now: Instant,
+    marquee_started: Option<Instant>,
+) {
+    let icon_w = icon.width as i32;
+    let icon_h = icon.height as i32;
+    let icon_y = y + (row_h - icon_h).max(0) / 2;
+    draw_rgba_icon(fb, x, icon_y, icon, theme::SELECTED);
+    let text_x = x + icon_w + GAME_META_ICON_GAP;
+    let text_y = y + (row_h - text.line_height(TextStyle::List)).max(0) / 2;
+    let text_max_w = (max_w - icon_w - GAME_META_ICON_GAP).max(0);
+    draw_list_text(
+        fb,
+        text,
+        TextStyle::List,
+        text_x,
+        text_y,
+        text_max_w,
+        label,
+        theme::HEADER,
+        true,
+        now,
+        marquee_started,
+        text_x,
+    );
+}
+
+fn draw_game_metadata_card(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    rect: Rect,
+    favorite: bool,
+    platform: &str,
+    now: Instant,
+    marquee_started: Option<Instant>,
+) {
+    draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, 160);
+
+    let row_h = text.line_height(TextStyle::List).max(24);
+    let x = rect.x + GAME_META_CARD_PAD_X;
+    let mut y = rect.y + GAME_META_CARD_PAD_Y;
+    let max_w = (rect.w - GAME_META_CARD_PAD_X * 2).max(0);
+
+    let (fav_icon, fav_label) = if favorite {
+        (favorite_rgba(), "FAVORITE")
+    } else {
+        (unfavorite_rgba(), "UNFAVORITE")
+    };
+    draw_game_meta_row(
+        fb,
+        text,
+        fav_icon,
+        x,
+        y,
+        row_h,
+        max_w,
+        fav_label,
+        now,
+        marquee_started,
+    );
+    y += row_h + GAME_META_ROW_GAP;
+
+    let mut platform_buf = [0u8; 32];
+    let platform_label = uppercase_ascii(platform, &mut platform_buf);
+    draw_game_meta_row(
+        fb,
+        text,
+        platform_rgba(),
+        x,
+        y,
+        row_h,
+        max_w,
+        platform_label,
+        now,
+        marquee_started,
+    );
+    y += row_h + GAME_META_ROW_GAP;
+
+    draw_game_meta_row(
+        fb,
+        text,
+        clock_meta_rgba(),
+        x,
+        y,
+        row_h,
+        max_w,
+        "--:--",
+        now,
+        marquee_started,
+    );
+    y += row_h + GAME_META_ROW_GAP;
+
+    draw_game_meta_row(
+        fb,
+        text,
+        core_rgba(),
+        x,
+        y,
+        row_h,
+        max_w,
+        "AUTO",
+        now,
+        marquee_started,
+    );
+}
+
+fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 32]) -> &'a str {
+    let mut len = 0usize;
+    for b in src.bytes() {
+        if len + 1 >= buf.len() {
+            break;
+        }
+        buf[len] = b.to_ascii_uppercase();
+        len += 1;
+    }
+    if len == 0 {
+        return "-";
+    }
+    std::str::from_utf8(&buf[..len]).unwrap_or("-")
+}
+
+fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
+    let (right_edge, y) = if let Some(r) = cover_rect {
+        (r.x - GAMES_LIST_GAP, r.y)
+    } else {
+        let nominal_w = 300;
+        let nominal_h = 300;
+        let nominal_x = layout.width - theme::PAD - nominal_w;
+        (
+            nominal_x - GAMES_LIST_GAP,
+            cover_bottom_y(layout, nominal_h),
+        )
+    };
+    let x = layout.list.x;
+    let w = (right_edge - x).max(120);
+    let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
+    let bottom_limit =
+        (badge_top - GAME_META_COUNTER_RESERVE_H - COVER_MEDALLONES_GAP_PX).max(y + 80);
+    let h = (bottom_limit - y).max(96);
+    Rect::new(x, y, w, h)
 }
 
 /// Favorites: misma estructura visual que `Games`, `AllGames` y `RecentGames`.
@@ -2660,42 +2823,10 @@ fn draw_favorites_screen(
         fb.blit_rgba(rect.x, rect.y, img.width, img.height, &img.rgba);
     }
 
-    let list_w = cover_rect
-        .map(|r| (r.x - 16 - layout.list.x).max(80))
-        .unwrap_or(layout.list.w);
-    let game_rows = ((layout.list.bottom() - list_y) / theme::GAME_ROW_HEIGHT).max(1) as usize;
-    let end = (state.favorite_scroll + game_rows).min(favorites.len());
-    let text_max_w = (list_w - theme::ROW_TEXT_PAD * 2).max(0);
-    for (visible, index) in (state.favorite_scroll..end).enumerate() {
-        let game = &favorites[index];
-        let y = list_y + visible as i32 * theme::GAME_ROW_HEIGHT;
-        let row = Rect::new(
-            layout.list.x,
-            y,
-            list_w,
-            theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET,
-        );
-        let selected = index == state.favorite_sel;
-        let text_x = row.x + theme::ROW_TEXT_PAD;
-        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
-        draw_list_text(
-            fb,
-            text,
-            TextStyle::List,
-            text_x,
-            text_y,
-            text_max_w,
-            &game.name,
-            if selected {
-                theme::SELECTED
-            } else {
-                theme::MUTED
-            },
-            selected,
-            now,
-            state.marquee_started,
-            text_x,
-        );
+    if let Some(game) = favorites.get(state.favorite_sel) {
+        let card = game_meta_card_rect(layout, cover_rect);
+        let platform = &game.system_tag;
+        draw_game_metadata_card(fb, text, card, true, platform, now, state.marquee_started);
     }
 }
 
@@ -2751,52 +2882,18 @@ fn draw_recent_screen(
         fb.blit_rgba(rect.x, rect.y, img.width, img.height, &img.rgba);
     }
 
-    let list_w = cover_rect
-        .map(|r| (r.x - 16 - layout.list.x).max(80))
-        .unwrap_or(layout.list.w);
-
-    let game_rows = ((layout.list.bottom() - list_y) / theme::GAME_ROW_HEIGHT).max(1) as usize;
-    let end = (state.recent_scroll + game_rows).min(recents.len());
-    for (visible, index) in (state.recent_scroll..end).enumerate() {
-        let game = &recents[index];
-        let y = list_y + visible as i32 * theme::GAME_ROW_HEIGHT;
-        let row = Rect::new(
-            layout.list.x,
-            y,
-            list_w,
-            theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET,
-        );
-        let selected = index == state.recent_sel;
-        let text_x = row.x + theme::ROW_TEXT_PAD;
-        let max_w = (row.w - theme::ROW_TEXT_PAD * 2).max(0);
+    if let Some(game) = recents.get(state.recent_sel) {
+        let card = game_meta_card_rect(layout, cover_rect);
         let favorite = state.is_favorite(&game.system_tag, &game.rom_path);
-        let max_w = game_row_text_max_w(text, max_w, favorite);
-        draw_list_text(
+        draw_game_metadata_card(
             fb,
             text,
-            TextStyle::List,
-            text_x,
-            row.y + (row.h - text.line_height(TextStyle::List)) / 2,
-            max_w,
-            &game.name,
-            if selected {
-                theme::SELECTED
-            } else {
-                theme::MUTED
-            },
-            selected,
+            card,
+            favorite,
+            &game.system_tag,
             now,
             state.marquee_started,
-            text_x,
         );
-        if favorite {
-            draw_favorite_marker(
-                fb,
-                text,
-                row.x + row.w - theme::ROW_TEXT_PAD,
-                row.y + (row.h - text.line_height(TextStyle::Small)) / 2,
-            );
-        }
     }
 }
 fn draw_wifi_screen(
@@ -3238,16 +3335,9 @@ fn draw_games_screen(
     if let (Some(img), Some(r)) = (cover, cover_rect) {
         fb.blit_rgba(r.x, r.y, img.width, img.height, &img.rgba);
     }
-    let list_w = if let Some(r) = cover_rect {
-        let right_margin = (layout.width - (r.x + r.w)).max(0);
-        let max_list_right = r.x - right_margin;
-        (max_list_right - layout.list.x).max(1)
-    } else {
-        layout.list.w
-    };
 
     if games.is_empty() {
-        let center_x = layout.list.x + list_w / 2;
+        let center_x = layout.width / 2;
         let center_y = list_y + (layout.list.bottom() - list_y) / 2;
         text.draw_centered(
             fb,
@@ -3268,52 +3358,20 @@ fn draw_games_screen(
         return;
     }
 
-    let game_rows = ((layout.list.bottom() - list_y) / theme::GAME_ROW_HEIGHT).max(1) as usize;
-    let end = (state.game_scroll + game_rows).min(games.len());
-    let text_max_w = (list_w - theme::ROW_TEXT_PAD * 2).max(0);
-    for (visible, index) in (state.game_scroll..end).enumerate() {
-        let game = &games[index];
-        let y = list_y + visible as i32 * theme::GAME_ROW_HEIGHT;
-        let row = Rect::new(
-            layout.list.x,
-            y,
-            list_w,
-            theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET,
-        );
-        let selected = index == state.game_sel;
-        let color = if selected {
-            theme::SELECTED
-        } else {
-            theme::MUTED
-        };
-        let text_x = row.x + theme::ROW_TEXT_PAD;
-        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
-        let favorite = catalog
-            .system(state.system_sel)
-            .is_some_and(|system| state.is_favorite(&system.tag, &game.path));
-        let max_w = game_row_text_max_w(text, text_max_w, favorite);
-        draw_list_text(
+    if let (Some(game), Some(system)) =
+        (games.get(state.game_sel), catalog.system(state.system_sel))
+    {
+        let card = game_meta_card_rect(layout, cover_rect);
+        let favorite = state.is_favorite(&system.tag, &game.path);
+        draw_game_metadata_card(
             fb,
             text,
-            TextStyle::List,
-            text_x,
-            text_y,
-            max_w,
-            &game.name,
-            color,
-            selected,
+            card,
+            favorite,
+            &system.tag,
             now,
             state.marquee_started,
-            text_x,
         );
-        if favorite {
-            draw_favorite_marker(
-                fb,
-                text,
-                row.x + row.w - theme::ROW_TEXT_PAD,
-                row.y + (row.h - text.line_height(TextStyle::Small)) / 2,
-            );
-        }
     }
 }
 
@@ -3357,16 +3415,9 @@ fn draw_all_games_screen(
     if let (Some(img), Some(r)) = (cover, cover_rect) {
         fb.blit_rgba(r.x, r.y, img.width, img.height, &img.rgba);
     }
-    let list_w = if let Some(r) = cover_rect {
-        let right_margin = (layout.width - (r.x + r.w)).max(0);
-        let max_list_right = r.x - right_margin;
-        (max_list_right - layout.list.x).max(1)
-    } else {
-        layout.list.w
-    };
 
     if total == 0 {
-        let center_x = layout.list.x + list_w / 2;
+        let center_x = layout.width / 2;
         let center_y = list_y + (layout.list.bottom() - list_y) / 2;
         text.draw_centered(
             fb,
@@ -3387,52 +3438,18 @@ fn draw_all_games_screen(
         return;
     }
 
-    let game_rows = ((layout.list.bottom() - list_y) / theme::GAME_ROW_HEIGHT).max(1) as usize;
-    let end = (state.allgame_scroll + game_rows).min(total);
-    let text_max_w = (list_w - theme::ROW_TEXT_PAD * 2).max(0);
-    for (visible, index) in (state.allgame_scroll..end).enumerate() {
-        let Some((system, game)) = catalog.all_game(index) else {
-            continue;
-        };
-        let y = list_y + visible as i32 * theme::GAME_ROW_HEIGHT;
-        let row = Rect::new(
-            layout.list.x,
-            y,
-            list_w,
-            theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET,
-        );
-        let selected = index == state.allgame_sel;
-        let color = if selected {
-            theme::SELECTED
-        } else {
-            theme::MUTED
-        };
-        let text_x = row.x + theme::ROW_TEXT_PAD;
-        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
+    if let Some((system, game)) = catalog.all_game(state.allgame_sel) {
+        let card = game_meta_card_rect(layout, cover_rect);
         let favorite = state.is_favorite(&system.tag, &game.path);
-        let max_w = game_row_text_max_w(text, text_max_w, favorite);
-        draw_list_text(
+        draw_game_metadata_card(
             fb,
             text,
-            TextStyle::List,
-            text_x,
-            text_y,
-            max_w,
-            &game.name,
-            color,
-            selected,
+            card,
+            favorite,
+            &system.tag,
             now,
             state.marquee_started,
-            text_x,
         );
-        if favorite {
-            draw_favorite_marker(
-                fb,
-                text,
-                row.x + row.w - theme::ROW_TEXT_PAD,
-                row.y + (row.h - text.line_height(TextStyle::Small)) / 2,
-            );
-        }
     }
 }
 
@@ -3698,26 +3715,19 @@ mod tests {
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
-        let row_has = |row: i32, color: Color| {
-            let y = layout.list.y + row * theme::GAME_ROW_HEIGHT;
-            (layout.list.x..layout.list.right())
-                .any(|x| (y..y + theme::GAME_ROW_HEIGHT).any(|py| px(x, py) == color.0))
-        };
+        let count_y = game_list_content_top(&layout, &text);
         assert!(
-            row_has(0, theme::SELECTED),
-            "first global row must be focused"
-        );
-        assert!(
-            row_has(1, theme::MUTED),
-            "second global row must be visible"
-        );
-        assert!(
-            (layout.width / 2..layout.width).any(|x| {
-                (layout.header.h + theme::PAD..layout.header.h + theme::PAD + 32)
-                    .any(|y| px(x, y) == theme::BADGE_LABEL.0)
-            }),
+            (layout.width / 2..layout.width)
+                .any(|x| { (count_y..count_y + 40).any(|y| px(x, y) == theme::BADGE_LABEL.0) }),
             "the total-games counter must be drawn"
         );
+        let has_meta = (layout.list.x..layout.width / 2).any(|x| {
+            (count_y + 20..layout.height - 60).any(|y| {
+                let p = px(x, y);
+                p != Color::BLACK.0
+            })
+        });
+        assert!(has_meta, "metadata card area must render pixels");
     }
 
     #[test]
@@ -4364,24 +4374,12 @@ mod tests {
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
 
-        let x = layout.list.x + theme::ROW_TEXT_PAD;
-        let y = layout.list.y
-            + (theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET - text.line_height(TextStyle::Body))
-                / 2;
-        let white = theme::SELECTED.0;
-        let has_white = (y..y + text.line_height(TextStyle::Body))
-            .any(|py| (x..x + 96).any(|px| fb.pixels()[(py * 720 + px) as usize] == white));
-        assert!(
-            has_white,
-            "game names keep the original left-aligned 16 px rows"
-        );
-        let clean_margin = (y..y + text.line_height(TextStyle::Body))
-            .all(|py| (layout.list.x..x).all(|px| fb.pixels()[(py * 720 + px) as usize] != white));
-        assert!(
-            clean_margin,
-            "left margin must stay clean: no triangle cursor"
-        );
-        assert_eq!(text.measure(TextStyle::Body, "M"), 16);
+        let list_y = game_list_content_top(&layout, &text);
+        let has_card_ink = (layout.list.x..layout.width / 2).any(|x| {
+            (list_y + 24..layout.height - 80)
+                .any(|y| fb.pixels()[(y * 720 + x) as usize] != Color::BLACK.0)
+        });
+        assert!(has_card_ink, "metadata card must be drawn in games view");
     }
 
     #[test]
@@ -4401,7 +4399,8 @@ mod tests {
         let capsule_h = text.line_height(TextStyle::Counter) + 2 * GAMES_BADGE_PAD_Y;
         let right = layout.width - theme::PAD;
         let left = right - capsule_w;
-        let top = layout.header.h + theme::PAD + 2 - GAMES_BADGE_PAD_Y;
+        let count_y = game_list_content_top(&layout, &text);
+        let top = count_y + 2 - GAMES_BADGE_PAD_Y;
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
         assert_eq!(GAMES_BADGE_PAD_X, 10);
