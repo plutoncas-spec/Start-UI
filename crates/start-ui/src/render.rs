@@ -2337,8 +2337,8 @@ fn draw_customize_screen(
 /// `draw_blurred_card_bg(canvas, rect, radius, tint_rgba)`:
 ///  1. extrae SOLO `rect` del framebuffer ya dibujado (`0x00RRGGBB`, acotado);
 ///  2. downsample box a 1/4 escala; `radius` = box blur separable en escala reducida (2 pasadas);
-///  3. bilinear smooth upscale; compone `tint_rgba`; recorta con la silueta
-///     pixel-art binaria `CARD_CORNER_RADIUS_PX` y borde interior de 1 px.
+///  3. bilinear smooth upscale; compone `tint_rgba`; recorta con la cobertura
+///     SDF suavizada `CARD_CORNER_RADIUS_PX` y borde suave de 1 px.
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
@@ -2406,7 +2406,7 @@ pub(crate) fn draw_blurred_card_bg(
     };
 
     canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &rgba);
-    draw_pixel_round_rect_border(canvas, rect, CARD_CORNER_RADIUS_PX);
+    draw_smooth_round_rect_border(canvas, rect, CARD_CORNER_RADIUS_PX);
 }
 
 /// Marco con un bloque de chaflán por esquina: contorno negro al 50 % y relleno
@@ -2471,7 +2471,7 @@ pub(crate) fn draw_chamfered_panel(
 const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
 const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
 const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
-const CARD_CORNER_RADIUS_PX: i32 = 14;
+const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
 #[derive(Clone, PartialEq, Eq)]
 struct FrostedCacheKey {
@@ -2502,43 +2502,56 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Dentro/fuera binario de un rectángulo redondeado pixel-art, sin anti-aliasing.
+/// Distancia firmada al rectángulo redondeado: negativa dentro, positiva fuera.
 ///
-/// `x`/`y` son coordenadas absolutas; en cada esquina se cumple
-/// `dx * dx + dy * dy <= radius * radius` con `dx`/`dy` enteros.
-fn is_inside_pixel_round_rect(x: i32, y: i32, rect: Rect, radius: i32) -> bool {
+/// `x`/`y` son índices de píxel absolutos; se evalúa en el centro del píxel,
+/// relativo a `rect`, con `radius` en píxeles (`14.0` en las tarjetas).
+fn rounded_rect_sdf(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
     if rect.w <= 0 || rect.h <= 0 {
-        return false;
+        return f32::MAX;
     }
-    let lx = x - rect.x;
-    let ly = y - rect.y;
-    if lx < 0 || ly < 0 || lx >= rect.w || ly >= rect.h {
-        return false;
-    }
-    let radius = radius.max(0).min((rect.w - 1) / 2).min((rect.h - 1) / 2);
-    if radius == 0 {
-        return true;
-    }
-    let cx = lx.clamp(radius, rect.w - 1 - radius);
-    let cy = ly.clamp(radius, rect.h - 1 - radius);
-    let dx = lx - cx;
-    let dy = ly - cy;
-    dx * dx + dy * dy <= radius * radius
+    let w = rect.w as f32;
+    let h = rect.h as f32;
+    let radius = radius.clamp(0.0, (w.min(h)) * 0.5);
+    let px = (x - rect.x) as f32 + 0.5;
+    let py = (y - rect.y) as f32 + 0.5;
+    let qx = (px - w * 0.5).abs() - (w * 0.5 - radius);
+    let qy = (py - h * 0.5).abs() - (h * 0.5 - radius);
+    let outside = (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt();
+    outside + qx.max(qy).min(0.0) - radius
 }
 
-/// Borde pixel-art de 1 px: píxeles interiores con algún vecino cardinal fuera.
-fn draw_pixel_round_rect_border(fb: &mut Framebuffer, rect: Rect, radius: i32) {
-    for y in rect.y..rect.bottom() {
-        for x in rect.x..rect.right() {
-            if !is_inside_pixel_round_rect(x, y, rect, radius) {
+/// Cobertura anti-aliasing `0..1` del rectángulo redondeado para un píxel.
+fn rounded_rect_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
+    (0.5 - rounded_rect_sdf(x, y, rect, radius)).clamp(0.0, 1.0)
+}
+
+/// Cobertura `0..1` de la banda de borde de 1 px (`SDF` en `[-1, 0]` suavizada).
+fn rounded_rect_border_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
+    let dist = rounded_rect_sdf(x, y, rect, radius);
+    let outer = (0.5 - dist).clamp(0.0, 1.0);
+    let inner = (0.5 - (dist + 1.0)).clamp(0.0, 1.0);
+    (outer - inner).clamp(0.0, 1.0)
+}
+
+/// Borde suave de 1 px alrededor de la tarjeta, con cobertura SDF por píxel.
+fn draw_smooth_round_rect_border(fb: &mut Framebuffer, rect: Rect, radius: f32) {
+    for y in rect.y.saturating_sub(1)..rect.bottom().saturating_add(1) {
+        for x in rect.x.saturating_sub(1)..rect.right().saturating_add(1) {
+            let lx = x - rect.x;
+            let ly = y - rect.y;
+            if (2..rect.w.saturating_sub(2)).contains(&lx)
+                && (2..rect.h.saturating_sub(2)).contains(&ly)
+            {
                 continue;
             }
-            let touches_outside = !is_inside_pixel_round_rect(x.saturating_sub(1), y, rect, radius)
-                || !is_inside_pixel_round_rect(x.saturating_add(1), y, rect, radius)
-                || !is_inside_pixel_round_rect(x, y.saturating_sub(1), rect, radius)
-                || !is_inside_pixel_round_rect(x, y.saturating_add(1), rect, radius);
-            if touches_outside {
-                fb.fill_rect_alpha(Rect::new(x, y, 1, 1), Color::BLACK, 128);
+            let coverage = rounded_rect_border_coverage(x, y, rect, radius);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let alpha = (128.0 * coverage).round() as u8;
+            if alpha > 0 {
+                fb.fill_rect_alpha(Rect::new(x, y, 1, 1), Color::BLACK, alpha);
             }
         }
     }
@@ -2684,14 +2697,16 @@ fn render_frosted_card(
     let bounds = Rect::new(0, 0, out_w, out_h);
     for y in 0..out_h {
         for x in 0..out_w {
+            let coverage = rounded_rect_coverage(x, y, bounds, CARD_CORNER_RADIUS_PX);
+            if coverage <= 0.0 {
+                continue;
+            }
             let [r, g, b] = sample_bilinear(blurred, src_w, src_h, x, y, out_w, out_h);
             let idx = (y as usize * out_w as usize + x as usize) * 4;
-            if is_inside_pixel_round_rect(x, y, bounds, CARD_CORNER_RADIUS_PX) {
-                rgba[idx] = ((tint_r * tint_a + r * tint_inv + 127) / 255).min(255) as u8;
-                rgba[idx + 1] = ((tint_g * tint_a + g * tint_inv + 127) / 255).min(255) as u8;
-                rgba[idx + 2] = ((tint_b * tint_a + b * tint_inv + 127) / 255).min(255) as u8;
-                rgba[idx + 3] = 255;
-            }
+            rgba[idx] = ((tint_r * tint_a + r * tint_inv + 127) / 255).min(255) as u8;
+            rgba[idx + 1] = ((tint_g * tint_a + g * tint_inv + 127) / 255).min(255) as u8;
+            rgba[idx + 2] = ((tint_b * tint_a + b * tint_inv + 127) / 255).min(255) as u8;
+            rgba[idx + 3] = (coverage * 255.0).round() as u8;
         }
     }
     rgba
@@ -4726,53 +4741,66 @@ mod tests {
     }
 
     #[test]
-    fn pixel_round_rect_radius_14_is_binary_and_symmetric() {
+    fn smooth_round_rect_sdf_radius_14_has_antialiased_coverage() {
         let rect = Rect::new(10, 20, 340, 186);
-        assert!(!is_inside_pixel_round_rect(rect.x, rect.y, rect, 14));
-        assert!(!is_inside_pixel_round_rect(
-            rect.x + rect.w - 1,
-            rect.y,
-            rect,
-            14
-        ));
-        assert!(!is_inside_pixel_round_rect(
-            rect.x,
-            rect.y + rect.h - 1,
-            rect,
-            14
-        ));
-        assert!(!is_inside_pixel_round_rect(
-            rect.x + rect.w - 1,
-            rect.y + rect.h - 1,
-            rect,
-            14
-        ));
-        assert!(is_inside_pixel_round_rect(
-            rect.x + rect.w / 2,
-            rect.y,
-            rect,
-            14
-        ));
-        assert!(is_inside_pixel_round_rect(
-            rect.x,
-            rect.y + rect.h / 2,
-            rect,
-            14
-        ));
-        assert!(is_inside_pixel_round_rect(
-            rect.x + rect.w / 2,
-            rect.y + rect.h / 2,
-            rect,
-            14
-        ));
-        assert!(is_inside_pixel_round_rect(rect.x + 14, rect.y, rect, 14));
-        assert!(!is_inside_pixel_round_rect(rect.x + 13, rect.y, rect, 14));
-        assert!(!is_inside_pixel_round_rect(
-            rect.x - 1,
-            rect.y + 20,
-            rect,
-            14
-        ));
+        let corner = rounded_rect_coverage(rect.x, rect.y, rect, 14.0);
+        assert_eq!(corner, 0.0);
+        assert_eq!(
+            corner,
+            rounded_rect_coverage(rect.x + rect.w - 1, rect.y, rect, 14.0)
+        );
+        assert_eq!(
+            corner,
+            rounded_rect_coverage(rect.x, rect.y + rect.h - 1, rect, 14.0)
+        );
+        assert_eq!(
+            corner,
+            rounded_rect_coverage(rect.x + rect.w - 1, rect.y + rect.h - 1, rect, 14.0)
+        );
+        assert_eq!(
+            rounded_rect_coverage(rect.x + rect.w / 2, rect.y, rect, 14.0),
+            1.0
+        );
+        assert_eq!(
+            rounded_rect_coverage(rect.x, rect.y + rect.h / 2, rect, 14.0),
+            1.0
+        );
+        assert_eq!(
+            rounded_rect_coverage(rect.x + rect.w / 2, rect.y + rect.h / 2, rect, 14.0),
+            1.0
+        );
+        assert_eq!(
+            rounded_rect_coverage(rect.x - 1, rect.y + 20, rect, 14.0),
+            0.0
+        );
+
+        // Sobre el arco: cobertura parcial, ni `0` ni `1`, en esquinas simétricas.
+        let arc = rounded_rect_coverage(rect.x + 4, rect.y + 3, rect, 14.0);
+        assert!(arc > 0.0 && arc < 1.0, "cobertura suave en el arco: {arc}");
+        assert!((arc - 0.340).abs() < 0.01, "cobertura del arco: {arc}");
+        assert_eq!(
+            arc,
+            rounded_rect_coverage(rect.x + 3, rect.y + 4, rect, 14.0)
+        );
+
+        // Banda de borde de 1 px: plena en el borde recto, parcial en el arco.
+        assert_eq!(
+            rounded_rect_border_coverage(rect.x + rect.w / 2, rect.y, rect, 14.0),
+            1.0
+        );
+        let arc_border = rounded_rect_border_coverage(rect.x + 4, rect.y + 3, rect, 14.0);
+        assert!(arc_border > 0.0 && arc_border < 1.0);
+
+        // Radio `14.0` también válido en la tarjeta baja `340×44`.
+        let counter = Rect::new(10, 20, 340, 44);
+        assert_eq!(
+            rounded_rect_coverage(counter.x, counter.y, counter, 14.0),
+            0.0
+        );
+        assert_eq!(
+            rounded_rect_coverage(counter.x + 170, counter.y + 22, counter, 14.0),
+            1.0
+        );
     }
 
     #[test]
