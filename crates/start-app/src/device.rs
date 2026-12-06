@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use start_core::{Catalog, Config, ResolvedPaths};
+use start_core::{Catalog, Config, ResolvedPaths, Route};
 use start_gfx::{Framebuffer, TextRenderer};
 use start_platform::device::{EvdevInput, FbdevPresenter};
 use start_platform::system::{self, PowerAction};
@@ -54,9 +54,23 @@ pub fn run(
     let first = Instant::now();
     let boot_settled_until = first + Duration::from_millis(1200);
     session.draw(first);
-    // === Zoom suave de encendido: 6 frames VSync ≈100 ms (ease cúbica) ===
-    // sube textura en negro (0.94,0.0), expande 0.94→1.00, termina 1.0.
-    if let Some(g) = gpu.as_mut() {
+    // Con `boot_splash` activo el primer frame es Splash: se presenta tal
+    // cual, sin fade-in ni zoom, para empalmar 1:1 con el bootlogo del
+    // hardware (mismo `render_splash_base` que exporta el BMP).
+    if session.state.route == Route::Splash {
+        if let Some(g) = gpu.as_mut() {
+            g.present_framebuffer(
+                session.fb.pixels(),
+                session.fb.width(),
+                session.fb.height(),
+                1.0,
+            );
+        } else if let Some(p) = presenter.as_mut() {
+            p.present_boot_handoff(&session.fb)?;
+        }
+    } else if let Some(g) = gpu.as_mut() {
+        // === Zoom suave de encendido: 6 frames VSync ≈100 ms (ease cúbica) ===
+        // sube textura en negro (0.94,0.0), expande 0.94→1.00, termina 1.0.
         g.present_framebuffer_zoom(
             session.fb.pixels(),
             session.fb.width(),

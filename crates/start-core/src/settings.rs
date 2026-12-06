@@ -165,6 +165,15 @@ pub struct UserSettings {
     /// antiguos y `None` = fondo por defecto. Guardado en `settings.toml`.
     #[serde(default)]
     pub wallpaper: Option<String>,
+    /// Mostrar la pantalla inicial `Splash` al arrancar en frío. Ausente en
+    /// archivos antiguos: por defecto `true` (ver [`default_boot_splash`]).
+    #[serde(default = "default_boot_splash")]
+    pub boot_splash: bool,
+}
+
+/// Defecto de `boot_splash` para archivos `settings.toml` anteriores a la opción.
+fn default_boot_splash() -> bool {
+    true
 }
 
 impl Default for UserSettings {
@@ -181,6 +190,7 @@ impl Default for UserSettings {
             clock: ClockVisibility::Shown,
             screen_timeout: ScreenTimeout::OneMin,
             wallpaper: None,
+            boot_splash: true,
         }
     }
 }
@@ -250,6 +260,7 @@ impl UserSettings {
                 clock: ClockVisibility::Shown,
                 screen_timeout: ScreenTimeout::OneMin,
                 wallpaper: None,
+                boot_splash: true,
             }
             .clamped(),
         )
@@ -453,6 +464,7 @@ mod tests {
             clock: ClockVisibility::Hidden,
             screen_timeout: ScreenTimeout::TenMin,
             wallpaper: None,
+            boot_splash: false,
         }
         .clamped();
         settings.save(dir.path()).unwrap();
@@ -515,6 +527,10 @@ mod tests {
             UserSettings::load(dir.path()).unwrap().screen_timeout,
             ScreenTimeout::OneMin,
             "older settings files must default to 1 min"
+        );
+        assert!(
+            UserSettings::load(dir.path()).unwrap().boot_splash,
+            "older settings files must default to boot_splash = true"
         );
 
         for value in ScreenTimeout::ALL {

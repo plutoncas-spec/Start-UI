@@ -372,6 +372,8 @@ fn footer_hints<'a>(
                 push("A", if has_resume { "RESUME" } else { "LAUNCH" });
             }
         }
+        // Splash no usa shell ni barra inferior.
+        Route::Splash => {}
     }
     &buf[..n]
 }
@@ -475,6 +477,12 @@ pub fn render(
     select_held: bool,
     now: Instant,
 ) {
+    // Splash sustituye por completo al shell: ni fondo general, ni cabecera,
+    // ni pie. Así el primer frame empalma 1:1 con el bootlogo del hardware.
+    if state.route == Route::Splash {
+        draw_splash_screen(fb, text, state, now);
+        return;
+    }
     render_shell(
         fb,
         text,
@@ -499,9 +507,326 @@ pub fn render(
         Route::WifiInfo => draw_wifi_info_screen(fb, text, state, layout),
         // The app draws plugin modules between the shell and the overlays.
         Route::Settings | Route::About | Route::Clock => {}
+        // Ya retornado arriba, antes del shell.
+        Route::Splash => {}
     }
     // The app calls `render_overlays` once after the body (including plugin
     // screens) so the transient OSD is never composited twice.
+}
+
+/// Fondo espacial del bootlogo del hardware, embebido 1:1 (`720×480`, 24 bits).
+const SPLASH_BOOTLOGO_BMP: &[u8] = include_bytes!("../../../assets/Bootlogo/bootlogo.bmp");
+/// Sprite del logo central con canal alfa, embebido 1:1.
+const SPLASH_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/anbernic.png");
+
+/// Ancho del lienzo Splash de referencia (RG34XX).
+pub const SPLASH_WIDTH_PX: i32 = 720;
+/// Alto del lienzo Splash de referencia (RG34XX).
+pub const SPLASH_HEIGHT_PX: i32 = 480;
+/// Etiquetas superiores (`DEVICE` / `PLATFORM`): gris lavanda `#B8B0C8`.
+pub const SPLASH_LABEL_COLOR: Color = Color::rgb(0xB8, 0xB0, 0xC8);
+/// Resalte `START` de la capa interactiva: púrpura/lavanda `#AF5FFF`.
+pub const SPLASH_ACCENT_COLOR: Color = Color::rgb(0xAF, 0x5F, 0xFF);
+/// X de la esquina superior izquierda.
+pub const SPLASH_LEFT_X_PX: i32 = 24;
+/// Y de la primera línea de ambas esquinas superiores.
+pub const SPLASH_TOP_Y_PX: i32 = 20;
+/// Y de la segunda línea (`RG34XX` / `H700`).
+pub const SPLASH_SECOND_Y_PX: i32 = 42;
+/// Borde derecho al que se alinean `PLATFORM` y `H700`.
+pub const SPLASH_RIGHT_X_PX: i32 = 696;
+/// Y de `PRESS START TO PLAY`.
+pub const SPLASH_PRESS_Y_PX: i32 = 376;
+/// Desplazamiento vertical del logo central respecto al centro exacto.
+pub const SPLASH_LOGO_Y_OFFSET_PX: i32 = -10;
+
+/// Fondo BMP ya decodificado a `0x00RRGGBB`, listo para copiar 1:1 al framebuffer.
+struct SplashBackground {
+    width: usize,
+    height: usize,
+    pixels: Vec<u32>,
+}
+
+/// Decodifica el BMP de 24/32 bits sin comprimir de `assets/Bootlogo/`.
+/// Acepta filas de abajo arriba (alto positivo, el formato del asset) y de
+/// arriba abajo (alto negativo). Ante cualquier cabecera inválida devuelve
+/// `None` y la pantalla cae a negro en vez de romper el arranque.
+fn decode_bootlogo_bmp(data: &[u8]) -> Option<SplashBackground> {
+    let u16_le = |offset: usize| -> Option<u16> {
+        data.get(offset..offset + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_le = |offset: usize| -> Option<u32> {
+        data.get(offset..offset + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let i32_le = |offset: usize| -> Option<i32> { u32_le(offset).map(|v| v as i32) };
+
+    if data.len() < 54 || data.get(0..2)? != b"BM" {
+        return None;
+    }
+    let offset = u32_le(10)? as usize;
+    if u32_le(14)? < 40 {
+        return None;
+    }
+    let width = i32_le(18)?;
+    let height = i32_le(22)?;
+    let planes = u16_le(26)?;
+    let bpp = u16_le(28)?;
+    let compression = u32_le(30)?;
+    if width <= 0 || height == 0 || planes != 1 || compression != 0 {
+        return None;
+    }
+    if !matches!(bpp, 24 | 32) {
+        return None;
+    }
+    let width = width as usize;
+    let height_abs = height.unsigned_abs() as usize;
+    let bytes_per_pixel = (bpp / 8) as usize;
+    let stride = (width * bytes_per_pixel).div_ceil(4) * 4;
+    let needed = offset.checked_add(stride.checked_mul(height_abs)?)?;
+    if needed > data.len() {
+        return None;
+    }
+    let mut pixels = vec![0u32; width * height_abs];
+    for file_row in 0..height_abs {
+        let y = if height > 0 {
+            height_abs - 1 - file_row
+        } else {
+            file_row
+        };
+        let row_start = offset + file_row * stride;
+        for x in 0..width {
+            let i = row_start + x * bytes_per_pixel;
+            let b = u32::from(*data.get(i)?);
+            let g = u32::from(*data.get(i + 1)?);
+            let r = u32::from(*data.get(i + 2)?);
+            pixels[y * width + x] = (r << 16) | (g << 8) | b;
+        }
+    }
+    Some(SplashBackground {
+        width,
+        height: height_abs,
+        pixels,
+    })
+}
+
+fn splash_background() -> &'static SplashBackground {
+    static BACKGROUND: OnceLock<SplashBackground> = OnceLock::new();
+    BACKGROUND.get_or_init(|| {
+        decode_bootlogo_bmp(SPLASH_BOOTLOGO_BMP).unwrap_or(SplashBackground {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        })
+    })
+}
+
+/// Logo central `anbernic.png` decodificado una sola vez (con su alfa).
+fn splash_logo() -> &'static CoverImage {
+    static LOGO: OnceLock<CoverImage> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        image::load_from_memory_with_format(SPLASH_LOGO_PNG, image::ImageFormat::Png)
+            .map(|img| {
+                let (width, height) = (img.width(), img.height());
+                CoverImage {
+                    width,
+                    height,
+                    rgba: img.into_rgba8().into_raw(),
+                }
+            })
+            .unwrap_or(CoverImage {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            })
+    })
+}
+
+/// Sombra paralela difuminada del canal alfa del logo, precalculada en
+/// `OnceLock` con los mismos parámetros que portadas y cabecera: blur de
+/// caja de radio 6, negro puro, alfa máximo 120, desplazamiento `y+2`.
+fn splash_logo_shadow() -> &'static CoverImage {
+    static SHADOW: OnceLock<CoverImage> = OnceLock::new();
+    SHADOW.get_or_init(|| {
+        let logo = splash_logo();
+        let width = logo.width as usize;
+        let height = logo.height as usize;
+        if width == 0 || height == 0 || logo.rgba.len() != width * height * 4 {
+            return CoverImage {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            };
+        }
+        let margin = DROP_SHADOW_MARGIN_PX as usize;
+        let canvas_w = width + 2 * margin;
+        let canvas_h = height + 2 * margin;
+        let mut mask = vec![0u8; canvas_w * canvas_h];
+        for y in 0..height {
+            for x in 0..width {
+                let alpha = logo.rgba[(y * width + x) * 4 + 3];
+                mask[(y + margin) * canvas_w + x + margin] = alpha;
+            }
+        }
+        shadow_texture_from_mask(&mask, canvas_w, canvas_h)
+    })
+}
+
+/// Fuente pixel-art `Start.ttf` propia de Splash, cargada una sola vez.
+/// Splash la usa siempre (aunque la sesión use otra fuente) para que el
+/// frame en pantalla sea idéntico al BMP exportado píxel a píxel.
+fn splash_text_renderer() -> Option<&'static TextRenderer> {
+    static TEXT: OnceLock<Option<TextRenderer>> = OnceLock::new();
+    TEXT.get_or_init(|| TextRenderer::start_font().ok())
+        .as_ref()
+}
+
+/// Copia el fondo del hardware 1:1 sobre el lienzo (recortando si no mide
+/// exactamente el lienzo destino).
+fn draw_splash_background(fb: &mut Framebuffer) {
+    let bg = splash_background();
+    if bg.width == 0 || bg.height == 0 || bg.pixels.len() != bg.width * bg.height {
+        fb.clear(Color::BLACK);
+        return;
+    }
+    if fb.width() as usize == bg.width && fb.height() as usize == bg.height {
+        fb.pixels_mut().copy_from_slice(&bg.pixels);
+        return;
+    }
+    let copy_w = bg.width.min(fb.width() as usize);
+    let copy_h = bg.height.min(fb.height() as usize);
+    let fb_w = fb.width() as usize;
+    for y in 0..copy_h {
+        let src = &bg.pixels[y * bg.width..y * bg.width + copy_w];
+        fb.pixels_mut()[y * fb_w..y * fb_w + copy_w].copy_from_slice(src);
+    }
+}
+
+/// Base pura de Splash sobre un lienzo `720×480`, sin capa interactiva ni
+/// fundido: fondo 1:1, esquinas `DEVICE/RG34XX` y `PLATFORM/H700` (16 px y
+/// 24 px enteros, contorno negro de 1 px y sombra difuminada) y el logo
+/// `anbernic.png` centrado con su sombra. Es exactamente lo que exporta el
+/// test `export_hardware_bootlogo_bmp` como `bootlogo_hardware.bmp`.
+///
+/// El texto se dibuja siempre con `Start.ttf` (ver
+/// [`splash_text_renderer`]) para que este frame sea idéntico al BMP del
+/// hardware; `text` sólo actúa de respaldo si `Start.ttf` no carga.
+pub fn render_splash_base(fb: &mut Framebuffer, text: &TextRenderer) {
+    let text = splash_text_renderer().unwrap_or(text);
+    draw_splash_background(fb);
+
+    // Esquina superior izquierda.
+    draw_text_with_drop_shadow(
+        fb,
+        text,
+        SPLASH_LEFT_X_PX,
+        SPLASH_TOP_Y_PX,
+        TextStyle::Body,
+        "DEVICE",
+        SPLASH_LABEL_COLOR,
+    );
+    draw_text_with_drop_shadow(
+        fb,
+        text,
+        SPLASH_LEFT_X_PX,
+        SPLASH_SECOND_Y_PX,
+        TextStyle::Title,
+        "RG34XX",
+        Color::WHITE,
+    );
+
+    // Esquina superior derecha, alineada a `SPLASH_RIGHT_X_PX`.
+    let platform_w = text.measure(TextStyle::Body, "PLATFORM");
+    draw_text_with_drop_shadow(
+        fb,
+        text,
+        SPLASH_RIGHT_X_PX - platform_w,
+        SPLASH_TOP_Y_PX,
+        TextStyle::Body,
+        "PLATFORM",
+        SPLASH_LABEL_COLOR,
+    );
+    let h700_w = text.measure(TextStyle::Title, "H700");
+    draw_text_with_drop_shadow(
+        fb,
+        text,
+        SPLASH_RIGHT_X_PX - h700_w,
+        SPLASH_SECOND_Y_PX,
+        TextStyle::Title,
+        "H700",
+        Color::WHITE,
+    );
+
+    // Logo central 1:1 con su sombra difuminada detrás.
+    let logo = splash_logo();
+    if logo.width > 0 && logo.height > 0 {
+        let x = (fb.width() as i32 - logo.width as i32) / 2;
+        let y = (fb.height() as i32 - logo.height as i32) / 2 + SPLASH_LOGO_Y_OFFSET_PX;
+        let shadow = splash_logo_shadow();
+        if shadow.width > 0 && shadow.height > 0 {
+            fb.blit_rgba(
+                x - DROP_SHADOW_MARGIN_PX,
+                y - DROP_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y,
+                shadow.width,
+                shadow.height,
+                &shadow.rgba,
+            );
+        }
+        fb.blit_rgba(x, y, logo.width, logo.height, &logo.rgba);
+    }
+}
+
+/// `PRESS START TO PLAY` a 24 px enteros: una sola sombra para la frase
+/// completa y tres segmentos de color encima (`START` en púrpura).
+fn draw_splash_press_start(fb: &mut Framebuffer, text: &TextRenderer) {
+    let full = "PRESS START TO PLAY";
+    let total_w = text.measure(TextStyle::Title, full);
+    let mut x = fb.width() as i32 / 2 - total_w / 2;
+    let y = SPLASH_PRESS_Y_PX;
+    draw_text_shadow(fb, text, x, y, TextStyle::Title, full, None);
+    for (label, color) in [
+        ("PRESS ", Color::WHITE),
+        ("START", SPLASH_ACCENT_COLOR),
+        (" TO PLAY", Color::WHITE),
+    ] {
+        x = text.draw(fb, TextStyle::Title, x, y, label, color);
+    }
+}
+
+/// Oscurece el lienzo hacia negro puro según `fraction` (0..=1) del fundido.
+fn darken_towards_black(fb: &mut Framebuffer, fraction: f32) {
+    let keep = ((1.0 - fraction.clamp(0.0, 1.0)) * 255.0).round() as u32;
+    if keep >= 255 {
+        return;
+    }
+    if keep == 0 {
+        fb.clear(Color::BLACK);
+        return;
+    }
+    for pixel in fb.pixels_mut() {
+        let color = Color(*pixel);
+        let scale = |channel: u8| -> u32 { (u32::from(channel) * keep + 127) / 255 };
+        *pixel = (scale(color.r()) << 16) | (scale(color.g()) << 8) | scale(color.b());
+    }
+}
+
+/// Splash completo: base pura + `PRESS START TO PLAY` parpadeando cada
+/// 500 ms + fundido a negro de salida de 150 ms cuando se confirma.
+pub fn draw_splash_screen(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    now: Instant,
+) {
+    let splash_text = splash_text_renderer().unwrap_or(text);
+    render_splash_base(fb, splash_text);
+    if state.splash_press_visible(now) {
+        draw_splash_press_start(fb, splash_text);
+    }
+    if let Some(fraction) = state.splash_fade_fraction(now) {
+        darken_towards_black(fb, fraction);
+    }
 }
 
 /// Background, header and footer. Used by plugin screens that draw their own body.
@@ -1168,6 +1493,7 @@ fn render_controls(
 /// Large title for the current view. The full-screen menu takes precedence.
 fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
     match state.route {
+        Route::Splash => "START-UI",
         Route::Menu => "START-UI",
         Route::Systems => "SYSTEMS",
         Route::Games => state
@@ -2665,7 +2991,7 @@ fn draw_systems_screen(
     }
 }
 
-/// `Customize`: cuatro filas, cada una con su valor justificado al margen derecho.
+/// `Customize`: cinco filas, cada una con su valor justificado al margen derecho.
 /// La fila activa lleva el foco (blanco puro y sombra interior de 1 px); las
 /// demás quedan en gris. Arriba/Abajo cambian de fila e Izquierda/Derecha/A el valor.
 fn draw_customize_screen(
@@ -2693,6 +3019,14 @@ fn draw_customize_screen(
         ("Battery Percentage", state.battery_percentage.label()),
         ("Clock", state.clock.label()),
         ("Sleep Timeout", state.screen_timeout.label()),
+        (
+            "Boot Splash",
+            if state.boot_splash {
+                VALUE_ON
+            } else {
+                VALUE_OFF
+            },
+        ),
     ];
     let selected = state.customize_sel.min(rows.len() - 1);
     for (index, (label, value)) in rows.iter().enumerate() {
@@ -8311,6 +8645,121 @@ mod tests {
             fb.pixels()[0],
             Color::WHITE.0,
             "the rest of the screen stays untouched"
+        );
+    }
+
+    /// Escribe el framebuffer como BMP de 24 bits sin comprimir, de abajo
+    /// arriba en BGR (mismo formato que `assets/Bootlogo/bootlogo.bmp`).
+    fn write_bmp24(fb: &Framebuffer, path: &std::path::Path) -> std::io::Result<()> {
+        let w = fb.width();
+        let h = fb.height();
+        let row_stride = (w as usize * 3).div_ceil(4) * 4;
+        let image_size = (row_stride * h as usize) as u32;
+        let mut out = Vec::with_capacity(54 + image_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(54u32 + image_size).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(h as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&image_size.to_le_bytes());
+        out.extend_from_slice(&2834i32.to_le_bytes());
+        out.extend_from_slice(&2834i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let padding = vec![0u8; row_stride - w as usize * 3];
+        for y in (0..h as usize).rev() {
+            for x in 0..w as usize {
+                let pixel = Color(fb.pixels()[y * w as usize + x]);
+                out.push(pixel.b());
+                out.push(pixel.g());
+                out.push(pixel.r());
+            }
+            out.extend_from_slice(&padding);
+        }
+        std::fs::write(path, out)
+    }
+
+    #[test]
+    fn export_hardware_bootlogo_bmp() {
+        let text = TextRenderer::start_font().unwrap();
+        let mut fb = Framebuffer::new(720, 480);
+        render_splash_base(&mut fb, &text);
+
+        // Esquina superior izquierda: píxel real del fondo espacial (con la
+        // orientación de arriba abajo que espera el hardware).
+        assert_eq!(fb.pixels()[0], Color::rgb(9, 8, 12).0);
+        assert!(
+            fb.pixels().contains(&SPLASH_LABEL_COLOR.0),
+            "las etiquetas DEVICE/PLATFORM usan el gris lavanda"
+        );
+        assert!(
+            fb.pixels().contains(&Color::WHITE.0),
+            "RG34XX/H700 y el logo central usan blanco puro"
+        );
+        assert!(
+            fb.pixels().contains(&Color::BLACK.0),
+            "el contorno de 1 px es negro opaco"
+        );
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/Bootlogo/bootlogo_hardware.bmp");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        write_bmp24(&fb, &path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 54 + 720 * 480 * 3);
+        assert_eq!(&bytes[0..2], b"BM");
+        assert_eq!(u32::from_le_bytes(bytes[10..14].try_into().unwrap()), 54);
+        assert_eq!(i32::from_le_bytes(bytes[18..22].try_into().unwrap()), 720);
+        assert_eq!(i32::from_le_bytes(bytes[22..26].try_into().unwrap()), 480);
+        assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 24);
+        // Primera fila del archivo: la inferior de la imagen, en BGR.
+        assert_eq!(&bytes[54..57], &[46, 11, 28]);
+    }
+
+    #[test]
+    fn splash_screen_blinks_press_start_and_fades_to_black() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = Catalog::default();
+        let t0 = Instant::now();
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.enter_splash(t0);
+
+        let mut visible = Framebuffer::new(720, 480);
+        draw_splash_screen(&mut visible, &text, &state, t0);
+        assert!(
+            visible.pixels().contains(&SPLASH_ACCENT_COLOR.0),
+            "START debe verse en púrpura durante la fase visible"
+        );
+
+        let mut hidden = Framebuffer::new(720, 480);
+        draw_splash_screen(&mut hidden, &text, &state, t0 + Duration::from_millis(600));
+        assert!(
+            !hidden.pixels().contains(&SPLASH_ACCENT_COLOR.0),
+            "a los 600 ms la capa interactiva está oculta"
+        );
+
+        let fade_at = t0 + Duration::from_millis(2000);
+        state.handle(start_core::Action::Confirm, &catalog, fade_at);
+        let mut faded = Framebuffer::new(720, 480);
+        draw_splash_screen(
+            &mut faded,
+            &text,
+            &state,
+            fade_at + Duration::from_millis(150),
+        );
+        assert_eq!(
+            faded.pixels()[0],
+            Color::BLACK.0,
+            "al completar los 150 ms el frame es negro puro"
         );
     }
 }

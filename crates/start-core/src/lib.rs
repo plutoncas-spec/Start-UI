@@ -35,7 +35,8 @@ pub use state::{
     Navigation, Overlay, Route, Toast, WifiJobState, WifiNetwork, WifiOskKey, WifiOskLayout,
     WifiUiState, CUSTOMIZE_ROWS, MAX_RECENT_GAMES, MENU_ABOUT, MENU_BLUETOOTH, MENU_CELLS,
     MENU_COLS, MENU_CUSTOMIZE, MENU_HELP, MENU_ITEMS, MENU_POWER_OFF, MENU_RESET, MENU_ROWS,
-    MENU_SETTINGS, MENU_WIFI, WIFI_OSK_COLS, WIFI_OSK_ROWS,
+    MENU_SETTINGS, MENU_WIFI, SPLASH_BLINK_INTERVAL, SPLASH_FADE_DURATION, WIFI_OSK_COLS,
+    WIFI_OSK_ROWS,
 };
 pub use status::{PlatformSnapshot, WifiRadioState};
 pub use systems::{

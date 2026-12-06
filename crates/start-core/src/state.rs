@@ -24,14 +24,23 @@ pub const MENU_HELP: usize = 4;
 pub const MENU_ABOUT: usize = 5;
 pub const MENU_RESET: usize = 6;
 pub const MENU_POWER_OFF: usize = 7;
-/// Filas de `Customize`: Background, Battery Percentage, Clock, Screen Timeout.
-pub const CUSTOMIZE_ROWS: usize = 4;
+/// Filas de `Customize`: Background, Battery Percentage, Clock, Screen Timeout,
+/// Boot Splash.
+pub const CUSTOMIZE_ROWS: usize = 5;
+/// Duración del fundido a negro al salir de `Route::Splash` con A/START.
+pub const SPLASH_FADE_DURATION: Duration = Duration::from_millis(150);
+/// Semiperíodo del parpadeo de `PRESS START TO PLAY` en `Route::Splash`:
+/// visible 500 ms, oculto 500 ms.
+pub const SPLASH_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Full-screen destinations. Systems and Games are independent, single-column
 /// screens; Settings is a plugin module drawn over the same shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Route {
+    /// Pantalla inicial de bienvenida; sólo se entra al arrancar en frío con
+    /// `boot_splash` activo y se sale con A/START tras el fundido a negro.
+    Splash,
     #[default]
     Systems,
     Games,
@@ -99,6 +108,8 @@ pub enum Effect {
     ScreenTimeout(ScreenTimeout),
     /// Persistir el fondo elegido en `Customize`; `None` = fondo por defecto.
     Wallpaper(Option<String>),
+    /// Persistir el interruptor `Boot Splash` elegido en `Customize`.
+    BootSplash(bool),
     Route(Route),
     /// Retrocede un nivel en la pila de navegación.
     Back,
@@ -587,7 +598,7 @@ pub struct AppState {
     /// Metadatos acumulados por juego (tiempo/core), persistidos aunque no estén en recientes.
     pub game_stats: Vec<RecentGame>,
     /// Fila activa de `Customize` (0 = Background, 1 = Battery Percentage,
-    /// 2 = Clock, 3 = Screen Timeout).
+    /// 2 = Clock, 3 = Screen Timeout, 4 = Boot Splash).
     pub customize_sel: usize,
     /// Nombres de archivo PNG disponibles para el fondo `Background`.
     pub available_wallpapers: Vec<String>,
@@ -596,6 +607,19 @@ pub struct AppState {
     pub battery_percentage: BatteryPercentage,
     pub clock: ClockVisibility,
     pub screen_timeout: ScreenTimeout,
+    /// Interruptor `Boot Splash` de `Customize` / `settings.toml`
+    /// (por defecto `true`).
+    pub boot_splash: bool,
+    /// Vista principal a la que se entra tras confirmar `Route::Splash`
+    /// (la configurada/restaurada, p. ej. `Systems` o `RecentGames`).
+    pub splash_destination: Route,
+    /// Instante en que se entró en `Route::Splash`; origen del parpadeo.
+    pub splash_started_at: Option<Instant>,
+    /// Instante en que empezó el fundido a negro de salida de Splash.
+    pub splash_fade_started_at: Option<Instant>,
+    /// Última fase de parpadeo ya repintada, para marcar `dirty` sólo al
+    /// cruzar el borde de 500 ms.
+    pub splash_blink_on: bool,
     pub wifi: WifiUiState,
     /// Persisted user intent, mirrored from `settings.wifi`. The toggle key
     /// follows this, never the lagging hardware probe, so a failed attempt is
@@ -649,6 +673,11 @@ impl AppState {
             battery_percentage: BatteryPercentage::Hidden,
             clock: ClockVisibility::Shown,
             screen_timeout: ScreenTimeout::OneMin,
+            boot_splash: true,
+            splash_destination: Route::Systems,
+            splash_started_at: None,
+            splash_fade_started_at: None,
+            splash_blink_on: true,
             wifi: WifiUiState::default(),
             wifi_intent: false,
             status,
@@ -748,6 +777,9 @@ impl AppState {
         self.allgame_sel = 0;
         self.allgame_scroll = 0;
         self.settings_return = Route::Systems;
+        self.splash_started_at = None;
+        self.splash_fade_started_at = None;
+        self.splash_blink_on = true;
         self.reset_marquee();
         self.dirty = true;
     }
@@ -758,11 +790,115 @@ impl AppState {
         battery_percentage: BatteryPercentage,
         clock: ClockVisibility,
         screen_timeout: ScreenTimeout,
+        boot_splash: bool,
     ) {
         self.battery_percentage = battery_percentage;
         self.clock = clock;
         self.screen_timeout = screen_timeout;
+        self.boot_splash = boot_splash;
         self.reset_to_systems();
+    }
+
+    /// Vista principal configurada a la que debe llevar Splash: la ruta
+    /// restaurada como nivel principal o, si el usuario fijó Recents con
+    /// pin y hay recientes, `RecentGames`. Nunca `Splash` ni una pestaña vacía.
+    fn splash_home_route(&self) -> Route {
+        if self.pinned_route == Some(Route::RecentGames) && !self.recent_games.is_empty() {
+            return Route::RecentGames;
+        }
+        let route = match self.route {
+            Route::Systems
+            | Route::Games
+            | Route::AllGames
+            | Route::RecentGames
+            | Route::Favorites => self.route,
+            _ => Route::Systems,
+        };
+        match route {
+            Route::RecentGames if self.recent_games.is_empty() => Route::Systems,
+            Route::Favorites if self.favorite_games.is_empty() => Route::Systems,
+            _ => route,
+        }
+    }
+
+    /// Entra en `Route::Splash` guardando la vista principal actual como
+    /// destino. Sin pila de navegación: al confirmar no se puede volver a
+    /// Splash con B.
+    pub fn enter_splash(&mut self, now: Instant) {
+        let destination = self.splash_home_route();
+        self.splash_destination = destination;
+        self.settings_return = destination;
+        self.route = Route::Splash;
+        self.nav_stack.clear();
+        self.splash_started_at = Some(now);
+        self.splash_fade_started_at = None;
+        self.splash_blink_on = true;
+        self.overlay = Overlay::None;
+        self.power_modal = None;
+        self.reset_marquee();
+        self.dirty = true;
+    }
+
+    /// ¿Debe verse `PRESS START TO PLAY` en `now`? Visible durante los
+    /// primeros 500 ms de cada período de 1000 ms desde la entrada en Splash.
+    pub fn splash_press_visible(&self, now: Instant) -> bool {
+        let Some(started) = self.splash_started_at else {
+            return true;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        elapsed.as_millis() / SPLASH_BLINK_INTERVAL.as_millis() % 2 == 0
+    }
+
+    /// Progreso 0..=1 del fundido a negro de salida, o `None` si no hay fundido.
+    pub fn splash_fade_fraction(&self, now: Instant) -> Option<f32> {
+        let started = self.splash_fade_started_at?;
+        let elapsed = now.saturating_duration_since(started);
+        Some((elapsed.as_secs_f32() / SPLASH_FADE_DURATION.as_secs_f32()).clamp(0.0, 1.0))
+    }
+
+    /// Próximo instante en que Splash debe repintarse solo: el siguiente
+    /// borde de parpadeo (500 ms) o el fin del fundido (150 ms).
+    pub fn next_splash_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.route != Route::Splash {
+            return None;
+        }
+        if let Some(started) = self.splash_fade_started_at {
+            return Some(started + SPLASH_FADE_DURATION);
+        }
+        let started = self.splash_started_at?;
+        let elapsed = now.saturating_duration_since(started);
+        let step = SPLASH_BLINK_INTERVAL.as_millis().max(1);
+        let periods = elapsed.as_millis() / step + 1;
+        let next_ms = u64::try_from(periods * step).unwrap_or(u64::MAX);
+        Some(started + Duration::from_millis(next_ms))
+    }
+
+    /// Sale de Splash hacia su destino cuando el fundido de 150 ms termina.
+    /// Devuelve `true` si este tick cambió de ruta.
+    fn finish_splash_fade_if_due(&mut self, now: Instant) -> bool {
+        if self.route != Route::Splash {
+            return false;
+        }
+        let Some(started) = self.splash_fade_started_at else {
+            return false;
+        };
+        if now.saturating_duration_since(started) < SPLASH_FADE_DURATION {
+            return false;
+        }
+        let destination = match self.splash_destination {
+            Route::Splash => Route::Systems,
+            Route::RecentGames if self.recent_games.is_empty() => Route::Systems,
+            Route::Favorites if self.favorite_games.is_empty() => Route::Systems,
+            route => route,
+        };
+        self.route = destination;
+        self.settings_return = destination;
+        self.nav_stack.clear();
+        self.splash_started_at = None;
+        self.splash_fade_started_at = None;
+        self.splash_blink_on = true;
+        self.dirty = true;
+        true
     }
 
     /// Sustituye la lista de fondos disponibles (`*.png`) y sincroniza
@@ -1184,7 +1320,8 @@ impl AppState {
         Navigation {
             route: if matches!(
                 self.route,
-                Route::Settings
+                Route::Splash
+                    | Route::Settings
                     | Route::About
                     | Route::Clock
                     | Route::RecentGames
@@ -1238,6 +1375,7 @@ impl AppState {
         };
 
         let effect = match self.route {
+            Route::Splash => self.handle_splash(action, now),
             Route::Menu => self.handle_menu(action),
             Route::Settings => match action {
                 Action::Back => Effect::Back,
@@ -1320,6 +1458,22 @@ impl AppState {
                 Effect::Route(route)
             }
             other => other,
+        }
+    }
+
+    /// `Splash`: A/START inicia el fundido a negro de 150 ms; la ruta destino
+    /// se aplica en `tick` al completarlo. El resto de botones no hace nada.
+    fn handle_splash(&mut self, action: Action, now: Instant) -> Effect {
+        match action {
+            Action::Confirm | Action::Start => {
+                if self.splash_fade_started_at.is_none() {
+                    self.splash_fade_started_at = Some(now);
+                    self.dirty = true;
+                }
+                Effect::None
+            }
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
         }
     }
 
@@ -1544,7 +1698,7 @@ impl AppState {
         }
     }
 
-    /// `Customize` tiene cuatro filas: arriba/abajo eligen la fila y
+    /// `Customize` tiene cinco filas: arriba/abajo eligen la fila y
     /// izquierda/derecha/A cambian su valor.
     fn handle_customize(&mut self, action: Action) -> Effect {
         match action {
@@ -1570,10 +1724,14 @@ impl AppState {
                     self.clock = self.clock.toggle();
                     Effect::Clock(self.clock)
                 }
-                _ => {
+                3 => {
                     let direction = if action == Action::Left { -1 } else { 1 };
                     self.screen_timeout = self.screen_timeout.step(direction);
                     Effect::ScreenTimeout(self.screen_timeout)
+                }
+                _ => {
+                    self.boot_splash = !self.boot_splash;
+                    Effect::BootSplash(self.boot_splash)
                 }
             },
             Action::Back => Effect::Back,
@@ -1935,6 +2093,21 @@ impl AppState {
     }
 
     pub fn tick(&mut self, now: Instant) {
+        // Splash: el parpadeo cruza cada 500 ms y el fundido dura 150 ms;
+        // ambos sólo marcan `dirty` para repintar, sin bloquear el bucle.
+        if self.route == Route::Splash {
+            if self.splash_fade_started_at.is_some() {
+                if !self.finish_splash_fade_if_due(now) {
+                    self.dirty = true;
+                }
+            } else {
+                let visible = self.splash_press_visible(now);
+                if visible != self.splash_blink_on {
+                    self.splash_blink_on = visible;
+                    self.dirty = true;
+                }
+            }
+        }
         if let Some(toast) = &self.toast {
             if toast.until <= now {
                 self.toast = None;
@@ -1954,6 +2127,15 @@ impl AppState {
     }
 
     pub fn input_blocked(&self, now: Instant) -> bool {
+        // Durante el fundido de salida de Splash no se acepta otra entrada:
+        // terminaría en la vista destino con un A/START duplicado.
+        if self.route == Route::Splash
+            && self.splash_fade_started_at.is_some_and(|started| {
+                now.saturating_duration_since(started) < SPLASH_FADE_DURATION
+            })
+        {
+            return true;
+        }
         self.launch_block_until
             .map(|until| now < until)
             .unwrap_or(false)
@@ -2321,7 +2503,7 @@ mod tests {
         );
         assert_eq!(state.route, Route::Customize);
         assert_eq!(state.customize_sel, 0);
-        assert_eq!(CUSTOMIZE_ROWS, 4);
+        assert_eq!(CUSTOMIZE_ROWS, 5);
 
         // Fila 0: Background. Sin fondos disponibles, cicla a `None`
         // y emite `Effect::Wallpaper(None)`.
@@ -2380,6 +2562,27 @@ mod tests {
         assert_eq!(state.screen_timeout, ScreenTimeout::TwoMin);
         state.handle(Action::Left, &catalog, now);
         assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
+
+        // Fila 4: Boot Splash, On -> Off -> On con Izquierda/Derecha/A.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 4);
+        assert!(state.boot_splash);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::BootSplash(false)
+        );
+        assert!(!state.boot_splash);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::BootSplash(true)
+        );
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::BootSplash(false)
+        );
+
+        state.handle(Action::Up, &catalog, now);
+        assert_eq!(state.customize_sel, 3);
         state.handle(Action::Up, &catalog, now);
         assert_eq!(state.customize_sel, 2);
         state.handle(Action::Up, &catalog, now);
@@ -2665,6 +2868,7 @@ mod tests {
             BatteryPercentage::Shown,
             ClockVisibility::Hidden,
             ScreenTimeout::FiveMin,
+            false,
         );
         assert_eq!(state.route, Route::Systems);
         assert!(state.nav_stack.is_empty());
@@ -2673,6 +2877,53 @@ mod tests {
         assert_eq!(state.battery_percentage, BatteryPercentage::Shown);
         assert_eq!(state.clock, ClockVisibility::Hidden);
         assert_eq!(state.screen_timeout, ScreenTimeout::FiveMin);
+        assert!(!state.boot_splash);
+    }
+
+    #[test]
+    fn splash_blinks_every_500ms_and_fades_to_its_destination() {
+        let catalog = catalog();
+        let t0 = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.enter_splash(t0);
+        assert_eq!(state.route, Route::Splash);
+        assert_eq!(state.splash_destination, Route::Systems);
+        assert!(state.splash_press_visible(t0));
+        assert!(state.splash_press_visible(t0 + Duration::from_millis(499)));
+        assert!(!state.splash_press_visible(t0 + Duration::from_millis(500)));
+        assert!(!state.splash_press_visible(t0 + Duration::from_millis(999)));
+        assert!(state.splash_press_visible(t0 + Duration::from_millis(1000)));
+
+        // B no sale de Splash; A inicia el fundido sin cambiar de ruta aún.
+        state.handle(Action::Back, &catalog, t0);
+        assert_eq!(state.route, Route::Splash);
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, t0 + Duration::from_millis(100)),
+            Effect::None
+        );
+        assert_eq!(state.route, Route::Splash);
+        state.tick(t0 + Duration::from_millis(249));
+        assert_eq!(state.route, Route::Splash);
+        state.tick(t0 + Duration::from_millis(250));
+        assert_eq!(state.route, Route::Systems);
+        assert!(state.nav_stack.is_empty());
+    }
+
+    #[test]
+    fn splash_destination_honours_a_pinned_recents_tab() {
+        let t0 = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.pinned_route = Some(Route::RecentGames);
+        state.recent_games.push(RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("/roms/NES/recent.rom"),
+            name: "Recent".into(),
+            play_seconds: 0,
+            core: None,
+        });
+        state.enter_splash(t0);
+        assert_eq!(state.splash_destination, Route::RecentGames);
+        assert_eq!(state.navigation().route, Route::RecentGames);
     }
 
     #[test]

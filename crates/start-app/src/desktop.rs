@@ -347,6 +347,11 @@ impl ApplicationHandler for App {
         if let Some(until) = self.session.state.pin_indicator_until {
             next = next.min(until);
         }
+        // Splash: despertar en el próximo borde de parpadeo (500 ms) o al
+        // terminar el fundido (150 ms) para repintar sin esperar al timeout.
+        if let Some(deadline) = self.session.state.next_splash_deadline(now) {
+            next = next.min(deadline);
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
 }

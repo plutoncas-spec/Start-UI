@@ -176,6 +176,7 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         | Route::WifiPassword
         | Route::WifiInfo
         | Route::Help
+        | Route::Splash
         | Route::Menu => None,
     }
 }
@@ -226,6 +227,7 @@ impl Session {
                 clock: ClockVisibility::Shown,
                 screen_timeout: ScreenTimeout::OneMin,
                 wallpaper: None,
+                boot_splash: true,
             }
         };
         // The switch follows the persisted intent, not the lagging probe.
@@ -249,6 +251,7 @@ impl Session {
             settings.battery_percentage,
             settings.clock,
             settings.screen_timeout,
+            settings.boot_splash,
         );
         // Fondos PNG disponibles: `<sdcard>/Wallpapers` o, en escritorio si no
         // hay, `<sdcard>/assets/images/bg`; `.media/bg.png` va antepuesto.
@@ -948,6 +951,7 @@ impl Session {
             self.settings = saved;
         }
         self.state.screen_timeout = self.settings.screen_timeout;
+        self.state.boot_splash = self.settings.boot_splash;
         self.state.wifi_intent = self.settings.wifi;
         self.state.status = self.hal.snapshot();
         // Neither value comes from the HAL: temperature is a renderer grade,
@@ -1346,13 +1350,21 @@ impl Session {
 
     /// Reaplica las preferencias de `Customize` guardadas. Lo llaman ambos
     /// backends para que el escritorio pueda hacerlo también después de
-    /// restaurar su `sim_state`.
+    /// restaurar su `sim_state`. Si `boot_splash` está activado (defecto en
+    /// `settings.toml`), el arranque en frío entra directamente en
+    /// `Route::Splash`: el destino guardado queda en
+    /// `state.splash_destination` y el primer frame se presenta sobre el
+    /// bootlogo del hardware sin fundido de entrada.
     pub fn apply_startup_screen(&mut self) {
         self.state.apply_customize_settings(
             self.settings.battery_percentage,
             self.settings.clock,
             self.settings.screen_timeout,
+            self.settings.boot_splash,
         );
+        if self.settings.boot_splash {
+            self.state.enter_splash(Instant::now());
+        }
     }
 
     fn dispatch(&mut self, action: Action, now: Instant) -> Outcome {
@@ -1463,6 +1475,13 @@ impl Session {
                 self.state.screen_timeout = value;
                 self.settings.screen_timeout = value;
                 self.last_input_at = now;
+                self.save_settings();
+                self.state.dirty = true;
+                Outcome::None
+            }
+            Effect::BootSplash(value) => {
+                self.state.boot_splash = value;
+                self.settings.boot_splash = value;
                 self.save_settings();
                 self.state.dirty = true;
                 Outcome::None
@@ -2262,7 +2281,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_startup_screen_is_ignored_and_boots_to_systems() {
+    fn legacy_startup_screen_is_ignored_and_boots_to_splash_over_systems() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(UserSettings::FILE),
@@ -2272,7 +2291,7 @@ mod tests {
         let mut config = Config::default();
         config.paths.userdata = dir.path().to_path_buf();
         let paths = config.resolved();
-        let booted = Session::new(
+        let mut booted = Session::new(
             config,
             paths,
             Catalog::default(),
@@ -2280,8 +2299,71 @@ mod tests {
             Box::new(MockHal::new()),
             "test",
         );
+        // `Session::new` deja el destino principal listo; el gancho de
+        // arranque de los backends entra en Splash (defecto `true`).
         assert_eq!(booted.state.route, Route::Systems);
+        booted.apply_startup_screen();
+        assert_eq!(booted.state.route, Route::Splash);
+        assert_eq!(booted.state.splash_destination, Route::Systems);
         assert!(booted.state.nav_stack.is_empty());
+    }
+
+    #[test]
+    fn cold_boot_splash_confirm_fades_into_the_main_view() {
+        let (_dir, mut session) = session();
+        session.apply_startup_screen();
+        assert_eq!(session.state.route, Route::Splash);
+
+        let fade_at = Instant::now();
+        session.dispatch(Action::Confirm, fade_at);
+        assert_eq!(session.state.route, Route::Splash);
+        session.tick(fade_at + Duration::from_millis(149));
+        assert_eq!(session.state.route, Route::Splash);
+        session.tick(fade_at + Duration::from_millis(150));
+        assert_eq!(session.state.route, Route::Systems);
+    }
+
+    #[test]
+    fn boot_splash_off_skips_the_splash_screen_on_cold_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(UserSettings::FILE), "boot_splash = false\n").unwrap();
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let mut booted = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(MockHal::new()),
+            "test",
+        );
+        booted.apply_startup_screen();
+        assert_eq!(booted.state.route, Route::Systems);
+    }
+
+    #[test]
+    fn customize_persists_the_boot_splash_toggle() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        session.dispatch(Action::Menu, now);
+        session.state.menu_sel = MENU_CUSTOMIZE;
+        session.dispatch(Action::Confirm, now);
+        assert_eq!(session.state.route, Route::Customize);
+        assert!(session.state.boot_splash);
+
+        // Fila 4: Boot Splash.
+        for _ in 0..4 {
+            session.dispatch(Action::Down, now);
+        }
+        session.dispatch(Action::Right, now);
+        assert!(!session.state.boot_splash);
+        assert!(!session.settings.boot_splash);
+        let saved = UserSettings::load(&session.paths.userdata).unwrap();
+        assert!(!saved.boot_splash);
+        let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
+        assert!(raw.contains("boot_splash = false"), "{raw}");
     }
 
     #[test]
