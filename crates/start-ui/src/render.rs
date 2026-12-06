@@ -1270,7 +1270,7 @@ pub(crate) const HEADER_SIDE_MARGIN: i32 = 16;
 pub(crate) const HEADER_LINE_Y: i32 = 8;
 
 /// Uniform gap between visible elements of the status cluster, measured
-/// between their white pixels.
+/// between their real visual bounds (fill plus 1 px outline on each side).
 const STATUS_GAP: i32 = 20;
 /// Right margin reserved for the cluster inside the 240 px status cell.
 const STATUS_RIGHT_MARGIN: i32 = 20;
@@ -1367,8 +1367,9 @@ fn clock_ink_bounds(text: &TextRenderer, time: &str) -> (i32, i32) {
 }
 
 /// Posiciones de la casilla derecha calculadas de derecha a izquierda. `cursor`
-/// es siempre el borde izquierdo de la tinta pintada del elemento anterior, de
-/// modo que todos los huecos son exactamente `STATUS_GAP`.
+/// es siempre el borde izquierdo visual (tinta alfa/glifo más su contorno de
+/// 1 px) del elemento anterior, de modo que todos los huecos entre bordes
+/// visibles son exactamente `STATUS_GAP`.
 #[derive(Debug, Clone, Copy)]
 struct StatusGeometry {
     battery_x: i32,
@@ -1387,32 +1388,31 @@ fn status_geometry(
     let slots = StatusSlots::new(status, clock);
     // La batería queda anclada al borde derecho de la casilla de 240 px con
     // `STATUS_RIGHT_MARGIN` de blanco; el resto se apila hacia la izquierda.
-    // El anclaje se mide sobre la tinta blanca del PNG, igual que Wi-Fi/BT.
+    // Todos los anclajes usan los límites ajustados de píxeles no
+    // transparentes ampliados 1 px por el contorno (borde visual real):
+    // el derecho del reloj es exclusivo (`offset + width`) y el de los
+    // iconos inclusivo, de ahí los ajustes de `TEXT_OUTLINE_PX`.
     let white_right = width - STATUS_RIGHT_MARGIN - 1;
     let battery_fill = BatteryIconKind::from_status(status).fill_ink();
     let battery_x = white_right - battery_fill.right;
-    let mut cursor = battery_x + battery_fill.left;
+    let mut cursor = battery_x + battery_fill.left - TEXT_OUTLINE_PX;
 
     let mut time = StackBuf::<8>::new();
     let clock_x = if slots.clock {
         status_time(status, &mut time);
         let (ink_left, ink_right) = clock_ink_bounds(text, time.as_str());
-        let x = cursor - STATUS_GAP - ink_right;
-        cursor = x + ink_left;
+        let x = cursor - STATUS_GAP - ink_right - TEXT_OUTLINE_PX;
+        cursor = x + ink_left - TEXT_OUTLINE_PX;
         Some(x)
     } else {
         None
     };
 
-    // La tinta blanca es inclusiva (`left..=right`), mientras que el borde
-    // derecho del reloj es exclusivo (`offset + width`): hace falta el +1.
-    // `cursor` avanza hasta el primer blanco del elemento colocado, nunca hasta
-    // su columna de sombra interior.
     let mut clip_inset = TEXT_OUTLINE_PX;
     let wifi_x = if slots.wifi {
         let fill = wifi_fill_ink();
-        let x = cursor - STATUS_GAP - fill.right - 1;
-        cursor = x + fill.left;
+        let x = cursor - STATUS_GAP - fill.right - 2 * TEXT_OUTLINE_PX;
+        cursor = x + fill.left - TEXT_OUTLINE_PX;
         clip_inset = fill.left - wifi_ink().left + TEXT_OUTLINE_PX;
         Some(x)
     } else {
@@ -1421,8 +1421,8 @@ fn status_geometry(
 
     let bluetooth_x = if slots.bluetooth {
         let fill = bluetooth_fill_ink();
-        let x = cursor - STATUS_GAP - fill.right - 1;
-        cursor = x + fill.left;
+        let x = cursor - STATUS_GAP - fill.right - 2 * TEXT_OUTLINE_PX;
+        cursor = x + fill.left - TEXT_OUTLINE_PX;
         clip_inset = fill.left - bluetooth_ink().left + TEXT_OUTLINE_PX;
         Some(x)
     } else {
@@ -4019,18 +4019,20 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
         );
-        // Orden: [BT] GAP [Wi-Fi] GAP [Reloj] GAP [Batería], con 20 px de
-        // blanco a cada lado y entre elementos dentro de la casilla 480..720.
+        // Orden: [BT] GAP [Wi-Fi] GAP [Reloj] GAP [Batería], con el mismo
+        // hueco visual (incluido el contorno de 1 px) entre elementos.
         let groups = assert_status_gaps(&fb, 4);
         // `draw_rgba_icon` puede unir grupos; no exigimos grupos exactos.
         let (wifi_l, _) = groups.get(1).copied().unwrap_or((0, 0));
         if groups.len() >= 4 {
             assert_eq!(width - 1 - groups[3].1, STATUS_RIGHT_MARGIN);
             for pair in groups.windows(2) {
+                // Los grupos son de relleno blanco; entre bordes visuales
+                // (relleno + contorno de 1 px por lado) el hueco es STATUS_GAP.
                 assert_eq!(
                     pair[1].0 - pair[0].1 - 1,
-                    STATUS_GAP,
-                    "BT-Wi-Fi, Wi-Fi-reloj y reloj-batería must share the exact gap"
+                    STATUS_GAP + 2 * TEXT_OUTLINE_PX,
+                    "BT-Wi-Fi, Wi-Fi-reloj y reloj-batería must share the exact visual gap"
                 );
             }
         }
