@@ -9,10 +9,9 @@ use start_core::{
     STATE_VIEW_BORDER, STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
 use start_gfx::{
-    draw_icon_24_styled, draw_rgba_icon, icon_fill_ink, icon_ink, rgba_icon, Color, Framebuffer,
-    IconInk, Rect, TextRenderer, TextStyle, TileIcon, ICON_BLUETOOTH_24, ICON_BT_PNG, ICON_LOCK_24,
-    ICON_TILE_SIZE, ICON_WIFI_24, ICON_WIFI_PNG, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_OFFSETS,
-    TEXT_OUTLINE_PX,
+    draw_icon_24_styled, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk, Rect,
+    TextRenderer, TextStyle, TileIcon, ICON_BT_PNG, ICON_LOCK_24, ICON_TILE_SIZE, ICON_WIFI_PNG,
+    TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
@@ -1241,106 +1240,20 @@ fn draw_game_title_strip(
     let y = layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET;
     // Título plano (sin caja de fondo): izquierdo=card.x, derecho=cover_rect.right().
     let max_w = (layout.width - theme::PAD - x).max(0);
-    draw_game_title_text(
+    draw_list_text(
         fb,
         text,
+        TextStyle::Display,
         x,
         y,
         max_w,
         &title,
         theme::HEADER,
+        true,
         now,
         state.marquee_started,
+        x,
     );
-}
-
-/// Título de juego con 1 px extra de contorno negro opaco (2 px total, solo aquí).
-/// La pasada negra desplazada a los 8 vecinos se dibuja bajo el texto normal;
-/// el recorte se expande 1 px por lado para no cortar ese contorno.
-#[allow(clippy::too_many_arguments)]
-fn draw_game_title_text(
-    fb: &mut Framebuffer,
-    text: &TextRenderer,
-    x: i32,
-    y: i32,
-    max_w: i32,
-    label: &str,
-    color: Color,
-    now: Instant,
-    marquee_started: Option<Instant>,
-) {
-    let extra = TEXT_OUTLINE_PX;
-    let clip_x = x - extra;
-    let clip_w = max_w + 2 * extra;
-    let full_w = text.measure(TextStyle::Display, label);
-    if full_w > max_w {
-        let start = marquee_started.unwrap_or(now);
-        let elapsed = now.saturating_duration_since(start).as_millis() as i32;
-        let sep = "   ";
-        let sep_w = text.measure(TextStyle::Display, sep);
-        let cycle = (full_w + sep_w).max(1);
-        let pause_ms = 800i32;
-        let speed_px_per_s = 40i32;
-        let offset = if elapsed <= pause_ms {
-            0
-        } else {
-            ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle
-        };
-        let mut draw_x = x - (offset % cycle);
-        for _ in 0..2 {
-            for &(ox, oy) in &TEXT_OUTLINE_OFFSETS {
-                text.draw_clipped(
-                    fb,
-                    TextStyle::Display,
-                    draw_x + ox,
-                    y + oy,
-                    clip_x,
-                    clip_w,
-                    label,
-                    Color::BLACK,
-                );
-                text.draw_clipped(
-                    fb,
-                    TextStyle::Display,
-                    draw_x + full_w + ox,
-                    y + oy,
-                    clip_x,
-                    clip_w,
-                    sep,
-                    Color::BLACK,
-                );
-            }
-            text.draw_clipped_selected(
-                fb,
-                TextStyle::Display,
-                draw_x,
-                y,
-                clip_x,
-                clip_w,
-                label,
-                color,
-            );
-            text.draw_clipped_selected(
-                fb,
-                TextStyle::Display,
-                draw_x + full_w,
-                y,
-                clip_x,
-                clip_w,
-                sep,
-                color,
-            );
-            draw_x += cycle;
-            if draw_x >= clip_x + clip_w {
-                break;
-            }
-        }
-    } else {
-        for &(ox, oy) in &TEXT_OUTLINE_OFFSETS {
-            text.draw(fb, TextStyle::Display, x + ox, y + oy, label, Color::BLACK);
-        }
-        text.draw_selected(fb, TextStyle::Display, x, y, label, color);
-    }
 }
 
 fn game_list_content_top(layout: &Layout, text: &TextRenderer) -> i32 {
@@ -1409,27 +1322,26 @@ impl StatusSlots {
 }
 
 /// Tinta de cada icono de la cabecera, calculada una sola vez. El espaciado se
-/// mide desde estos límites y no desde la caja de 24×24 del bitmap.
+/// mide desde estos límites y no desde la caja de 24×24 del PNG: son los
+/// límites ajustados (*tight bounds*) de los píxeles no transparentes.
+/// El dibujo `draw_meta_icon_outlined` no aplica sombra interior, así que la
+/// tinta blanca visible coincide con la silueta alfa.
 fn wifi_ink() -> IconInk {
     static INK: OnceLock<IconInk> = OnceLock::new();
-    *INK.get_or_init(|| icon_ink(&ICON_WIFI_24))
+    *INK.get_or_init(|| rgba_alpha_ink(wifi_rgba()))
 }
 
 fn bluetooth_ink() -> IconInk {
     static INK: OnceLock<IconInk> = OnceLock::new();
-    *INK.get_or_init(|| icon_ink(&ICON_BLUETOOTH_24))
+    *INK.get_or_init(|| rgba_alpha_ink(bt_rgba()))
 }
 
-/// Blanco visible de cada icono tras la sombra interior. Es lo que se mide
-/// para separar elementos; la caja de `icon_ink()` sólo sirve para recortar.
 fn wifi_fill_ink() -> IconInk {
-    static INK: OnceLock<IconInk> = OnceLock::new();
-    *INK.get_or_init(|| icon_fill_ink(&ICON_WIFI_24))
+    wifi_ink()
 }
 
 fn bluetooth_fill_ink() -> IconInk {
-    static INK: OnceLock<IconInk> = OnceLock::new();
-    *INK.get_or_init(|| icon_fill_ink(&ICON_BLUETOOTH_24))
+    bluetooth_ink()
 }
 
 /// Texto del reloj que se va a pintar; la geometría y el dibujo deben usar el
@@ -4052,23 +3964,23 @@ mod tests {
         assert_eq!(
             wifi_ink(),
             IconInk {
-                left: 4,
-                top: 3,
-                right: 17,
-                bottom: 19
+                left: 1,
+                top: 4,
+                right: 22,
+                bottom: 20
             }
         );
         assert_eq!(
             bluetooth_ink(),
             IconInk {
-                left: 5,
-                top: 2,
-                right: 15,
+                left: 4,
+                top: 0,
+                right: 17,
                 bottom: 21
             }
         );
-        let _ = wifi_fill_ink(); // pixel-art wifi
-        let _ = bluetooth_fill_ink(); // pixel-art bt
+        assert_eq!(wifi_fill_ink(), wifi_ink());
+        assert_eq!(bluetooth_fill_ink(), bluetooth_ink());
 
         let mut status = PlatformSnapshot::mock();
         status.wifi = Some(true);
@@ -4094,6 +4006,13 @@ mod tests {
         let (wifi_l, _) = groups.get(1).copied().unwrap_or((0, 0));
         if groups.len() >= 4 {
             assert_eq!(width - 1 - groups[3].1, STATUS_RIGHT_MARGIN);
+            for pair in groups.windows(2) {
+                assert_eq!(
+                    pair[1].0 - pair[0].1 - 1,
+                    STATUS_GAP,
+                    "BT-Wi-Fi, Wi-Fi-reloj y reloj-batería must share the exact gap"
+                );
+            }
         }
         let title_clip = status_left_x(&text, width, &status, ClockVisibility::Shown);
         let _ = title_clip;
@@ -4313,7 +4232,7 @@ mod tests {
     }
 
     #[test]
-    fn game_title_strip_uppercases_and_adds_extra_outline() {
+    fn game_title_strip_uppercases_with_standard_outline() {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
         let background = Color::rgb(40, 40, 40);
@@ -4335,17 +4254,16 @@ mod tests {
             "the title strip must uppercase before measuring and drawing"
         );
 
-        // En la fila central de la `M`, el contorno extra deja 2 px negros
-        // consecutivos a la izquierda del primer píxel blanco del relleno.
+        // En la fila central de la `M`, el contorno estándar deja 1 px negro
+        // a la izquierda del primer píxel blanco del relleno.
         let y = layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET;
         let mid_y = y + text.line_height(TextStyle::Display) / 2;
         let px = |x: i32| upper.pixels()[(mid_y * 720 + x) as usize];
         let first_white = (0..layout.width)
             .find(|&x| px(x) == theme::HEADER.0)
             .expect("uppercase title fill");
-        assert_eq!(px(first_white - 1), Color::BLACK.0, "inner outline");
-        assert_eq!(px(first_white - 2), Color::BLACK.0, "extra outline");
-        assert_eq!(px(first_white - 3), background.0, "outline stops at 2 px");
+        assert_eq!(px(first_white - 1), Color::BLACK.0, "standard outline");
+        assert_eq!(px(first_white - 2), background.0, "outline stops at 1 px");
     }
 
     #[test]
