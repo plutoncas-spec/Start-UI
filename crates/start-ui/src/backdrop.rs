@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use image::ImageFormat;
 use start_gfx::{Color, Framebuffer};
@@ -212,7 +213,8 @@ struct Decoded {
     height: usize,
 }
 
-/// Carátula RGBA decodificada 1:1 (sin escalado), cacheada por ruta.
+/// Carátula RGBA cacheada por ruta: normalizada a 300x300 con la máscara
+/// de esquinas redondeadas aplicada sobre su canal alfa.
 #[derive(Debug, Clone)]
 pub struct CoverImage {
     pub width: u32,
@@ -244,13 +246,14 @@ impl CoverCache {
         self.image = None;
     }
 
-    /// Actualiza el slot si la ruta cambió. Decodifica RGBA 1:1; no escala.
+    /// Actualiza el slot si la ruta cambió. Decodifica, normaliza a 300x300
+    /// con Lanczos3 si hace falta y aplica la máscara de esquinas en caché.
     pub fn ensure(&mut self, path: Option<PathBuf>) {
         if self.path == path {
             return;
         }
         self.path = path.clone();
-        self.image = path.and_then(|p| decode_rgba(&p));
+        self.image = path.and_then(|p| decode_cover(&p));
     }
 }
 
@@ -290,6 +293,73 @@ fn decode_rgba(path: &Path) -> Option<CoverImage> {
         width,
         height,
         rgba: rgba.into_raw(),
+    })
+}
+
+/// Tamaño único de las portadas en pantalla y de la máscara de esquinas.
+pub(crate) const COVER_SIZE_PX: u32 = 300;
+
+static COVER_MASK_ALPHA: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// Canal alfa de `assets/cover_mask.png`, decodificado una sola vez. La
+/// silueta negra central es opaca y las esquinas exteriores transparentes;
+/// sólo se usa el alfa, nunca el RGB negro de la máscara.
+fn cover_mask_alpha() -> &'static [u8] {
+    COVER_MASK_ALPHA.get_or_init(|| {
+        let decoded = image::load_from_memory_with_format(
+            include_bytes!("../../../assets/cover_mask.png"),
+            ImageFormat::Png,
+        )
+        .ok()
+        .map(|img| {
+            if img.width() == COVER_SIZE_PX && img.height() == COVER_SIZE_PX {
+                img
+            } else {
+                img.resize_exact(
+                    COVER_SIZE_PX,
+                    COVER_SIZE_PX,
+                    image::imageops::FilterType::Lanczos3,
+                )
+            }
+            .into_rgba8()
+        });
+        decoded
+            .map(|rgba| rgba.pixels().map(|p| p[3]).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Multiplica el alfa de una portada `300x300` por el alfa de la máscara,
+/// sin tocar los canales RGB.
+fn apply_cover_mask(rgba: &mut [u8], mask_alpha: &[u8]) {
+    for (dst, &mask_a) in rgba.chunks_exact_mut(4).zip(mask_alpha.iter()) {
+        dst[3] = ((dst[3] as u16 * mask_a as u16) / 255) as u8;
+    }
+}
+
+/// Decodifica una portada, la normaliza a `300x300` con Lanczos3 si no mide
+/// ya eso y le aplica la máscara de esquinas redondeadas antes de cachearla.
+fn decode_cover(path: &Path) -> Option<CoverImage> {
+    let file = fs::File::open(path).ok()?;
+    let image = image::load(BufReader::new(file), ImageFormat::Png).ok()?;
+    let image = if image.width() == COVER_SIZE_PX && image.height() == COVER_SIZE_PX {
+        image
+    } else {
+        image.resize_exact(
+            COVER_SIZE_PX,
+            COVER_SIZE_PX,
+            image::imageops::FilterType::Lanczos3,
+        )
+    };
+    let mut rgba = image.into_rgba8().into_raw();
+    let mask = cover_mask_alpha();
+    if mask.len() == (COVER_SIZE_PX * COVER_SIZE_PX) as usize {
+        apply_cover_mask(&mut rgba, mask);
+    }
+    Some(CoverImage {
+        width: COVER_SIZE_PX,
+        height: COVER_SIZE_PX,
+        rgba,
     })
 }
 
@@ -503,5 +573,41 @@ mod tests {
             &out[first_content_y..first_content_y + 4],
             &[220, 10, 30, 255]
         );
+    }
+
+    #[test]
+    fn cover_mask_only_multiplies_alpha() {
+        let mask = cover_mask_alpha();
+        assert_eq!(mask.len(), (COVER_SIZE_PX * COVER_SIZE_PX) as usize);
+        let idx = |x: usize, y: usize| y * COVER_SIZE_PX as usize + x;
+        assert_eq!(mask[idx(0, 0)], 0, "corner must be transparent");
+        assert_eq!(mask[idx(299, 0)], 0, "corner must be transparent");
+        assert_eq!(mask[idx(0, 299)], 0, "corner must be transparent");
+        assert_eq!(mask[idx(299, 299)], 0, "corner must be transparent");
+        assert_eq!(mask[idx(150, 150)], 255, "centre must be opaque");
+
+        let mut rgba = vec![200u8, 30, 30, 255, 200, 30, 30, 128, 200, 30, 30, 255];
+        apply_cover_mask(&mut rgba, &[255, 128, 0]);
+        assert_eq!(
+            rgba,
+            vec![200, 30, 30, 255, 200, 30, 30, 64, 200, 30, 30, 0]
+        );
+    }
+
+    #[test]
+    fn decode_cover_normalizes_to_300_and_masks_corners() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.png");
+        let img = image::RgbaImage::from_pixel(100, 50, image::Rgba([200, 30, 30, 255]));
+        img.save(&path).unwrap();
+        let cover = decode_cover(&path).expect("300x300 masked cover");
+        assert_eq!(cover.width, COVER_SIZE_PX);
+        assert_eq!(cover.height, COVER_SIZE_PX);
+        let px = |x: usize, y: usize| {
+            let i = (y * COVER_SIZE_PX as usize + x) * 4;
+            &cover.rgba[i..i + 4]
+        };
+        assert_eq!(px(0, 0)[3], 0, "corner alpha masked out");
+        assert_eq!(px(150, 150), &[200, 30, 30, 255], "centre keeps RGB");
     }
 }
