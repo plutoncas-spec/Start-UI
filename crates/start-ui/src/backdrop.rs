@@ -4,13 +4,14 @@
 //! screen then copies that cached frame, so drawing stays allocation-free and
 //! cannot flicker. No per-system art is loaded or cached at all.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::OnceLock;
 use std::thread;
+use std::time::SystemTime;
 
 use image::ImageFormat;
 use start_gfx::{Color, Framebuffer};
@@ -242,11 +243,20 @@ enum CoverKey {
 /// portada no ha llegado, [`CoverCache::image`] devuelve `None` y la vista
 /// dibuja fondo/sombra sin la carátula. Llamar a [`CoverCache::poll`] una vez
 /// por frame incorpora los resultados ya listos del trabajador.
+///
+/// Las ausencias (`None`) solo se conservan mientras el juego sigue
+/// seleccionado: al volver a seleccionarlo se reintentan, y la invalidación
+/// por `mtime` de `.media/` permite recargar portadas nuevas o reemplazadas
+/// sin reiniciar.
 pub struct CoverCache {
     current: Option<CoverKey>,
-    /// Más reciente primero; incluye ausencias (`None`) para no rebuscar en disco.
+    /// Más reciente primero; incluye ausencias (`None`) solo hasta la
+    /// próxima reselección o invalidación de su carpeta `.media/`.
     entries: Vec<(CoverKey, Option<CoverImage>)>,
     pending: HashSet<CoverKey>,
+    /// Último `mtime` visto por carpeta `.media/`; ver
+    /// [`CoverCache::invalidate_changed_media_dirs`].
+    media_mtimes: HashMap<PathBuf, SystemTime>,
     request_tx: Option<Sender<CoverKey>>,
     result_rx: Option<Receiver<(CoverKey, Option<CoverImage>)>>,
 }
@@ -257,6 +267,7 @@ impl CoverCache {
             current: None,
             entries: Vec::new(),
             pending: HashSet::new(),
+            media_mtimes: HashMap::new(),
             request_tx: None,
             result_rx: None,
         }
@@ -292,24 +303,17 @@ impl CoverCache {
     }
 
     /// Marca `rom` como selección actual y la solicita al trabajador si falta.
+    ///
+    /// Una ausencia cacheada solo se respeta mientras ese juego sigue
+    /// seleccionado: al volver a seleccionarlo (o tras `clear()`) se descarta
+    /// y se reintenta en segundo plano por si la portada ya existe en disco.
     pub fn ensure_rom(&mut self, rom: Option<&Path>) {
-        self.poll();
-        let key = rom.map(|path| CoverKey::Rom(path.to_path_buf()));
-        if self.current == key {
-            if let Some(key) = key {
-                self.touch(&key);
-            }
-            return;
-        }
-        self.current = key.clone();
-        if let Some(key) = key {
-            if !self.touch(&key) {
-                self.request_one(key);
-            }
-        }
+        self.select_key(rom.map(|path| CoverKey::Rom(path.to_path_buf())));
     }
 
     /// Precarga portadas vecinas en segundo plano, en el orden dado.
+    /// Las ausencias vecinas también se reintentan en cada cambio de
+    /// selección que las vuelve a pedir.
     pub fn prefetch_roms(&mut self, roms: &[PathBuf]) {
         self.poll();
         for rom in roms {
@@ -319,20 +323,76 @@ impl CoverCache {
 
     /// Compatibilidad: selecciona directamente una ruta de portada ya resuelta.
     pub fn ensure(&mut self, path: Option<PathBuf>) {
+        self.select_key(path.map(CoverKey::Cover));
+    }
+
+    fn select_key(&mut self, key: Option<CoverKey>) {
         self.poll();
-        let key = path.map(CoverKey::Cover);
-        if self.current == key {
-            if let Some(key) = key {
+        let changed = self.current != key;
+        self.current = key.clone();
+        let Some(key) = key else {
+            return;
+        };
+        match self.entries.iter().position(|(k, _)| k == &key) {
+            Some(pos) if self.entries[pos].1.is_some() => {
                 self.touch(&key);
             }
-            return;
-        }
-        self.current = key.clone();
-        if let Some(key) = key {
-            if !self.touch(&key) {
+            Some(pos) => {
+                if changed {
+                    // Reselección tras otra selección o ruta: la ausencia
+                    // deja de ser permanente y se reintenta en segundo plano.
+                    self.entries.remove(pos);
+                    self.request_one(key);
+                }
+            }
+            None => {
                 self.request_one(key);
             }
         }
+    }
+
+    /// Invalidación ligera por `mtime` de las carpetas `.media/` de `roms`.
+    ///
+    /// Pensada para llamarse solo al cambiar de selección o de ruta (nunca
+    /// por frame): si la carpeta de un juego cambió desde la última
+    /// comprobación, se purgan sus entradas LRU —y las marcas en vuelo— para
+    /// que la siguiente petición recargue cualquier portada nueva o
+    /// reemplazada. Si la carpeta no existe, se olvida su `mtime` y se purgan
+    /// igualmente sus entradas.
+    pub fn invalidate_changed_media_dirs(&mut self, roms: &[PathBuf]) {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for rom in roms {
+            if let Some(dir) = media_dir_for_rom(rom) {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        for dir in dirs {
+            match fs::metadata(&dir).and_then(|meta| meta.modified()) {
+                Ok(modified) => {
+                    let changed = self
+                        .media_mtimes
+                        .get(&dir)
+                        .map(|seen| *seen != modified)
+                        .unwrap_or(false);
+                    if changed {
+                        self.purge_media_dir(&dir);
+                    }
+                    self.media_mtimes.insert(dir, modified);
+                }
+                Err(_) => {
+                    self.media_mtimes.remove(&dir);
+                    self.purge_media_dir(&dir);
+                }
+            }
+        }
+    }
+
+    fn purge_media_dir(&mut self, dir: &Path) {
+        self.entries
+            .retain(|(key, _)| !entry_in_media_dir(key, dir));
+        self.pending.retain(|key| !entry_in_media_dir(key, dir));
     }
 
     fn touch(&mut self, key: &CoverKey) -> bool {
@@ -353,8 +413,15 @@ impl CoverCache {
     }
 
     fn request_one(&mut self, key: CoverKey) {
-        let cached = self.entries.iter().any(|(k, _)| k == &key);
-        if cached || !self.pending.insert(key.clone()) {
+        // Una ausencia cacheada nunca bloquea un nuevo intento explícito:
+        // se descarta y se vuelve a buscar en disco en segundo plano.
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            if self.entries[pos].1.is_some() {
+                return;
+            }
+            self.entries.remove(pos);
+        }
+        if !self.pending.insert(key.clone()) {
             return;
         }
         self.spawn_worker();
@@ -389,6 +456,17 @@ impl CoverCache {
         });
         self.request_tx = Some(request_tx);
         self.result_rx = Some(result_rx);
+    }
+}
+
+fn media_dir_for_rom(rom: &Path) -> Option<PathBuf> {
+    rom.parent().map(|dir| dir.join(".media"))
+}
+
+fn entry_in_media_dir(key: &CoverKey, dir: &Path) -> bool {
+    match key {
+        CoverKey::Rom(rom) => media_dir_for_rom(rom).as_deref() == Some(dir),
+        CoverKey::Cover(path) => path.parent() == Some(dir),
     }
 }
 
@@ -932,6 +1010,94 @@ mod tests {
         assert!(
             cache.entries.iter().all(|(_, image)| image.is_some()),
             "selection and neighbours must all be cached processed"
+        );
+    }
+
+    fn poll_until<F: Fn(&CoverCache) -> bool>(cache: &mut CoverCache, condition: F) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cache.poll();
+            if condition(cache) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn center_rgba(image: &CoverImage) -> [u8; 4] {
+        let i = (150 * COVER_SIZE_PX as usize + 150) * 4;
+        image.rgba[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn cover_cache_missing_cover_is_retried_after_reselection() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom_dir = dir.path().join("game");
+        fs::create_dir_all(&rom_dir).unwrap();
+        let rom = rom_dir.join("game.rom");
+
+        let mut cache = CoverCache::none();
+        cache.ensure_rom(Some(&rom));
+        poll_until(&mut cache, |cache| {
+            cache
+                .entries
+                .iter()
+                .any(|(key, image)| key == &CoverKey::Rom(rom.clone()) && image.is_none())
+        });
+        assert!(cache.image().is_none(), "cover starts missing");
+
+        // La portada aparece despues; seguir con el mismo juego no rebusca.
+        temp_rom_with_cover(dir.path(), "game");
+        cache.ensure_rom(Some(&rom));
+        cache.poll();
+        assert!(
+            cache.image().is_none(),
+            "same selection keeps the negative entry until reselection"
+        );
+
+        // Al volver a seleccionarlo (current limpio de por medio) se reintenta.
+        cache.clear();
+        cache.ensure_rom(Some(&rom));
+        poll_until(&mut cache, |cache| cache.image().is_some());
+        let image = cache.image().expect("cover loaded after reselection");
+        assert_eq!(center_rgba(image), [200, 30, 30, 255]);
+    }
+
+    #[test]
+    fn cover_cache_invalidates_when_media_dir_mtime_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom = temp_rom_with_cover(dir.path(), "game");
+        let media = dir.path().join("game").join(".media");
+
+        let mut cache = CoverCache::none();
+        cache.ensure_rom(Some(&rom));
+        poll_until(&mut cache, |cache| cache.image().is_some());
+        assert_eq!(center_rgba(cache.image().unwrap()), [200, 30, 30, 255]);
+
+        // Sin cambios en disco la entrada permanece.
+        cache.invalidate_changed_media_dirs(std::slice::from_ref(&rom));
+        assert!(cache.image().is_some(), "unchanged mtime keeps the entry");
+
+        // Portada reemplazada (nombre temporal + rename, como al copiar por
+        // SFTP): el `mtime` del directorio cambia y la entrada se purga.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let green = image::RgbaImage::from_pixel(20, 10, image::Rgba([0, 200, 0, 255]));
+        let tmp_cover = media.join(".tmp.png");
+        green.save(&tmp_cover).unwrap();
+        fs::rename(&tmp_cover, media.join("game.png")).unwrap();
+
+        cache.invalidate_changed_media_dirs(std::slice::from_ref(&rom));
+        assert!(
+            cache.image().is_none(),
+            "changed media dir must invalidate the cached cover"
+        );
+
+        cache.ensure_rom(Some(&rom));
+        poll_until(&mut cache, |cache| cache.image().is_some());
+        assert_eq!(
+            center_rgba(cache.image().unwrap()),
+            [0, 200, 0, 255],
+            "replaced cover must be reloaded and re-masked"
         );
     }
 

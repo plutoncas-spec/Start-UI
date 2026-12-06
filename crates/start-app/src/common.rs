@@ -431,6 +431,11 @@ impl Session {
             _ => self.cover_cache.clear(),
         }
 
+        // Solo al cambiar de selección o de ruta (la clave ya cambió arriba):
+        // si el `mtime` de alguna `.media/` cambió, se purgean sus entradas
+        // para recargar portadas nuevas o reemplazadas sin reiniciar.
+        self.cover_cache.invalidate_changed_media_dirs(&roms);
+
         if let Some((first, neighbors)) = roms.split_first() {
             // La selección va primero en la cola FIFO del trabajador; sus
             // vecinas (`+1`, `-1`, `+2`) se solicitan después, como prefetch.
