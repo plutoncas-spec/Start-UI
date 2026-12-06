@@ -11,7 +11,8 @@ use start_core::{
 use start_gfx::{
     draw_icon_24_styled, draw_rgba_icon, icon_fill_ink, icon_ink, rgba_icon, Color, Framebuffer,
     IconInk, Rect, TextRenderer, TextStyle, TileIcon, ICON_BLUETOOTH_24, ICON_BT_PNG, ICON_LOCK_24,
-    ICON_TILE_SIZE, ICON_WIFI_24, ICON_WIFI_PNG, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
+    ICON_TILE_SIZE, ICON_WIFI_24, ICON_WIFI_PNG, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_OFFSETS,
+    TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
@@ -1223,7 +1224,7 @@ fn is_game_list_route(route: Route) -> bool {
 }
 
 /// Desplazamiento vertical del título respecto a la cabecera (px).
-const GAME_TITLE_STRIP_TOP_OFFSET: i32 = 8;
+const GAME_TITLE_STRIP_TOP_OFFSET: i32 = 13;
 
 /// Franja debajo de la cabecera: título del juego seleccionado (32 px, 1 línea, marquee).
 fn draw_game_title_strip(
@@ -1234,25 +1235,112 @@ fn draw_game_title_strip(
     layout: &Layout,
     now: Instant,
 ) {
-    let title = selected_game_header_title(state, catalog);
+    // Mayúsculas antes de medir/dibujar: el recorte y el marquee usan el ancho real.
+    let title = selected_game_header_title(state, catalog).to_uppercase();
     let x = layout.list.x;
     let y = layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET;
     // Título plano (sin caja de fondo): izquierdo=card.x, derecho=cover_rect.right().
     let max_w = (layout.width - theme::PAD - x).max(0);
-    draw_list_text(
+    draw_game_title_text(
         fb,
         text,
-        TextStyle::Display,
         x,
         y,
         max_w,
-        title,
+        &title,
         theme::HEADER,
-        true,
         now,
         state.marquee_started,
-        x,
     );
+}
+
+/// Título de juego con 1 px extra de contorno negro opaco (2 px total, solo aquí).
+/// La pasada negra desplazada a los 8 vecinos se dibuja bajo el texto normal;
+/// el recorte se expande 1 px por lado para no cortar ese contorno.
+#[allow(clippy::too_many_arguments)]
+fn draw_game_title_text(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    label: &str,
+    color: Color,
+    now: Instant,
+    marquee_started: Option<Instant>,
+) {
+    let extra = TEXT_OUTLINE_PX;
+    let clip_x = x - extra;
+    let clip_w = max_w + 2 * extra;
+    let full_w = text.measure(TextStyle::Display, label);
+    if full_w > max_w {
+        let start = marquee_started.unwrap_or(now);
+        let elapsed = now.saturating_duration_since(start).as_millis() as i32;
+        let sep = "   ";
+        let sep_w = text.measure(TextStyle::Display, sep);
+        let cycle = (full_w + sep_w).max(1);
+        let pause_ms = 800i32;
+        let speed_px_per_s = 40i32;
+        let offset = if elapsed <= pause_ms {
+            0
+        } else {
+            ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle
+        };
+        let mut draw_x = x - (offset % cycle);
+        for _ in 0..2 {
+            for &(ox, oy) in &TEXT_OUTLINE_OFFSETS {
+                text.draw_clipped(
+                    fb,
+                    TextStyle::Display,
+                    draw_x + ox,
+                    y + oy,
+                    clip_x,
+                    clip_w,
+                    label,
+                    Color::BLACK,
+                );
+                text.draw_clipped(
+                    fb,
+                    TextStyle::Display,
+                    draw_x + full_w + ox,
+                    y + oy,
+                    clip_x,
+                    clip_w,
+                    sep,
+                    Color::BLACK,
+                );
+            }
+            text.draw_clipped_selected(
+                fb,
+                TextStyle::Display,
+                draw_x,
+                y,
+                clip_x,
+                clip_w,
+                label,
+                color,
+            );
+            text.draw_clipped_selected(
+                fb,
+                TextStyle::Display,
+                draw_x + full_w,
+                y,
+                clip_x,
+                clip_w,
+                sep,
+                color,
+            );
+            draw_x += cycle;
+            if draw_x >= clip_x + clip_w {
+                break;
+            }
+        }
+    } else {
+        for &(ox, oy) in &TEXT_OUTLINE_OFFSETS {
+            text.draw(fb, TextStyle::Display, x + ox, y + oy, label, Color::BLACK);
+        }
+        text.draw_selected(fb, TextStyle::Display, x, y, label, color);
+    }
 }
 
 fn game_list_content_top(layout: &Layout, text: &TextRenderer) -> i32 {
@@ -4222,6 +4310,42 @@ mod tests {
                 .any(|y| fb.pixels()[(y * 720 + x) as usize] != Color::BLACK.0)
         });
         assert!(has_card_ink, "metadata card must be drawn in games view");
+    }
+
+    #[test]
+    fn game_title_strip_uppercases_and_adds_extra_outline() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let background = Color::rgb(40, 40, 40);
+        let render_title = |game_name: &str| {
+            let mut catalog = catalog_with_system("Game Boy Advance");
+            catalog.systems[0].games[0].name = game_name.into();
+            let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+            state.route = Route::Games;
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(background);
+            draw_game_title_strip(&mut fb, &text, &state, &catalog, &layout, Instant::now());
+            fb
+        };
+        let lower = render_title("metroid zero");
+        let upper = render_title("METROID ZERO");
+        assert_eq!(
+            lower.pixels(),
+            upper.pixels(),
+            "the title strip must uppercase before measuring and drawing"
+        );
+
+        // En la fila central de la `M`, el contorno extra deja 2 px negros
+        // consecutivos a la izquierda del primer píxel blanco del relleno.
+        let y = layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET;
+        let mid_y = y + text.line_height(TextStyle::Display) / 2;
+        let px = |x: i32| upper.pixels()[(mid_y * 720 + x) as usize];
+        let first_white = (0..layout.width)
+            .find(|&x| px(x) == theme::HEADER.0)
+            .expect("uppercase title fill");
+        assert_eq!(px(first_white - 1), Color::BLACK.0, "inner outline");
+        assert_eq!(px(first_white - 2), Color::BLACK.0, "extra outline");
+        assert_eq!(px(first_white - 3), background.0, "outline stops at 2 px");
     }
 
     #[test]
