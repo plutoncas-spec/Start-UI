@@ -64,6 +64,8 @@ pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 pub const GAMES_LIST_GAP: i32 = 24;
 /// Ancho fijo de la tarjeta de metadatos (`TARJETA` + `CONTADOR`).
 const GAME_META_CARD_WIDTH_PX: i32 = 350;
+/// Separación vertical entre `TARJETA` y `CONTADOR`.
+const GAME_CARDS_GAP_PX: i32 = 10;
 /// Altura del contador de posición (`1 / N` + `▲▼`) sobre la barra inferior.
 const GAME_POSITION_COUNTER_HEIGHT: i32 = 44;
 /// Alto de triángulos pixel-art `▲/▼`.
@@ -2641,9 +2643,7 @@ fn draw_pixel_triangle_down(fb: &mut Framebuffer, cx: i32, top_y: i32, height: i
 fn draw_game_position_counter(
     fb: &mut Framebuffer,
     text: &TextRenderer,
-    layout: &Layout,
     card: Rect,
-    cover_rect: Option<Rect>,
     selected: usize,
     total: usize,
 ) {
@@ -2653,12 +2653,8 @@ fn draw_game_position_counter(
     let panel_h = GAME_POSITION_COUNTER_HEIGHT;
     let panel_x = card.x;
     let panel_w = card.w;
-    // Mismo x/w que TARJETA; borde inferior = portada.bottom.
-    let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
-    let cover_bottom = cover_rect
-        .map(|r| r.bottom())
-        .unwrap_or(badge_top - COVER_MEDALLONES_GAP_PX);
-    let panel_y = cover_bottom - panel_h;
+    // Mismo x/w que TARJETA; 10 px de separación vertical con TARJETA.
+    let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
     draw_chamfered_panel(fb, panel_x, panel_y, panel_w, panel_h, 160);
 
     let mut label = StackBuf::<16>::new();
@@ -2846,14 +2842,17 @@ fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
     // Compacta: 4 filas + padding simétrico, sin espacio vacío inferior.
     let content_h = 4 * row_h + 3 * row_gap;
     let h = (content_h + 2 * pad_y).max(24);
-    let y = if let Some(r) = cover_rect {
-        r.y
-    } else {
-        let nominal_h = 300;
-        cover_bottom_y(layout, nominal_h)
-    };
     let x = layout.list.x;
     let w = GAME_META_CARD_WIDTH_PX;
+    // Centra el grupo TARJETA + CONTADOR verticalmente sobre la portada.
+    let (cover_top, cover_h) = if let Some(r) = cover_rect {
+        (r.y, r.h)
+    } else {
+        let nominal_h = 300;
+        (cover_bottom_y(layout, nominal_h), nominal_h)
+    };
+    let group_h = h + GAME_CARDS_GAP_PX + GAME_POSITION_COUNTER_HEIGHT;
+    let y = cover_top + (cover_h - group_h) / 2;
     Rect::new(x, y, w, h)
 }
 
@@ -2916,15 +2915,7 @@ fn draw_favorites_screen(
             now,
             state.marquee_started,
         );
-        draw_game_position_counter(
-            fb,
-            text,
-            layout,
-            card,
-            cover_rect,
-            state.favorite_sel,
-            favorites.len(),
-        );
+        draw_game_position_counter(fb, text, card, state.favorite_sel, favorites.len());
     }
 }
 
@@ -2983,15 +2974,7 @@ fn draw_recent_screen(
             now,
             state.marquee_started,
         );
-        draw_game_position_counter(
-            fb,
-            text,
-            layout,
-            card,
-            cover_rect,
-            state.recent_sel,
-            recents.len(),
-        );
+        draw_game_position_counter(fb, text, card, state.recent_sel, recents.len());
     }
 }
 fn draw_wifi_screen(
@@ -3455,15 +3438,7 @@ fn draw_games_screen(
             now,
             state.marquee_started,
         );
-        draw_game_position_counter(
-            fb,
-            text,
-            layout,
-            card,
-            cover_rect,
-            state.game_sel,
-            games.len(),
-        );
+        draw_game_position_counter(fb, text, card, state.game_sel, games.len());
     }
 }
 
@@ -3531,7 +3506,7 @@ fn draw_all_games_screen(
             now,
             state.marquee_started,
         );
-        draw_game_position_counter(fb, text, layout, card, cover_rect, state.allgame_sel, total);
+        draw_game_position_counter(fb, text, card, state.allgame_sel, total);
     }
 }
 
