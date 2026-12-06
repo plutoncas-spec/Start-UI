@@ -2338,7 +2338,7 @@ fn draw_customize_screen(
 ///  1. extrae SOLO `rect` del framebuffer ya dibujado (`0x00RRGGBB`, acotado);
 ///  2. downsample box a 1/4 escala; `radius` = box blur separable en escala reducida (2 pasadas);
 ///  3. bilinear smooth upscale; compone `tint_rgba`; recorta con la cobertura
-///     SDF suavizada `CARD_CORNER_RADIUS_PX` y borde suave de 1 px.
+///     SDF suavizada `CARD_CORNER_RADIUS_PX`, sin borde exterior.
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
@@ -2406,7 +2406,6 @@ pub(crate) fn draw_blurred_card_bg(
     };
 
     canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &rgba);
-    draw_smooth_round_rect_border(canvas, rect, CARD_CORNER_RADIUS_PX);
 }
 
 /// Marco con un bloque de chaflán por esquina: contorno negro al 50 % y relleno
@@ -2524,37 +2523,6 @@ fn rounded_rect_sdf(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
 /// Cobertura anti-aliasing `0..1` del rectángulo redondeado para un píxel.
 fn rounded_rect_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
     (0.5 - rounded_rect_sdf(x, y, rect, radius)).clamp(0.0, 1.0)
-}
-
-/// Cobertura `0..1` de la banda de borde de 1 px (`SDF` en `[-1, 0]` suavizada).
-fn rounded_rect_border_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
-    let dist = rounded_rect_sdf(x, y, rect, radius);
-    let outer = (0.5 - dist).clamp(0.0, 1.0);
-    let inner = (0.5 - (dist + 1.0)).clamp(0.0, 1.0);
-    (outer - inner).clamp(0.0, 1.0)
-}
-
-/// Borde suave de 1 px alrededor de la tarjeta, con cobertura SDF por píxel.
-fn draw_smooth_round_rect_border(fb: &mut Framebuffer, rect: Rect, radius: f32) {
-    for y in rect.y.saturating_sub(1)..rect.bottom().saturating_add(1) {
-        for x in rect.x.saturating_sub(1)..rect.right().saturating_add(1) {
-            let lx = x - rect.x;
-            let ly = y - rect.y;
-            if (2..rect.w.saturating_sub(2)).contains(&lx)
-                && (2..rect.h.saturating_sub(2)).contains(&ly)
-            {
-                continue;
-            }
-            let coverage = rounded_rect_border_coverage(x, y, rect, radius);
-            if coverage <= 0.0 {
-                continue;
-            }
-            let alpha = (128.0 * coverage).round() as u8;
-            if alpha > 0 {
-                fb.fill_rect_alpha(Rect::new(x, y, 1, 1), Color::BLACK, alpha);
-            }
-        }
-    }
 }
 
 fn extract_u32_region(canvas: &Framebuffer, work: Rect) -> Vec<u32> {
@@ -4782,14 +4750,6 @@ mod tests {
             arc,
             rounded_rect_coverage(rect.x + 3, rect.y + 4, rect, 14.0)
         );
-
-        // Banda de borde de 1 px: plena en el borde recto, parcial en el arco.
-        assert_eq!(
-            rounded_rect_border_coverage(rect.x + rect.w / 2, rect.y, rect, 14.0),
-            1.0
-        );
-        let arc_border = rounded_rect_border_coverage(rect.x + 4, rect.y + 3, rect, 14.0);
-        assert!(arc_border > 0.0 && arc_border < 1.0);
 
         // Radio `14.0` también válido en la tarjeta baja `340×44`.
         let counter = Rect::new(10, 20, 340, 44);
