@@ -1363,18 +1363,8 @@ pub(crate) const HEADER_LINE_Y: i32 = 8;
 const STATUS_GAP: i32 = 20;
 /// Right margin reserved for the cluster inside the 240 px status cell.
 const STATUS_RIGHT_MARGIN: i32 = 20;
-/// Compact 18x10 cell body at 2 px per cell: three 8 px digits plus 6 px of
-/// margin on each side. Its height is the same as the `1 GAMES` counter.
-const BATTERY_BODY_WIDTH: i32 = 36;
-/// Terminal from `assets/bateria.png`: a 1x4 cell (2x8 px) white tab centred on
-/// the left edge. It is exactly one frame thick and two fifths of the body
-/// height, attached to a straight casing with 3 cells of shoulder above and
-/// below. No steps are cut into the body.
-const BATTERY_TERMINAL_WIDTH: i32 = 2;
-const BATTERY_TERMINAL_HEIGHT: i32 = 8;
-/// Exact flat colours used by the level bar (no blending, no antialiasing).
-const BATTERY_CHARGING: Color = Color::rgb(61, 220, 132);
-const BATTERY_LOW: Color = Color::rgb(255, 82, 82);
+/// Icono nativo de batería de la cabecera: PNG `24x24`, dibujado `1:1`.
+const BATTERY_ICON_SIZE_PX: i32 = 24;
 /// Exact 12x12 reference matrix: one character = one solid 3x3 px block.
 const KEY_BADGE: [&str; 12] = [
     "....####....",
@@ -1399,17 +1389,6 @@ fn header_styles(state: &AppState) -> (TextStyle, TextStyle) {
     } else {
         (TextStyle::Title, TextStyle::Body)
     }
-}
-
-fn battery_body_height(text: &TextRenderer) -> i32 {
-    text.line_height(TextStyle::Small) + 2 * GAMES_BADGE_PAD_Y
-}
-
-/// Full width of the battery cluster, including the terminal and the 2 px
-/// black silhouette on both horizontal ends.
-#[allow(dead_code)]
-fn battery_cluster_width() -> i32 {
-    BATTERY_BODY_WIDTH + BATTERY_TERMINAL_WIDTH + 2 * TEXT_OUTLINE_PX
 }
 
 /// Elementos visibles de la casilla derecha. Wi-Fi y Bluetooth se omiten por
@@ -1482,7 +1461,7 @@ fn clock_ink_bounds(text: &TextRenderer, time: &str) -> (i32, i32) {
 /// modo que todos los huecos son exactamente `STATUS_GAP`.
 #[derive(Debug, Clone, Copy)]
 struct StatusGeometry {
-    body_x: i32,
+    battery_x: i32,
     clock_x: Option<i32>,
     wifi_x: Option<i32>,
     bluetooth_x: Option<i32>,
@@ -1498,10 +1477,11 @@ fn status_geometry(
     let slots = StatusSlots::new(status, clock);
     // La batería queda anclada al borde derecho de la casilla de 240 px con
     // `STATUS_RIGHT_MARGIN` de blanco; el resto se apila hacia la izquierda.
+    // El anclaje se mide sobre la tinta blanca del PNG, igual que Wi-Fi/BT.
     let white_right = width - STATUS_RIGHT_MARGIN - 1;
-    let body_x = white_right - (BATTERY_BODY_WIDTH - 1);
-    // La batería pinta su terminal blanco desde `body_x - BATTERY_TERMINAL_WIDTH`.
-    let mut cursor = body_x - BATTERY_TERMINAL_WIDTH;
+    let battery_fill = BatteryIconKind::from_status(status).fill_ink();
+    let battery_x = white_right - battery_fill.right;
+    let mut cursor = battery_x + battery_fill.left;
 
     let mut time = StackBuf::<8>::new();
     let clock_x = if slots.clock {
@@ -1540,7 +1520,7 @@ fn status_geometry(
     };
 
     StatusGeometry {
-        body_x,
+        battery_x,
         clock_x,
         wifi_x,
         bluetooth_x,
@@ -1738,6 +1718,125 @@ fn core_rgba() -> &'static start_gfx::RgbaIcon {
     CORE_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/core.png")))
 }
 
+static BATTERY_CHARGING_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static BATTERY_LOW_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static BATTERY_MEDIUM_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static BATTERY_FULL_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static BATTERY_CHARGING_FILL_INK: OnceLock<IconInk> = OnceLock::new();
+static BATTERY_LOW_FILL_INK: OnceLock<IconInk> = OnceLock::new();
+static BATTERY_MEDIUM_FILL_INK: OnceLock<IconInk> = OnceLock::new();
+static BATTERY_FULL_FILL_INK: OnceLock<IconInk> = OnceLock::new();
+
+fn battery_charging_rgba() -> &'static start_gfx::RgbaIcon {
+    BATTERY_CHARGING_RGBA.get_or_init(|| {
+        rgba_icon(include_bytes!(
+            "../../../assets/pixel icons/Battery_Charging.png"
+        ))
+    })
+}
+fn battery_low_rgba() -> &'static start_gfx::RgbaIcon {
+    BATTERY_LOW_RGBA.get_or_init(|| {
+        rgba_icon(include_bytes!(
+            "../../../assets/pixel icons/battery-low.png"
+        ))
+    })
+}
+fn battery_medium_rgba() -> &'static start_gfx::RgbaIcon {
+    BATTERY_MEDIUM_RGBA.get_or_init(|| {
+        rgba_icon(include_bytes!(
+            "../../../assets/pixel icons/battery-medium.png"
+        ))
+    })
+}
+fn battery_full_rgba() -> &'static start_gfx::RgbaIcon {
+    BATTERY_FULL_RGBA.get_or_init(|| {
+        rgba_icon(include_bytes!(
+            "../../../assets/pixel icons/battery-full.png"
+        ))
+    })
+}
+
+/// Tinta blanca visible de un PNG RGBA: límites de los píxeles con alfa.
+fn rgba_alpha_ink(icon: &start_gfx::RgbaIcon) -> IconInk {
+    let w = (icon.width as i32).max(1);
+    let h = (icon.height as i32).max(1);
+    let mut ink = IconInk {
+        left: w,
+        top: h,
+        right: -1,
+        bottom: -1,
+    };
+    for sy in 0..h {
+        for sx in 0..w {
+            let idx = ((sy * w + sx) * 4 + 3) as usize;
+            if icon.rgba.get(idx).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            ink.left = ink.left.min(sx);
+            ink.right = ink.right.max(sx);
+            ink.top = ink.top.min(sy);
+            ink.bottom = ink.bottom.max(sy);
+        }
+    }
+    if ink.is_empty() {
+        IconInk {
+            left: 0,
+            top: 0,
+            right: w - 1,
+            bottom: h - 1,
+        }
+    } else {
+        ink
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatteryIconKind {
+    Charging,
+    Low,
+    Medium,
+    Full,
+}
+
+impl BatteryIconKind {
+    fn from_status(status: &PlatformSnapshot) -> Self {
+        if status.charging {
+            Self::Charging
+        } else {
+            match status.battery_percent {
+                Some(percent) if percent <= 25 => Self::Low,
+                Some(percent) if percent >= 75 => Self::Full,
+                // Sin porcentaje conocido, el icono intermedio es el neutro.
+                _ => Self::Medium,
+            }
+        }
+    }
+
+    fn icon(self) -> &'static start_gfx::RgbaIcon {
+        match self {
+            Self::Charging => battery_charging_rgba(),
+            Self::Low => battery_low_rgba(),
+            Self::Medium => battery_medium_rgba(),
+            Self::Full => battery_full_rgba(),
+        }
+    }
+
+    fn fill_ink(self) -> IconInk {
+        match self {
+            Self::Charging => {
+                *BATTERY_CHARGING_FILL_INK.get_or_init(|| rgba_alpha_ink(battery_charging_rgba()))
+            }
+            Self::Low => *BATTERY_LOW_FILL_INK.get_or_init(|| rgba_alpha_ink(battery_low_rgba())),
+            Self::Medium => {
+                *BATTERY_MEDIUM_FILL_INK.get_or_init(|| rgba_alpha_ink(battery_medium_rgba()))
+            }
+            Self::Full => {
+                *BATTERY_FULL_FILL_INK.get_or_init(|| rgba_alpha_ink(battery_full_rgba()))
+            }
+        }
+    }
+}
+
 /// Fila de metadato de tarjeta: `[icono 24x24] + gap + texto`.
 /// Infra de Fase 1; el dibujo de la tarjeta se conecta en fases posteriores.
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -1764,7 +1863,7 @@ fn draw_status(
     fb: &mut Framebuffer,
     text: &TextRenderer,
     status: &PlatformSnapshot,
-    battery_percentage: BatteryPercentage,
+    _battery_percentage: BatteryPercentage,
     clock: ClockVisibility,
 ) {
     let line_y = HEADER_LINE_Y;
@@ -1790,212 +1889,24 @@ fn draw_status(
     // seleccionado y la batería. Los inactivos no se dibujan ni ocupan sitio.
     let icon_y = status_icon_y(text, line_y);
     if let Some(wifi_x) = geom.wifi_x {
-        draw_rgba_icon(fb, wifi_x, icon_y, wifi_rgba(), theme::SELECTED);
+        draw_meta_icon_outlined(fb, wifi_x, icon_y, wifi_rgba(), theme::SELECTED);
     }
     if let Some(bt_x) = geom.bluetooth_x {
-        draw_rgba_icon(fb, bt_x, icon_y, bt_rgba(), theme::SELECTED);
+        draw_meta_icon_outlined(fb, bt_x, icon_y, bt_rgba(), theme::SELECTED);
     }
 
-    let body_h = battery_body_height(text);
-    let body_y = line_y + (text.line_height(TextStyle::Body) - body_h) / 2;
-    draw_battery(
-        fb,
-        text,
-        geom.body_x,
-        body_y,
-        status.battery_percent,
-        status.charging,
-        battery_percentage,
+    // Batería PNG nativa 24x24, misma línea y contorno 1 px que Wi-Fi/BT.
+    debug_assert_eq!(
+        BatteryIconKind::from_status(status).icon().width as i32,
+        BATTERY_ICON_SIZE_PX
     );
-}
-
-/// Pixel-art battery with the terminal on the left. `x, y` is the top-left of
-/// the chamfered body; the total body size does not change. The silhouette is
-/// made of three concentric 1 px layers:
-///
-/// 1. opaque black outline outside the body and terminal;
-/// 2. opaque white frame just inside that outline, including the filled
-///    terminal tab on the left;
-/// 3. opaque black gap inside the white frame, surrounding the charge well.
-///
-/// The level drains left to right: the remaining charge stays flush against
-/// the inner right edge. The optional 8 px integer stays pure black.
-/// Carcasa, pozo y nivel con capas pixel a pixel de 1 px.
-/// El color de nivel y el del pozo se pasan como parámetros.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_battery_body(
-    fb: &mut Framebuffer,
-    x: i32,
-    y: i32,
-    body_w: i32,
-    body_h: i32,
-    terminal_w: i32,
-    terminal_h: i32,
-    percent: Option<u8>,
-    level_color: Color,
-    empty_color: Color,
-) {
-    let chamfer = GAMES_BADGE_BLOCK.min(body_w / 2).min(body_h / 2);
-    let terminal_top = ((body_h - terminal_h) / 2).max(0);
-    let in_body = |dx: i32, dy: i32| {
-        (0..body_w).contains(&dx)
-            && (0..body_h).contains(&dy)
-            && !((dx < chamfer || dx >= body_w - chamfer)
-                && (dy < chamfer || dy >= body_h - chamfer))
-    };
-    let in_terminal = |dx: i32, dy: i32| {
-        dx >= -terminal_w && dx < 0 && dy >= terminal_top && dy < terminal_top + terminal_h
-    };
-    let filled = |dx: i32, dy: i32| in_body(dx, dy) || in_terminal(dx, dy);
-    // Marco blanco de 1 px: perímetro pixel a pixel del cuerpo. Usar sólo la
-    // silueta del cuerpo hace que la columna izquierda siga siendo marco
-    // también donde se une al borne.
-    let is_frame = |dx: i32, dy: i32| {
-        in_body(dx, dy)
-            && (!in_body(dx - 1, dy)
-                || !in_body(dx + 1, dy)
-                || !in_body(dx, dy - 1)
-                || !in_body(dx, dy + 1))
-    };
-    // Hueco negro de 1 px: siguiente anillo concéntrico por dentro del marco.
-    let is_gap = |dx: i32, dy: i32| {
-        in_body(dx, dy)
-            && !is_frame(dx, dy)
-            && (is_frame(dx - 1, dy)
-                || is_frame(dx + 1, dy)
-                || is_frame(dx, dy - 1)
-                || is_frame(dx, dy + 1))
-    };
-    let is_core = |dx: i32, dy: i32| in_body(dx, dy) && !is_frame(dx, dy) && !is_gap(dx, dy);
-
-    // Capa 1: contorno negro opaco de 1 px alrededor del cuerpo y del borne.
-    let outline_px = TEXT_OUTLINE_PX;
-    for dy in -outline_px..=body_h {
-        for dx in -terminal_w - outline_px..=body_w {
-            if filled(dx, dy) {
-                continue;
-            }
-            let touches = (-outline_px..=outline_px).any(|oy| {
-                (-outline_px..=outline_px)
-                    .any(|ox| (ox != 0 || oy != 0) && filled(dx + ox, dy + oy))
-            });
-            if touches {
-                fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), Color::BLACK);
-            }
-        }
-    }
-
-    // Capa 2: marco blanco de 1 px del cuerpo.
-    for dy in 0..body_h {
-        for dx in 0..body_w {
-            if is_frame(dx, dy) {
-                fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), theme::SELECTED);
-            }
-        }
-    }
-
-    // Capa 3: hueco negro de 1 px entre el marco y el área de carga.
-    for dy in 0..body_h {
-        for dx in 0..body_w {
-            if is_gap(dx, dy) {
-                fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), Color::BLACK);
-            }
-        }
-    }
-
-    let core_cols = (0..body_w)
-        .filter(|&dx| (0..body_h).any(|dy| is_core(dx, dy)))
-        .count() as i32;
-    let filled_cols = if core_cols == 0 {
-        0
-    } else {
-        match percent {
-            Some(value) if value > 0 => {
-                ((value.min(100) as i32 * core_cols + 50) / 100).clamp(1, core_cols)
-            }
-            _ => 0,
-        }
-    };
-
-    // La batería drena de izquierda a derecha: la carga restante queda pegada
-    // al borde interior derecho.
-    let mut col_index = 0;
-    for dx in 0..body_w {
-        if !(0..body_h).any(|dy| is_core(dx, dy)) {
-            continue;
-        }
-        let color = if col_index >= core_cols - filled_cols {
-            level_color
-        } else {
-            empty_color
-        };
-        for dy in 0..body_h {
-            if is_core(dx, dy) {
-                fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), color);
-            }
-        }
-        col_index += 1;
-    }
-
-    // El borne izquierdo se rellena por completo de blanco, como la carcasa.
-    for dy in terminal_top..terminal_top + terminal_h {
-        for dx in -terminal_w..0 {
-            fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), theme::SELECTED);
-        }
-    }
-}
-
-fn draw_battery(
-    fb: &mut Framebuffer,
-    text: &TextRenderer,
-    x: i32,
-    y: i32,
-    percent: Option<u8>,
-    charging: bool,
-    percentage: BatteryPercentage,
-) {
-    let body_w = BATTERY_BODY_WIDTH;
-    let body_h = battery_body_height(text);
-    let level_color = if charging {
-        BATTERY_CHARGING
-    } else if percent.is_some_and(|value| value < 20) {
-        BATTERY_LOW
-    } else {
-        theme::SELECTED
-    };
-    draw_battery_body(
+    draw_meta_icon_outlined(
         fb,
-        x,
-        y,
-        body_w,
-        body_h,
-        BATTERY_TERMINAL_WIDTH,
-        BATTERY_TERMINAL_HEIGHT,
-        percent,
-        level_color,
-        theme::DIM,
+        geom.battery_x,
+        icon_y,
+        BatteryIconKind::from_status(status).icon(),
+        theme::SELECTED,
     );
-
-    if percentage == BatteryPercentage::Shown {
-        let mut pct = StackBuf::<8>::new();
-        match percent {
-            Some(value) => {
-                let _ = write!(pct, "{}", value);
-            }
-            None => {
-                let _ = write!(pct, "--");
-            }
-        }
-        let pct_w = text.measure(TextStyle::Small, pct.as_str());
-        text.draw_plain(
-            fb,
-            TextStyle::Small,
-            x + (body_w - pct_w) / 2,
-            y + (body_h - text.line_height(TextStyle::Small)) / 2,
-            pct.as_str(),
-            Color::BLACK,
-        );
-    }
 }
 
 /// Exact 12x12 reference matrix at 3x3 px per cell: a crisp 36x36 pure-white
@@ -3985,269 +3896,87 @@ mod tests {
     }
 
     #[test]
-    fn battery_matches_the_reference_tab_on_a_straight_chamfered_body() {
-        let text = TextRenderer::embedded().unwrap();
+    fn battery_icon_selection_uses_charging_and_percent_ranges() {
+        let mut status = PlatformSnapshot::mock();
+        for (percent, expected) in [
+            (Some(0), BatteryIconKind::Low),
+            (Some(25), BatteryIconKind::Low),
+            (Some(26), BatteryIconKind::Medium),
+            (Some(74), BatteryIconKind::Medium),
+            (Some(75), BatteryIconKind::Full),
+            (Some(100), BatteryIconKind::Full),
+            (None, BatteryIconKind::Medium),
+        ] {
+            status.charging = false;
+            status.battery_percent = percent;
+            assert_eq!(
+                BatteryIconKind::from_status(&status),
+                expected,
+                "percent {percent:?} must select {expected:?}"
+            );
+        }
+        status.charging = true;
+        status.battery_percent = Some(10);
+        assert_eq!(
+            BatteryIconKind::from_status(&status),
+            BatteryIconKind::Charging
+        );
+        status.battery_percent = None;
+        assert_eq!(
+            BatteryIconKind::from_status(&status),
+            BatteryIconKind::Charging
+        );
+
+        for kind in [
+            BatteryIconKind::Charging,
+            BatteryIconKind::Low,
+            BatteryIconKind::Medium,
+            BatteryIconKind::Full,
+        ] {
+            assert_eq!(kind.icon().width as i32, BATTERY_ICON_SIZE_PX);
+            assert_eq!(kind.icon().height as i32, BATTERY_ICON_SIZE_PX);
+            assert_eq!(
+                kind.fill_ink(),
+                IconInk {
+                    left: 2,
+                    top: 5,
+                    right: 21,
+                    bottom: 18
+                },
+                "{kind:?} ink bounds must stay anchored"
+            );
+        }
+    }
+
+    #[test]
+    fn battery_png_icon_is_native_24px_with_1px_outline() {
         let background = Color::rgb(40, 40, 40);
-        let mut fb = Framebuffer::new(720, 480);
+        let mut fb = Framebuffer::new(120, 80);
         fb.clear(background);
-        let (x, y) = (100, 20);
-        draw_battery(
-            &mut fb,
-            &text,
-            x,
-            y,
-            Some(100),
-            false,
-            BatteryPercentage::Hidden,
-        );
-        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
-
-        let body_h = battery_body_height(&text);
-        assert_eq!(
-            body_h,
-            text.line_height(TextStyle::Small) + 2 * GAMES_BADGE_PAD_Y
-        );
-        assert_eq!(body_h, 20, "same body height as the N GAMES counter");
-        assert_eq!(body_h / GAMES_BADGE_BLOCK, 10);
-        assert_eq!(BATTERY_BODY_WIDTH / GAMES_BADGE_BLOCK, 18);
-
-        // Reference proportions: one frame-thick tab, four of ten cells tall,
-        // centred on a straight left casing (no steps).
-        assert_eq!(BATTERY_TERMINAL_WIDTH, GAMES_BADGE_BLOCK);
-        assert_eq!(BATTERY_TERMINAL_HEIGHT / GAMES_BADGE_BLOCK, 4);
-        let terminal_y = y + (body_h - BATTERY_TERMINAL_HEIGHT) / 2;
-        assert_eq!(terminal_y - y, 6);
-        assert_eq!(y + body_h - (terminal_y + BATTERY_TERMINAL_HEIGHT), 6);
-        assert_eq!(px(x - 1, terminal_y + 4), theme::SELECTED.0);
-        assert_eq!(px(x - 2, terminal_y), theme::SELECTED.0);
-        assert_eq!(px(x - 1, terminal_y + 7), theme::SELECTED.0);
-        let outline = Color::rgb(0, 0, 0).blend(background, TEXT_OUTLINE_ALPHA).0;
-        assert_eq!(px(x - 3, terminal_y + 4), outline);
-        assert_eq!(px(x - 5, terminal_y + 4), background.0);
-        assert_eq!(px(x - 1, terminal_y - TEXT_OUTLINE_PX), outline);
-        assert_eq!(px(x - 1, terminal_y + BATTERY_TERMINAL_HEIGHT), outline);
-
-        // The casing stays flush left above and below the tab, as in the PNG.
-        assert_eq!(px(x + 1, y + 2), theme::SELECTED.0, "upper left casing");
-        assert_eq!(px(x, y + 16), theme::SELECTED.0, "lower left casing");
-        assert_eq!(px(x + 2, y + 2), Color::BLACK.0, "inner gap");
-        assert_eq!(px(x + 3, y + 2), theme::SELECTED.0, "inner well");
-        assert_eq!(px(x - 1, y + 2), outline, "casing outline");
-        assert_eq!(px(x - 2, y + 2), background.0, "outline stops after 1 px");
-        assert_eq!(px(x - 4, y + 2), background.0, "no tab above the neck");
-        assert_eq!(px(x - 5, y + 16), background.0, "no tab below the neck");
-
-        // Right corners keep the single 2x2 chamfer and the 2 px silhouette.
-        assert_eq!(px(x + 34, y), outline, "top-right chamfer");
-        assert_eq!(px(x + 32, y), theme::SELECTED.0);
-        assert_eq!(px(x + 34, y + 18), outline, "bottom-right chamfer");
-        assert_eq!(px(x + 32, y + 18), Color::BLACK.0, "bottom inner gap");
-        assert_eq!(px(x + 32, y + 19), theme::SELECTED.0, "bottom white frame");
-        assert_eq!(px(x + 10, y - TEXT_OUTLINE_PX), outline);
-        assert_eq!(px(x + 10, y - TEXT_OUTLINE_PX - 2), background.0);
-        assert_eq!(px(x + BATTERY_BODY_WIDTH, y + 10), outline);
-        assert_eq!(px(x + BATTERY_BODY_WIDTH + 2, y + 10), background.0);
-    }
-
-    #[test]
-    fn battery_level_and_8px_negative_integer_live_inside_the_body() {
-        let text = TextRenderer::embedded().unwrap();
-        let x = 100;
-        let y = 20;
-        let body_h = battery_body_height(&text);
-        assert_eq!(body_h, 20);
-        assert_eq!(text.line_height(TextStyle::Small), 8);
-        assert_eq!(text.measure(TextStyle::Small, "100"), 24);
-
-        // Row 4 is clear of the 8 px glyphs: 1 px white frame, 1 px black
-        // gap, then the level well. The last well column is at `x + 33`.
-        let frame_x = x;
-        let gap_x = x + 1;
-        let core_x = x + 2;
-        let core_right = x + 33;
-        let sample_y = y + 4;
-        let right_y = y + 14;
-        let px = |fb: &Framebuffer, x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
-        let has_black_label = |fb: &Framebuffer, label: &str| {
-            let w = text.measure(TextStyle::Small, label);
-            let tx = x + (BATTERY_BODY_WIDTH - w) / 2;
-            let ty = y + (body_h - text.line_height(TextStyle::Small)) / 2;
-            (tx..tx + w).any(|xx| {
-                (ty..ty + text.line_height(TextStyle::Small))
-                    .any(|yy| px(fb, xx, yy) == Color::BLACK.0)
-            })
+        let (x, y) = (40, 20);
+        draw_meta_icon_outlined(&mut fb, x, y, BatteryIconKind::Full.icon(), theme::SELECTED);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 120 + x) as usize];
+        let in_box = |xx: i32, yy: i32| {
+            (x..x + BATTERY_ICON_SIZE_PX).contains(&xx)
+                && (y..y + BATTERY_ICON_SIZE_PX).contains(&yy)
         };
-
-        let mut full = Framebuffer::new(720, 480);
-        full.clear(Color::BLACK);
-        draw_battery(
-            &mut full,
-            &text,
-            x,
-            y,
-            Some(100),
-            false,
-            BatteryPercentage::Shown,
-        );
-        assert_eq!(px(&full, frame_x, sample_y), theme::SELECTED.0);
-        assert_eq!(px(&full, gap_x, sample_y), Color::BLACK.0);
-        assert_eq!(px(&full, core_x, sample_y), theme::SELECTED.0);
-        assert_eq!(px(&full, core_right, right_y), theme::SELECTED.0);
-        assert!(has_black_label(&full, "100"), "100 must be black on white");
-
-        let mut partial = Framebuffer::new(720, 480);
-        partial.clear(Color::BLACK);
-        draw_battery(
-            &mut partial,
-            &text,
-            x,
-            y,
-            Some(95),
-            false,
-            BatteryPercentage::Shown,
-        );
-        // El drenado va de izquierda a derecha: la carga restante queda pegada
-        // al borde derecho interior.
-        assert_eq!(px(&partial, core_x, sample_y), theme::DIM.0);
-        assert_eq!(px(&partial, core_right, right_y), theme::SELECTED.0);
-        assert!(has_black_label(&partial, "95"));
-
-        let mut low = Framebuffer::new(720, 480);
-        low.clear(Color::BLACK);
-        draw_battery(
-            &mut low,
-            &text,
-            x,
-            y,
-            Some(10),
-            false,
-            BatteryPercentage::Shown,
-        );
-        assert_eq!(px(&low, core_x, sample_y), theme::DIM.0);
-        assert_eq!(px(&low, core_right, right_y), BATTERY_LOW.0);
-
-        let mut charging = Framebuffer::new(720, 480);
-        charging.clear(Color::BLACK);
-        draw_battery(
-            &mut charging,
-            &text,
-            x,
-            y,
-            Some(100),
-            true,
-            BatteryPercentage::Shown,
-        );
-        assert_eq!(px(&charging, core_x, sample_y), BATTERY_CHARGING.0);
-        assert!(has_black_label(&charging, "100"));
-
-        let mut unknown = Framebuffer::new(720, 480);
-        unknown.clear(Color::BLACK);
-        draw_battery(
-            &mut unknown,
-            &text,
-            x,
-            y,
-            None,
-            false,
-            BatteryPercentage::Shown,
-        );
-        assert_eq!(px(&unknown, core_x, sample_y), theme::DIM.0);
-        assert_eq!(px(&unknown, core_right, right_y), theme::DIM.0);
-        assert!(has_black_label(&unknown, "--"));
-    }
-
-    #[test]
-    fn battery_at_half_drains_the_left_inner_half_first() {
-        let text = TextRenderer::embedded().unwrap();
-        let (x, y) = (100, 20);
-        let body_h = battery_body_height(&text);
-        let mut fb = Framebuffer::new(720, 480);
-        fb.clear(Color::BLACK);
-        draw_battery(
-            &mut fb,
-            &text,
-            x,
-            y,
-            Some(50),
-            false,
-            BatteryPercentage::Shown,
-        );
-        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
-
-        // Fila 4, por encima de los glifos: mitad izquierda vacía y mitad
-        // derecha llena, con el relleno pegado al borde derecho interior.
-        let sample_y = y + 4;
-        let left_half = x + 6..x + 16;
-        let right_half = x + 20..x + 30;
+        let has_white_in_box = (x..x + BATTERY_ICON_SIZE_PX)
+            .any(|xx| (y..y + BATTERY_ICON_SIZE_PX).any(|yy| px(xx, yy) == theme::SELECTED.0));
+        assert!(has_white_in_box, "battery PNG fill must be white");
+        let has_black_outline = (x - 2..x + BATTERY_ICON_SIZE_PX + 2)
+            .any(|xx| (y - 2..y + BATTERY_ICON_SIZE_PX + 2).any(|yy| px(xx, yy) == Color::BLACK.0));
+        assert!(has_black_outline, "battery PNG must have a black outline");
+        let has_white_outside_box = (x - 2..x + BATTERY_ICON_SIZE_PX + 2).any(|xx| {
+            (y - 2..y + BATTERY_ICON_SIZE_PX + 2)
+                .any(|yy| !in_box(xx, yy) && px(xx, yy) == theme::SELECTED.0)
+        });
         assert!(
-            left_half.clone().all(|xx| px(xx, sample_y) == theme::DIM.0),
-            "the left half of the well must be empty at 50%"
+            !has_white_outside_box,
+            "native 24x24 fill must stay inside its box"
         );
         assert!(
-            right_half
-                .clone()
-                .all(|xx| px(xx, sample_y) == theme::SELECTED.0),
-            "the right half of the well must stay filled at 50%"
-        );
-        assert_eq!(px(x + 5, sample_y), theme::DIM.0, "inner left edge empty");
-        assert_eq!(
-            px(x + 30, sample_y),
-            theme::SELECTED.0,
-            "inner right edge full"
-        );
-        assert_eq!(body_h, 20);
-    }
-
-    #[test]
-    fn hidden_percentage_draws_only_the_clean_battery_icon() {
-        let text = TextRenderer::embedded().unwrap();
-        let (x, y) = (100, 20);
-        let body_h = battery_body_height(&text);
-        let glyph_y = y + (body_h - text.line_height(TextStyle::Small)) / 2;
-        let pct_w = text.measure(TextStyle::Small, "87");
-        let glyph_x = x + (BATTERY_BODY_WIDTH - pct_w) / 2;
-        let has_black_text = |fb: &Framebuffer| {
-            (glyph_x..glyph_x + pct_w).any(|xx| {
-                (glyph_y..glyph_y + text.line_height(TextStyle::Small))
-                    .any(|yy| fb.pixels()[(yy * 720 + xx) as usize] == Color::BLACK.0)
-            })
-        };
-
-        let mut shown = Framebuffer::new(720, 480);
-        shown.clear(Color::BLACK);
-        draw_battery(
-            &mut shown,
-            &text,
-            x,
-            y,
-            Some(87),
-            false,
-            BatteryPercentage::Shown,
-        );
-        assert!(
-            has_black_text(&shown),
-            "Shown must draw the 8 px percentage"
-        );
-
-        let mut hidden = Framebuffer::new(720, 480);
-        hidden.clear(Color::BLACK);
-        draw_battery(
-            &mut hidden,
-            &text,
-            x,
-            y,
-            Some(87),
-            false,
-            BatteryPercentage::Hidden,
-        );
-        assert!(
-            !has_black_text(&hidden),
-            "Hidden must leave the icon clean, with no empty slot for the label"
-        );
-        assert_eq!(
-            hidden.pixels()[(y * 720 + x + 34) as usize],
-            Color::BLACK.0,
-            "the right margin stays flush with the icon"
+            fb.pixels().iter().all(|p| p >> 24 == 0),
+            "battery icon must never write an alpha byte"
         );
     }
 
@@ -4263,13 +3992,11 @@ mod tests {
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
         let right = layout.width - STATUS_RIGHT_MARGIN;
-        let body_x = right - BATTERY_BODY_WIDTH;
-        let battery_left = body_x - BATTERY_TERMINAL_WIDTH;
+        let battery_fill = BatteryIconKind::from_status(&state.status).fill_ink();
+        let battery_x = right - 1 - battery_fill.right;
+        let battery_left = battery_x + battery_fill.left;
         assert_eq!(STATUS_GAP, 20);
-        assert_eq!(
-            right + TEXT_OUTLINE_PX - battery_cluster_width(),
-            battery_left - TEXT_OUTLINE_PX
-        );
+        assert_eq!(battery_x + battery_fill.right, right - 1);
 
         let time = format!("{:02}:{:02}", state.status.hour, state.status.minute);
         let geom = status_geometry(&text, layout.width, &state.status, state.clock);
@@ -4285,20 +4012,18 @@ mod tests {
         });
         assert!(!has_old_gray, "the old gray clock must be gone");
 
-        let body_h = battery_body_height(&text);
-        let body_y = 8 + (text.line_height(TextStyle::Body) - body_h) / 2;
-        assert_eq!(
-            px(body_x + 10, body_y),
-            theme::SELECTED.0,
-            "the stepped battery body reaches the standard right margin"
-        );
+        let icon_y = status_icon_y(&text, HEADER_LINE_Y);
+        let has_battery_white = (battery_x..battery_x + BATTERY_ICON_SIZE_PX).any(|xx| {
+            (icon_y..icon_y + BATTERY_ICON_SIZE_PX).any(|yy| px(xx, yy) == theme::SELECTED.0)
+        });
+        assert!(has_battery_white, "the battery PNG must draw white fill");
         for xx in (battery_left - 8)..battery_left {
-            for yy in 0..(body_y + body_h) {
+            for yy in 0..(icon_y + BATTERY_ICON_SIZE_PX + TEXT_OUTLINE_PX) {
                 assert_eq!(px(xx, yy), Color::BLACK.0, "keep the gap clean");
             }
         }
         for xx in (right + TEXT_OUTLINE_PX + 1)..layout.width {
-            for yy in 0..(body_y + body_h + TEXT_OUTLINE_PX) {
+            for yy in 0..(icon_y + BATTERY_ICON_SIZE_PX + TEXT_OUTLINE_PX) {
                 assert_eq!(px(xx, yy), Color::BLACK.0, "no percentage outside");
             }
         }
@@ -5295,8 +5020,7 @@ mod tests {
     }
 
     #[test]
-    fn osd_bar_fills_left_to_right_while_battery_fills_right_to_left() {
-        let text = TextRenderer::embedded().unwrap();
+    fn osd_bar_fills_left_to_right() {
         let layout = Layout::new(720, 480);
         let rect = osd_rect(&layout);
         let wide = osd_widest_icon_silhouette();
@@ -5326,36 +5050,6 @@ mod tests {
             osd.pixels()[(sample_y * 720 + right_core) as usize],
             theme::DIM.0,
             "the OSD level must leave the right side empty"
-        );
-
-        let bx = 100;
-        let by = 8;
-        let mut battery = Framebuffer::new(720, 480);
-        battery.clear(Color::BLACK);
-        draw_battery(
-            &mut battery,
-            &text,
-            bx,
-            by,
-            Some(25),
-            false,
-            BatteryPercentage::Hidden,
-        );
-        // El pozo de la batería tiene 18 columnas de celda; las dos primeras y
-        // las dos últimas son contorno/separación, así que la última columna
-        // útil es la 15.
-        let battery_left = bx + 2 * GAMES_BADGE_BLOCK + 1;
-        let battery_right = bx + 15 * GAMES_BADGE_BLOCK + 1;
-        let battery_y = by + 5 * GAMES_BADGE_BLOCK + 1;
-        assert_eq!(
-            battery.pixels()[(battery_y * 720 + battery_left) as usize],
-            theme::DIM.0,
-            "the battery must keep filling from the right edge"
-        );
-        assert_eq!(
-            battery.pixels()[(battery_y * 720 + battery_right) as usize],
-            theme::SELECTED.0,
-            "the battery must keep filling from the right edge"
         );
     }
 
