@@ -66,6 +66,10 @@ pub const GAMES_LIST_GAP: i32 = 24;
 const GAME_META_CARD_WIDTH_PX: i32 = 350;
 /// Separación vertical entre `TARJETA` y `CONTADOR`.
 const GAME_CARDS_GAP_PX: i32 = 10;
+/// Desplazamiento horizontal de las tarjetas respecto al margen izquierdo.
+const GAME_CARD_RIGHT_SHIFT_PX: i32 = 10;
+/// Desplazamiento vertical en conjunto de portada + tarjetas.
+const GAME_CARDS_LIFT_PX: i32 = 20;
 /// Altura del contador de posición (`1 / N` + `▲▼`) sobre la barra inferior.
 const GAME_POSITION_COUNTER_HEIGHT: i32 = 44;
 /// Alto de triángulos pixel-art `▲/▼`.
@@ -2842,7 +2846,7 @@ fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
     // Compacta: 4 filas + padding simétrico, sin espacio vacío inferior.
     let content_h = 4 * row_h + 3 * row_gap;
     let h = (content_h + 2 * pad_y).max(24);
-    let x = layout.list.x;
+    let x = layout.list.x + GAME_CARD_RIGHT_SHIFT_PX;
     let w = GAME_META_CARD_WIDTH_PX;
     // Centra el grupo TARJETA + CONTADOR verticalmente sobre la portada.
     let (cover_top, cover_h) = if let Some(r) = cover_rect {
@@ -2892,7 +2896,7 @@ fn draw_favorites_screen(
         let w = img.width as i32;
         let h = img.height as i32;
         let x = layout.width - theme::PAD - w;
-        let y = cover_bottom_y(layout, h);
+        let y = cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX;
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
@@ -2948,7 +2952,7 @@ fn draw_recent_screen(
         let w = img.width as i32;
         let h = img.height as i32;
         let x = layout.width - theme::PAD - w;
-        let y = cover_bottom_y(layout, h);
+        let y = cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX;
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
@@ -3390,7 +3394,7 @@ fn draw_games_screen(
         let w = img.width as i32;
         let h = img.height as i32;
         let x = layout.width - theme::PAD - w;
-        let y = cover_bottom_y(layout, h);
+        let y = cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX;
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(r)) = (cover, cover_rect) {
@@ -3460,7 +3464,7 @@ fn draw_all_games_screen(
         let w = img.width as i32;
         let h = img.height as i32;
         let x = layout.width - theme::PAD - w;
-        let y = cover_bottom_y(layout, h);
+        let y = cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX;
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(r)) = (cover, cover_rect) {
