@@ -2293,7 +2293,8 @@ fn draw_customize_screen(
 ///  1. extrae SOLO `rect` del framebuffer ya dibujado (`0x00RRGGBB`, acotado);
 ///  2. downsample box a 1/4 escala; `radius` = box blur separable en escala reducida (2 pasadas);
 ///  3. bilinear smooth upscale; compone `tint_rgba`; recorta con la cobertura
-///     SDF suavizada `CARD_CORNER_RADIUS_PX`, sin borde exterior.
+///     SDF suavizada `CARD_CORNER_RADIUS_PX` y dibuja el anillo exterior
+///     blanco translúcido de 2 px, sin invadir el interior.
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
@@ -2361,6 +2362,7 @@ pub(crate) fn draw_blurred_card_bg(
     };
 
     canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &rgba);
+    draw_card_outer_ring(canvas, rect, CARD_CORNER_RADIUS_PX);
 }
 
 /// Marco con un bloque de chaflán por esquina: contorno negro al 50 % y relleno
@@ -2424,8 +2426,8 @@ pub(crate) fn draw_chamfered_panel(
 
 const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
 const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
-pub(crate) const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
-pub(crate) const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
+const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
+const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
 const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -2479,6 +2481,42 @@ fn rounded_rect_sdf(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
 /// Cobertura anti-aliasing `0..1` del rectángulo redondeado para un píxel.
 fn rounded_rect_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
     (0.5 - rounded_rect_sdf(x, y, rect, radius)).clamp(0.0, 1.0)
+}
+
+/// Cobertura `0..1` de la banda exterior de 2 px: forma expandida en 2 px
+/// menos la forma original. Es `0` en el interior y se desvanece hacia fuera.
+fn rounded_rect_outer_ring_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
+    let dist = rounded_rect_sdf(x, y, rect, radius);
+    let expanded = (2.5 - dist).clamp(0.0, 1.0);
+    let fill = (0.5 - dist).clamp(0.0, 1.0);
+    (expanded - fill).clamp(0.0, 1.0)
+}
+
+/// Anillo blanco translúcido de 2 px alrededor de la tarjeta, idéntico en
+/// color/opacidad al anillo de la portada; solo se evalúa la banda perimetral.
+fn draw_card_outer_ring(fb: &mut Framebuffer, rect: Rect, radius: f32) {
+    let max_alpha = f32::from(crate::backdrop::COVER_RING_MAX_ALPHA);
+    for y in rect.y.saturating_sub(2)..rect.bottom().saturating_add(2) {
+        for x in rect.x.saturating_sub(2)..rect.right().saturating_add(2) {
+            let lx = x - rect.x;
+            let ly = y - rect.y;
+            let in_horizontal = (-2..=3).contains(&ly)
+                || (rect.h.saturating_sub(4)..=rect.h.saturating_add(1)).contains(&ly);
+            let in_vertical = (-2..=3).contains(&lx)
+                || (rect.w.saturating_sub(4)..=rect.w.saturating_add(1)).contains(&lx);
+            if !in_horizontal && !in_vertical {
+                continue;
+            }
+            let coverage = rounded_rect_outer_ring_coverage(x, y, rect, radius);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let alpha = (coverage * max_alpha).round() as u8;
+            if alpha > 0 {
+                fb.fill_rect_alpha(Rect::new(x, y, 1, 1), Color::rgb(255, 255, 255), alpha);
+            }
+        }
+    }
 }
 
 fn extract_u32_region(canvas: &Framebuffer, work: Rect) -> Vec<u32> {
@@ -4725,6 +4763,34 @@ mod tests {
             rounded_rect_coverage(counter.x + 170, counter.y + 22, counter, 14.0),
             1.0
         );
+    }
+
+    #[test]
+    fn card_outer_ring_is_white_translucent_and_outside() {
+        let background = Color::rgb(40, 40, 40);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(background);
+        let rect = Rect::new(10, 20, 340, 44);
+        draw_blurred_card_bg(
+            &mut fb,
+            rect,
+            FROSTED_BLUR_RADIUS_REDUCED,
+            FROSTED_TINT_RGBA,
+        );
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+
+        // Dos píxeles exteriores con el máximo (62) mezclados sobre el fondo;
+        // el tercero ya está fuera del anillo.
+        assert_eq!(rounded_rect_outer_ring_coverage(180, 19, rect, 14.0), 1.0);
+        assert_eq!(rounded_rect_outer_ring_coverage(180, 17, rect, 14.0), 0.0);
+        assert_eq!(px(180, 19), Color::rgb(92, 92, 92).0);
+        assert_eq!(px(180, 18), Color::rgb(92, 92, 92).0);
+        assert_eq!(px(180, 17), background.0);
+        assert_eq!(px(12, 22), Color::rgb(53, 53, 53).0, "corner AA fade");
+
+        // El interior conserva exactamente el frosted glass, sin el anillo.
+        assert_eq!(px(180, 20), Color::rgb(51, 51, 51).0);
+        assert_eq!(px(180, 42), Color::rgb(51, 51, 51).0);
     }
 
     #[test]
