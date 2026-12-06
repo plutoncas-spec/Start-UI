@@ -84,9 +84,12 @@ const GAME_META_LIST_LEFT_PAD: i32 = 22;
 const GAME_META_ICON_SIZE_PX: i32 = 24;
 /// Gris del divisor vertical central del medallón doble `L | R`.
 const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
-/// Estilo único de las etiquetas de los medallones inferiores y de las
-/// 4 etiquetas de la tarjeta superior de juegos (16 px, contorno de 1 px).
+/// Estilo único de las etiquetas de los medallones inferiores
+/// (16 px, contorno de 1 px).
 const HINT_LABEL_STYLE: TextStyle = TextStyle::Body;
+/// Estilo de las 4 etiquetas de la tarjeta superior de juegos: el mismo
+/// de 24 px que la tarjeta del contador (`List`), dibujado sin contorno.
+const GAME_META_LABEL_STYLE: TextStyle = TextStyle::List;
 /// Clean gap between the badge and its 16 px label.
 const HINT_KEY_ACTION_GAP: i32 = 8;
 /// Standard left/right margin of the interface on a 720 px screen.
@@ -3972,12 +3975,12 @@ fn draw_meta_label_plain(
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
-    let full_w = text.measure(HINT_LABEL_STYLE, label);
+    let full_w = text.measure(GAME_META_LABEL_STYLE, label);
     if full_w > max_w {
         let start = marquee_started.unwrap_or(now);
         let elapsed = now.saturating_duration_since(start).as_millis() as i32;
         let sep = "   ";
-        let sep_w = text.measure(HINT_LABEL_STYLE, sep);
+        let sep_w = text.measure(GAME_META_LABEL_STYLE, sep);
         let cycle = (full_w + sep_w).max(1);
         let pause_ms = 800i32;
         let speed_px_per_s = 40i32;
@@ -3989,10 +3992,10 @@ fn draw_meta_label_plain(
         // Marquee limpio sin contorno: la etiqueta+separador se rasteriza una
         // vez en una scratch `draw_plain` y se vuelca recortada por frame.
         let scratch_w = (full_w + sep_w).max(1);
-        let scratch_h = text.line_height(HINT_LABEL_STYLE).max(1);
+        let scratch_h = text.line_height(GAME_META_LABEL_STYLE).max(1);
         let mut scratch = Framebuffer::new(scratch_w as u32, scratch_h as u32);
         scratch.clear(Color::BLACK);
-        text.draw_plain(&mut scratch, HINT_LABEL_STYLE, 0, 0, label, color);
+        text.draw_plain(&mut scratch, GAME_META_LABEL_STYLE, 0, 0, label, color);
         let mut rgba = vec![0u8; scratch_w as usize * scratch_h as usize * 4];
         for (dst, &pixel) in rgba.chunks_exact_mut(4).zip(scratch.pixels().iter()) {
             if pixel != 0 {
@@ -4020,7 +4023,7 @@ fn draw_meta_label_plain(
             }
         }
     } else {
-        text.draw_plain(fb, HINT_LABEL_STYLE, text_x, text_y, label, color);
+        text.draw_plain(fb, GAME_META_LABEL_STYLE, text_x, text_y, label, color);
     }
 }
 
@@ -4043,12 +4046,12 @@ fn draw_game_meta_row(
     let text_max_w = (available_w - icon_w - GAME_META_ICON_GAP).max(0);
     // Todos los iconos comparten la misma x (columna vertical); justificación izquierda.
     let row_x = x;
-    // Icono nativo 24 px; etiqueta de 16 px centrada respecto al icono.
+    // Icono nativo 24 px y etiqueta de 24 px: misma altura, alineados
+    // exactamente (`text_y = icon_y`, sin desplazamiento vertical).
     let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
     draw_rgba_icon(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
-    let text_h = text.line_height(HINT_LABEL_STYLE);
-    let text_y = icon_y + (GAME_META_ICON_SIZE_PX - text_h).max(0) / 2;
+    let text_y = icon_y;
     // Etiqueta blanco puro como el icono, limpia y sin contorno de 1 px.
     draw_meta_label_plain(
         fb,
@@ -5996,18 +5999,70 @@ mod tests {
     }
 
     #[test]
-    fn metadata_labels_share_the_bottom_hint_style() {
+    fn metadata_labels_use_the_counter_24px_style() {
         let text = TextRenderer::embedded().unwrap();
+        // Las etiquetas de la tarjeta de metadatos usan el mismo estilo de
+        // 24 px que el contador `1 / N` (`List`, sin contorno al dibujarse
+        // con `draw_plain`); las de los medallones inferiores siguen a 16 px.
+        assert_eq!(GAME_META_LABEL_STYLE, TextStyle::List);
+        assert_eq!(text.line_height(GAME_META_LABEL_STYLE), 24);
         assert_eq!(HINT_LABEL_STYLE, TextStyle::Body);
         assert_eq!(text.line_height(HINT_LABEL_STYLE), 16);
+        // Icono y etiqueta miden ambos 24 px: alineados sin desplazamiento.
         assert_eq!(
-            text.line_height(HINT_LABEL_STYLE),
-            text.line_height(TextStyle::Body)
+            GAME_META_ICON_SIZE_PX - text.line_height(GAME_META_LABEL_STYLE),
+            0
         );
-        // Centrado respecto al icono de 24 px: `(24 - 16) / 2 = 4`.
-        assert_eq!(
-            (GAME_META_ICON_SIZE_PX - text.line_height(HINT_LABEL_STYLE)) / 2,
-            4
+    }
+
+    #[test]
+    fn metadata_card_long_labels_stay_inside_the_card_at_24px() {
+        let text = TextRenderer::embedded().unwrap();
+        let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
+        // Ancho útil de texto tras icono, gap y paddings de la tarjeta.
+        let text_max_w = rect.w
+            - GAME_META_LIST_LEFT_PAD
+            - GAME_META_CARD_PAD_X
+            - GAME_META_ICON_SIZE_PX
+            - GAME_META_ICON_GAP;
+        assert!(
+            text.measure(GAME_META_LABEL_STYLE, "UNA PLATAFORMA EXTREMADAMENTE") > text_max_w,
+            "la etiqueta larga debe entrar por el camino de marquee/recorte"
+        );
+
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_game_metadata_card(
+            &mut fb,
+            &text,
+            rect,
+            false,
+            "Una Plataforma Extremadamente Larga Para Probar",
+            3661,
+            "UnCorePersonalizadoExtremadamenteLargo",
+            Instant::now(),
+            None,
+        );
+
+        let interior_right = rect.x + rect.w - GAME_META_CARD_PAD_X;
+        // Ningún píxel de tinta blanca de etiquetas/iconos cruza el margen
+        // interior derecho de la tarjeta de 340 px.
+        for y in rect.y..rect.bottom() {
+            for x in interior_right..rect.right() {
+                assert_ne!(
+                    fb.pixels()[(y * 720 + x) as usize],
+                    theme::SELECTED.0,
+                    "label ink overflowed the card interior at ({x},{y})"
+                );
+            }
+        }
+        // Y las etiquetas sí se dibujan dentro.
+        assert!(
+            (rect.x..interior_right).any(|x| {
+                (rect.y..rect.bottom())
+                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0)
+            }),
+            "metadata labels must render inside the card"
         );
     }
 
