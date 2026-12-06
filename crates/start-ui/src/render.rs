@@ -2692,9 +2692,8 @@ fn draw_customize_screen(
 ///  1. extrae SOLO `rect` del framebuffer ya dibujado (`0x00RRGGBB`, acotado);
 ///  2. downsample box a 1/4 escala; `radius` = box blur separable en escala reducida (2 pasadas);
 ///  3. bilinear smooth upscale; compone `tint_rgba`; dibuja detrás la sombra
-///     difuminada SDF cacheada, recorta con la cobertura SDF suavizada
-///     `CARD_CORNER_RADIUS_PX` y dibuja el anillo exterior blanco translúcido
-///     de 2 px, sin invadir el interior.
+///     difuminada SDF cacheada y recorta con la cobertura SDF suavizada
+///     `CARD_CORNER_RADIUS_PX`, sin contorno exterior.
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
@@ -2763,11 +2762,10 @@ pub(crate) fn draw_blurred_card_bg(
 
     draw_card_drop_shadow(canvas, rect, CARD_CORNER_RADIUS_PX);
     canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &rgba);
-    draw_card_outer_ring(canvas, rect, CARD_CORNER_RADIUS_PX);
 }
 
 /// Fondo cristalino exacto de las tarjetas de juegos, para reutilizarlo en el
-/// OSD: mismo tinte, mismo radio SDF y mismo anillo blanco translúcido.
+/// OSD: mismo tinte, mismo radio SDF y misma sombra difuminada.
 pub(crate) fn draw_frosted_card_bg(fb: &mut Framebuffer, rect: Rect) {
     draw_blurred_card_bg(fb, rect, FROSTED_BLUR_RADIUS_REDUCED, FROSTED_TINT_RGBA);
 }
@@ -2888,42 +2886,6 @@ fn rounded_rect_sdf(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
 /// Cobertura anti-aliasing `0..1` del rectángulo redondeado para un píxel.
 fn rounded_rect_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
     (0.5 - rounded_rect_sdf(x, y, rect, radius)).clamp(0.0, 1.0)
-}
-
-/// Cobertura `0..1` de la banda exterior de 2 px: forma expandida en 2 px
-/// menos la forma original. Es `0` en el interior y se desvanece hacia fuera.
-fn rounded_rect_outer_ring_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
-    let dist = rounded_rect_sdf(x, y, rect, radius);
-    let expanded = (2.5 - dist).clamp(0.0, 1.0);
-    let fill = (0.5 - dist).clamp(0.0, 1.0);
-    (expanded - fill).clamp(0.0, 1.0)
-}
-
-/// Anillo blanco translúcido de 2 px alrededor de la tarjeta, idéntico en
-/// color/opacidad al anillo de la portada; solo se evalúa la banda perimetral.
-fn draw_card_outer_ring(fb: &mut Framebuffer, rect: Rect, radius: f32) {
-    let max_alpha = f32::from(crate::backdrop::COVER_RING_MAX_ALPHA);
-    for y in rect.y.saturating_sub(2)..rect.bottom().saturating_add(2) {
-        for x in rect.x.saturating_sub(2)..rect.right().saturating_add(2) {
-            let lx = x - rect.x;
-            let ly = y - rect.y;
-            let in_horizontal = (-2..=3).contains(&ly)
-                || (rect.h.saturating_sub(4)..=rect.h.saturating_add(1)).contains(&ly);
-            let in_vertical = (-2..=3).contains(&lx)
-                || (rect.w.saturating_sub(4)..=rect.w.saturating_add(1)).contains(&lx);
-            if !in_horizontal && !in_vertical {
-                continue;
-            }
-            let coverage = rounded_rect_outer_ring_coverage(x, y, rect, radius);
-            if coverage <= 0.0 {
-                continue;
-            }
-            let alpha = (coverage * max_alpha).round() as u8;
-            if alpha > 0 {
-                fb.fill_rect_alpha(Rect::new(x, y, 1, 1), Color::rgb(255, 255, 255), alpha);
-            }
-        }
-    }
 }
 
 /// Margen de la sombra de tarjeta: blur 6 + desplazamiento `y+2` al dibujar.
@@ -3279,8 +3241,8 @@ fn draw_game_counter_card(
     let text_h = text.line_height(TextStyle::List);
     let text_x = panel_x + (panel_w - text_w) / 2;
     let text_y = panel_y + (panel_h - text_h) / 2;
-    // Contorno estándar de 1 px negro opaco, igual que el resto de textos.
-    text.draw(
+    // Texto limpio, sin contorno de 1 px, dentro de la tarjeta.
+    text.draw_plain(
         fb,
         TextStyle::List,
         text_x,
@@ -3306,14 +3268,14 @@ fn draw_game_counter_card(
     let arrow_y = panel_y + (panel_h - BATTERY_ICON_SIZE_PX) / 2;
     let left_cx = panel_x + GAME_META_CARD_PAD_X + 6;
     let right_cx = panel_x + panel_w - GAME_META_CARD_PAD_X - 7;
-    draw_arrow_icon(
+    draw_rgba_icon(
         fb,
         left_cx - (up_ink.left + up_ink.right) / 2,
         arrow_y,
         up_icon,
         arrow_color_up,
     );
-    draw_arrow_icon(
+    draw_rgba_icon(
         fb,
         right_cx - (down_ink.left + down_ink.right) / 2,
         arrow_y,
@@ -3461,39 +3423,41 @@ fn draw_meta_label_plain(
         } else {
             ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle
         };
+        // Marquee limpio sin contorno: la etiqueta+separador se rasteriza una
+        // vez en una scratch `draw_plain` y se vuelca recortada por frame.
+        let scratch_w = (full_w + sep_w).max(1);
+        let scratch_h = text.line_height(HINT_LABEL_STYLE).max(1);
+        let mut scratch = Framebuffer::new(scratch_w as u32, scratch_h as u32);
+        scratch.clear(Color::BLACK);
+        text.draw_plain(&mut scratch, HINT_LABEL_STYLE, 0, 0, label, color);
+        let mut rgba = vec![0u8; scratch_w as usize * scratch_h as usize * 4];
+        for (dst, &pixel) in rgba.chunks_exact_mut(4).zip(scratch.pixels().iter()) {
+            if pixel != 0 {
+                dst[0] = ((pixel >> 16) & 0xFF) as u8;
+                dst[1] = ((pixel >> 8) & 0xFF) as u8;
+                dst[2] = (pixel & 0xFF) as u8;
+                dst[3] = 255;
+            }
+        }
+        let clip = Rect::new(text_x, 0, max_w.max(0), fb.height() as i32);
         let mut draw_x = text_x - offset;
-        // Permite el contorno exterior de 1 px sin mover la posición visual del texto.
-        let clip_x = text_x - TEXT_OUTLINE_PX;
-        let clip_w = max_w + 2 * TEXT_OUTLINE_PX;
         for _ in 0..2 {
-            text.draw_clipped(
+            blit_rgba_clipped(
                 fb,
-                HINT_LABEL_STYLE,
                 draw_x,
                 text_y,
-                clip_x,
-                clip_w,
-                label,
-                color,
+                scratch_w as u32,
+                scratch_h as u32,
+                &rgba,
+                Some(clip),
             );
-            draw_x += full_w;
-            text.draw_clipped(
-                fb,
-                HINT_LABEL_STYLE,
-                draw_x,
-                text_y,
-                clip_x,
-                clip_w,
-                sep,
-                color,
-            );
-            draw_x += sep_w;
+            draw_x += cycle;
             if draw_x >= text_x + max_w {
                 break;
             }
         }
     } else {
-        text.draw_truncated(fb, HINT_LABEL_STYLE, text_x, text_y, max_w, label, color);
+        text.draw_plain(fb, HINT_LABEL_STYLE, text_x, text_y, label, color);
     }
 }
 
@@ -3518,11 +3482,11 @@ fn draw_game_meta_row(
     let row_x = x;
     // Icono nativo 24 px; etiqueta de 16 px centrada respecto al icono.
     let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
-    draw_meta_icon_outlined(fb, row_x, icon_y, icon, theme::SELECTED);
+    draw_rgba_icon(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
     let text_h = text.line_height(HINT_LABEL_STYLE);
     let text_y = icon_y + (GAME_META_ICON_SIZE_PX - text_h).max(0) / 2;
-    // Etiqueta blanco puro como el icono; `draw_truncated`/`draw_clipped`, sin sombra interior `TEXT_SELECTED_SHADOW`.
+    // Etiqueta blanco puro como el icono, limpia y sin contorno de 1 px.
     draw_meta_label_plain(
         fb,
         text,
@@ -5290,7 +5254,7 @@ mod tests {
     }
 
     #[test]
-    fn games_position_counter_text_has_standard_black_outline() {
+    fn games_position_counter_text_has_no_outline() {
         let text = TextRenderer::embedded().unwrap();
         let background = Color::rgb(40, 40, 40);
         let mut fb = Framebuffer::new(720, 480);
@@ -5298,14 +5262,22 @@ mod tests {
         let card = Rect::new(14, 100, 340, 186);
         draw_game_position_counter(&mut fb, &text, card, 0, 2);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
-        let has_outlined_white = (card.x + 20..card.x + card.w - 20).any(|x| {
-            (card.bottom() + GAME_CARDS_GAP_PX..card.bottom() + GAME_CARDS_GAP_PX + 44)
-                .any(|y| px(x, y) == theme::BADGE_LABEL.0 && px(x - 1, y) == Color::BLACK.0)
-        });
-        assert!(
-            has_outlined_white,
-            "counter numbers must have the standard 1 px black outline"
-        );
+        let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
+        let center_x = card.x + card.w / 2;
+        let mut has_white = false;
+        for x in center_x - 60..center_x + 60 {
+            for y in panel_y..panel_y + 44 {
+                if px(x, y) == theme::BADGE_LABEL.0 {
+                    has_white = true;
+                    assert_ne!(
+                        px(x - 1, y),
+                        Color::BLACK.0,
+                        "counter numbers must be clean, without a 1 px outline"
+                    );
+                }
+            }
+        }
+        assert!(has_white, "counter numbers must still be drawn");
     }
 
     #[test]
@@ -5364,7 +5336,7 @@ mod tests {
     }
 
     #[test]
-    fn card_outer_ring_is_white_translucent_and_outside() {
+    fn card_has_drop_shadow_without_outer_ring() {
         let background = Color::rgb(40, 40, 40);
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(background);
@@ -5377,28 +5349,16 @@ mod tests {
         );
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
-        // Dos píxeles exteriores con el máximo (62) mezclados sobre el fondo;
-        // el tercero ya está fuera del anillo.
-        assert_eq!(rounded_rect_outer_ring_coverage(180, 19, rect, 14.0), 1.0);
-        assert_eq!(rounded_rect_outer_ring_coverage(180, 17, rect, 14.0), 0.0);
-        assert_eq!(
-            px(180, 19),
-            Color::rgb(88, 88, 88).0,
-            "ring over drop shadow"
-        );
-        assert!(
-            px(180, 18) < Color::rgb(92, 92, 92).0 && px(180, 18) > background.0,
-            "second ring pixel over drop shadow"
-        );
+        // Sin anillo exterior: fuera de la silueta solo queda la sombra
+        // difuminada oscureciendo el fondo, que se desvanece hacia fuera.
+        assert_eq!(px(180, 19), Color::rgb(34, 34, 34).0, "drop shadow only");
+        assert!(px(180, 18) < background.0, "drop shadow above the card");
         assert!(
             px(180, 17) < background.0,
             "only the drop shadow reaches here"
         );
         assert_eq!(px(180, 12), background.0, "drop shadow support ends");
-        assert!(
-            px(12, 22) < Color::rgb(53, 53, 53).0 && px(12, 22) > background.0,
-            "corner AA fade over drop shadow"
-        );
+        assert!(px(12, 22) < background.0, "corner drop shadow fade");
 
         // El interior conserva exactamente el frosted glass, sin el anillo.
         assert_eq!(px(180, 20), Color::rgb(51, 51, 51).0);
@@ -6116,15 +6076,15 @@ mod tests {
             "the floating OSD rectangle must use the exact card frosted tint"
         );
 
-        // Anillo blanco translúcido de 2 px justo fuera del borde superior.
+        // Sin anillo exterior: sobre el borde superior solo queda la sombra.
         let mut ring_fb = Framebuffer::new(720, 480);
         ring_fb.clear(Color::rgb(40, 40, 40));
         draw_osd(&mut ring_fb, &layout, OsdKind::Volume, 100);
         let center_x = rect.x + rect.w / 2;
         assert_eq!(
             ring_fb.pixels()[((rect.y - 1) * 720 + center_x) as usize],
-            Color::rgb(88, 88, 88).0,
-            "outer ring over the drop shadow must match the card ring"
+            Color::rgb(34, 34, 34).0,
+            "above the panel only the drop shadow remains, with no outer ring"
         );
         assert!(
             ring_fb.pixels()[((rect.y - 3) * 720 + center_x) as usize] < Color::rgb(40, 40, 40).0,

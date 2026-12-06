@@ -8,15 +8,12 @@ use std::sync::OnceLock;
 
 use start_core::OsdKind;
 use start_gfx::{
-    icon_ink, icon_scale_for_text_height, rgba_icon, Framebuffer, IconInk, Rect, RgbaIcon,
-    TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_BRIGHTNESS_PNG, ICON_COLOR_TEMP_24,
+    draw_rgba_icon, icon_ink, icon_scale_for_text_height, rgba_icon, Framebuffer, IconInk, Rect,
+    RgbaIcon, TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_BRIGHTNESS_PNG, ICON_COLOR_TEMP_24,
     ICON_NATIVE_HEIGHT, ICON_TEMP_PNG, ICON_VOLUME_PNG, TEXT_OUTLINE_PX,
 };
 
-use crate::{
-    render::{draw_frosted_card_bg, draw_rgba_icon_outlined_scaled},
-    theme,
-};
+use crate::{render::draw_frosted_card_bg, theme};
 
 /// Caja visible del glifo a escala 1, compartida con la cabecera.
 pub(crate) const OSD_ICON_BOX: i32 = ICON_NATIVE_HEIGHT;
@@ -198,18 +195,11 @@ pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdK
     // Mismo fondo cristalino que las tarjetas de la vista de juegos.
     draw_frosted_card_bg(fb, rect);
 
-    // PNG RGBA nativo 24×24 a escala 1:1; `osd_icon_silhouette` conserva geometría.
+    // PNG RGBA nativo 24×24 limpio a escala 1:1, sin contorno de 1 px;
+    // `osd_icon_silhouette` conserva la geometría reservada del layout.
     // El decodificado vive en caché: sin esto cada frame filtraría 2 KB por
     // icono por el `Box::leak` de `load_rgba_icon`.
-    draw_rgba_icon_outlined_scaled(
-        fb,
-        icon_x,
-        icon_y,
-        osd_icon(kind),
-        theme::SELECTED,
-        icon_size,
-        icon_size,
-    );
+    draw_rgba_icon(fb, icon_x, icon_y, osd_icon(kind), theme::SELECTED);
 
     draw_osd_bar(fb, bar_x, bar_y, OSD_BAR_WIDTH, OSD_BAR_HEIGHT, value);
 }
