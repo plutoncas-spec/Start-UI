@@ -511,6 +511,83 @@ pub(crate) fn cover_shadow() -> &'static CoverImage {
     })
 }
 
+/// Tamaño de la textura del anillo cristalino: portada más 3 px por lado.
+pub(crate) const COVER_RING_SIZE_PX: u32 = 306;
+const COVER_RING_MARGIN_PX: usize = 3;
+const COVER_RING_RADIUS_PX: i32 = 3;
+const COVER_RING_MAX_ALPHA: u16 = 62;
+
+static COVER_RING: OnceLock<CoverImage> = OnceLock::new();
+
+/// Anillo exterior translúcido precalculado desde el alfa de `cover_mask.png`.
+///
+/// Expansión radial (disco) de 3 px sobre la silueta suavizada menos la
+/// máscara original: el anillo queda por fuera del borde de la portada,
+/// blanco con alfa máximo `COVER_RING_MAX_ALPHA` multiplicado por la
+/// cobertura `(expandida − original)`, siguiendo la curva con anti-aliasing.
+/// Se genera una sola vez; dibujarlo por frame es un `blit_rgba` directo.
+pub(crate) fn cover_ring() -> &'static CoverImage {
+    COVER_RING.get_or_init(|| {
+        let size = COVER_RING_SIZE_PX as usize;
+        let mut original = vec![0u8; size * size];
+        let mask = cover_mask_alpha();
+        if mask.len() == (COVER_SIZE_PX * COVER_SIZE_PX) as usize {
+            let src = COVER_SIZE_PX as usize;
+            for y in 0..src {
+                let dst_row = (y + COVER_RING_MARGIN_PX) * size;
+                let src_row = y * src;
+                for x in 0..src {
+                    original[dst_row + x + COVER_RING_MARGIN_PX] = mask[src_row + x];
+                }
+            }
+        }
+
+        let mut expanded = vec![0u8; size * size];
+        let radius = COVER_RING_RADIUS_PX;
+        for sy in 0..size {
+            for sx in 0..size {
+                let value = original[sy * size + sx];
+                if value == 0 {
+                    continue;
+                }
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        if dx * dx + dy * dy > radius * radius {
+                            continue;
+                        }
+                        let tx = sx as i32 + dx;
+                        let ty = sy as i32 + dy;
+                        if tx < 0 || ty < 0 || tx >= size as i32 || ty >= size as i32 {
+                            continue;
+                        }
+                        let idx = ty as usize * size + tx as usize;
+                        if value > expanded[idx] {
+                            expanded[idx] = value;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rgba = vec![0u8; size * size * 4];
+        for (dst, (&expanded_alpha, &original_alpha)) in rgba
+            .chunks_exact_mut(4)
+            .zip(expanded.iter().zip(original.iter()))
+        {
+            dst[0] = 255;
+            dst[1] = 255;
+            dst[2] = 255;
+            let ring_coverage = expanded_alpha.saturating_sub(original_alpha);
+            dst[3] = ((ring_coverage as u16 * COVER_RING_MAX_ALPHA) / 255) as u8;
+        }
+        CoverImage {
+            width: COVER_RING_SIZE_PX,
+            height: COVER_RING_SIZE_PX,
+            rgba,
+        }
+    })
+}
+
 /// Desenfoque de caja separable (horizontal + vertical) sobre un canal alfa.
 fn box_blur_alpha(src: &[u8], width: usize, height: usize, radius: i32) -> Vec<u8> {
     if src.len() != width.saturating_mul(height) || width == 0 || height == 0 {
@@ -913,6 +990,39 @@ mod tests {
                     && p[3] > 0
             }),
             "blur must spill into the margin ring"
+        );
+    }
+
+    #[test]
+    fn cover_ring_is_translucent_white_outside_the_cover() {
+        let ring = cover_ring();
+        assert_eq!(ring.width, COVER_RING_SIZE_PX);
+        assert_eq!(ring.height, COVER_RING_SIZE_PX);
+        let px = |x: usize, y: usize| {
+            let i = (y * COVER_RING_SIZE_PX as usize + x) * 4;
+            &ring.rgba[i..i + 4]
+        };
+
+        // Borde izquierdo recto: la rampa alfa de la máscara cruza su mitad
+        // en la columna de máscara 7 (lienzo 10), donde la expansión menos
+        // la original deja su máximo en el borde recto; donde la máscara ya
+        // es opaca (columna 10, lienzo 13) el anillo desaparece.
+        assert_eq!(px(10, 153), &[255, 255, 255, 31]);
+        assert_eq!(px(13, 153)[3], 0, "ring must not cover the opaque cover");
+        assert_eq!(px(153, 153)[3], 0, "ring must not cover the cover centre");
+        assert_eq!(px(0, 0)[3], 0, "far corner stays transparent");
+
+        assert!(ring
+            .rgba
+            .chunks_exact(4)
+            .all(|p| p[0] == 255 && p[1] == 255 && p[2] == 255 && p[3] <= 62));
+        assert!(
+            ring.rgba.chunks_exact(4).any(|p| p[3] >= 30),
+            "ring must be visible on the straight edges"
+        );
+        assert!(
+            ring.rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 62),
+            "ring must fade smoothly on the rounded corners"
         );
     }
 }

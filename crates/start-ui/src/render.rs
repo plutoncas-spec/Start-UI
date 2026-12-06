@@ -3160,9 +3160,9 @@ fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
 /// Favorites: misma estructura visual que `Games`, `AllGames` y `RecentGames`.
 /// Baja la portada para dejar `COVER_MEDALLONES_GAP_PX` px entre su borde
 /// inferior y los medallones inferiores.
-/// Sombra suave precalculada detrás de la portada recortada, centrada sobre
-/// `rect` y bajada 2 px para dar relieve sin invadir la tarjeta (su borde
-/// izquierdo queda a la derecha de la tarjeta y del contador).
+/// Orden exacto: sombra suave precalculada detrás (centrada sobre `rect` y
+/// bajada 2 px, sin invadir la tarjeta), portada recortada y anillo exterior
+/// translúcido precalculado centrado sobre `rect`.
 fn draw_cover_with_shadow(fb: &mut Framebuffer, cover: &CoverImage, rect: Rect) {
     let shadow = crate::backdrop::cover_shadow();
     let shadow_w = shadow.width as i32;
@@ -3177,6 +3177,10 @@ fn draw_cover_with_shadow(fb: &mut Framebuffer, cover: &CoverImage, rect: Rect) 
         &shadow.rgba,
     );
     fb.blit_rgba(rect.x, rect.y, cover.width, cover.height, &cover.rgba);
+    let ring = crate::backdrop::cover_ring();
+    let ring_x = rect.x + (rect.w - ring.width as i32) / 2;
+    let ring_y = rect.y + (rect.h - ring.height as i32) / 2;
+    fb.blit_rgba(ring_x, ring_y, ring.width, ring.height, &ring.rgba);
 }
 
 fn cover_bottom_y(layout: &Layout, h: i32) -> i32 {
