@@ -2544,23 +2544,23 @@ fn meta_icon_touches(
         .any(|(ox, oy)| meta_icon_mask(icon, dx + ox, dy + oy, out_w, out_h, src_w, src_h))
 }
 
-/// Icono RGBA nativo 24 px -> 24 px `1:1`, sin reescalado + contorno pixel-art 1 px como la fuente.
-fn draw_meta_icon_outlined(
+/// Icono RGBA con nearest-neighbor y contorno pixel-art `Color::BLACK`, `alpha=255`, `1 px`.
+pub(crate) fn draw_rgba_icon_outlined_scaled(
     fb: &mut Framebuffer,
     x: i32,
     y: i32,
     icon: &start_gfx::RgbaIcon,
     tint_color: Color,
+    out_w: i32,
+    out_h: i32,
 ) {
     let src_w = (icon.width as i32).max(1);
     let src_h = (icon.height as i32).max(1);
-    let out_w = GAME_META_ICON_SIZE_PX;
-    let out_h = GAME_META_ICON_SIZE_PX;
     let radius = start_gfx::TEXT_OUTLINE_PX;
     let fb_w = fb.width() as i32;
     let fb_h = fb.height() as i32;
 
-    // 1. Contorno negro puro opaco (mismo `TEXT_OUTLINE_*` que el texto), una mezcla por destino.
+    // 1. Contorno negro puro opaco, una mezcla por destino.
     for local_y in -radius..out_h + radius {
         for local_x in -radius..out_w + radius {
             if meta_icon_mask(icon, local_x, local_y, out_w, out_h, src_w, src_h)
@@ -2575,7 +2575,7 @@ fn draw_meta_icon_outlined(
             }
             let index = dest_y as usize * fb_w as usize + dest_x as usize;
             let dst = Color(fb.pixels()[index]);
-            let blended = start_gfx::TEXT_OUTLINE_COLOR.blend(dst, start_gfx::TEXT_OUTLINE_ALPHA);
+            let blended = Color::BLACK.blend(dst, TEXT_OUTLINE_ALPHA);
             // Nunca propagar byte de alfa al framebuffer.
             fb.pixels_mut()[index] = Color::rgb(blended.r(), blended.g(), blended.b()).0;
         }
@@ -2602,6 +2602,25 @@ fn draw_meta_icon_outlined(
             fb.pixels_mut()[index] = Color::rgb(blended.r(), blended.g(), blended.b()).0;
         }
     }
+}
+
+/// Icono RGBA nativo 24 px -> 24 px `1:1`, sin reescalado + contorno pixel-art 1 px como la fuente.
+fn draw_meta_icon_outlined(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    icon: &start_gfx::RgbaIcon,
+    tint_color: Color,
+) {
+    draw_rgba_icon_outlined_scaled(
+        fb,
+        x,
+        y,
+        icon,
+        tint_color,
+        GAME_META_ICON_SIZE_PX,
+        GAME_META_ICON_SIZE_PX,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4686,7 +4705,7 @@ mod tests {
     }
 
     #[test]
-    fn osd_shares_the_status_cell_right_margin_and_header_line() {
+    fn osd_is_centered_in_the_header() {
         let layout = Layout::new(720, 480);
         let rect = osd_rect(&layout);
         let x = rect.x;
@@ -4695,16 +4714,23 @@ mod tests {
         let rect_h = rect.h;
         let wide = osd_widest_icon_silhouette();
         let tall = osd_reference_icon_silhouette();
-        assert_eq!(rect.right(), layout.width - HEADER_SIDE_MARGIN);
-        assert_eq!(y, HEADER_LINE_Y);
+        assert_eq!(rect.x, (layout.width - rect.w) / 2);
+        assert_eq!(
+            rect.y,
+            (layout.header.y + (layout.header.h - rect.h) / 2).max(layout.header.y)
+        );
         assert_eq!(
             rect.w,
             OSD_PAD_X + wide.width() + OSD_GAP + osd_bar_silhouette_width() + OSD_PAD_X
         );
         assert_eq!(rect.h, OSD_PAD_Y + tall.height() + OSD_PAD_Y);
-        assert_eq!(y, HEADER_LINE_Y);
         assert!(rect_w <= 240, "status cell width <= HEADER_STATUS_CELL");
-        assert_eq!(rect.right(), layout.width - HEADER_SIDE_MARGIN);
+        // La silueta del icono no se corta arriba ni tapa la tira del título.
+        assert!(y + OSD_PAD_Y >= layout.header.y);
+        assert!(
+            y + rect_h <= layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET,
+            "OSD panel must stay above the game title strip"
+        );
 
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
@@ -4733,7 +4759,7 @@ mod tests {
         assert_eq!(tall_bottom, y + OSD_PAD_Y + tall.height() - 1);
         assert_eq!(bar_silhouette_x - wide_right - 1, OSD_GAP);
         assert_eq!(x + rect_w - 1 - bar_silhouette_right, OSD_PAD_X);
-        // OSD en casilla superior derecha (HEADER_LINE_Y=8, status cell <=240).
+        // OSD centrado en la cabecera.
         assert_eq!(icon_y, y + OSD_PAD_Y - tall.top);
         assert_eq!(
             bar_y,
@@ -4743,21 +4769,25 @@ mod tests {
         );
 
         // La barra es más grande: marco de 1 px y relleno interior de 4 px,
-        // centrada verticalmente respecto a la caja 24×24 del icono.
+        // centrada verticalmente respecto a la caja del icono.
         assert_eq!(OSD_BAR_FRAME, 1);
         assert_eq!(OSD_BAR_FILL_HEIGHT, 4);
         assert_eq!(
             OSD_BAR_HEIGHT,
             OSD_BAR_FRAME + OSD_BAR_FILL_HEIGHT + OSD_BAR_FRAME
         );
-        assert_eq!(bar_y - icon_y, (OSD_ICON_BOX - OSD_BAR_HEIGHT) / 2);
+        assert_eq!(
+            bar_y - icon_y,
+            (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2
+                + TEXT_OUTLINE_PX
+        );
 
         // Icono y barra son fijos, así que cambiar de modo no mueve el marco.
         let mut other = Framebuffer::new(720, 480);
         other.clear(Color::BLACK);
         draw_osd(&mut other, &layout, OsdKind::ColorTemperature, 0);
         for py in y..y + rect_h {
-            for px in x..wide_left {
+            for px in x..icon_x {
                 assert_eq!(
                     fb.pixels()[(py * 720 + px) as usize],
                     other.pixels()[(py * 720 + px) as usize],
@@ -4783,8 +4813,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(OSD_ICON_SCALE, 1); // 1:1
-        assert_eq!(osd_icon_box(), 24); // 1:1 24x24
+        assert_eq!(OSD_ICON_SCALE, 2); // 2x
+        assert_eq!(osd_icon_box(), 48); // 2x 24x24
                                         // `lucide` 18x18 alfa.
         assert!(wide.width() > 0 && tall.height() > 0);
 

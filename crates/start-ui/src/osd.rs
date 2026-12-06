@@ -8,20 +8,20 @@ use std::sync::OnceLock;
 
 use start_core::OsdKind;
 use start_gfx::{
-    draw_rgba_icon, icon_ink, icon_scale_for_text_height, rgba_icon, Framebuffer, IconInk, Rect,
-    RgbaIcon, TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_BRIGHTNESS_PNG, ICON_COLOR_TEMP_24,
+    icon_ink, icon_scale_for_text_height, rgba_icon, Framebuffer, IconInk, Rect, RgbaIcon,
+    TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_BRIGHTNESS_PNG, ICON_COLOR_TEMP_24,
     ICON_NATIVE_HEIGHT, ICON_TEMP_PNG, ICON_VOLUME_PNG, TEXT_OUTLINE_PX,
 };
 
 use crate::{
-    render::{draw_chamfered_panel, HEADER_LINE_Y, HEADER_SIDE_MARGIN, IN_GAME_BAR_BG_ALPHA},
+    render::{draw_chamfered_panel, draw_rgba_icon_outlined_scaled, IN_GAME_BAR_BG_ALPHA},
     theme,
 };
 
 /// Caja visible del glifo a escala 1, compartida con la cabecera.
 pub(crate) const OSD_ICON_BOX: i32 = ICON_NATIVE_HEIGHT;
-/// El OSD usa el doble de la matriz nativa; los iconos de estado siguen en ×1.
-pub(crate) const OSD_ICON_SCALE: u32 = 1; // 1:1 24x24
+/// El OSD usa el doble de la matriz nativa (`48×48`); los iconos de estado siguen en ×1.
+pub(crate) const OSD_ICON_SCALE: u32 = 2; // 2x 24x24 -> 48x48
 pub(crate) const OSD_GAP: i32 = 8;
 /// Relleno horizontal del panel, medido desde las siluetas con contorno.
 pub(crate) const OSD_PAD_X: i32 = 8;
@@ -61,9 +61,9 @@ pub(crate) fn osd_icon_box() -> i32 {
     OSD_ICON_BOX * OSD_ICON_SCALE as i32
 }
 
-/// Contorno del icono del OSD a ×2.
+/// Contorno del icono del OSD: `1 px` `Color::BLACK`, `alpha=255`.
 pub(crate) fn osd_icon_outline() -> i32 {
-    TEXT_OUTLINE_PX * OSD_ICON_SCALE as i32
+    TEXT_OUTLINE_PX
 }
 
 /// Silueta real de un icono del OSD a ×2, en coordenadas relativas al origen
@@ -143,21 +143,20 @@ fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u
 
 /// Rectángulo del OSD: 8 px de relleno a los lados y 4 px arriba y abajo,
 /// medidos desde la silueta real del icono más ancho (brillo) y desde la del
-/// icono de temperatura. El borde derecho sigue a 16 px de la pantalla y el
-/// superior a `HEADER_LINE_Y`.
+/// icono de temperatura. El conjunto se centra horizontalmente en la pantalla
+/// y verticalmente en la cabecera; si el panel alto que la cabecera, el
+/// borde superior se fija a la cabecera para no cortar el icono.
+/// El icono de 48 px (silueta de ~42 px) queda dentro de la franja superior
+/// a la tira del título del juego.
 pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
     let wide = osd_widest_icon_silhouette();
     let tall = osd_reference_icon_silhouette();
     // Lucide `lucide-sun` (stroke-width=2 alfa) no llena la caja 48 como el bitmap 1-bit.
     let rect_w = OSD_PAD_X + wide.width() + OSD_GAP + osd_bar_silhouette_width() + OSD_PAD_X;
     let rect_h = OSD_PAD_Y + tall.height() + OSD_PAD_Y;
-    // Casilla superior derecha (status cell), no debajo de la batería.
-    Rect::new(
-        layout.width - HEADER_SIDE_MARGIN - rect_w,
-        HEADER_LINE_Y,
-        rect_w,
-        rect_h,
-    )
+    let x = (layout.width - rect_w) / 2;
+    let y = (layout.header.y + (layout.header.h - rect_h) / 2).max(layout.header.y);
+    Rect::new(x, y, rect_w, rect_h)
 }
 
 /// OSD temporal flotante bajo la cabecera: el panel enmarca el icono 24×24, el
@@ -175,20 +174,28 @@ pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdK
     let icon_y = rect.y + OSD_PAD_Y - tall.top;
 
     // Hueco de 8 px desde el bucle derecho de la silueta más ancha. La barra
-    // fina se centra verticalmente respecto a la caja 24×24 del icono.
+    // fina se centra verticalmente respecto a la caja 48×48 del icono.
     let bar_silhouette_x = icon_x + wide.right + 1 + OSD_GAP;
-    let bar_silhouette_y =
-        icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2;
+    let icon_size = OSD_ICON_BOX * OSD_ICON_SCALE as i32;
+    let bar_silhouette_y = icon_y + (icon_size - osd_bar_silhouette_height()) / 2;
     let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
     let bar_y = bar_silhouette_y + TEXT_OUTLINE_PX;
 
     // Mismo RGBA que el fondo de la barra de medallones del Menú In-Game.
     draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, IN_GAME_BAR_BG_ALPHA);
 
-    // PNG RGBA 1:1; `osd_icon_silhouette` conserva geometría del `[u32;24]`.
+    // PNG RGBA nativo 24×24 -> 48×48 nearest `2x`; `osd_icon_silhouette` conserva geometría.
     // El decodificado vive en caché: sin esto cada frame filtraría 2 KB por
     // icono por el `Box::leak` de `load_rgba_icon`.
-    draw_rgba_icon(fb, icon_x, icon_y, osd_icon(kind), theme::SELECTED);
+    draw_rgba_icon_outlined_scaled(
+        fb,
+        icon_x,
+        icon_y,
+        osd_icon(kind),
+        theme::SELECTED,
+        icon_size,
+        icon_size,
+    );
 
     draw_osd_bar(fb, bar_x, bar_y, OSD_BAR_WIDTH, OSD_BAR_HEIGHT, value);
 }

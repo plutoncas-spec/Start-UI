@@ -1,13 +1,11 @@
-//! OSD in-game unificado `start_ui::osd::draw_osd`, casilla superior derecha.
+//! OSD in-game unificado `start_ui::osd::draw_osd`, centrado en la cabecera.
 //! Verifica los 3 `OsdKind` con los iconos 24x24 de `start-gfx`, `osd_rect`
-//! dentro de `HEADER_STATUS_CELL=240`, `HEADER_LINE_Y=8`, y no pinta fuera.
+//! centrado en pantalla/cabecera, y no pinta fuera.
 
 use start_core::OsdKind;
 use start_gfx::{Color, Framebuffer, ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_VOLUME_24};
 use start_ui::{draw_osd, osd::osd_rect, Layout};
 
-const HEADER_LINE_Y: i32 = 8;
-const HEADER_SIDE_MARGIN: i32 = 16;
 const HEADER_STATUS_CELL: i32 = 240;
 
 fn layout() -> Layout {
@@ -23,21 +21,23 @@ fn render(kind: OsdKind, value: u8) -> Framebuffer {
 }
 
 #[test]
-fn osd_rect_is_top_right_status_cell() {
+fn osd_rect_is_centered_in_the_header() {
     let layout = layout();
     let r = osd_rect(&layout);
-    assert_eq!(r.y, HEADER_LINE_Y, "y aligned to header line");
+    assert_eq!(r.x, (layout.width - r.w) / 2, "x centred on screen width");
+    assert_eq!(
+        r.y,
+        (layout.header.y + (layout.header.h - r.h) / 2).max(layout.header.y),
+        "y centred in header (clamped to header top)"
+    );
     assert!(
         r.w <= HEADER_STATUS_CELL,
         "width <= HEADER_STATUS_CELL=240, got {}",
         r.w
     );
     assert!(r.w > 0 && r.h > 0, "non-empty");
-    assert_eq!(r.right(), layout.width - HEADER_SIDE_MARGIN, "right margin");
-    assert!(
-        r.x >= layout.width - HEADER_STATUS_CELL - HEADER_SIDE_MARGIN,
-        "inside status cell"
-    );
+    assert!(r.x >= 0 && r.right() <= layout.width, "inside screen width");
+    assert!(r.y >= layout.header.y, "not cut by the top edge");
 }
 
 #[test]
