@@ -935,6 +935,24 @@ fn cover_disk_cache_path(path: &Path) -> Option<PathBuf> {
     Some(path.parent()?.join(".cache").join(format!("{stem}.bin")))
 }
 
+/// Ruta del temporal de escritura: `<media>/.cache/<stem>.bin.tmp`.
+fn cover_disk_cache_tmp_path(cache_path: &Path) -> PathBuf {
+    let mut tmp_name = cache_path.to_path_buf().into_os_string();
+    tmp_name.push(".tmp");
+    PathBuf::from(tmp_name)
+}
+
+/// Borrado oportunista de entradas/temp de caché: un `NotFound` es el caso
+/// normal (nada que limpiar); cualquier otro error solo deja de ser
+/// grave porque la caché es prescindible y se regenera al decodificar.
+fn remove_file_best_effort(path: &Path, what: &str) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log::debug!("cannot remove {what} {}: {error}", path.display()),
+    }
+}
+
 /// Lee la portada ya procesada de `.media/.cache/` si la cabecera coincide
 /// con el `mtime`/tamaño actuales del original. Solo lee el raster crudo
 /// (360 KB) directamente al buffer destino, sin decodificar ni copiarlo.
@@ -970,9 +988,12 @@ fn read_cover_disk_cache(path: &Path) -> Option<CoverImage> {
     })
 }
 
-/// Guarda la portada ya procesada junto a su original. La escritura es
-/// temporal + rename en el mismo directorio: una lectura concurrente o un
-/// corte de energía a medias nunca deja una entrada válida a medias.
+/// Guarda la portada ya procesada junto a su original con escritura segura
+/// ante apagones: primero se limpia cualquier `.bin.tmp` huérfano de un
+/// corte anterior, se escribe el temporal completo y se hace `sync_all`,
+/// y solo entonces se renombra atómicamente al `.bin` definitivo en el
+/// mismo directorio. Si algo falla a medias, el temporal se borra y el
+/// `.bin` anterior (si lo había) queda intacto.
 fn write_cover_disk_cache(path: &Path, image: &CoverImage) -> std::io::Result<()> {
     if image.width != COVER_SIZE_PX
         || image.height != COVER_SIZE_PX
@@ -1000,21 +1021,61 @@ fn write_cover_disk_cache(path: &Path, image: &CoverImage) -> std::io::Result<()
     header[24..28].copy_from_slice(&image.width.to_le_bytes());
     header[28..32].copy_from_slice(&image.height.to_le_bytes());
 
-    let mut tmp_name = cache_path.clone().into_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_name);
-    {
+    let tmp_path = cover_disk_cache_tmp_path(&cache_path);
+    remove_file_best_effort(&tmp_path, "stale temporary cover cache");
+
+    let write_result = (|| {
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(&header)?;
         file.write_all(&image.rgba)?;
-        file.flush()?;
+        // El temporal debe estar en disco antes del rename: si la consola
+        // se apaga justo después, el `.bin` renombrado no puede quedar
+        // con datos perdidos en la caché de páginas.
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
+        remove_file_best_effort(&tmp_path, "failed temporary cover cache");
+        return Err(error);
     }
-    fs::rename(&tmp_path, &cache_path)
+    if let Err(error) = fs::rename(&tmp_path, &cache_path) {
+        remove_file_best_effort(&tmp_path, "failed temporary cover cache");
+        return Err(error);
+    }
+    // Best effort: forzar también el directorio para que el rename sobreviva
+    // al apagón en sistemas de archivos que lo soporten. Si falla, la
+    // entrada sigue siendo válida aquí y el SO la volcará a su ritmo.
+    if let Some(dir) = cache_path.parent() {
+        if let Err(error) = fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+            log::debug!(
+                "cannot sync cover cache directory {}: {error}",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Portada procesada reutilizando la caché persistente si sigue vigente;
 /// si no, se decodifica una vez y el resultado se guarda para la próxima.
 fn load_cover_cached(path: &Path) -> Option<CoverImage> {
+    if cover_original_stamp(path).is_none() {
+        // El original ya no existe: su entrada en disco nunca podrá
+        // validar otra vez, así que se limpia en vez de dejarla huérfana.
+        if let Some(cache_path) = cover_disk_cache_path(path) {
+            remove_file_best_effort(
+                &cover_disk_cache_tmp_path(&cache_path),
+                "orphaned temp cover cache",
+            );
+            remove_file_best_effort(&cache_path, "stale cover cache");
+        }
+        return None;
+    }
+    // Un `.bin.tmp` presente aquí solo puede venir de una escritura
+    // interrumpida por un apagón: el `.bin` vigente (si lo hay) es el
+    // único que manda, y el temporal se borra antes de seguir.
+    if let Some(tmp_path) = cover_disk_cache_path(path).map(|p| cover_disk_cache_tmp_path(&p)) {
+        remove_file_best_effort(&tmp_path, "orphaned temporary cover cache");
+    }
     if let Some(image) = read_cover_disk_cache(path) {
         return Some(image);
     }
@@ -1387,6 +1448,40 @@ mod tests {
         );
         let recached = read_cover_disk_cache(&cover_path).expect("cache rewritten");
         assert_eq!(center_rgba(&recached), [0, 200, 0, 255]);
+    }
+
+    #[test]
+    fn cover_disk_cache_cleans_orphan_tmp_and_deleted_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom = temp_rom_with_cover(dir.path(), "game");
+        let media = rom.parent().unwrap().join(".media");
+        let cover_path = media.join("game.png");
+        let cache_dir = media.join(".cache");
+        let cache_path = cache_dir.join("game.bin");
+        let tmp_path = cache_dir.join("game.bin.tmp");
+
+        // Un apagón a mitad de escritura dejó un temporal huérfano: la
+        // carga lo limpia, decodifica y publica el `.bin` por rename.
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(&tmp_path, b"basura a medias").unwrap();
+        let first = load_cover_cached(&cover_path).expect("decode despite orphan tmp");
+        assert_eq!(center_rgba(&first), [200, 30, 30, 255]);
+        assert!(!tmp_path.exists(), "el temporal huérfano debe limpiarse");
+        assert!(cache_path.is_file(), "queda el `.bin` definitivo");
+
+        // Otro huérfano posterior tampoco se sirve nunca como caché, y al
+        // borrar el original la entrada persistente se elimina con él.
+        fs::write(&tmp_path, b"otra basura").unwrap();
+        fs::remove_file(&cover_path).unwrap();
+        assert!(
+            load_cover_cached(&cover_path).is_none(),
+            "sin original no hay portada que servir"
+        );
+        assert!(!tmp_path.exists(), "el temporal huérfano debe limpiarse");
+        assert!(
+            !cache_path.exists(),
+            "la caché sin original debe eliminarse"
+        );
     }
 
     fn temp_rom_with_cover(dir: &Path, stem: &str) -> PathBuf {
