@@ -62,6 +62,8 @@ const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Gap horizontal entre tarjeta de metadatos y portada.
 pub const GAMES_LIST_GAP: i32 = 24;
+/// Ancho fijo de la tarjeta de metadatos (`TARJETA` + `CONTADOR`).
+const GAME_META_CARD_WIDTH_PX: i32 = 350;
 /// Altura del contador de posición (`1 / N` + `▲▼`) sobre la barra inferior.
 const GAME_POSITION_COUNTER_HEIGHT: i32 = 44;
 /// Alto de triángulos pixel-art `▲/▼`.
@@ -2841,24 +2843,17 @@ fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
     let row_h = 24; // TextStyle::List = 24 px
     let row_gap = GAME_META_ROW_GAP;
     let pad_y = GAME_META_CARD_PAD_Y;
-    let pad_x = GAME_META_CARD_PAD_X;
     // Compacta: 4 filas + padding simétrico, sin espacio vacío inferior.
     let content_h = 4 * row_h + 3 * row_gap;
     let h = (content_h + 2 * pad_y).max(24);
-    let (right_edge, y) = if let Some(r) = cover_rect {
-        (r.x - GAMES_LIST_GAP, r.y)
+    let y = if let Some(r) = cover_rect {
+        r.y
     } else {
-        let nominal_w = 300;
         let nominal_h = 300;
-        let nominal_x = layout.width - theme::PAD - nominal_w;
-        (
-            nominal_x - GAMES_LIST_GAP,
-            cover_bottom_y(layout, nominal_h),
-        )
+        cover_bottom_y(layout, nominal_h)
     };
     let x = layout.list.x;
-    let w = (right_edge - x).max(120);
-    let _ = pad_x;
+    let w = GAME_META_CARD_WIDTH_PX;
     Rect::new(x, y, w, h)
 }
 
