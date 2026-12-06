@@ -1809,83 +1809,18 @@ fn draw_status(
     );
 }
 
-/// Pixel-art battery with the terminal on the left. `x,y` is the top-left of
-/// the white chamfered body, before its 2 px black silhouette. The silhouette
-/// matches `assets/bateria.png`: a plain chamfered rectangle with a small tab
-/// centred on the straight left edge, not a stepped neck. Body and tab share
-/// one continuous 2 px black outline.
+/// Pixel-art battery with the terminal on the left. `x, y` is the top-left of
+/// the chamfered body; the total body size does not change. The silhouette is
+/// made of three concentric 1 px layers:
 ///
-/// Inside, a 2 px white frame, a 2 px black gap and a flat level well make the
-/// casing distinct from the charge. The level drains left to right: the empty
-/// half grows from the inner left edge while the remaining charge stays flush
-/// against the inner right edge. The optional 8 px integer stays pure black.
-/// Forma de celdas compartida por la batería de la cabecera y la barra del OSD.
-/// El terminal sólo existe en la batería; el OSD usa una caja sin él.
-#[derive(Debug, Clone, Copy)]
-struct BatteryShape {
-    cols: i32,
-    rows: i32,
-    frame_cells: i32,
-    terminal_cols: i32,
-    terminal_start: i32,
-    terminal_end: i32,
-}
-
-impl BatteryShape {
-    fn new(body_w: i32, body_h: i32, terminal_w: i32, terminal_h: i32, frame_cells: i32) -> Self {
-        let cols = body_w / GAMES_BADGE_BLOCK;
-        let rows = body_h / GAMES_BADGE_BLOCK;
-        let terminal_cols = terminal_w / GAMES_BADGE_BLOCK;
-        let terminal_rows = terminal_h / GAMES_BADGE_BLOCK;
-        let terminal_start = (rows - terminal_rows) / 2;
-        Self {
-            cols,
-            rows,
-            frame_cells,
-            terminal_cols,
-            terminal_start,
-            terminal_end: terminal_start + terminal_rows,
-        }
-    }
-
-    fn body_filled(self, row: i32, col: i32) -> bool {
-        (0..self.rows).contains(&row)
-            && (0..self.cols).contains(&col)
-            && !((row == 0 || row == self.rows - 1) && (col == 0 || col == self.cols - 1))
-    }
-
-    fn terminal_filled(self, row: i32, col: i32) -> bool {
-        (self.terminal_start..self.terminal_end).contains(&row)
-            && (-self.terminal_cols..0).contains(&col)
-    }
-
-    fn filled(self, row: i32, col: i32) -> bool {
-        self.body_filled(row, col) || self.terminal_filled(row, col)
-    }
-
-    fn frame(self, row: i32, col: i32) -> bool {
-        self.body_filled(row, col)
-            && (row < self.frame_cells
-                || row >= self.rows - self.frame_cells
-                || col < self.frame_cells
-                || col >= self.cols - self.frame_cells)
-    }
-
-    fn gap(self, row: i32, col: i32) -> bool {
-        self.body_filled(row, col)
-            && !self.frame(row, col)
-            && (self.frame(row - 1, col)
-                || self.frame(row + 1, col)
-                || self.frame(row, col - 1)
-                || self.frame(row, col + 1))
-    }
-
-    fn core(self, row: i32, col: i32) -> bool {
-        self.body_filled(row, col) && !self.frame(row, col) && !self.gap(row, col)
-    }
-}
-
-/// Carcasa, pozo y nivel con la geometría exacta de la batería de la cabecera.
+/// 1. opaque black outline outside the body and terminal;
+/// 2. opaque white frame just inside that outline, including the filled
+///    terminal tab on the left;
+/// 3. opaque black gap inside the white frame, surrounding the charge well.
+///
+/// The level drains left to right: the remaining charge stays flush against
+/// the inner right edge. The optional 8 px integer stays pure black.
+/// Carcasa, pozo y nivel con capas pixel a pixel de 1 px.
 /// El color de nivel y el del pozo se pasan como parámetros.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_battery_body(
@@ -1900,80 +1835,113 @@ pub(crate) fn draw_battery_body(
     level_color: Color,
     empty_color: Color,
 ) {
-    // La batería de la cabecera usa un contorno de una celda (2 px).
-    let shape = BatteryShape::new(body_w, body_h, terminal_w, terminal_h, 1);
-    let block = GAMES_BADGE_BLOCK;
-    let cell = |row: i32, col: i32| Rect::new(x + col * block, y + row * block, block, block);
+    let chamfer = GAMES_BADGE_BLOCK.min(body_w / 2).min(body_h / 2);
+    let terminal_top = ((body_h - terminal_h) / 2).max(0);
+    let in_body = |dx: i32, dy: i32| {
+        (0..body_w).contains(&dx)
+            && (0..body_h).contains(&dy)
+            && !((dx < chamfer || dx >= body_w - chamfer)
+                && (dy < chamfer || dy >= body_h - chamfer))
+    };
+    let in_terminal = |dx: i32, dy: i32| {
+        dx >= -terminal_w && dx < 0 && dy >= terminal_top && dy < terminal_top + terminal_h
+    };
+    let filled = |dx: i32, dy: i32| in_body(dx, dy) || in_terminal(dx, dy);
+    // Marco blanco de 1 px: perímetro pixel a pixel del cuerpo. Usar sólo la
+    // silueta del cuerpo hace que la columna izquierda siga siendo marco
+    // también donde se une al borne.
+    let is_frame = |dx: i32, dy: i32| {
+        in_body(dx, dy)
+            && (!in_body(dx - 1, dy)
+                || !in_body(dx + 1, dy)
+                || !in_body(dx, dy - 1)
+                || !in_body(dx, dy + 1))
+    };
+    // Hueco negro de 1 px: siguiente anillo concéntrico por dentro del marco.
+    let is_gap = |dx: i32, dy: i32| {
+        in_body(dx, dy)
+            && !is_frame(dx, dy)
+            && (is_frame(dx - 1, dy)
+                || is_frame(dx + 1, dy)
+                || is_frame(dx, dy - 1)
+                || is_frame(dx, dy + 1))
+    };
+    let is_core = |dx: i32, dy: i32| in_body(dx, dy) && !is_frame(dx, dy) && !is_gap(dx, dy);
 
-    // Contorno al 50 % para el cuerpo stepped y el terminal.
-    let radius = 1;
-    for row in -radius..=shape.rows + radius - 1 {
-        for col in -shape.terminal_cols - radius..=shape.cols + radius - 1 {
-            if shape.filled(row, col) {
+    // Capa 1: contorno negro opaco de 1 px alrededor del cuerpo y del borne.
+    let outline_px = TEXT_OUTLINE_PX;
+    for dy in -outline_px..=body_h {
+        for dx in -terminal_w - outline_px..=body_w {
+            if filled(dx, dy) {
                 continue;
             }
-            let touches = (-radius..=radius).any(|dr| {
-                (-radius..=radius)
-                    .any(|dc| (dr != 0 || dc != 0) && shape.filled(row + dr, col + dc))
+            let touches = (-outline_px..=outline_px).any(|oy| {
+                (-outline_px..=outline_px)
+                    .any(|ox| (ox != 0 || oy != 0) && filled(dx + ox, dy + oy))
             });
             if touches {
-                fb.fill_rect_alpha(cell(row, col), Color::BLACK, TEXT_OUTLINE_ALPHA);
+                fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), Color::BLACK);
             }
         }
     }
 
-    for row in 0..shape.rows {
-        for col in 0..shape.cols {
-            if shape.body_filled(row, col) {
-                fb.fill_rect(cell(row, col), theme::SELECTED);
+    // Capa 2: marco blanco de 1 px del cuerpo.
+    for dy in 0..body_h {
+        for dx in 0..body_w {
+            if is_frame(dx, dy) {
+                fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), theme::SELECTED);
             }
         }
     }
 
-    for row in shape.terminal_start..shape.terminal_end {
-        for col in -shape.terminal_cols..0 {
-            fb.fill_rect(cell(row, col), theme::SELECTED);
-        }
-    }
-
-    for row in 0..shape.rows {
-        for col in 0..shape.cols {
-            if shape.gap(row, col) {
-                fb.fill_rect(cell(row, col), Color::BLACK);
+    // Capa 3: hueco negro de 1 px entre el marco y el área de carga.
+    for dy in 0..body_h {
+        for dx in 0..body_w {
+            if is_gap(dx, dy) {
+                fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), Color::BLACK);
             }
         }
     }
 
-    let core_cols = (0..shape.cols)
-        .filter(|&col| (0..shape.rows).any(|row| shape.core(row, col)))
+    let core_cols = (0..body_w)
+        .filter(|&dx| (0..body_h).any(|dy| is_core(dx, dy)))
         .count() as i32;
-    let filled_cells = match percent {
-        Some(0) | None => 0,
-        Some(value) => ((value as i32 * core_cols + 50) / 100).clamp(1, core_cols),
+    let filled_cols = if core_cols == 0 {
+        0
+    } else {
+        match percent {
+            Some(value) if value > 0 => {
+                ((value.min(100) as i32 * core_cols + 50) / 100).clamp(1, core_cols)
+            }
+            _ => 0,
+        }
     };
-    let filled_cols = (filled_cells * core_cols + core_cols / 2)
-        .checked_div(core_cols)
-        .unwrap_or(0);
+
     // La batería drena de izquierda a derecha: la carga restante queda pegada
     // al borde interior derecho.
-    let is_filled = |col_index: i32| col_index >= core_cols - filled_cols;
-
     let mut col_index = 0;
-    for col in 0..shape.cols {
-        if !(0..shape.rows).any(|row| shape.core(row, col)) {
+    for dx in 0..body_w {
+        if !(0..body_h).any(|dy| is_core(dx, dy)) {
             continue;
         }
-        let color = if is_filled(col_index) {
+        let color = if col_index >= core_cols - filled_cols {
             level_color
         } else {
             empty_color
         };
-        for row in 0..shape.rows {
-            if shape.core(row, col) {
-                fb.fill_rect(cell(row, col), color);
+        for dy in 0..body_h {
+            if is_core(dx, dy) {
+                fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), color);
             }
         }
         col_index += 1;
+    }
+
+    // El borne izquierdo se rellena por completo de blanco, como la carcasa.
+    for dy in terminal_top..terminal_top + terminal_h {
+        for dx in -terminal_w..0 {
+            fb.fill_rect(Rect::new(x + dx, y + dy, 1, 1), theme::SELECTED);
+        }
     }
 }
 
@@ -4061,10 +4029,11 @@ mod tests {
 
         // The casing stays flush left above and below the tab, as in the PNG.
         assert_eq!(px(x + 1, y + 2), theme::SELECTED.0, "upper left casing");
-        assert_eq!(px(x + 1, y + 16), theme::SELECTED.0, "lower left casing");
-        assert_eq!(px(x + 3, y + 2), Color::BLACK.0, "inner gap");
-        assert_eq!(px(x + 5, y + 4), theme::SELECTED.0, "inner well");
-        assert_eq!(px(x - 2, y + 2), outline, "casing outline");
+        assert_eq!(px(x, y + 16), theme::SELECTED.0, "lower left casing");
+        assert_eq!(px(x + 2, y + 2), Color::BLACK.0, "inner gap");
+        assert_eq!(px(x + 3, y + 2), theme::SELECTED.0, "inner well");
+        assert_eq!(px(x - 1, y + 2), outline, "casing outline");
+        assert_eq!(px(x - 2, y + 2), background.0, "outline stops after 1 px");
         assert_eq!(px(x - 4, y + 2), background.0, "no tab above the neck");
         assert_eq!(px(x - 5, y + 16), background.0, "no tab below the neck");
 
@@ -4072,7 +4041,8 @@ mod tests {
         assert_eq!(px(x + 34, y), outline, "top-right chamfer");
         assert_eq!(px(x + 32, y), theme::SELECTED.0);
         assert_eq!(px(x + 34, y + 18), outline, "bottom-right chamfer");
-        assert_eq!(px(x + 32, y + 18), theme::SELECTED.0);
+        assert_eq!(px(x + 32, y + 18), Color::BLACK.0, "bottom inner gap");
+        assert_eq!(px(x + 32, y + 19), theme::SELECTED.0, "bottom white frame");
         assert_eq!(px(x + 10, y - TEXT_OUTLINE_PX), outline);
         assert_eq!(px(x + 10, y - TEXT_OUTLINE_PX - 2), background.0);
         assert_eq!(px(x + BATTERY_BODY_WIDTH, y + 10), outline);
@@ -4089,12 +4059,12 @@ mod tests {
         assert_eq!(text.line_height(TextStyle::Small), 8);
         assert_eq!(text.measure(TextStyle::Small, "100"), 24);
 
-        // Row 2 is clear of the 8 px glyphs: white frame, 2 px black gap,
-        // then the level well. Row 7 holds the last filled cell of the level.
-        let frame_x = x + 1;
-        let gap_x = x + 3;
-        let core_x = x + 5;
-        let core_right = x + 30;
+        // Row 4 is clear of the 8 px glyphs: 1 px white frame, 1 px black
+        // gap, then the level well. The last well column is at `x + 33`.
+        let frame_x = x;
+        let gap_x = x + 1;
+        let core_x = x + 2;
+        let core_right = x + 33;
         let sample_y = y + 4;
         let right_y = y + 14;
         let px = |fb: &Framebuffer, x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
@@ -4318,7 +4288,7 @@ mod tests {
         let body_h = battery_body_height(&text);
         let body_y = 8 + (text.line_height(TextStyle::Body) - body_h) / 2;
         assert_eq!(
-            px(body_x + 10, body_y + 1),
+            px(body_x + 10, body_y),
             theme::SELECTED.0,
             "the stepped battery body reaches the standard right margin"
         );
