@@ -2819,11 +2819,8 @@ fn draw_game_meta_row(
     // `max_w` disponible en la tarjeta; `max_w` pasado ya descuenta padding `card`.
     let available_w = max_w.max(0);
     let text_max_w = (available_w - icon_w - GAME_META_ICON_GAP).max(0);
-    let full_w = text.measure(TextStyle::List, label);
-    let rendered_w = full_w.min(text_max_w);
-    let content_w = icon_w + GAME_META_ICON_GAP + rendered_w;
-    // Centra horizontalmente el conjunto icono+espacio+etiqueta; justificación izquierda dentro.
-    let row_x = x + (available_w - content_w).max(0) / 2;
+    // Todos los iconos comparten la misma x (columna vertical); justificación izquierda.
+    let row_x = x;
     // Centra icono + etiqueta verticalmente en la fila; icono `row_h`, texto 24 px.
     let icon_y = y + (row_h - icon_h).max(0) / 2;
     draw_meta_icon_outlined(fb, row_x, icon_y, icon, theme::SELECTED);
