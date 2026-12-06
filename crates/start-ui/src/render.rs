@@ -3600,10 +3600,10 @@ fn stroke_rect(fb: &mut Framebuffer, rect: Rect, color: Color) {
 mod tests {
     use super::*;
     use crate::osd::{
-        icon_scale, osd_bar_silhouette_height, osd_bar_silhouette_width, osd_icon_box,
-        osd_icon_silhouette, osd_rect, osd_reference_icon_silhouette, osd_widest_icon_silhouette,
-        OSD_BAR_FILL_HEIGHT, OSD_BAR_FRAME, OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_GAP, OSD_ICON_BOX,
-        OSD_ICON_SCALE, OSD_PAD_X, OSD_PAD_Y, OSD_Y_OFFSET_PX,
+        icon_scale, osd_bar_silhouette_width, osd_icon_box, osd_icon_silhouette, osd_rect,
+        osd_reference_icon_silhouette, osd_widest_icon_silhouette, OSD_BAR_FILL_HEIGHT,
+        OSD_BAR_FRAME, OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_GAP, OSD_ICON_BOX, OSD_ICON_SCALE,
+        OSD_PAD_X, OSD_PAD_Y, OSD_Y_OFFSET_PX,
     };
     use start_core::{OsdKind, WifiRadioState};
     use start_gfx::{
@@ -4755,10 +4755,8 @@ mod tests {
         let tall_top = icon_y + tall.top;
         let tall_bottom = icon_y + tall.bottom;
         let bar_silhouette_x = wide_right + 1 + OSD_GAP;
-        let bar_silhouette_y =
-            icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2;
         let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
-        let bar_y = bar_silhouette_y + TEXT_OUTLINE_PX;
+        let bar_y = icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - OSD_BAR_HEIGHT) / 2;
         let bar_silhouette_right = bar_silhouette_x + osd_bar_silhouette_width() - 1;
         assert_eq!(wide_left, x + OSD_PAD_X);
         assert_eq!(tall_top, y + OSD_PAD_Y);
@@ -4769,23 +4767,20 @@ mod tests {
         assert_eq!(icon_y, y + OSD_PAD_Y - tall.top);
         assert_eq!(
             bar_y,
-            icon_y
-                + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2
-                + TEXT_OUTLINE_PX
+            icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - OSD_BAR_HEIGHT) / 2
         );
 
-        // La barra es más grande: marco de 1 px y relleno interior de 4 px,
+        // La barra es más grande: marco de 1 px y relleno interior de 6 px,
         // centrada verticalmente respecto a la caja del icono.
         assert_eq!(OSD_BAR_FRAME, 1);
-        assert_eq!(OSD_BAR_FILL_HEIGHT, 4);
+        assert_eq!(OSD_BAR_FILL_HEIGHT, 6);
         assert_eq!(
             OSD_BAR_HEIGHT,
             OSD_BAR_FRAME + OSD_BAR_FILL_HEIGHT + OSD_BAR_FRAME
         );
         assert_eq!(
             bar_y - icon_y,
-            (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2
-                + TEXT_OUTLINE_PX
+            (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - OSD_BAR_HEIGHT) / 2
         );
 
         // Icono y barra son fijos, así que cambiar de modo no mueve el marco.
@@ -4838,11 +4833,11 @@ mod tests {
             }
         }
         assert_eq!(OSD_BAR_WIDTH, 144);
-        assert_eq!(OSD_BAR_HEIGHT, 6);
+        assert_eq!(OSD_BAR_HEIGHT, 8);
     }
 
     #[test]
-    fn osd_bar_is_a_one_pixel_frame_with_a_four_pixel_fill() {
+    fn osd_bar_is_a_one_pixel_frame_with_a_six_pixel_fill() {
         let layout = Layout::new(720, 480);
         let rect = osd_rect(&layout);
         let wide = osd_widest_icon_silhouette();
@@ -4850,9 +4845,7 @@ mod tests {
         let icon_x = rect.x + OSD_PAD_X - wide.left;
         let icon_y = rect.y + OSD_PAD_Y - tall.top;
         let bar_x = icon_x + wide.right + 1 + OSD_GAP + TEXT_OUTLINE_PX;
-        let bar_silhouette_y =
-            icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2;
-        let bar_y = bar_silhouette_y + TEXT_OUTLINE_PX;
+        let bar_y = icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - OSD_BAR_HEIGHT) / 2;
 
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
@@ -4860,7 +4853,7 @@ mod tests {
         let at = |fb: &Framebuffer, px: i32, py: i32| Color(fb.pixels()[(py * 720 + px) as usize]);
 
         assert_eq!(OSD_BAR_FRAME, 1);
-        assert_eq!(OSD_BAR_FILL_HEIGHT, 4);
+        assert_eq!(OSD_BAR_FILL_HEIGHT, 6);
 
         // Marco exterior continuo de exactamente 1 px en los cuatro lados.
         for px in bar_x..bar_x + OSD_BAR_WIDTH {
@@ -5028,10 +5021,8 @@ mod tests {
         let icon_x = rect.x + OSD_PAD_X - wide.left;
         let icon_y = rect.y + OSD_PAD_Y - tall.top;
         let bar_silhouette_x = icon_x + wide.right + 1 + OSD_GAP;
-        let bar_silhouette_y =
-            icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - osd_bar_silhouette_height()) / 2;
         let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
-        let bar_y = bar_silhouette_y + TEXT_OUTLINE_PX;
+        let bar_y = icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - OSD_BAR_HEIGHT) / 2;
         let inner_x = bar_x + OSD_BAR_FRAME;
         let inner_w = OSD_BAR_WIDTH - 2 * OSD_BAR_FRAME;
         let sample_y = bar_y + OSD_BAR_FRAME;

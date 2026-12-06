@@ -31,12 +31,12 @@ pub(crate) const OSD_PAD_Y: i32 = 4;
 pub(crate) const OSD_Y_OFFSET_PX: i32 = 10;
 /// Barra más larga para aprovechar la zona superior derecha.
 pub(crate) const OSD_BAR_WIDTH: i32 = 144;
-/// Marco de 1 px + relleno de 4 px + marco de 1 px.
+/// Marco de 1 px + relleno de 6 px + marco de 1 px.
 pub(crate) const OSD_BAR_HEIGHT: i32 = OSD_BAR_FRAME + OSD_BAR_FILL_HEIGHT + OSD_BAR_FRAME;
 /// Grosor exacto del marco / track exterior de la barra.
 pub(crate) const OSD_BAR_FRAME: i32 = 1;
 /// Altura exacta del relleno interior de la barra.
-pub(crate) const OSD_BAR_FILL_HEIGHT: i32 = 4;
+pub(crate) const OSD_BAR_FILL_HEIGHT: i32 = 6;
 /// Factor entero compartido por OSD, Wi-Fi y Bluetooth. Se calcula una sola
 /// vez desde la métrica real del TTF; nunca hay escalado fraccionario.
 pub(crate) fn icon_scale() -> u32 {
@@ -99,13 +99,7 @@ pub(crate) fn osd_bar_silhouette_width() -> i32 {
     OSD_BAR_WIDTH + 2 * TEXT_OUTLINE_PX
 }
 
-/// Franja vertical reservada de la barra: el cuerpo fino más los 2 px de
-/// margen con que se centra respecto a la caja 24×24 del icono.
-pub(crate) fn osd_bar_silhouette_height() -> i32 {
-    OSD_BAR_HEIGHT + 2 * TEXT_OUTLINE_PX
-}
-
-/// Barra fina del OSD: marco exterior de 1 px y relleno interior de 2 px.
+/// Barra del OSD: marco exterior de 1 px y relleno interior de `OSD_BAR_FILL_HEIGHT` px.
 /// El pozo vacío usa `theme::DIM`; el nivel avanza de izquierda a derecha.
 fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u8) {
     if w <= 0 || h <= 0 {
@@ -181,9 +175,9 @@ pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdK
     // fina se centra verticalmente respecto a la caja 48×48 del icono.
     let bar_silhouette_x = icon_x + wide.right + 1 + OSD_GAP;
     let icon_size = OSD_ICON_BOX * OSD_ICON_SCALE as i32;
-    let bar_silhouette_y = icon_y + (icon_size - osd_bar_silhouette_height()) / 2;
     let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
-    let bar_y = bar_silhouette_y + TEXT_OUTLINE_PX;
+    // Centro vertical exacto con el icono: mismo eje horizontal central.
+    let bar_y = icon_y + (icon_size - OSD_BAR_HEIGHT) / 2;
 
     // Mismo RGBA que el fondo de la barra de medallones del Menú In-Game.
     draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, IN_GAME_BAR_BG_ALPHA);
