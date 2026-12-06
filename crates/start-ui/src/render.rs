@@ -622,17 +622,24 @@ fn splash_background() -> &'static SplashBackground {
     })
 }
 
-/// Logo central `anbernic.png` decodificado una sola vez (con su alfa).
+/// Logo central `anbernic.png` a exactamente 2× (`width * 2`, `height * 2`)
+/// con `FilterType::Nearest`, decodificado y cacheado una sola vez en
+/// `OnceLock`. El vecino más cercano conserva el 100 % de nitidez del
+/// sprite, sin interpolación.
 fn splash_logo() -> &'static CoverImage {
     static LOGO: OnceLock<CoverImage> = OnceLock::new();
     LOGO.get_or_init(|| {
         image::load_from_memory_with_format(SPLASH_LOGO_PNG, image::ImageFormat::Png)
             .map(|img| {
-                let (width, height) = (img.width(), img.height());
+                let scaled = img.resize_exact(
+                    img.width().saturating_mul(2),
+                    img.height().saturating_mul(2),
+                    image::imageops::FilterType::Nearest,
+                );
                 CoverImage {
-                    width,
-                    height,
-                    rgba: img.into_rgba8().into_raw(),
+                    width: scaled.width(),
+                    height: scaled.height(),
+                    rgba: scaled.into_rgba8().into_raw(),
                 }
             })
             .unwrap_or(CoverImage {
@@ -643,9 +650,10 @@ fn splash_logo() -> &'static CoverImage {
     })
 }
 
-/// Sombra paralela difuminada del canal alfa del logo, precalculada en
-/// `OnceLock` con los mismos parámetros que portadas y cabecera: blur de
-/// caja de radio 6, negro puro, alfa máximo 120, desplazamiento `y+2`.
+/// Sombra paralela difuminada del canal alfa del logo **ya escalado a 2×**
+/// (`splash_logo()` devuelve el sprite 2×), precalculada en `OnceLock` con
+/// los mismos parámetros que portadas y cabecera: blur de caja de radio 6,
+/// negro puro, alfa máximo 120, desplazamiento `y+2`.
 fn splash_logo_shadow() -> &'static CoverImage {
     static SHADOW: OnceLock<CoverImage> = OnceLock::new();
     SHADOW.get_or_init(|| {
@@ -758,7 +766,8 @@ pub fn render_splash_base(fb: &mut Framebuffer, text: &TextRenderer) {
         Color::WHITE,
     );
 
-    // Logo central 1:1 con su sombra difuminada detrás.
+    // Logo central a 2× con su sombra difuminada detrás, centrado:
+    // x = (720 - scaled_w) / 2, y = (480 - scaled_h) / 2 - 10.
     let logo = splash_logo();
     if logo.width > 0 && logo.height > 0 {
         let x = (fb.width() as i32 - logo.width as i32) / 2;
@@ -8683,6 +8692,48 @@ mod tests {
             out.extend_from_slice(&padding);
         }
         std::fs::write(path, out)
+    }
+
+    #[test]
+    fn splash_logo_is_cached_at_exactly_twice_its_native_size() {
+        // `anbernic.png` nativo: 240×24. En Splash va a 2× exacto: 480×48.
+        let logo = splash_logo();
+        assert_eq!((logo.width, logo.height), (480, 48));
+        assert_eq!(logo.rgba.len(), 480 * 48 * 4);
+
+        // `FilterType::Nearest`: cada píxel fuente se replica en un bloque
+        // uniforme de 2×2, sin píxeles interpolados entre colores.
+        let px = |x: usize, y: usize| {
+            let i = (y * logo.width as usize + x) * 4;
+            logo.rgba[i..i + 4].to_vec()
+        };
+        for y in (0..logo.height as usize).step_by(2) {
+            for x in (0..logo.width as usize).step_by(2) {
+                let block = [px(x, y), px(x + 1, y), px(x, y + 1), px(x + 1, y + 1)];
+                assert!(
+                    block.windows(2).all(|pair| pair[0] == pair[1]),
+                    "el bloque 2×2 en ({x},{y}) debe ser uniforme sin interpolar"
+                );
+            }
+        }
+
+        // La sombra se precalcula desde el logo ya a 2×: mismo lienzo más
+        // el margen, negro puro con alfa difuminada ≤ 120.
+        let shadow = splash_logo_shadow();
+        let margin = DROP_SHADOW_MARGIN_PX as u32;
+        assert_eq!(shadow.width, logo.width + 2 * margin);
+        assert_eq!(shadow.height, logo.height + 2 * margin);
+        assert!(
+            shadow
+                .rgba
+                .chunks_exact(4)
+                .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] <= 120),
+            "la sombra es negra pura con alfa máxima 120"
+        );
+        assert!(
+            shadow.rgba.chunks_exact(4).any(|p| p[3] > 0),
+            "la sombra difuminada debe tener píxeles visibles"
+        );
     }
 
     #[test]
