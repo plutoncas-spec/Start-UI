@@ -337,6 +337,78 @@ fn apply_cover_mask(rgba: &mut [u8], mask_alpha: &[u8]) {
     }
 }
 
+/// Tamaño de la textura de sombra suave alrededor de la portada.
+pub(crate) const COVER_SHADOW_SIZE_PX: u32 = 320;
+const COVER_SHADOW_MARGIN_PX: usize = 10;
+const COVER_SHADOW_BLUR_RADIUS: i32 = 6;
+const COVER_SHADOW_MAX_ALPHA: u16 = 120;
+
+static COVER_SHADOW: OnceLock<CoverImage> = OnceLock::new();
+
+/// Sombra paralela precalculada desde el alfa de `cover_mask.png`: silueta
+/// centrada con 10 px de margen, desenfoque de caja separable y negro puro
+/// con opacidad máxima suave.
+pub(crate) fn cover_shadow() -> &'static CoverImage {
+    COVER_SHADOW.get_or_init(|| {
+        let size = COVER_SHADOW_SIZE_PX as usize;
+        let mut canvas = vec![0u8; size * size];
+        let mask = cover_mask_alpha();
+        if mask.len() == (COVER_SIZE_PX * COVER_SIZE_PX) as usize {
+            let src = COVER_SIZE_PX as usize;
+            for y in 0..src {
+                let dst_row = (y + COVER_SHADOW_MARGIN_PX) * size;
+                let src_row = y * src;
+                for x in 0..src {
+                    canvas[dst_row + x + COVER_SHADOW_MARGIN_PX] = mask[src_row + x];
+                }
+            }
+        }
+        let blurred = box_blur_alpha(&canvas, size, size, COVER_SHADOW_BLUR_RADIUS);
+        let mut rgba = vec![0u8; size * size * 4];
+        for (dst, &alpha) in rgba.chunks_exact_mut(4).zip(blurred.iter()) {
+            dst[3] = ((alpha as u16 * COVER_SHADOW_MAX_ALPHA) / 255) as u8;
+        }
+        CoverImage {
+            width: COVER_SHADOW_SIZE_PX,
+            height: COVER_SHADOW_SIZE_PX,
+            rgba,
+        }
+    })
+}
+
+/// Desenfoque de caja separable (horizontal + vertical) sobre un canal alfa.
+fn box_blur_alpha(src: &[u8], width: usize, height: usize, radius: i32) -> Vec<u8> {
+    if src.len() != width.saturating_mul(height) || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let radius = radius.max(0);
+    let count = (2 * radius + 1) as u32;
+    let mut tmp = vec![0u8; width * height];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut sum = 0u32;
+            for k in -radius..=radius {
+                let sx = (x as i32 + k).clamp(0, width as i32 - 1) as usize;
+                sum += src[row + sx] as u32;
+            }
+            tmp[row + x] = (sum / count) as u8;
+        }
+    }
+    let mut out = vec![0u8; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = 0u32;
+            for k in -radius..=radius {
+                let sy = (y as i32 + k).clamp(0, height as i32 - 1) as usize;
+                sum += tmp[sy * width + x] as u32;
+            }
+            out[y * width + x] = (sum / count) as u8;
+        }
+    }
+    out
+}
+
 /// Decodifica una portada, la normaliza a `300x300` con Lanczos3 si no mide
 /// ya eso y le aplica la máscara de esquinas redondeadas antes de cachearla.
 fn decode_cover(path: &Path) -> Option<CoverImage> {
@@ -609,5 +681,31 @@ mod tests {
         };
         assert_eq!(px(0, 0)[3], 0, "corner alpha masked out");
         assert_eq!(px(150, 150), &[200, 30, 30, 255], "centre keeps RGB");
+    }
+
+    #[test]
+    fn cover_shadow_is_soft_black_with_margin() {
+        let shadow = cover_shadow();
+        assert_eq!(shadow.width, COVER_SHADOW_SIZE_PX);
+        assert_eq!(shadow.height, COVER_SHADOW_SIZE_PX);
+        let px = |x: usize, y: usize| {
+            let i = (y * COVER_SHADOW_SIZE_PX as usize + x) * 4;
+            &shadow.rgba[i..i + 4]
+        };
+        assert_eq!(px(0, 0), &[0, 0, 0, 0]);
+        assert_eq!(px(160, 160), &[0, 0, 0, 120]);
+        assert!(shadow.rgba.chunks_exact(4).all(|p| p[3] <= 120));
+        assert!(
+            shadow.rgba.chunks_exact(4).enumerate().any(|(i, p)| {
+                let x = i % COVER_SHADOW_SIZE_PX as usize;
+                let y = i / COVER_SHADOW_SIZE_PX as usize;
+                (x < COVER_SHADOW_MARGIN_PX
+                    || x >= COVER_SHADOW_SIZE_PX as usize - COVER_SHADOW_MARGIN_PX
+                    || y < COVER_SHADOW_MARGIN_PX
+                    || y >= COVER_SHADOW_SIZE_PX as usize - COVER_SHADOW_MARGIN_PX)
+                    && p[3] > 0
+            }),
+            "blur must spill into the margin ring"
+        );
     }
 }

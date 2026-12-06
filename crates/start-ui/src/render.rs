@@ -2848,6 +2848,25 @@ fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
 /// Favorites: misma estructura visual que `Games`, `AllGames` y `RecentGames`.
 /// Baja la portada para dejar `COVER_MEDALLONES_GAP_PX` px entre su borde
 /// inferior y los medallones inferiores.
+/// Sombra suave precalculada detrás de la portada recortada, centrada sobre
+/// `rect` y bajada 2 px para dar relieve sin invadir la tarjeta (su borde
+/// izquierdo queda a la derecha de la tarjeta y del contador).
+fn draw_cover_with_shadow(fb: &mut Framebuffer, cover: &CoverImage, rect: Rect) {
+    let shadow = crate::backdrop::cover_shadow();
+    let shadow_w = shadow.width as i32;
+    let shadow_h = shadow.height as i32;
+    let shadow_x = rect.x + (rect.w - shadow_w) / 2;
+    let shadow_y = rect.y + (rect.h - shadow_h) / 2 + 2;
+    fb.blit_rgba(
+        shadow_x,
+        shadow_y,
+        shadow.width,
+        shadow.height,
+        &shadow.rgba,
+    );
+    fb.blit_rgba(rect.x, rect.y, cover.width, cover.height, &cover.rgba);
+}
+
 fn cover_bottom_y(layout: &Layout, h: i32) -> i32 {
     let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
     (badge_top - COVER_MEDALLONES_GAP_PX - h).max(0)
@@ -2885,7 +2904,7 @@ fn draw_favorites_screen(
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
-        fb.blit_rgba(rect.x, rect.y, img.width, img.height, &img.rgba);
+        draw_cover_with_shadow(fb, img, rect);
     }
 
     if let Some(game) = favorites.get(state.favorite_sel) {
@@ -2941,7 +2960,7 @@ fn draw_recent_screen(
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
-        fb.blit_rgba(rect.x, rect.y, img.width, img.height, &img.rgba);
+        draw_cover_with_shadow(fb, img, rect);
     }
 
     if let Some(game) = recents.get(state.recent_sel) {
@@ -3386,7 +3405,7 @@ fn draw_games_screen(
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(r)) = (cover, cover_rect) {
-        fb.blit_rgba(r.x, r.y, img.width, img.height, &img.rgba);
+        draw_cover_with_shadow(fb, img, r);
     }
 
     if games.is_empty() {
@@ -3456,7 +3475,7 @@ fn draw_all_games_screen(
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(r)) = (cover, cover_rect) {
-        fb.blit_rgba(r.x, r.y, img.width, img.height, &img.rgba);
+        draw_cover_with_shadow(fb, img, r);
     }
 
     if total == 0 {
