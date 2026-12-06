@@ -2470,6 +2470,7 @@ pub(crate) fn draw_chamfered_panel(
 const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
 const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
 const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
+const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 25];
 const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -2661,6 +2662,10 @@ fn render_frosted_card(
     let tint_r = tint_rgba[0] as u32;
     let tint_g = tint_rgba[1] as u32;
     let tint_b = tint_rgba[2] as u32;
+    // Velo blanco sutil sobre el tinte oscuro: aclara el vidrio sin perder contraste.
+    let light_a = FROSTED_LIGHT_TINT_RGBA[3] as u32;
+    let light_inv = 255u32.saturating_sub(light_a);
+    let with_light_tint = |value: u32| ((255 * light_a + value * light_inv + 127) / 255).min(255);
 
     let bounds = Rect::new(0, 0, out_w, out_h);
     for y in 0..out_h {
@@ -2671,9 +2676,9 @@ fn render_frosted_card(
             }
             let [r, g, b] = sample_bilinear(blurred, src_w, src_h, x, y, out_w, out_h);
             let idx = (y as usize * out_w as usize + x as usize) * 4;
-            rgba[idx] = ((tint_r * tint_a + r * tint_inv + 127) / 255).min(255) as u8;
-            rgba[idx + 1] = ((tint_g * tint_a + g * tint_inv + 127) / 255).min(255) as u8;
-            rgba[idx + 2] = ((tint_b * tint_a + b * tint_inv + 127) / 255).min(255) as u8;
+            rgba[idx] = with_light_tint((tint_r * tint_a + r * tint_inv + 127) / 255) as u8;
+            rgba[idx + 1] = with_light_tint((tint_g * tint_a + g * tint_inv + 127) / 255) as u8;
+            rgba[idx + 2] = with_light_tint((tint_b * tint_a + b * tint_inv + 127) / 255) as u8;
             rgba[idx + 3] = (coverage * 255.0).round() as u8;
         }
     }
@@ -2988,12 +2993,12 @@ fn draw_meta_label_plain(
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
-    let full_w = text.measure(TextStyle::List, label);
+    let full_w = text.measure(TextStyle::Body, label);
     if full_w > max_w {
         let start = marquee_started.unwrap_or(now);
         let elapsed = now.saturating_duration_since(start).as_millis() as i32;
         let sep = "   ";
-        let sep_w = text.measure(TextStyle::List, sep);
+        let sep_w = text.measure(TextStyle::Body, sep);
         let cycle = (full_w + sep_w).max(1);
         let pause_ms = 800i32;
         let speed_px_per_s = 40i32;
@@ -3009,7 +3014,7 @@ fn draw_meta_label_plain(
         for _ in 0..2 {
             text.draw_clipped(
                 fb,
-                TextStyle::List,
+                TextStyle::Body,
                 draw_x,
                 text_y,
                 clip_x,
@@ -3020,7 +3025,7 @@ fn draw_meta_label_plain(
             draw_x += full_w;
             text.draw_clipped(
                 fb,
-                TextStyle::List,
+                TextStyle::Body,
                 draw_x,
                 text_y,
                 clip_x,
@@ -3034,7 +3039,7 @@ fn draw_meta_label_plain(
             }
         }
     } else {
-        text.draw_truncated(fb, TextStyle::List, text_x, text_y, max_w, label, color);
+        text.draw_truncated(fb, TextStyle::Body, text_x, text_y, max_w, label, color);
     }
 }
 
@@ -3057,11 +3062,11 @@ fn draw_game_meta_row(
     let text_max_w = (available_w - icon_w - GAME_META_ICON_GAP).max(0);
     // Todos los iconos comparten la misma x (columna vertical); justificación izquierda.
     let row_x = x;
-    // Centra icono nativo 24 px + etiqueta 24 px verticalmente en la fila de `row_h`.
-    let icon_y = y + (row_h - 24) / 2;
+    // Icono nativo 24 px; etiqueta Body de 16 px centrada respecto al icono.
+    let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
     draw_meta_icon_outlined(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
-    let text_y = y + (row_h - 24) / 2;
+    let text_y = icon_y + (GAME_META_ICON_SIZE_PX - text.line_height(TextStyle::Body)).max(0) / 2;
     // Etiqueta blanco puro como el icono; `draw_truncated`/`draw_clipped`, sin sombra interior `TEXT_SELECTED_SHADOW`.
     draw_meta_label_plain(
         fb,
