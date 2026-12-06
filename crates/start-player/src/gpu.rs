@@ -449,11 +449,12 @@ impl Gpu {
                 sym(&gles, b"glDeleteFramebuffers\0").ok();
 
             gl_viewport(0, 0, w, h);
-            gl_clear_color(0.0, 0.0, 0.0, 1.0);
-            gl_clear(GL_COLOR_BUFFER_BIT);
-            egl_swap_buffers(display, surface);
-            gl_clear(GL_COLOR_BUFFER_BIT);
-            egl_swap_buffers(display, surface);
+            // Sin `glClear` negro + `eglSwapBuffers` al abrir: eso presentaba
+            // buffers vacíos negros mientras se compilaban los shaders el
+            // resto de `open()`, un pantallazo negro tras el bootlogo. El
+            // primer `present_*` posterior dibuja a pantalla completa
+            // (limpia y sobrescribe el buffer en el mismo frame), así que
+            // no hace falta sanear el swapchain presentando negro antes.
             let mut tex = 0u32;
             gl_gen_textures(1, &mut tex);
             gl_bind_texture(GL_TEXTURE_2D, tex);

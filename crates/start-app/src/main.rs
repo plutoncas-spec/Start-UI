@@ -56,6 +56,20 @@ fn run_with(parsed: Args) -> AppResult {
 
     let config = load_config(&parsed)?;
     let paths = config.resolved();
+
+    // En dispositivo, el primer frame de Splash se pinta en cuanto se abre
+    // fbdev, antes de cargar la fuente de sesión o escanear el catálogo:
+    // el bootlogo del hardware pasa directamente a la base de Splash sin
+    // ningún frame negro intermedio. El presenter abierto se reutiliza en
+    // `device::run`. No aplica a sondas ni a capturas, que no muestran UI.
+    #[cfg(feature = "device")]
+    let early_presenter = if parsed.device && parsed.probe.is_none() && parsed.screenshot.is_none()
+    {
+        device::present_early_boot_splash(&paths)
+    } else {
+        None
+    };
+
     let text = load_text(&config)?;
 
     if let Some(probe) = parsed.probe {
@@ -91,7 +105,7 @@ fn run_with(parsed: Args) -> AppResult {
 
     #[cfg(feature = "device")]
     if parsed.device {
-        return device::run(config, paths, catalog, text, backend);
+        return device::run(config, paths, catalog, text, backend, early_presenter);
     }
 
     #[cfg(feature = "desktop")]

@@ -687,7 +687,7 @@ fn splash_logo_shadow() -> &'static CoverImage {
 /// Fuente pixel-art `Start.ttf` propia de Splash, cargada una sola vez.
 /// Splash la usa siempre (aunque la sesión use otra fuente) para que el
 /// frame en pantalla sea idéntico al BMP exportado píxel a píxel.
-fn splash_text_renderer() -> Option<&'static TextRenderer> {
+pub fn splash_text_renderer() -> Option<&'static TextRenderer> {
     static TEXT: OnceLock<Option<TextRenderer>> = OnceLock::new();
     TEXT.get_or_init(|| TextRenderer::start_font().ok())
         .as_ref()

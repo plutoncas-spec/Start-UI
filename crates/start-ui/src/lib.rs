@@ -13,8 +13,8 @@ pub use backdrop::{decode_scaled_png, find_cover, Backdrops, CoverCache, CoverIm
 pub use layout::Layout;
 pub use render::{
     draw_adjustable_value, draw_list_cursor, draw_osd, draw_splash_screen, render, render_in_game,
-    render_overlays, render_power_screen, render_shell, render_splash_base, InGameMenu,
-    InGameOptionRowKind, InGameOptionsView, CHEATS_EMPTY_LABEL, IN_GAME_ITEMS, MENU_ITEM_LABELS,
-    POWER_ITEMS, SETTINGS_ITEMS, SHADERS_EMPTY_LABEL, SPLASH_ACCENT_COLOR, SPLASH_LABEL_COLOR,
-    VALUE_OFF, VALUE_ON,
+    render_overlays, render_power_screen, render_shell, render_splash_base, splash_text_renderer,
+    InGameMenu, InGameOptionRowKind, InGameOptionsView, CHEATS_EMPTY_LABEL, IN_GAME_ITEMS,
+    MENU_ITEM_LABELS, POWER_ITEMS, SETTINGS_ITEMS, SHADERS_EMPTY_LABEL, SPLASH_ACCENT_COLOR,
+    SPLASH_LABEL_COLOR, VALUE_OFF, VALUE_ON,
 };

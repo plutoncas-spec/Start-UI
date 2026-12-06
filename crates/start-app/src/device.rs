@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use start_core::{Catalog, Config, ResolvedPaths, Route};
+use start_core::{Catalog, Config, ResolvedPaths, Route, UserSettings};
 use start_gfx::{Framebuffer, TextRenderer};
 use start_platform::device::{EvdevInput, FbdevPresenter};
 use start_platform::system::{self, PowerAction};
@@ -9,17 +9,99 @@ use start_platform::LinuxHal;
 
 use crate::common::{LaunchRequest, Outcome, Session};
 
+/// Lee `boot_splash` sin cargar nada más: es el único ajuste que hace falta
+/// para decidir el pintado inmediato al abrir el vídeo. Sin archivo válido
+/// rige el defecto `true`, igual que en `Session::new`.
+fn boot_splash_enabled(paths: &ResolvedPaths) -> bool {
+    UserSettings::load(&paths.userdata)
+        .or_else(|| UserSettings::from_nextui(&paths.userdata))
+        .map(|settings| settings.boot_splash)
+        .unwrap_or(true)
+}
+
+/// Pinta `render_splash_base` directamente en fbdev, en ambas páginas, sin
+/// pasar antes por ningún `clear()` negro: el bootlogo queda sustituido
+/// por el Splash píxel a píxel en el mismo gesto.
+fn present_splash_base_fbdev(presenter: &mut FbdevPresenter) -> Result<(), Box<dyn Error>> {
+    let mut fb = Framebuffer::new(presenter.width().max(1), presenter.height().max(1));
+    if let Some(text) = start_ui::splash_text_renderer() {
+        start_ui::render_splash_base(&mut fb, text);
+    } else if let Ok(text) = TextRenderer::embedded() {
+        start_ui::render_splash_base(&mut fb, &text);
+    } else {
+        // Sin fuente disponible se deja el bootlogo tal cual en vez de
+        // presentar un frame parcial o negro.
+        return Ok(());
+    }
+    presenter.present_boot_handoff(&fb)?;
+    Ok(())
+}
+
+/// Apertura inmediata del vídeo para el primer frame. La llama `main`
+/// justo tras resolver rutas y **antes** de cargar la fuente de sesión,
+/// escanear ROMs o construir la sesión: si `boot_splash` está activo,
+/// presenta ya `render_splash_base` en fbdev. Devuelve el presenter abierto
+/// (sin limpiar nunca el framebuffer) para reutilizarlo en [`run`]; si la
+/// apertura falla devuelve `None` y `run` reintenta abriendo el dispositivo.
+pub fn present_early_boot_splash(paths: &ResolvedPaths) -> Option<FbdevPresenter> {
+    let mut presenter = match FbdevPresenter::open() {
+        Ok(presenter) => presenter,
+        Err(error) => {
+            log::warn!("cannot open fbdev for the early splash: {error}");
+            return None;
+        }
+    };
+    if boot_splash_enabled(paths) {
+        if let Err(error) = present_splash_base_fbdev(&mut presenter) {
+            log::warn!("cannot present the early splash: {error}");
+        }
+    }
+    Some(presenter)
+}
+
 pub fn run(
     config: Config,
     paths: ResolvedPaths,
     catalog: Catalog,
     text: TextRenderer,
     backend: &'static str,
+    early_presenter: Option<FbdevPresenter>,
 ) -> Result<(), Box<dyn Error>> {
     // Start-UI fija el modo reposo (schedutil + GPU a máximo) al arrancar;
     // start-player alterna `performance` mientras dura el juego. Sin shell.
     if let Err(error) = start_platform::governor::apply(start_platform::governor::CpuMode::Auto) {
         log::warn!("cannot apply auto CPU governor at startup: {error}");
+    }
+
+    // Vídeo primero, sesión después. `main` ya abrió fbdev y presentó la
+    // base de Splash antes de cargar fuentes/catálogo; si ese intento
+    // falló, se abre aquí y se presenta en el acto. Después se abre la GPU
+    // (sin swaps negros al abrir) y se le presenta la misma base de Splash
+    // de inmediato, antes de `Session::new` (ajustes/HAL, fondos, portadas).
+    // Así nunca hay un frame negro entre el bootlogo y Splash: la cadena es
+    // bootlogo → base por fbdev → base por GPU → Splash completo de sesión.
+    let boot_splash = boot_splash_enabled(&paths);
+    let mut presenter = Some(match early_presenter {
+        Some(presenter) => presenter,
+        None => {
+            let mut presenter = FbdevPresenter::open()?;
+            if boot_splash {
+                present_splash_base_fbdev(&mut presenter)?;
+            }
+            presenter
+        }
+    });
+
+    // Motor gráfico unificado: abrir EGL/GLESv2 una sola vez y prestarlo a
+    // start-player; FbdevPresenter se conserva como fallback. `gpu.is_some()`
+    // usa `(g.w, g.h)`; si `gpu.is_none()`, dimensiones de FbdevPresenter.
+    let mut gpu = start_player::gpu::Gpu::open().ok();
+    if boot_splash {
+        if let Some(g) = gpu.as_mut() {
+            let mut fb = Framebuffer::new(g.w.max(1), g.h.max(1));
+            start_ui::render_splash_base(&mut fb, &text);
+            g.present_framebuffer(fb.pixels(), fb.width(), fb.height(), 1.0);
+        }
     }
 
     let mut session = Session::new(
@@ -31,12 +113,6 @@ pub fn run(
         backend,
     );
     session.apply_startup_screen();
-
-    // Motor gráfico unificado: abrir EGL/GLESv2 una sola vez y prestarlo a
-    // start-player; FbdevPresenter se conserva como fallback. `gpu.is_some()`
-    // usa `(g.w, g.h)`; si `gpu.is_none()`, dimensiones de FbdevPresenter.
-    let mut gpu = start_player::gpu::Gpu::open().ok();
-    let mut presenter = Some(FbdevPresenter::open()?);
     {
         let (w, h) = if let Some(g) = gpu.as_ref() {
             (g.w, g.h)
@@ -48,9 +124,9 @@ pub fn run(
         session.resize(w, h);
     }
 
-    // Session::new has already decoded bg.png and scanned the catalog, so the
-    // complete first frame is ready. Present it immediately, before probing
-    // evdev, to hand off straight from the bootlogo with no black frame.
+    // La base de Splash ya está en pantalla desde el pintado inmediato; este
+    // primer frame completo de sesión (con `PRESS START TO PLAY`) se
+    // presenta enseguida, antes de sondear evdev, sin frame negro intermedio.
     let first = Instant::now();
     let boot_settled_until = first + Duration::from_millis(1200);
     session.draw(first);
