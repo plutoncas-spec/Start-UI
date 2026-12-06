@@ -58,6 +58,8 @@ const HINT_CONFIRM: Hint = Hint {
 /// 12x12 cells at 3x3 px each: a crisp 36x36 pixel-art medallion.
 const BADGE_SCALE: i32 = 3;
 const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
+/// Grosor del contorno exterior negro opaco de los medallones inferiores.
+const BADGE_OUTLINE_PX: i32 = 2;
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Gap horizontal entre tarjeta de metadatos y portada.
@@ -1847,8 +1849,8 @@ fn draw_status(
 
 /// Exact 12x12 reference matrix at 3x3 px per cell: a crisp 36x36 pure-white
 /// medallion with the same stepped 8-bit edges as Press Start 2P at 24 px.
-/// Único contorno: dilatación exterior de 1 px (8 vecinos) en negro opaco,
-/// sin sombra interior ni halos.
+/// Único contorno: dilatación exterior de 2 px (vecindario Chebyshev) en
+/// negro opaco, sin sombra interior ni halos.
 fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
     let white_at = |px: i32, py: i32| -> bool {
         if !(0..BADGE_DIAMETER).contains(&px) || !(0..BADGE_DIAMETER).contains(&py) {
@@ -1856,13 +1858,15 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
         }
         KEY_BADGE[(py / BADGE_SCALE) as usize].as_bytes()[(px / BADGE_SCALE) as usize] == b'#'
     };
-    for py in -1..=BADGE_DIAMETER {
-        for px in -1..=BADGE_DIAMETER {
+    for py in -BADGE_OUTLINE_PX..=(BADGE_DIAMETER - 1 + BADGE_OUTLINE_PX) {
+        for px in -BADGE_OUTLINE_PX..=(BADGE_DIAMETER - 1 + BADGE_OUTLINE_PX) {
             if white_at(px, py) {
                 continue;
             }
-            let touches = (-1..=1)
-                .any(|dy| (-1..=1).any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy)));
+            let touches = (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX).any(|dy| {
+                (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX)
+                    .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+            });
             if touches {
                 fb.fill_rect(Rect::new(x + px, y + py, 1, 1), Color::BLACK);
             }
@@ -1886,7 +1890,7 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
 }
 
 /// Píldora `L/R` continua: misma altura, relleno blanco y contorno exterior
-/// único de 1 px en negro opaco que `draw_key_badge`, sin sombra interior.
+/// único de 2 px en negro opaco que `draw_key_badge`, sin sombra interior.
 /// Bordes superior e inferior completamente rectos, extremos redondeados,
 /// **sin recortes ni muesca en el centro**. `L`/`R` en celdas de
 /// `BADGE_DIAMETER` con aire simétrico; divisor gris de 1 px
@@ -1918,20 +1922,22 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
         dx * dx + dy * dy <= (rb as f64) * (rb as f64)
     };
 
-    // Único contorno exterior: dilatación de 1 px (8 vecinos) en negro opaco.
+    // Único contorno exterior: dilatación de 2 px (vecindario Chebyshev) en negro opaco.
     let white_at = |px: i32, py: i32| -> bool {
         if !(0..total_w).contains(&px) || !(0..total_h).contains(&py) {
             return false;
         }
         is_white(px / scale, py / scale)
     };
-    for py in -1..=total_h {
-        for px in -1..=total_w {
+    for py in -BADGE_OUTLINE_PX..=(total_h - 1 + BADGE_OUTLINE_PX) {
+        for px in -BADGE_OUTLINE_PX..=(total_w - 1 + BADGE_OUTLINE_PX) {
             if white_at(px, py) {
                 continue;
             }
-            let touches = (-1..=1)
-                .any(|dy| (-1..=1).any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy)));
+            let touches = (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX).any(|dy| {
+                (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX)
+                    .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+            });
             if touches {
                 fb.fill_rect(Rect::new(x + px, y + py, 1, 1), Color::BLACK);
             }
@@ -5008,9 +5014,14 @@ mod tests {
         assert_eq!(opx(114, 100), fill, "top cell interior stays pure white");
         assert_eq!(opx(113, 100), fill, "no inner shadow at the top edge");
         assert_eq!(opx(112, 100), fill, "left edge of the top cell stays white");
-        assert_eq!(opx(111, 100), Color::BLACK.0, "1 px opaque outline");
-        assert_eq!(opx(112, 99), Color::BLACK.0, "1 px opaque outline above");
-        assert_eq!(opx(110, 100), background.0, "outline is only 1 px thick");
+        assert_eq!(opx(111, 100), Color::BLACK.0, "2 px opaque outline");
+        assert_eq!(opx(112, 99), Color::BLACK.0, "2 px opaque outline above");
+        assert_eq!(
+            opx(110, 100),
+            Color::BLACK.0,
+            "second outline pixel at left"
+        );
+        assert_eq!(opx(109, 100), background.0, "outline is only 2 px thick");
         assert_eq!(
             opx(100, 100),
             background.0,
@@ -5019,10 +5030,42 @@ mod tests {
         assert_eq!(opx(102, 112), fill, "middle cell interior stays pure white");
         assert_eq!(opx(101, 112), fill, "no inner shadow inside the badge");
         assert_eq!(opx(100, 112), fill, "leftmost white pixel stays white");
-        assert_eq!(opx(99, 112), Color::BLACK.0, "1 px opaque outline at left");
-        assert_eq!(opx(98, 112), background.0);
+        assert_eq!(opx(99, 112), Color::BLACK.0, "2 px opaque outline at left");
+        assert_eq!(opx(98, 112), Color::BLACK.0, "second outline pixel at left");
         assert_eq!(opx(97, 112), background.0);
         assert_eq!(opx(96, 112), background.0);
+    }
+
+    #[test]
+    fn badge_outline_2px_stays_on_screen_and_clear_of_label() {
+        assert_eq!(BADGE_OUTLINE_PX, 2);
+        let background = Color::rgb(40, 40, 40);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(background);
+        let badge_y = 480 - BADGE_DIAMETER - 8;
+        draw_key_badge(&mut fb, 100, badge_y);
+        draw_key_badge_pair(&mut fb, 200, badge_y);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+
+        // Inferior: la silueta blanca acaba en `badge_y + 35`; el contorno de
+        // 2 px llega a `+37` y deja intactas las filas restantes hasta 479.
+        assert_eq!(px(112, badge_y + 36), Color::BLACK.0);
+        assert_eq!(px(112, badge_y + 37), Color::BLACK.0);
+        assert_eq!(px(112, badge_y + 38), background.0);
+        assert_eq!(px(236, badge_y + 37), Color::BLACK.0);
+        assert_eq!(px(236, badge_y + 38), background.0);
+
+        // Derecha: tras el contorno quedan 6 px libres antes de la etiqueta
+        // (`badge_w + HINT_KEY_ACTION_GAP` desde el origen del medallón).
+        let mid_y = badge_y + BADGE_DIAMETER / 2;
+        assert_eq!(px(137, mid_y), Color::BLACK.0);
+        assert_eq!(px(273, mid_y), Color::BLACK.0);
+        for gx in 138..100 + BADGE_DIAMETER + HINT_KEY_ACTION_GAP {
+            assert_eq!(px(gx, mid_y), background.0, "label gap pixel {gx}");
+        }
+        for gx in 274..200 + LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP {
+            assert_eq!(px(gx, mid_y), background.0, "pair label gap pixel {gx}");
+        }
     }
 
     #[test]
