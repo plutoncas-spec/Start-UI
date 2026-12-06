@@ -2468,7 +2468,8 @@ fn draw_game_position_counter(
     let text_h = text.line_height(TextStyle::List);
     let text_x = panel_x + (panel_w - text_w) / 2;
     let text_y = panel_y + (panel_h - text_h) / 2;
-    text.draw_plain(
+    // Contorno estándar de 1 px negro opaco, igual que el resto de textos.
+    text.draw(
         fb,
         TextStyle::List,
         text_x,
@@ -2745,9 +2746,9 @@ fn draw_game_metadata_card(
     let max_w = (rect.w - GAME_META_LIST_LEFT_PAD - GAME_META_CARD_PAD_X).max(0);
 
     let (fav_icon, fav_label) = if favorite {
-        (favorite_rgba(), "FAVORITE")
+        (favorite_rgba(), "Favorite")
     } else {
-        (unfavorite_rgba(), "UNFAVORITE")
+        (unfavorite_rgba(), "Unfavorite")
     };
     draw_game_meta_row(
         fb,
@@ -2891,7 +2892,7 @@ fn draw_favorites_screen(
         let card = game_meta_card_rect(layout, cover_rect);
         let meta = state.game_meta(&game.system_tag, &game.rom_path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
-        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("AUTO");
+        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("Auto");
         draw_game_metadata_card(
             fb,
             text,
@@ -2950,7 +2951,7 @@ fn draw_recent_screen(
             .game_meta(&game.system_tag, &game.rom_path)
             .or(Some(game));
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
-        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("AUTO");
+        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("Auto");
         draw_game_metadata_card(
             fb,
             text,
@@ -3417,7 +3418,7 @@ fn draw_games_screen(
         let favorite = state.is_favorite(&system.tag, &game.path);
         let meta = state.game_meta(&system.tag, &game.path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
-        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("AUTO");
+        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("Auto");
         draw_game_metadata_card(
             fb,
             text,
@@ -3485,7 +3486,7 @@ fn draw_all_games_screen(
         let favorite = state.is_favorite(&system.tag, &game.path);
         let meta = state.game_meta(&system.tag, &game.path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
-        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("AUTO");
+        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("Auto");
         draw_game_metadata_card(
             fb,
             text,
@@ -4312,6 +4313,25 @@ mod tests {
         assert!(
             !old_top_counter,
             "old top-right games counter must be removed"
+        );
+    }
+
+    #[test]
+    fn games_position_counter_text_has_standard_black_outline() {
+        let text = TextRenderer::embedded().unwrap();
+        let background = Color::rgb(40, 40, 40);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(background);
+        let card = Rect::new(14, 100, 340, 186);
+        draw_game_position_counter(&mut fb, &text, card, 0, 2);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        let has_outlined_white = (card.x + 20..card.x + card.w - 20).any(|x| {
+            (card.bottom() + GAME_CARDS_GAP_PX..card.bottom() + GAME_CARDS_GAP_PX + 44)
+                .any(|y| px(x, y) == theme::BADGE_LABEL.0 && px(x - 1, y) == Color::BLACK.0)
+        });
+        assert!(
+            has_outlined_white,
+            "counter numbers must have the standard 1 px black outline"
         );
     }
 
