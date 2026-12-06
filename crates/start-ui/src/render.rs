@@ -1596,6 +1596,17 @@ fn carousel_tab_label(route: Route) -> &'static str {
 static WIFI_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 static BT_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 static PIN_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+#[allow(dead_code)]
+static FAVORITE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+#[allow(dead_code)]
+static UNFAVORITE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+#[allow(dead_code)]
+static PLATFORM_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+#[allow(dead_code)]
+static CLOCK_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+#[allow(dead_code)]
+static CORE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+
 fn wifi_rgba() -> &'static start_gfx::RgbaIcon {
     WIFI_RGBA.get_or_init(|| rgba_icon(ICON_WIFI_PNG))
 }
@@ -1604,6 +1615,51 @@ fn bt_rgba() -> &'static start_gfx::RgbaIcon {
 }
 fn pin_rgba() -> &'static start_gfx::RgbaIcon {
     PIN_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pin.png")))
+}
+#[allow(dead_code)]
+fn favorite_rgba() -> &'static start_gfx::RgbaIcon {
+    FAVORITE_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/favorite.png")))
+}
+#[allow(dead_code)]
+fn unfavorite_rgba() -> &'static start_gfx::RgbaIcon {
+    UNFAVORITE_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/unfavorite.png")))
+}
+#[allow(dead_code)]
+fn platform_rgba() -> &'static start_gfx::RgbaIcon {
+    PLATFORM_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/plataforma.png")))
+}
+#[allow(dead_code)]
+fn clock_meta_rgba() -> &'static start_gfx::RgbaIcon {
+    CLOCK_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/clok.png")))
+}
+#[allow(dead_code)]
+fn core_rgba() -> &'static start_gfx::RgbaIcon {
+    CORE_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/core.png")))
+}
+
+/// Fila de metadato de tarjeta: `[icono 24x24] + gap + texto`.
+/// Infra de Fase 1; el dibujo de la tarjeta se conecta en fases posteriores.
+#[allow(dead_code, clippy::too_many_arguments)]
+fn draw_meta_row(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    icon: &start_gfx::RgbaIcon,
+    x: i32,
+    y: i32,
+    row_h: i32,
+    gap: i32,
+    label: &str,
+    color: Color,
+) {
+    let icon_h = icon.height as i32;
+    let icon_y = y + (row_h - icon_h).max(0) / 2;
+    draw_rgba_icon(fb, x, icon_y, icon, color);
+    let text_x = x + icon.width as i32 + gap;
+    let text_y = y + (row_h - text.line_height(TextStyle::List)).max(0) / 2;
+    text.draw(fb, TextStyle::List, text_x, text_y, label, color);
 }
 
 fn draw_status(
