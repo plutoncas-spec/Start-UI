@@ -537,8 +537,11 @@ pub const SPLASH_SECOND_Y_PX: i32 = 42;
 pub const SPLASH_RIGHT_X_PX: i32 = 696;
 /// Y de `PRESS START TO PLAY`.
 pub const SPLASH_PRESS_Y_PX: i32 = 376;
-/// Desplazamiento vertical del logo central respecto al centro exacto.
-pub const SPLASH_LOGO_Y_OFFSET_PX: i32 = -10;
+/// Desplazamiento vertical del logo central respecto al centro exacto:
+/// `-48` lo sube por encima del centro, despejado tanto de las esquinas
+/// superiores (`DEVICE`/`PLATFORM` terminan hacia `y=66` con su sombra)
+/// como de `PRESS START TO PLAY` (`y=376`).
+pub const SPLASH_LOGO_Y_OFFSET_PX: i32 = -48;
 
 /// Fondo BMP ya decodificado a `0x00RRGGBB`, listo para copiar 1:1 al framebuffer.
 struct SplashBackground {
@@ -767,7 +770,7 @@ pub fn render_splash_base(fb: &mut Framebuffer, text: &TextRenderer) {
     );
 
     // Logo central a 2× con su sombra difuminada detrás, centrado:
-    // x = (720 - scaled_w) / 2, y = (480 - scaled_h) / 2 - 10.
+    // x = (720 - scaled_w) / 2, y = (480 - scaled_h) / 2 - 48.
     let logo = splash_logo();
     if logo.width > 0 && logo.height > 0 {
         let x = (fb.width() as i32 - logo.width as i32) / 2;
@@ -8757,6 +8760,18 @@ mod tests {
             fb.pixels().contains(&Color::BLACK.0),
             "el contorno de 1 px es negro opaco"
         );
+
+        // Logo 2× por encima del centro y despejado por ambos lados:
+        // y = (480 - 48) / 2 - 48 = 168; su sombra ocupa 161..227, lejos
+        // de las esquinas superiores (terminan hacia y=75 con su sombra)
+        // y de `PRESS START TO PLAY` (y=376).
+        assert_eq!(SPLASH_LOGO_Y_OFFSET_PX, -48);
+        let logo_y = (480 - splash_logo().height as i32) / 2 + SPLASH_LOGO_Y_OFFSET_PX;
+        assert_eq!(logo_y, 168);
+        let shadow_top = logo_y - DROP_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y;
+        let shadow_bottom = shadow_top + splash_logo_shadow().height as i32;
+        assert!(shadow_top > SPLASH_SECOND_Y_PX + 33);
+        assert!(shadow_bottom < SPLASH_PRESS_Y_PX);
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../assets/Bootlogo/bootlogo_hardware.bmp");
