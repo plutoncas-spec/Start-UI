@@ -2424,8 +2424,8 @@ pub(crate) fn draw_chamfered_panel(
 
 const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
 const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
-const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
-const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
+pub(crate) const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
+pub(crate) const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
 const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
 #[derive(Clone, PartialEq, Eq)]

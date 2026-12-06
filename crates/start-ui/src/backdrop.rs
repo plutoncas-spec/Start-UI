@@ -515,7 +515,6 @@ pub(crate) fn cover_shadow() -> &'static CoverImage {
 pub(crate) const COVER_RING_SIZE_PX: u32 = 306;
 const COVER_RING_MARGIN_PX: usize = 3;
 const COVER_RING_RADIUS_PX: i32 = 3;
-const COVER_RING_MAX_ALPHA: u16 = 62;
 
 static COVER_RING: OnceLock<CoverImage> = OnceLock::new();
 
@@ -523,9 +522,10 @@ static COVER_RING: OnceLock<CoverImage> = OnceLock::new();
 ///
 /// Expansión radial (disco) de 3 px sobre la silueta suavizada menos la
 /// máscara original: el anillo queda por fuera del borde de la portada,
-/// blanco con alfa máximo `COVER_RING_MAX_ALPHA` multiplicado por la
-/// cobertura `(expandida − original)`, siguiendo la curva con anti-aliasing.
-/// Se genera una sola vez; dibujarlo por frame es un `blit_rgba` directo.
+/// con el mismo tono translúcido que las tarjetas (composite de
+/// `FROSTED_TINT_RGBA` más `FROSTED_LIGHT_TINT_RGBA` de `render`), multiplicado
+/// por la cobertura `(expandida − original)`, siguiendo la curva con
+/// anti-aliasing. Se genera una sola vez; dibujarlo es un `blit_rgba` directo.
 pub(crate) fn cover_ring() -> &'static CoverImage {
     COVER_RING.get_or_init(|| {
         let size = COVER_RING_SIZE_PX as usize;
@@ -569,16 +569,36 @@ pub(crate) fn cover_ring() -> &'static CoverImage {
             }
         }
 
+        // Mismo tono/opacidad que las tarjetas: composite source-over del
+        // tinte oscuro con el velo claro que aplica `render_frosted_card`.
+        let dark = crate::render::FROSTED_TINT_RGBA;
+        let light = crate::render::FROSTED_LIGHT_TINT_RGBA;
+        let dark_a = f32::from(dark[3]) / 255.0;
+        let light_a = f32::from(light[3]) / 255.0;
+        let composite_a = dark_a + light_a * (1.0 - dark_a);
+        let ring_max_alpha = (composite_a * 255.0).round() as u16;
+        let composite_channel = |index: usize| -> u8 {
+            ((f32::from(light[index]) * light_a
+                + f32::from(dark[index]) * dark_a * (1.0 - light_a))
+                / composite_a)
+                .round() as u8
+        };
+        let (ring_r, ring_g, ring_b) = (
+            composite_channel(0),
+            composite_channel(1),
+            composite_channel(2),
+        );
+
         let mut rgba = vec![0u8; size * size * 4];
         for (dst, (&expanded_alpha, &original_alpha)) in rgba
             .chunks_exact_mut(4)
             .zip(expanded.iter().zip(original.iter()))
         {
-            dst[0] = 255;
-            dst[1] = 255;
-            dst[2] = 255;
+            dst[0] = ring_r;
+            dst[1] = ring_g;
+            dst[2] = ring_b;
             let ring_coverage = expanded_alpha.saturating_sub(original_alpha);
-            dst[3] = ((ring_coverage as u16 * COVER_RING_MAX_ALPHA) / 255) as u8;
+            dst[3] = ((ring_coverage as u16 * ring_max_alpha) / 255) as u8;
         }
         CoverImage {
             width: COVER_RING_SIZE_PX,
@@ -994,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn cover_ring_is_translucent_white_outside_the_cover() {
+    fn cover_ring_uses_card_tint_outside_the_cover() {
         let ring = cover_ring();
         assert_eq!(ring.width, COVER_RING_SIZE_PX);
         assert_eq!(ring.height, COVER_RING_SIZE_PX);
@@ -1003,25 +1023,34 @@ mod tests {
             &ring.rgba[i..i + 4]
         };
 
-        // Borde izquierdo recto: la rampa alfa de la máscara cruza su mitad
-        // en la columna de máscara 7 (lienzo 10), donde la expansión menos
-        // la original deja su máximo en el borde recto; donde la máscara ya
-        // es opaca (columna 10, lienzo 13) el anillo desaparece.
-        assert_eq!(px(10, 153), &[255, 255, 255, 31]);
-        assert_eq!(px(13, 153)[3], 0, "ring must not cover the opaque cover");
+        // Dondequiera que la máscara ya es opaca, el anillo es transparente:
+        // nunca cubre píxeles opacos de la portada, sea cual sea el perfil
+        // alfa (rampa suave o binario) de la máscara en disco.
+        let mask = cover_mask_alpha();
+        for my in 0..COVER_SIZE_PX as usize {
+            for mx in 0..COVER_SIZE_PX as usize {
+                if mask[my * COVER_SIZE_PX as usize + mx] == 255 {
+                    assert_eq!(
+                        px(mx + COVER_RING_MARGIN_PX, my + COVER_RING_MARGIN_PX)[3],
+                        0,
+                        "ring must not cover opaque cover pixel {mx},{my}"
+                    );
+                }
+            }
+        }
         assert_eq!(px(153, 153)[3], 0, "ring must not cover the cover centre");
         assert_eq!(px(0, 0)[3], 0, "far corner stays transparent");
 
         assert!(ring
             .rgba
             .chunks_exact(4)
-            .all(|p| p[0] == 255 && p[1] == 255 && p[2] == 255 && p[3] <= 62));
+            .all(|p| p[0] == 56 && p[1] == 56 && p[2] == 56 && p[3] <= 174));
         assert!(
-            ring.rgba.chunks_exact(4).any(|p| p[3] >= 30),
+            ring.rgba.chunks_exact(4).any(|p| p[3] >= 80),
             "ring must be visible on the straight edges"
         );
         assert!(
-            ring.rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 62),
+            ring.rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 174),
             "ring must fade smoothly on the rounded corners"
         );
     }
