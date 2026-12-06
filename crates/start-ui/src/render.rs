@@ -2748,7 +2748,7 @@ fn draw_game_metadata_card(
     let (fav_icon, fav_label) = if favorite {
         (favorite_rgba(), "Favorite")
     } else {
-        (unfavorite_rgba(), "Unfavorite")
+        (unfavorite_rgba(), "SELECT + Y")
     };
     draw_game_meta_row(
         fb,
