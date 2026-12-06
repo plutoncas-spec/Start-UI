@@ -79,6 +79,8 @@ const GAME_META_CARD_PAD_X: i32 = 14;
 const GAME_META_CARD_PAD_Y: i32 = 14;
 const GAME_META_ROW_GAP: i32 = 10;
 const GAME_META_ICON_GAP: i32 = 10;
+/// Iconos de la tarjeta: 24 px -> siguiente entero 25 px, nearest.
+const GAME_META_ICON_SIZE_PX: i32 = 25;
 /// Sombra interior opaca del círculo: equivalente a
 /// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
 const BADGE_INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
@@ -2705,6 +2707,100 @@ fn draw_game_position_counter(
     );
 }
 
+fn meta_icon_mask(
+    icon: &start_gfx::RgbaIcon,
+    dx: i32,
+    dy: i32,
+    out_w: i32,
+    out_h: i32,
+    src_w: i32,
+    src_h: i32,
+) -> bool {
+    if dx < 0 || dy < 0 || dx >= out_w || dy >= out_h {
+        return false;
+    }
+    let sx = (dx * src_w) / out_w;
+    let sy = (dy * src_h) / out_h;
+    let sx = sx.clamp(0, src_w - 1);
+    let sy = sy.clamp(0, src_h - 1);
+    let idx = ((sy * src_w + sx) * 4) as usize;
+    icon.rgba.get(idx + 3).copied().unwrap_or(0) != 0
+}
+
+fn meta_icon_touches(
+    icon: &start_gfx::RgbaIcon,
+    dx: i32,
+    dy: i32,
+    out_w: i32,
+    out_h: i32,
+    src_w: i32,
+    src_h: i32,
+) -> bool {
+    start_gfx::TEXT_OUTLINE_OFFSETS
+        .iter()
+        .any(|(ox, oy)| meta_icon_mask(icon, dx + ox, dy + oy, out_w, out_h, src_w, src_h))
+}
+
+/// Icono RGBA 24 px -> 25 px nearest + contorno pixel-art 1 px como la fuente.
+fn draw_meta_icon_outlined(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    icon: &start_gfx::RgbaIcon,
+    tint_color: Color,
+) {
+    let src_w = (icon.width as i32).max(1);
+    let src_h = (icon.height as i32).max(1);
+    let out_w = src_w.saturating_add(1);
+    let out_h = src_h.saturating_add(1);
+    let radius = start_gfx::TEXT_OUTLINE_PX;
+    let fb_w = fb.width() as i32;
+    let fb_h = fb.height() as i32;
+
+    // 1. Contorno negro puro opaco (mismo `TEXT_OUTLINE_*` que el texto), una mezcla por destino.
+    for local_y in -radius..out_h + radius {
+        for local_x in -radius..out_w + radius {
+            if meta_icon_mask(icon, local_x, local_y, out_w, out_h, src_w, src_h)
+                || !meta_icon_touches(icon, local_x, local_y, out_w, out_h, src_w, src_h)
+            {
+                continue;
+            }
+            let dest_x = x + local_x;
+            let dest_y = y + local_y;
+            if dest_x < 0 || dest_y < 0 || dest_x >= fb_w || dest_y >= fb_h {
+                continue;
+            }
+            let index = dest_y as usize * fb_w as usize + dest_x as usize;
+            let dst = Color(fb.pixels()[index]);
+            let blended = start_gfx::TEXT_OUTLINE_COLOR.blend(dst, start_gfx::TEXT_OUTLINE_ALPHA);
+            // Nunca propagar byte de alfa al framebuffer.
+            fb.pixels_mut()[index] = Color::rgb(blended.r(), blended.g(), blended.b()).0;
+        }
+    }
+
+    // 2. Relleno `tint`, nearest-neighbor, sin alfa en el destino.
+    for dy in 0..out_h {
+        for dx in 0..out_w {
+            let sx = ((dx * src_w) / out_w).clamp(0, src_w - 1);
+            let sy = ((dy * src_h) / out_h).clamp(0, src_h - 1);
+            let idx = ((sy * src_w + sx) * 4) as usize;
+            let a = icon.rgba.get(idx + 3).copied().unwrap_or(0);
+            if a == 0 {
+                continue;
+            }
+            let dest_x = x + dx;
+            let dest_y = y + dy;
+            if dest_x < 0 || dest_y < 0 || dest_x >= fb_w || dest_y >= fb_h {
+                continue;
+            }
+            let index = dest_y as usize * fb_w as usize + dest_x as usize;
+            let dst = Color(fb.pixels()[index]);
+            let blended = tint_color.blend(dst, a);
+            fb.pixels_mut()[index] = Color::rgb(blended.r(), blended.g(), blended.b()).0;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_game_meta_row(
     fb: &mut Framebuffer,
@@ -2718,10 +2814,10 @@ fn draw_game_meta_row(
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
-    let icon_w = icon.width as i32;
-    let icon_h = icon.height as i32;
+    let icon_w = GAME_META_ICON_SIZE_PX;
+    let icon_h = GAME_META_ICON_SIZE_PX;
     let icon_y = y + (row_h - icon_h).max(0) / 2;
-    draw_rgba_icon(fb, x, icon_y, icon, theme::SELECTED);
+    draw_meta_icon_outlined(fb, x, icon_y, icon, theme::SELECTED);
     let text_x = x + icon_w + GAME_META_ICON_GAP;
     let text_y = y + (row_h - text.line_height(TextStyle::List)).max(0) / 2;
     let text_max_w = (max_w - icon_w - GAME_META_ICON_GAP).max(0);
