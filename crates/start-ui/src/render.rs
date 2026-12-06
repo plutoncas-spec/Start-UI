@@ -2337,8 +2337,8 @@ fn draw_customize_screen(
 /// `draw_blurred_card_bg(canvas, rect, radius, tint_rgba)`:
 ///  1. extrae SOLO `rect` del framebuffer ya dibujado (`0x00RRGGBB`, acotado);
 ///  2. downsample box a 1/4 escala; `radius` = box blur separable en escala reducida (2 pasadas);
-///  3. bilinear smooth upscale; compone `tint_rgba`; conserva chaflán `GAMES_BADGE_BLOCK`
-///     y el borde sutil `alpha=128` de `draw_chamfered_panel`.
+///  3. bilinear smooth upscale; compone `tint_rgba`; recorta con la silueta
+///     pixel-art binaria `CARD_CORNER_RADIUS_PX` y borde interior de 1 px.
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
@@ -2406,7 +2406,7 @@ pub(crate) fn draw_blurred_card_bg(
     };
 
     canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &rgba);
-    draw_chamfered_border(canvas, rect.x, rect.y, rect.w, rect.h, GAMES_BADGE_BLOCK);
+    draw_pixel_round_rect_border(canvas, rect, CARD_CORNER_RADIUS_PX);
 }
 
 /// Marco con un bloque de chaflán por esquina: contorno negro al 50 % y relleno
@@ -2471,6 +2471,7 @@ pub(crate) fn draw_chamfered_panel(
 const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
 const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
 const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
+const CARD_CORNER_RADIUS_PX: i32 = 14;
 
 #[derive(Clone, PartialEq, Eq)]
 struct FrostedCacheKey {
@@ -2501,30 +2502,43 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Borde idéntico a `draw_chamfered_panel`, sin relleno.
-fn draw_chamfered_border(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, block: i32) {
-    let block = block.max(1);
-    let cols = w / block;
-    let rows = h / block;
-    let filled = |row: i32, col: i32| {
-        (0..rows).contains(&row)
-            && (0..cols).contains(&col)
-            && !((row == 0 || row == rows - 1) && (col == 0 || col == cols - 1))
-    };
+/// Dentro/fuera binario de un rectángulo redondeado pixel-art, sin anti-aliasing.
+///
+/// `x`/`y` son coordenadas absolutas; en cada esquina se cumple
+/// `dx * dx + dy * dy <= radius * radius` con `dx`/`dy` enteros.
+fn is_inside_pixel_round_rect(x: i32, y: i32, rect: Rect, radius: i32) -> bool {
+    if rect.w <= 0 || rect.h <= 0 {
+        return false;
+    }
+    let lx = x - rect.x;
+    let ly = y - rect.y;
+    if lx < 0 || ly < 0 || lx >= rect.w || ly >= rect.h {
+        return false;
+    }
+    let radius = radius.max(0).min((rect.w - 1) / 2).min((rect.h - 1) / 2);
+    if radius == 0 {
+        return true;
+    }
+    let cx = lx.clamp(radius, rect.w - 1 - radius);
+    let cy = ly.clamp(radius, rect.h - 1 - radius);
+    let dx = lx - cx;
+    let dy = ly - cy;
+    dx * dx + dy * dy <= radius * radius
+}
 
-    for row in -1..=rows {
-        for col in -1..=cols {
-            if filled(row, col) {
+/// Borde pixel-art de 1 px: píxeles interiores con algún vecino cardinal fuera.
+fn draw_pixel_round_rect_border(fb: &mut Framebuffer, rect: Rect, radius: i32) {
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            if !is_inside_pixel_round_rect(x, y, rect, radius) {
                 continue;
             }
-            let touches = (-1..=1)
-                .any(|dr| (-1..=1).any(|dc| (dr != 0 || dc != 0) && filled(row + dr, col + dc)));
-            if touches {
-                fb.fill_rect_alpha(
-                    Rect::new(x + col * block, y + row * block, block, block),
-                    Color::BLACK,
-                    128,
-                );
+            let touches_outside = !is_inside_pixel_round_rect(x.saturating_sub(1), y, rect, radius)
+                || !is_inside_pixel_round_rect(x.saturating_add(1), y, rect, radius)
+                || !is_inside_pixel_round_rect(x, y.saturating_sub(1), rect, radius)
+                || !is_inside_pixel_round_rect(x, y.saturating_add(1), rect, radius);
+            if touches_outside {
+                fb.fill_rect_alpha(Rect::new(x, y, 1, 1), Color::BLACK, 128);
             }
         }
     }
@@ -2667,11 +2681,12 @@ fn render_frosted_card(
     let tint_g = tint_rgba[1] as u32;
     let tint_b = tint_rgba[2] as u32;
 
+    let bounds = Rect::new(0, 0, out_w, out_h);
     for y in 0..out_h {
         for x in 0..out_w {
             let [r, g, b] = sample_bilinear(blurred, src_w, src_h, x, y, out_w, out_h);
             let idx = (y as usize * out_w as usize + x as usize) * 4;
-            if chamfered_pixel_inside(x, y, out_w, out_h, GAMES_BADGE_BLOCK) {
+            if is_inside_pixel_round_rect(x, y, bounds, CARD_CORNER_RADIUS_PX) {
                 rgba[idx] = ((tint_r * tint_a + r * tint_inv + 127) / 255).min(255) as u8;
                 rgba[idx + 1] = ((tint_g * tint_a + g * tint_inv + 127) / 255).min(255) as u8;
                 rgba[idx + 2] = ((tint_b * tint_a + b * tint_inv + 127) / 255).min(255) as u8;
@@ -2680,20 +2695,6 @@ fn render_frosted_card(
         }
     }
     rgba
-}
-
-fn chamfered_pixel_inside(x: i32, y: i32, w: i32, h: i32, block: i32) -> bool {
-    let block = block.max(1);
-    let cols = w / block;
-    let rows = h / block;
-    if cols <= 0 || rows <= 0 {
-        return false;
-    }
-    let col = x / block;
-    let row = y / block;
-    (0..rows).contains(&row)
-        && (0..cols).contains(&col)
-        && !((row == 0 || row == rows - 1) && (col == 0 || col == cols - 1))
 }
 
 fn sample_bilinear(
@@ -4722,6 +4723,56 @@ mod tests {
             has_outlined_white,
             "counter numbers must have the standard 1 px black outline"
         );
+    }
+
+    #[test]
+    fn pixel_round_rect_radius_14_is_binary_and_symmetric() {
+        let rect = Rect::new(10, 20, 340, 186);
+        assert!(!is_inside_pixel_round_rect(rect.x, rect.y, rect, 14));
+        assert!(!is_inside_pixel_round_rect(
+            rect.x + rect.w - 1,
+            rect.y,
+            rect,
+            14
+        ));
+        assert!(!is_inside_pixel_round_rect(
+            rect.x,
+            rect.y + rect.h - 1,
+            rect,
+            14
+        ));
+        assert!(!is_inside_pixel_round_rect(
+            rect.x + rect.w - 1,
+            rect.y + rect.h - 1,
+            rect,
+            14
+        ));
+        assert!(is_inside_pixel_round_rect(
+            rect.x + rect.w / 2,
+            rect.y,
+            rect,
+            14
+        ));
+        assert!(is_inside_pixel_round_rect(
+            rect.x,
+            rect.y + rect.h / 2,
+            rect,
+            14
+        ));
+        assert!(is_inside_pixel_round_rect(
+            rect.x + rect.w / 2,
+            rect.y + rect.h / 2,
+            rect,
+            14
+        ));
+        assert!(is_inside_pixel_round_rect(rect.x + 14, rect.y, rect, 14));
+        assert!(!is_inside_pixel_round_rect(rect.x + 13, rect.y, rect, 14));
+        assert!(!is_inside_pixel_round_rect(
+            rect.x - 1,
+            rect.y + 20,
+            rect,
+            14
+        ));
     }
 
     #[test]
