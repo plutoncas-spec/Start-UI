@@ -531,17 +531,18 @@ pub const SPLASH_ACCENT_COLOR: Color = Color::rgb(0xAF, 0x5F, 0xFF);
 pub const SPLASH_LEFT_X_PX: i32 = 24;
 /// Y de la primera línea de ambas esquinas superiores.
 pub const SPLASH_TOP_Y_PX: i32 = 20;
-/// Y de la segunda línea (`RG34XX` / `H700`).
-pub const SPLASH_SECOND_Y_PX: i32 = 42;
+/// Y de la segunda línea (`RG34XX` / `H700`): `y=20` + 8 px de la primera
+/// línea + 4 px de separación limpia.
+pub const SPLASH_SECOND_Y_PX: i32 = 32;
 /// Borde derecho al que se alinean `PLATFORM` y `H700`.
 pub const SPLASH_RIGHT_X_PX: i32 = 696;
 /// Y de `PRESS START TO PLAY`.
 pub const SPLASH_PRESS_Y_PX: i32 = 376;
-/// Desplazamiento vertical del logo central respecto al centro exacto:
-/// `-48` lo sube por encima del centro, despejado tanto de las esquinas
-/// superiores (`DEVICE`/`PLATFORM` terminan hacia `y=66` con su sombra)
-/// como de `PRESS START TO PLAY` (`y=376`).
-pub const SPLASH_LOGO_Y_OFFSET_PX: i32 = -48;
+/// Desplazamiento vertical del logo central 1× respecto al centro exacto:
+/// `-10`, como en la posición inicial. Con el logo en `y=218` y su sombra
+/// en `211..253`, queda despejado tanto de las esquinas superiores (su
+/// sombra termina hacia `y=59`) como de `PRESS START TO PLAY` (`y=376`).
+pub const SPLASH_LOGO_Y_OFFSET_PX: i32 = -10;
 
 /// Fondo BMP ya decodificado a `0x00RRGGBB`, listo para copiar 1:1 al framebuffer.
 struct SplashBackground {
@@ -625,25 +626,16 @@ fn splash_background() -> &'static SplashBackground {
     })
 }
 
-/// Logo central `anbernic.png` a exactamente 2× (`width * 2`, `height * 2`)
-/// con `FilterType::Nearest`, decodificado y cacheado una sola vez en
-/// `OnceLock`. El vecino más cercano conserva el 100 % de nitidez del
-/// sprite, sin interpolación.
+/// Logo central `anbernic.png` en su tamaño nativo 1×, decodificado y
+/// cacheado una sola vez en `OnceLock`, sin escalado.
 fn splash_logo() -> &'static CoverImage {
     static LOGO: OnceLock<CoverImage> = OnceLock::new();
     LOGO.get_or_init(|| {
         image::load_from_memory_with_format(SPLASH_LOGO_PNG, image::ImageFormat::Png)
-            .map(|img| {
-                let scaled = img.resize_exact(
-                    img.width().saturating_mul(2),
-                    img.height().saturating_mul(2),
-                    image::imageops::FilterType::Nearest,
-                );
-                CoverImage {
-                    width: scaled.width(),
-                    height: scaled.height(),
-                    rgba: scaled.into_rgba8().into_raw(),
-                }
+            .map(|img| CoverImage {
+                width: img.width(),
+                height: img.height(),
+                rgba: img.into_rgba8().into_raw(),
             })
             .unwrap_or(CoverImage {
                 width: 0,
@@ -653,10 +645,9 @@ fn splash_logo() -> &'static CoverImage {
     })
 }
 
-/// Sombra paralela difuminada del canal alfa del logo **ya escalado a 2×**
-/// (`splash_logo()` devuelve el sprite 2×), precalculada en `OnceLock` con
-/// los mismos parámetros que portadas y cabecera: blur de caja de radio 6,
-/// negro puro, alfa máximo 120, desplazamiento `y+2`.
+/// Sombra paralela difuminada del canal alfa del logo **1×**, precalculada
+/// en `OnceLock` con los mismos parámetros que portadas y cabecera: blur
+/// de caja de radio 6, negro puro, alfa máximo 120, desplazamiento `y+2`.
 fn splash_logo_shadow() -> &'static CoverImage {
     static SHADOW: OnceLock<CoverImage> = OnceLock::new();
     SHADOW.get_or_init(|| {
@@ -715,10 +706,10 @@ fn draw_splash_background(fb: &mut Framebuffer) {
 }
 
 /// Base pura de Splash sobre un lienzo `720×480`, sin capa interactiva ni
-/// fundido: fondo 1:1, esquinas `DEVICE/RG34XX` y `PLATFORM/H700` (16 px y
-/// 24 px enteros, contorno negro de 1 px y sombra difuminada) y el logo
-/// `anbernic.png` centrado con su sombra. Es exactamente lo que exporta el
-/// test `export_hardware_bootlogo_bmp` como `bootlogo_hardware.bmp`.
+/// fundido: fondo 1:1, esquinas `DEVICE/RG34XX` y `PLATFORM/H700` (8 px y
+/// 16 px enteros, contorno negro de 1 px y sombra difuminada) y el logo
+/// `anbernic.png` 1× centrado con su sombra. Es exactamente lo que exporta
+/// el test `export_hardware_bootlogo_bmp` como `bootlogo_hardware.bmp`.
 ///
 /// El texto se dibuja siempre con `Start.ttf` (ver
 /// [`splash_text_renderer`]) para que este frame sea idéntico al BMP del
@@ -727,13 +718,13 @@ pub fn render_splash_base(fb: &mut Framebuffer, text: &TextRenderer) {
     let text = splash_text_renderer().unwrap_or(text);
     draw_splash_background(fb);
 
-    // Esquina superior izquierda.
+    // Esquina superior izquierda: 8 px (`Small`) sobre 16 px (`Body`).
     draw_text_with_drop_shadow(
         fb,
         text,
         SPLASH_LEFT_X_PX,
         SPLASH_TOP_Y_PX,
-        TextStyle::Body,
+        TextStyle::Small,
         "DEVICE",
         SPLASH_LABEL_COLOR,
     );
@@ -742,35 +733,35 @@ pub fn render_splash_base(fb: &mut Framebuffer, text: &TextRenderer) {
         text,
         SPLASH_LEFT_X_PX,
         SPLASH_SECOND_Y_PX,
-        TextStyle::Title,
+        TextStyle::Body,
         "RG34XX",
         Color::WHITE,
     );
 
     // Esquina superior derecha, alineada a `SPLASH_RIGHT_X_PX`.
-    let platform_w = text.measure(TextStyle::Body, "PLATFORM");
+    let platform_w = text.measure(TextStyle::Small, "PLATFORM");
     draw_text_with_drop_shadow(
         fb,
         text,
         SPLASH_RIGHT_X_PX - platform_w,
         SPLASH_TOP_Y_PX,
-        TextStyle::Body,
+        TextStyle::Small,
         "PLATFORM",
         SPLASH_LABEL_COLOR,
     );
-    let h700_w = text.measure(TextStyle::Title, "H700");
+    let h700_w = text.measure(TextStyle::Body, "H700");
     draw_text_with_drop_shadow(
         fb,
         text,
         SPLASH_RIGHT_X_PX - h700_w,
         SPLASH_SECOND_Y_PX,
-        TextStyle::Title,
+        TextStyle::Body,
         "H700",
         Color::WHITE,
     );
 
-    // Logo central a 2× con su sombra difuminada detrás, centrado:
-    // x = (720 - scaled_w) / 2, y = (480 - scaled_h) / 2 - 48.
+    // Logo central 1× con su sombra difuminada detrás, centrado:
+    // x = (720 - logo_w) / 2, y = (480 - logo_h) / 2 - 10.
     let logo = splash_logo();
     if logo.width > 0 && logo.height > 0 {
         let x = (fb.width() as i32 - logo.width as i32) / 2;
@@ -8698,30 +8689,14 @@ mod tests {
     }
 
     #[test]
-    fn splash_logo_is_cached_at_exactly_twice_its_native_size() {
-        // `anbernic.png` nativo: 240×24. En Splash va a 2× exacto: 480×48.
+    fn splash_logo_is_cached_at_its_native_1x_size() {
+        // `anbernic.png` nativo: 240×24. En Splash va a 1× exacto, sin escalar.
         let logo = splash_logo();
-        assert_eq!((logo.width, logo.height), (480, 48));
-        assert_eq!(logo.rgba.len(), 480 * 48 * 4);
+        assert_eq!((logo.width, logo.height), (240, 24));
+        assert_eq!(logo.rgba.len(), 240 * 24 * 4);
 
-        // `FilterType::Nearest`: cada píxel fuente se replica en un bloque
-        // uniforme de 2×2, sin píxeles interpolados entre colores.
-        let px = |x: usize, y: usize| {
-            let i = (y * logo.width as usize + x) * 4;
-            logo.rgba[i..i + 4].to_vec()
-        };
-        for y in (0..logo.height as usize).step_by(2) {
-            for x in (0..logo.width as usize).step_by(2) {
-                let block = [px(x, y), px(x + 1, y), px(x, y + 1), px(x + 1, y + 1)];
-                assert!(
-                    block.windows(2).all(|pair| pair[0] == pair[1]),
-                    "el bloque 2×2 en ({x},{y}) debe ser uniforme sin interpolar"
-                );
-            }
-        }
-
-        // La sombra se precalcula desde el logo ya a 2×: mismo lienzo más
-        // el margen, negro puro con alfa difuminada ≤ 120.
+        // La sombra se precalcula desde el logo 1×: mismo lienzo más el
+        // margen, negro puro con alfa difuminada ≤ 120.
         let shadow = splash_logo_shadow();
         let margin = DROP_SHADOW_MARGIN_PX as u32;
         assert_eq!(shadow.width, logo.width + 2 * margin);
@@ -8761,16 +8736,24 @@ mod tests {
             "el contorno de 1 px es negro opaco"
         );
 
-        // Logo 2× por encima del centro y despejado por ambos lados:
-        // y = (480 - 48) / 2 - 48 = 168; su sombra ocupa 161..227, lejos
-        // de las esquinas superiores (terminan hacia y=75 con su sombra)
-        // y de `PRESS START TO PLAY` (y=376).
-        assert_eq!(SPLASH_LOGO_Y_OFFSET_PX, -48);
+        // Etiquetas superiores a 8/16 px con 4 px de separación limpia:
+        // primera línea en y=20 y segunda en y=32.
+        assert_eq!(SPLASH_TOP_Y_PX, 20);
+        assert_eq!(SPLASH_SECOND_Y_PX, 32);
+        assert_eq!(text.line_height(TextStyle::Small), 8);
+        assert_eq!(text.line_height(TextStyle::Body), 16);
+
+        // Logo 1× centrado con desplazamiento -10 y despejado por ambos
+        // lados: y = (480 - 24) / 2 - 10 = 218; su sombra ocupa 211..253,
+        // lejos de las esquinas superiores (terminan hacia y=59 con su
+        // sombra) y de `PRESS START TO PLAY` (y=376).
+        assert_eq!(SPLASH_LOGO_Y_OFFSET_PX, -10);
         let logo_y = (480 - splash_logo().height as i32) / 2 + SPLASH_LOGO_Y_OFFSET_PX;
-        assert_eq!(logo_y, 168);
+        assert_eq!(logo_y, 218);
+        assert_eq!((720 - splash_logo().width as i32) / 2, 240);
         let shadow_top = logo_y - DROP_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y;
         let shadow_bottom = shadow_top + splash_logo_shadow().height as i32;
-        assert!(shadow_top > SPLASH_SECOND_Y_PX + 33);
+        assert!(shadow_top > SPLASH_SECOND_Y_PX + 27);
         assert!(shadow_bottom < SPLASH_PRESS_Y_PX);
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
