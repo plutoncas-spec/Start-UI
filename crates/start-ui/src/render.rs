@@ -1242,7 +1242,7 @@ fn draw_game_title_strip(
     let y = layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET;
     // Título plano (sin caja de fondo): izquierdo=card.x, derecho=cover_rect.right().
     let max_w = (layout.width - theme::PAD - x).max(0);
-    draw_list_text(
+    draw_list_text_with_shadow(
         fb,
         text,
         TextStyle::Display,
@@ -1489,7 +1489,7 @@ fn draw_header(
 
         if full_w > cell_w && title != "START-UI" {
             // Mismo marquee que las listas: pausa, desplazamiento y recorte estricto.
-            draw_list_text(
+            draw_list_text_with_shadow(
                 fb,
                 text,
                 title_style,
@@ -1508,14 +1508,46 @@ fn draw_header(
             let dash_w = text.measure(title_style, "-");
             let ui_w = text.measure(title_style, "UI");
             if cell_w < start_w + dash_w + ui_w {
-                text.draw_truncated(fb, title_style, x, y, cell_w, title, theme::HEADER);
+                draw_text_with_drop_shadow_truncated(
+                    fb,
+                    text,
+                    x,
+                    y,
+                    title_style,
+                    title,
+                    theme::HEADER,
+                    cell_w,
+                );
             } else {
+                draw_text_shadow(
+                    fb,
+                    text,
+                    x,
+                    y,
+                    title_style,
+                    title,
+                    Some(Rect::new(
+                        x - 8,
+                        y - 8,
+                        (cell_w + 16).max(0),
+                        text.line_height(title_style) + 16,
+                    )),
+                );
                 let p = text.draw(fb, title_style, x, y, "START", Color::rgb(255, 255, 255));
                 let p = text.draw(fb, title_style, p, y, "-", theme::HEADER);
                 text.draw(fb, title_style, p, y, "UI", theme::HEADER_UI);
             }
         } else {
-            text.draw_truncated(fb, title_style, x, y, cell_w, title, title_color);
+            draw_text_with_drop_shadow_truncated(
+                fb,
+                text,
+                x,
+                y,
+                title_style,
+                title,
+                title_color,
+                cell_w,
+            );
         }
     }
 
@@ -1549,6 +1581,7 @@ fn draw_pin_indicator(
     let x = (layout.width - icon_w) / 2;
     let line_h = text.line_height(TextStyle::Title);
     let y = HEADER_LINE_Y + (line_h - icon_h).max(0) / 2;
+    draw_icon_drop_shadow(fb, x, y, icon, 0);
     draw_rgba_icon(fb, x, y, icon, theme::HEADER);
 }
 
@@ -1562,14 +1595,15 @@ fn draw_carousel_indicator(
     max_w: i32,
 ) {
     let label = carousel_tab_label(state.route);
-    text.draw_truncated(
+    draw_text_with_drop_shadow_truncated(
         fb,
-        TextStyle::Title,
+        text,
         x,
         y,
-        max_w.max(0),
+        TextStyle::Title,
         label,
         theme::HEADER,
+        max_w.max(0),
     );
 }
 
@@ -1815,11 +1849,12 @@ fn draw_status(
     if let Some(clock_x) = geom.clock_x {
         let mut time = StackBuf::<8>::new();
         status_time(status, &mut time);
-        text.draw(
+        draw_text_with_drop_shadow(
             fb,
-            TextStyle::Body,
+            text,
             clock_x,
             line_y,
+            TextStyle::Body,
             time.as_str(),
             theme::SELECTED,
         );
@@ -1830,10 +1865,10 @@ fn draw_status(
     // seleccionado y la batería. Los inactivos no se dibujan ni ocupan sitio.
     let icon_y = status_icon_y(text, line_y);
     if let Some(wifi_x) = geom.wifi_x {
-        draw_meta_icon_outlined(fb, wifi_x, icon_y, wifi_rgba(), theme::SELECTED);
+        draw_header_icon_with_shadow(fb, wifi_x, icon_y, wifi_rgba(), theme::SELECTED);
     }
     if let Some(bt_x) = geom.bluetooth_x {
-        draw_meta_icon_outlined(fb, bt_x, icon_y, bt_rgba(), theme::SELECTED);
+        draw_header_icon_with_shadow(fb, bt_x, icon_y, bt_rgba(), theme::SELECTED);
     }
 
     // Batería PNG nativa 24x24, misma línea y contorno 1 px que Wi-Fi/BT.
@@ -1841,7 +1876,7 @@ fn draw_status(
         BatteryIconKind::from_status(status).icon().width as i32,
         BATTERY_ICON_SIZE_PX
     );
-    draw_meta_icon_outlined(
+    draw_header_icon_with_shadow(
         fb,
         geom.battery_x,
         icon_y,
@@ -1850,11 +1885,328 @@ fn draw_status(
     );
 }
 
+/// Sombra paralela difuminada con los mismos parámetros que la portada:
+/// blur de caja de radio 6, negro puro, alfa máximo 120 y desplazamiento `y+2`.
+const DROP_SHADOW_OFFSET_Y: i32 = 2;
+/// Margen de las texturas de sombra de texto/iconos: blur 6 + contorno 1 + offset 2.
+const DROP_SHADOW_MARGIN_PX: i32 = 9;
+const TEXT_SHADOW_CACHE_CAPACITY: usize = 32;
+const ICON_SHADOW_CACHE_CAPACITY: usize = 16;
+/// Margen de la sombra de medallón: blur 6 + contorno 2 + offset 2.
+const BADGE_SHADOW_MARGIN_PX: i32 = 10;
+
+fn dilate_mask(mask: &[u8], width: usize, height: usize, radius: i32) -> Vec<u8> {
+    if radius <= 0 || width == 0 || height == 0 || mask.len() != width * height {
+        return mask.to_vec();
+    }
+    let mut out = vec![0u8; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let value = mask[y * width + x];
+            if value == 0 {
+                continue;
+            }
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    let tx = x as i32 + dx;
+                    let ty = y as i32 + dy;
+                    if tx < 0 || ty < 0 || tx >= width as i32 || ty >= height as i32 {
+                        continue;
+                    }
+                    let idx = ty as usize * width + tx as usize;
+                    if value > out[idx] {
+                        out[idx] = value;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn shadow_texture_from_mask(
+    mask: &[u8],
+    width: usize,
+    height: usize,
+) -> crate::backdrop::CoverImage {
+    let blurred = crate::backdrop::box_blur_alpha(
+        mask,
+        width,
+        height,
+        crate::backdrop::COVER_SHADOW_BLUR_RADIUS,
+    );
+    let mut rgba = vec![0u8; width * height * 4];
+    for (dst, &alpha) in rgba.chunks_exact_mut(4).zip(blurred.iter()) {
+        dst[3] = ((alpha as u16 * crate::backdrop::COVER_SHADOW_MAX_ALPHA) / 255) as u8;
+    }
+    crate::backdrop::CoverImage {
+        width: width as u32,
+        height: height as u32,
+        rgba,
+    }
+}
+
+fn blit_rgba_clipped(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    clip: Option<Rect>,
+) {
+    let Some(clip) = clip else {
+        fb.blit_rgba(x, y, w, h, rgba);
+        return;
+    };
+    if w == 0 || h == 0 || rgba.len() < (w as usize * h as usize * 4) {
+        return;
+    }
+    let area = Rect::new(0, 0, fb.width() as i32, fb.height() as i32);
+    let dst = Rect::new(x, y, w as i32, h as i32)
+        .intersect(clip)
+        .intersect(area);
+    if dst.is_empty() {
+        return;
+    }
+    let src_stride = w as usize * 4;
+    let dst_stride = fb.width() as usize;
+    for dy in dst.y..dst.bottom() {
+        let src_row = (dy - y) as usize * src_stride;
+        for dx in dst.x..dst.right() {
+            let si = src_row + (dx - x) as usize * 4;
+            let sa = rgba[si + 3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let di = dy as usize * dst_stride + dx as usize;
+            let inv = 255 - sa;
+            let cur = fb.pixels()[di];
+            let r = (rgba[si] as u32 * sa + ((cur >> 16) & 0xFF) * inv + 127) / 255;
+            let g = (rgba[si + 1] as u32 * sa + ((cur >> 8) & 0xFF) * inv + 127) / 255;
+            let b = (rgba[si + 2] as u32 * sa + (cur & 0xFF) * inv + 127) / 255;
+            fb.pixels_mut()[di] = (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
+thread_local! {
+    static TEXT_SHADOW_CACHE:
+        std::cell::RefCell<Vec<(String, TextStyle, crate::backdrop::CoverImage)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+fn make_text_shadow(
+    text: &TextRenderer,
+    style: TextStyle,
+    label: &str,
+) -> crate::backdrop::CoverImage {
+    let margin = DROP_SHADOW_MARGIN_PX;
+    let width = (text.measure(style, label) + 2 * margin).max(1) as usize;
+    let height = (text.line_height(style) + 2 * margin).max(1) as usize;
+    let mut scratch = Framebuffer::new(width as u32, height as u32);
+    scratch.clear(Color::BLACK);
+    text.draw_plain(&mut scratch, style, margin, margin, label, Color::WHITE);
+    let mut mask = vec![0u8; width * height];
+    for (dst, &pixel) in mask.iter_mut().zip(scratch.pixels()) {
+        if pixel != 0 {
+            *dst = 255;
+        }
+    }
+    // El contorno de 1 px del texto forma parte de la silueta de la sombra.
+    let mask = dilate_mask(&mask, width, height, TEXT_OUTLINE_PX);
+    shadow_texture_from_mask(&mask, width, height)
+}
+
+/// Dibuja solo la sombra difuminada de `label`, reutilizando su textura cacheada.
+fn draw_text_shadow(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    x: i32,
+    y: i32,
+    style: TextStyle,
+    label: &str,
+    clip: Option<Rect>,
+) {
+    let margin = DROP_SHADOW_MARGIN_PX;
+    TEXT_SHADOW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let pos = cache.iter().position(|(cached_label, cached_style, _)| {
+            cached_label == label && *cached_style == style
+        });
+        let idx = if let Some(pos) = pos {
+            let entry = cache.remove(pos);
+            cache.insert(0, entry);
+            0
+        } else {
+            let texture = make_text_shadow(text, style, label);
+            cache.insert(0, (label.to_string(), style, texture));
+            cache.truncate(TEXT_SHADOW_CACHE_CAPACITY);
+            0
+        };
+        let texture = &cache[idx].2;
+        blit_rgba_clipped(
+            fb,
+            x - margin,
+            y - margin + DROP_SHADOW_OFFSET_Y,
+            texture.width,
+            texture.height,
+            &texture.rgba,
+            clip,
+        );
+    });
+}
+
+/// Texto con su sombra difuminada cacheada detrás y el texto encima.
+fn draw_text_with_drop_shadow(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    x: i32,
+    y: i32,
+    style: TextStyle,
+    label: &str,
+    color: Color,
+) {
+    draw_text_shadow(fb, text, x, y, style, label, None);
+    text.draw(fb, style, x, y, label, color);
+}
+
+/// Como `draw_text_with_drop_shadow`, pero respetando el truncado por ancho.
+fn draw_text_with_drop_shadow_truncated(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    x: i32,
+    y: i32,
+    style: TextStyle,
+    label: &str,
+    color: Color,
+    max_w: i32,
+) {
+    let clip = Rect::new(
+        x - 8,
+        y - 8,
+        (max_w + 16).max(0),
+        text.line_height(style) + 16,
+    );
+    draw_text_shadow(fb, text, x, y, style, label, Some(clip));
+    text.draw_truncated(fb, style, x, y, max_w, label, color);
+}
+
+thread_local! {
+    static ICON_SHADOW_CACHE: std::cell::RefCell<Vec<(usize, crate::backdrop::CoverImage)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Sombra difuminada cacheada de un icono RGBA junto con su contorno.
+fn draw_icon_drop_shadow(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    icon: &start_gfx::RgbaIcon,
+    outline_dilate: i32,
+) {
+    let margin = DROP_SHADOW_MARGIN_PX;
+    ICON_SHADOW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = icon.rgba.as_ptr() as usize;
+        let pos = cache.iter().position(|(cached_key, _)| *cached_key == key);
+        let idx = if let Some(pos) = pos {
+            let entry = cache.remove(pos);
+            cache.insert(0, entry);
+            0
+        } else {
+            let width = (icon.width as i32 + 2 * margin).max(1) as usize;
+            let height = (icon.height as i32 + 2 * margin).max(1) as usize;
+            let mut mask = vec![0u8; width * height];
+            for py in 0..icon.height as usize {
+                for px in 0..icon.width as usize {
+                    let si = (py * icon.width as usize + px) * 4;
+                    if icon.rgba.get(si + 3).copied().unwrap_or(0) > 0 {
+                        mask[(py + margin as usize) * width + px + margin as usize] = 255;
+                    }
+                }
+            }
+            let mask = dilate_mask(&mask, width, height, outline_dilate);
+            let texture = shadow_texture_from_mask(&mask, width, height);
+            cache.insert(0, (key, texture));
+            cache.truncate(ICON_SHADOW_CACHE_CAPACITY);
+            0
+        };
+        let texture = &cache[idx].1;
+        fb.blit_rgba(
+            x - margin,
+            y - margin + DROP_SHADOW_OFFSET_Y,
+            texture.width,
+            texture.height,
+            &texture.rgba,
+        );
+    });
+}
+
+/// Icono de cabecera contorneado con su sombra difuminada cacheada detrás.
+fn draw_header_icon_with_shadow(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    icon: &start_gfx::RgbaIcon,
+    color: Color,
+) {
+    draw_icon_drop_shadow(fb, x, y, icon, TEXT_OUTLINE_PX);
+    draw_meta_icon_outlined(fb, x, y, icon, color);
+}
+
+fn badge_shadow_texture() -> &'static crate::backdrop::CoverImage {
+    static TEXTURE: OnceLock<crate::backdrop::CoverImage> = OnceLock::new();
+    TEXTURE.get_or_init(|| {
+        let margin = BADGE_SHADOW_MARGIN_PX as usize;
+        let size = BADGE_DIAMETER as usize + 2 * margin;
+        let mut mask = vec![0u8; size * size];
+        for py in 0..BADGE_DIAMETER {
+            for px in 0..BADGE_DIAMETER {
+                let col = (px / BADGE_SCALE) as usize;
+                let row = (py / BADGE_SCALE) as usize;
+                if KEY_BADGE[row].as_bytes()[col] == b'#' {
+                    mask[(py as usize + margin) * size + px as usize + margin] = 255;
+                }
+            }
+        }
+        let mask = dilate_mask(&mask, size, size, BADGE_OUTLINE_PX);
+        shadow_texture_from_mask(&mask, size, size)
+    })
+}
+
+fn lr_pair_shadow_texture() -> &'static crate::backdrop::CoverImage {
+    static TEXTURE: OnceLock<crate::backdrop::CoverImage> = OnceLock::new();
+    TEXTURE.get_or_init(|| {
+        let margin = BADGE_SHADOW_MARGIN_PX as usize;
+        let width = LR_PAIR_WIDTH as usize + 2 * margin;
+        let height = BADGE_DIAMETER as usize + 2 * margin;
+        let mut mask = vec![0u8; width * height];
+        for py in 0..BADGE_DIAMETER {
+            for px in 0..LR_PAIR_WIDTH {
+                if lr_capsule_cell_white(px / BADGE_SCALE, py / BADGE_SCALE) {
+                    mask[(py as usize + margin) * width + px as usize + margin] = 255;
+                }
+            }
+        }
+        let mask = dilate_mask(&mask, width, height, BADGE_OUTLINE_PX);
+        shadow_texture_from_mask(&mask, width, height)
+    })
+}
+
 /// Exact 12x12 reference matrix at 3x3 px per cell: a crisp 36x36 pure-white
 /// medallion with the same stepped 8-bit edges as Press Start 2P at 24 px.
 /// Único contorno: dilatación exterior de 2 px (vecindario Chebyshev) en
 /// negro opaco, sin sombra interior ni halos.
 fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
+    let shadow = badge_shadow_texture();
+    fb.blit_rgba(
+        x - BADGE_SHADOW_MARGIN_PX,
+        y - BADGE_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y,
+        shadow.width,
+        shadow.height,
+        &shadow.rgba,
+    );
     let white_at = |px: i32, py: i32| -> bool {
         if !(0..BADGE_DIAMETER).contains(&px) || !(0..BADGE_DIAMETER).contains(&py) {
             return false;
@@ -1892,6 +2244,29 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
     }
 }
 
+/// Celda blanca de la píldora `L/R`: tramos superior/inferior rectos y
+/// extremos redondeados, en coordenadas de celda de `BADGE_SCALE` px.
+fn lr_capsule_cell_white(col: i32, row: i32) -> bool {
+    let scale = BADGE_SCALE;
+    let base_w = LR_PAIR_WIDTH / scale;
+    let base_h = BADGE_DIAMETER / scale;
+    let rb = (BADGE_DIAMETER / 2) / scale;
+    let cx_left = rb;
+    let cx_right = base_w - rb;
+    if col < 0 || col >= base_w || row < 0 || row >= base_h {
+        return false;
+    }
+    if col >= cx_left && col < cx_right {
+        return true;
+    }
+    let cx = if col < cx_left { cx_left } else { cx_right };
+    let pcx = col as f64 + 0.5;
+    let pcy = row as f64 + 0.5;
+    let dx = pcx - cx as f64;
+    let dy = pcy - rb as f64;
+    dx * dx + dy * dy <= (rb as f64) * (rb as f64)
+}
+
 /// Píldora `L/R` continua: misma altura, relleno blanco y contorno exterior
 /// único de 2 px en negro opaco que `draw_key_badge`, sin sombra interior.
 /// Bordes superior e inferior completamente rectos, extremos redondeados,
@@ -1902,28 +2277,20 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     let total_w = LR_PAIR_WIDTH;
     let total_h = BADGE_DIAMETER;
     let scale = BADGE_SCALE;
-    let r = total_h / 2;
     let base_h = total_h / scale;
     let base_w = total_w / scale;
-    let rb = r / scale;
-    let cx_left = rb;
-    let cx_right = base_w - rb;
 
     // Cápsula pixel-art escalonada: top/bottom rectos; redondeados sólo extremos.
-    let is_white = |col: i32, row: i32| -> bool {
-        if col < 0 || col >= base_w || row < 0 || row >= base_h {
-            return false;
-        }
-        if col >= cx_left && col < cx_right {
-            return true;
-        }
-        let cx = if col < cx_left { cx_left } else { cx_right };
-        let pcx = col as f64 + 0.5;
-        let pcy = row as f64 + 0.5;
-        let dx = pcx - cx as f64;
-        let dy = pcy - rb as f64;
-        dx * dx + dy * dy <= (rb as f64) * (rb as f64)
-    };
+    let is_white = lr_capsule_cell_white;
+
+    let shadow = lr_pair_shadow_texture();
+    fb.blit_rgba(
+        x - BADGE_SHADOW_MARGIN_PX,
+        y - BADGE_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y,
+        shadow.width,
+        shadow.height,
+        &shadow.rgba,
+    );
 
     // Único contorno exterior: dilatación de 2 px (vecindario Chebyshev) en negro opaco.
     let white_at = |px: i32, py: i32| -> bool {
@@ -2152,14 +2519,15 @@ fn draw_hint_in_cell(
     }
 
     let label_x = x + badge_w + gap;
-    text.draw_truncated(
+    draw_text_with_drop_shadow_truncated(
         fb,
-        label_style,
+        text,
         label_x,
         label_y,
-        max_label_w,
+        label_style,
         hint.action,
         theme::BADGE_LABEL,
+        max_label_w,
     );
 }
 
@@ -2206,7 +2574,7 @@ fn draw_systems_screen(
         let text_y = row.y + (row.h - text.line_height(TextStyle::Display)) / 2;
         let text_x = layout.width / 2 - text.measure(TextStyle::Display, &system.name) / 2;
         let max_w = (row.w - 2 * theme::ROW_TEXT_PAD).max(0);
-        draw_list_text(
+        draw_list_text_with_shadow(
             fb,
             text,
             TextStyle::Display,
@@ -3685,6 +4053,7 @@ fn draw_marquee_clipped(
     sep: &str,
     offset: i32,
     color: Color,
+    with_shadow: bool,
 ) {
     if max_w <= 0 {
         return;
@@ -3698,6 +4067,17 @@ fn draw_marquee_clipped(
     let mut draw_x = x - (offset % cycle);
     // dibuja dos ciclos para cubrir el área visible durante el loop
     for _ in 0..2 {
+        if with_shadow {
+            draw_text_shadow(
+                fb,
+                text,
+                draw_x,
+                y,
+                style,
+                label,
+                Some(Rect::new(clip_x, y - 1, max_w, text.line_height(style) + 2)),
+            );
+        }
         text.draw_clipped_selected(fb, style, draw_x, y, clip_x, max_w, label, color);
         draw_x += full_w;
         text.draw_clipped_selected(fb, style, draw_x, y, clip_x, max_w, sep, color);
@@ -3726,6 +4106,72 @@ fn draw_list_text(
     marquee_started: Option<Instant>,
     clip_x: i32,
 ) {
+    draw_list_text_impl(
+        fb,
+        text,
+        style,
+        text_x,
+        text_y,
+        max_w,
+        label,
+        color,
+        selected,
+        now,
+        marquee_started,
+        clip_x,
+        false,
+    );
+}
+
+/// Como `draw_list_text`, pero dibuja detrás la sombra difuminada cacheada.
+#[allow(clippy::too_many_arguments)]
+fn draw_list_text_with_shadow(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    style: TextStyle,
+    text_x: i32,
+    text_y: i32,
+    max_w: i32,
+    label: &str,
+    color: Color,
+    selected: bool,
+    now: Instant,
+    marquee_started: Option<Instant>,
+    clip_x: i32,
+) {
+    draw_list_text_impl(
+        fb,
+        text,
+        style,
+        text_x,
+        text_y,
+        max_w,
+        label,
+        color,
+        selected,
+        now,
+        marquee_started,
+        clip_x,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_list_text_impl(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    style: TextStyle,
+    text_x: i32,
+    text_y: i32,
+    max_w: i32,
+    label: &str,
+    color: Color,
+    selected: bool,
+    now: Instant,
+    marquee_started: Option<Instant>,
+    clip_x: i32,
+    with_shadow: bool,
+) {
     let full_w = text.measure(style, label);
     if selected && full_w > max_w {
         let start = marquee_started.unwrap_or(now);
@@ -3741,11 +4187,54 @@ fn draw_list_text(
             ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle
         };
         draw_marquee_clipped(
-            fb, text, style, text_x, text_y, clip_x, max_w, label, sep, offset, color,
+            fb,
+            text,
+            style,
+            text_x,
+            text_y,
+            clip_x,
+            max_w,
+            label,
+            sep,
+            offset,
+            color,
+            with_shadow,
         );
     } else if selected {
+        if with_shadow {
+            draw_text_shadow(
+                fb,
+                text,
+                text_x,
+                text_y,
+                style,
+                label,
+                Some(Rect::new(
+                    text_x - 8,
+                    text_y - 8,
+                    (max_w + 16).max(0),
+                    text.line_height(style) + 16,
+                )),
+            );
+        }
         text.draw_truncated_selected(fb, style, text_x, text_y, max_w, label, color);
     } else {
+        if with_shadow {
+            draw_text_shadow(
+                fb,
+                text,
+                text_x,
+                text_y,
+                style,
+                label,
+                Some(Rect::new(
+                    text_x - 8,
+                    text_y - 8,
+                    (max_w + 16).max(0),
+                    text.line_height(style) + 16,
+                )),
+            );
+        }
         text.draw_truncated(fb, style, text_x, text_y, max_w, label, color);
     }
 }
@@ -4435,7 +4924,8 @@ mod tests {
             "status icons must never write an alpha byte"
         );
 
-        // Sin fondo: sobre blanco, una cápsula oscurecería el margen del icono.
+        // Sin cápsula de fondo: sobre blanco solo queda la sombra difuminada
+        // suave del icono, sin píxeles con byte de alfa.
         let mut clean = Framebuffer::new(width as u32, 480);
         clean.clear(Color::WHITE);
         draw_status(
@@ -4445,10 +4935,15 @@ mod tests {
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
         );
-        assert_eq!(
+        assert_ne!(
             pixel_at(&clean, wifi_l - 4, icon_y + 6),
             Color::WHITE,
-            "header icons must not add a pill, border or background"
+            "header icons carry a soft drop shadow"
+        );
+        assert_eq!(
+            pixel_at(&clean, wifi_l - 8, icon_y + 6),
+            Color::WHITE,
+            "header icons must not add a pill, border or background beyond the shadow"
         );
 
         // Al ocultar elementos, los visibles se corren a la derecha con GAP 20:
@@ -4669,7 +5164,15 @@ mod tests {
             .find(|&x| px(x) == theme::HEADER.0)
             .expect("uppercase title fill");
         assert_eq!(px(first_white - 1), Color::BLACK.0, "standard outline");
-        assert_eq!(px(first_white - 2), background.0, "outline stops at 1 px");
+        assert!(
+            px(first_white - 2) < background.0,
+            "drop shadow darkens beyond the 1 px outline"
+        );
+        assert_eq!(
+            px(first_white - 8),
+            background.0,
+            "drop shadow support ends"
+        );
     }
 
     #[test]
@@ -5118,19 +5621,25 @@ mod tests {
             Color::BLACK.0,
             "second outline pixel at left"
         );
-        assert_eq!(opx(109, 100), background.0, "outline is only 2 px thick");
-        assert_eq!(
-            opx(100, 100),
-            background.0,
-            "outline stops outside the circle"
+        assert!(
+            opx(109, 100) < background.0,
+            "outline is only 2 px thick; the drop shadow darkens beyond it"
         );
+        assert_eq!(opx(95, 95), background.0, "drop shadow fades by here");
         assert_eq!(opx(102, 112), fill, "middle cell interior stays pure white");
         assert_eq!(opx(101, 112), fill, "no inner shadow inside the badge");
         assert_eq!(opx(100, 112), fill, "leftmost white pixel stays white");
         assert_eq!(opx(99, 112), Color::BLACK.0, "2 px opaque outline at left");
         assert_eq!(opx(98, 112), Color::BLACK.0, "second outline pixel at left");
-        assert_eq!(opx(97, 112), background.0);
-        assert_eq!(opx(96, 112), background.0);
+        assert!(
+            opx(97, 112) < background.0,
+            "drop shadow beyond the outline"
+        );
+        assert!(
+            opx(96, 112) < background.0,
+            "drop shadow beyond the outline"
+        );
+        assert_eq!(opx(91, 112), background.0, "drop shadow support ends");
     }
 
     #[test]
@@ -5145,24 +5654,33 @@ mod tests {
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
         // Inferior: la silueta blanca acaba en `badge_y + 35`; el contorno de
-        // 2 px llega a `+37` y deja intactas las filas restantes hasta 479.
+        // 2 px llega a `+37` (dentro de la pantalla) y la sombra difuminada
+        // oscurece suavemente la primera fila siguiente.
+        assert!(badge_y + 37 < 480, "outline must stay on screen");
         assert_eq!(px(112, badge_y + 36), Color::BLACK.0);
         assert_eq!(px(112, badge_y + 37), Color::BLACK.0);
-        assert_eq!(px(112, badge_y + 38), background.0);
+        assert!(px(112, badge_y + 38) < background.0, "drop shadow below");
         assert_eq!(px(236, badge_y + 37), Color::BLACK.0);
-        assert_eq!(px(236, badge_y + 38), background.0);
+        assert!(
+            px(236, badge_y + 38) < background.0,
+            "pair drop shadow below"
+        );
 
-        // Derecha: tras el contorno quedan 6 px libres antes de la etiqueta
-        // (`badge_w + HINT_KEY_ACTION_GAP` desde el origen del medallón).
+        // Derecha: el contorno opaco acaba 6 px antes de la etiqueta; en ese
+        // hueco solo queda el desvanecido de la sombra, nunca el contorno.
         let mid_y = badge_y + BADGE_DIAMETER / 2;
         assert_eq!(px(137, mid_y), Color::BLACK.0);
         assert_eq!(px(273, mid_y), Color::BLACK.0);
         for gx in 138..100 + BADGE_DIAMETER + HINT_KEY_ACTION_GAP {
-            assert_eq!(px(gx, mid_y), background.0, "label gap pixel {gx}");
+            assert!(px(gx, mid_y) < background.0, "shadow fade at {gx}");
+            assert_ne!(px(gx, mid_y), Color::BLACK.0, "no outline at {gx}");
         }
+        assert_eq!(px(144, mid_y), background.0, "label start is clear");
         for gx in 274..200 + LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP {
-            assert_eq!(px(gx, mid_y), background.0, "pair label gap pixel {gx}");
+            assert!(px(gx, mid_y) < background.0, "pair shadow fade at {gx}");
+            assert_ne!(px(gx, mid_y), Color::BLACK.0, "no pair outline at {gx}");
         }
+        assert_eq!(px(280, mid_y), background.0, "pair label start is clear");
     }
 
     #[test]

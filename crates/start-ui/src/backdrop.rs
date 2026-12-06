@@ -475,8 +475,8 @@ fn apply_cover_mask(rgba: &mut [u8], mask_alpha: &[u8]) {
 /// Tamaño de la textura de sombra suave alrededor de la portada.
 pub(crate) const COVER_SHADOW_SIZE_PX: u32 = 320;
 const COVER_SHADOW_MARGIN_PX: usize = 10;
-const COVER_SHADOW_BLUR_RADIUS: i32 = 6;
-const COVER_SHADOW_MAX_ALPHA: u16 = 120;
+pub(crate) const COVER_SHADOW_BLUR_RADIUS: i32 = 6;
+pub(crate) const COVER_SHADOW_MAX_ALPHA: u16 = 120;
 
 static COVER_SHADOW: OnceLock<CoverImage> = OnceLock::new();
 
@@ -589,7 +589,7 @@ pub(crate) fn cover_ring() -> &'static CoverImage {
 }
 
 /// Desenfoque de caja separable (horizontal + vertical) sobre un canal alfa.
-fn box_blur_alpha(src: &[u8], width: usize, height: usize, radius: i32) -> Vec<u8> {
+pub(crate) fn box_blur_alpha(src: &[u8], width: usize, height: usize, radius: i32) -> Vec<u8> {
     if src.len() != width.saturating_mul(height) || width == 0 || height == 0 {
         return Vec::new();
     }
