@@ -539,9 +539,9 @@ pub const SPLASH_RIGHT_X_PX: i32 = 696;
 /// Y de `PRESS START TO PLAY`.
 pub const SPLASH_PRESS_Y_PX: i32 = 376;
 /// Desplazamiento vertical del logo central 1× respecto al centro exacto:
-/// `-10`, como en la posición inicial. Con el logo en `y=218` y su sombra
-/// en `211..253`, queda despejado tanto de las esquinas superiores (su
-/// sombra termina hacia `y=59`) como de `PRESS START TO PLAY` (`y=376`).
+/// `-10`, como en la posición inicial. El logo y su sombra quedan así
+/// despejados tanto de las esquinas superiores (su sombra termina hacia
+/// `y=59`) como de `PRESS START TO PLAY` (`y=376`).
 pub const SPLASH_LOGO_Y_OFFSET_PX: i32 = -10;
 
 /// Fondo BMP ya decodificado a `0x00RRGGBB`, listo para copiar 1:1 al framebuffer.
@@ -8690,10 +8690,17 @@ mod tests {
 
     #[test]
     fn splash_logo_is_cached_at_its_native_1x_size() {
-        // `anbernic.png` nativo: 240×24. En Splash va a 1× exacto, sin escalar.
+        // El logo cacheado debe ser el `anbernic.png` actual sin escalar:
+        // se comparan dimensiones y píxeles contra el archivo decodificado
+        // en el propio test, sin constantes del PNG anterior.
+        let decoded =
+            image::load_from_memory_with_format(SPLASH_LOGO_PNG, image::ImageFormat::Png).unwrap();
+        let native_size = (decoded.width(), decoded.height());
+        let native_rgba = decoded.into_rgba8().into_raw();
+
         let logo = splash_logo();
-        assert_eq!((logo.width, logo.height), (240, 24));
-        assert_eq!(logo.rgba.len(), 240 * 24 * 4);
+        assert_eq!((logo.width, logo.height), native_size);
+        assert_eq!(logo.rgba, native_rgba);
 
         // La sombra se precalcula desde el logo 1×: mismo lienzo más el
         // margen, negro puro con alfa difuminada ≤ 120.
@@ -8744,13 +8751,16 @@ mod tests {
         assert_eq!(text.line_height(TextStyle::Body), 16);
 
         // Logo 1× centrado con desplazamiento -10 y despejado por ambos
-        // lados: y = (480 - 24) / 2 - 10 = 218; su sombra ocupa 211..253,
-        // lejos de las esquinas superiores (terminan hacia y=59 con su
-        // sombra) y de `PRESS START TO PLAY` (y=376).
+        // lados, sea cual sea el tamaño actual de `anbernic.png`: su sombra
+        // queda entre las esquinas superiores (terminan hacia y=59) y
+        // `PRESS START TO PLAY` (y=376).
         assert_eq!(SPLASH_LOGO_Y_OFFSET_PX, -10);
-        let logo_y = (480 - splash_logo().height as i32) / 2 + SPLASH_LOGO_Y_OFFSET_PX;
-        assert_eq!(logo_y, 218);
-        assert_eq!((720 - splash_logo().width as i32) / 2, 240);
+        let logo = splash_logo();
+        let logo_x = (720 - logo.width as i32) / 2;
+        let logo_y = (480 - logo.height as i32) / 2 + SPLASH_LOGO_Y_OFFSET_PX;
+        assert!(logo_x >= 0 && logo_y >= 0);
+        assert!(logo_x + logo.width as i32 <= 720);
+        assert!(logo_y + logo.height as i32 <= 480);
         let shadow_top = logo_y - DROP_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y;
         let shadow_bottom = shadow_top + splash_logo_shadow().height as i32;
         assert!(shadow_top > SPLASH_SECOND_Y_PX + 27);
