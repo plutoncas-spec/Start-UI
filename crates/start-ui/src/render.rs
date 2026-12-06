@@ -81,11 +81,8 @@ const GAME_META_ICON_GAP: i32 = 15;
 const GAME_META_LIST_LEFT_PAD: i32 = 22;
 /// Iconos de la tarjeta: nativos `24×24`, `GAME_META_ICON_SIZE_PX`, `1:1`.
 const GAME_META_ICON_SIZE_PX: i32 = 24;
-/// Sombra interior opaca del círculo: equivalente a
-/// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
-const BADGE_INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
-/// La sombra del medallón ocupa 2 px hacia dentro; el texto conserva 1 px.
-const BADGE_INNER_SHADOW_PX: i32 = 2;
+/// Gris del divisor vertical central del medallón doble `L | R`.
+const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
 /// Clean gap between the badge and its 16 px label.
 const HINT_KEY_ACTION_GAP: i32 = 8;
 /// Standard left/right margin of the interface on a 720 px screen.
@@ -1850,33 +1847,24 @@ fn draw_status(
 
 /// Exact 12x12 reference matrix at 3x3 px per cell: a crisp 36x36 pure-white
 /// medallion with the same stepped 8-bit edges as Press Start 2P at 24 px.
-/// Each white cell is first expanded by one 3 px cell in pure black, so the
-/// outside edge has a pixel-art outline without changing the 36x36 centre.
+/// Único contorno: dilatación exterior de 1 px (8 vecinos) en negro opaco,
+/// sin sombra interior ni halos.
 fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
-    let is_white = |r: i32, c: i32| -> bool {
-        if !(0..12).contains(&r) || !(0..12).contains(&c) {
+    let white_at = |px: i32, py: i32| -> bool {
+        if !(0..BADGE_DIAMETER).contains(&px) || !(0..BADGE_DIAMETER).contains(&py) {
             return false;
         }
-        KEY_BADGE[r as usize].as_bytes()[c as usize] == b'#'
+        KEY_BADGE[(py / BADGE_SCALE) as usize].as_bytes()[(px / BADGE_SCALE) as usize] == b'#'
     };
-    // Outline: union of 1-cell expansions, drawn once with 50% alpha.
-    for row in -1i32..=12 {
-        for col in -1i32..=12 {
-            if is_white(row, col) {
+    for py in -1..=BADGE_DIAMETER {
+        for px in -1..=BADGE_DIAMETER {
+            if white_at(px, py) {
                 continue;
             }
-            let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| is_white(row + dr, col + dc)));
+            let touches = (-1..=1)
+                .any(|dy| (-1..=1).any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy)));
             if touches {
-                fb.fill_rect_alpha(
-                    Rect::new(
-                        x + col * BADGE_SCALE,
-                        y + row * BADGE_SCALE,
-                        BADGE_SCALE,
-                        BADGE_SCALE,
-                    ),
-                    Color::rgb(0, 0, 0),
-                    128,
-                );
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), Color::BLACK);
             }
         }
     }
@@ -1895,35 +1883,13 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
             }
         }
     }
-
-    // Sombra interior de 2 px sobre la silueta circular, calculada píxel a
-    // píxel. Sólo se pinta dentro del relleno blanco; el contorno exterior y
-    // el recorte de la letra, que se dibuja después, quedan intactos.
-    let white_at = |px: i32, py: i32| -> bool {
-        if !(0..BADGE_DIAMETER).contains(&px) || !(0..BADGE_DIAMETER).contains(&py) {
-            return false;
-        }
-        KEY_BADGE[(py / BADGE_SCALE) as usize].as_bytes()[(px / BADGE_SCALE) as usize] == b'#'
-    };
-    for py in 0..BADGE_DIAMETER {
-        for px in 0..BADGE_DIAMETER {
-            if !white_at(px, py) {
-                continue;
-            }
-            let near_edge =
-                (1..=BADGE_INNER_SHADOW_PX).any(|d| !white_at(px - d, py) || !white_at(px, py + d));
-            if near_edge {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_INNER_SHADOW);
-            }
-        }
-    }
 }
 
-/// Píldora `L/R` continua: misma altura, relleno blanco, contorno negro
-/// pixel-art escalonado (`KEY_BADGE` `BADGE_SCALE`) que `draw_key_badge`.
+/// Píldora `L/R` continua: misma altura, relleno blanco y contorno exterior
+/// único de 1 px en negro opaco que `draw_key_badge`, sin sombra interior.
 /// Bordes superior e inferior completamente rectos, extremos redondeados,
 /// **sin recortes ni muesca en el centro**. `L`/`R` en celdas de
-/// `BADGE_DIAMETER` con aire simétrico; línea gris `BADGE_INNER_SHADOW` 1 px
+/// `BADGE_DIAMETER` con aire simétrico; divisor gris de 1 px
 /// exactamente en el centro entre L y R, con margen arriba/abajo.
 fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     let total_w = LR_PAIR_WIDTH;
@@ -1952,19 +1918,22 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
         dx * dx + dy * dy <= (rb as f64) * (rb as f64)
     };
 
-    // Contorno negro escalonado, contorno exterior unido; no hay borde L|R.
-    for row in -1i32..=base_h {
-        for col in -1i32..=base_w {
-            if is_white(col, row) {
+    // Único contorno exterior: dilatación de 1 px (8 vecinos) en negro opaco.
+    let white_at = |px: i32, py: i32| -> bool {
+        if !(0..total_w).contains(&px) || !(0..total_h).contains(&py) {
+            return false;
+        }
+        is_white(px / scale, py / scale)
+    };
+    for py in -1..=total_h {
+        for px in -1..=total_w {
+            if white_at(px, py) {
                 continue;
             }
-            let touches = (-1..=1).any(|dr| (-1..=1).any(|dc| is_white(col + dc, row + dr)));
+            let touches = (-1..=1)
+                .any(|dy| (-1..=1).any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy)));
             if touches {
-                fb.fill_rect_alpha(
-                    Rect::new(x + col * scale, y + row * scale, scale, scale),
-                    Color::rgb(0, 0, 0),
-                    128,
-                );
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), Color::BLACK);
             }
         }
     }
@@ -1981,31 +1950,11 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
         }
     }
 
-    // Sombra interior interna; no corta la silueta exterior.
-    let white_at = |px: i32, py: i32| -> bool {
-        if !(0..total_w).contains(&px) || !(0..total_h).contains(&py) {
-            return false;
-        }
-        is_white(px / scale, py / scale)
-    };
-    for py in 0..total_h {
-        for px in 0..total_w {
-            if !white_at(px, py) {
-                continue;
-            }
-            let near_edge =
-                (1..=BADGE_INNER_SHADOW_PX).any(|d| !white_at(px - d, py) || !white_at(px, py + d));
-            if near_edge {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_INNER_SHADOW);
-            }
-        }
-    }
-
-    // Línea vertical gris fina 1 px exactamente en el centro entre L y R.
+    // Divisor vertical gris de 1 px exactamente en el centro entre L y R.
     let inset = scale; // 3 px arriba/abajo respecto al borde interior blanco.
     fb.fill_rect(
         Rect::new(x + total_w / 2 - 1, y + inset, 1, total_h - 2 * inset),
-        BADGE_INNER_SHADOW,
+        BADGE_DIVIDER_COLOR,
     );
 }
 
@@ -2470,7 +2419,7 @@ pub(crate) fn draw_chamfered_panel(
 const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
 const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
 const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
-const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 25];
+const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
 const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -5028,10 +4977,6 @@ mod tests {
         let expected_at = |px: i32, py: i32| -> u32 {
             if !white_at(px, py) {
                 Color::BLACK.0
-            } else if (1..=BADGE_INNER_SHADOW_PX)
-                .any(|d| !white_at(px - d, py) || !white_at(px, py + d))
-            {
-                BADGE_INNER_SHADOW.0
             } else {
                 Color::rgb(255, 255, 255).0
             }
@@ -5059,34 +5004,29 @@ mod tests {
         outlined.clear(background);
         draw_key_badge(&mut outlined, 100, 100);
         let opx = |x: i32, y: i32| outlined.pixels()[(y * 720 + x) as usize];
-        let outline = Color::rgb(0, 0, 0).blend(background, 128).0;
         let fill = Color::rgb(255, 255, 255).0;
         assert_eq!(opx(114, 100), fill, "top cell interior stays pure white");
-        assert_eq!(opx(113, 100), BADGE_INNER_SHADOW.0, "inner shaded pixel");
-        assert_eq!(
-            opx(112, 100),
-            BADGE_INNER_SHADOW.0,
-            "left edge is shaded inside"
-        );
-        assert_eq!(opx(109, 100), outline, "3 px stepped outline");
+        assert_eq!(opx(113, 100), fill, "no inner shadow at the top edge");
+        assert_eq!(opx(112, 100), fill, "left edge of the top cell stays white");
+        assert_eq!(opx(111, 100), Color::BLACK.0, "1 px opaque outline");
+        assert_eq!(opx(112, 99), Color::BLACK.0, "1 px opaque outline above");
+        assert_eq!(opx(110, 100), background.0, "outline is only 1 px thick");
         assert_eq!(
             opx(100, 100),
             background.0,
             "outline stops outside the circle"
         );
         assert_eq!(opx(102, 112), fill, "middle cell interior stays pure white");
-        assert_eq!(opx(101, 112), BADGE_INNER_SHADOW.0, "inner shaded pixel");
-        assert_eq!(
-            opx(100, 112),
-            BADGE_INNER_SHADOW.0,
-            "bottom-left edge is shaded"
-        );
-        assert_eq!(opx(97, 112), outline);
+        assert_eq!(opx(101, 112), fill, "no inner shadow inside the badge");
+        assert_eq!(opx(100, 112), fill, "leftmost white pixel stays white");
+        assert_eq!(opx(99, 112), Color::BLACK.0, "1 px opaque outline at left");
+        assert_eq!(opx(98, 112), background.0);
+        assert_eq!(opx(97, 112), background.0);
         assert_eq!(opx(96, 112), background.0);
     }
 
     #[test]
-    fn hint_labels_ignore_the_inner_shadow_but_osd_icons_use_it() {
+    fn hint_labels_stay_plain_next_to_badges() {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
         let mut fb = Framebuffer::new(720, 480);
@@ -5113,7 +5053,7 @@ mod tests {
             for px in label_x..label_x + label_w {
                 assert_ne!(
                     fb.pixels()[(py * 720 + px) as usize],
-                    BADGE_INNER_SHADOW.0,
+                    BADGE_DIVIDER_COLOR.0,
                     "hint label pixel {px},{py} must stay plain"
                 );
             }
@@ -5125,15 +5065,25 @@ mod tests {
         let tall = osd_reference_icon_silhouette();
         let _icon_x = rect.x + OSD_PAD_X - wide.left;
         let _icon_y = rect.y + OSD_PAD_Y - tall.top;
-        // `lucide` alfa; sin sombra interior `BADGE_INNER_SHADOW` 1-bit.
+        // `lucide` alfa; sin sombra interior en el icono OSD.
     }
 
     #[test]
-    fn badge_inner_shadow_leaves_the_key_cutout_intact() {
+    fn badge_has_no_inner_shadow_and_keeps_key_cutout_intact() {
         let text = TextRenderer::embedded().unwrap();
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_key_badge(&mut fb, 100, 100);
+        for py in 0..BADGE_DIAMETER {
+            for px in 0..BADGE_DIAMETER {
+                let idx = ((100 + py) * 720 + 100 + px) as usize;
+                assert_ne!(
+                    fb.pixels()[idx],
+                    BADGE_DIVIDER_COLOR.0,
+                    "single badge must have no inner shadow at {px},{py}"
+                );
+            }
+        }
         let before = fb.clone();
         draw_key_letter(&mut fb, &text, 100, 100, "A");
 
