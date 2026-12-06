@@ -63,9 +63,9 @@ pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Gap horizontal entre tarjeta de metadatos y portada.
 pub const GAMES_LIST_GAP: i32 = 24;
 /// Ancho fijo de la tarjeta de metadatos (`TARJETA` + `CONTADOR`).
-const GAME_META_CARD_WIDTH_PX: i32 = 350;
+const GAME_META_CARD_WIDTH_PX: i32 = 340;
 /// Separación vertical entre `TARJETA` y `CONTADOR`.
-const GAME_CARDS_GAP_PX: i32 = 10;
+const GAME_CARDS_GAP_PX: i32 = 20;
 /// Desplazamiento horizontal de las tarjetas respecto al margen izquierdo.
 const GAME_CARD_RIGHT_SHIFT_PX: i32 = 10;
 /// Desplazamiento vertical en conjunto de portada + tarjetas.
