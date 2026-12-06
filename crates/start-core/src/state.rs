@@ -110,7 +110,7 @@ pub enum Effect {
     WifiForget,
 }
 
-/// Entrada persistente de Juegos Recientes.
+/// Entrada persistente de Juegos Recientes / metadatos por juego.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecentGame {
@@ -120,6 +120,10 @@ pub struct RecentGame {
     pub rom_path: PathBuf,
     /// Nombre visible.
     pub name: String,
+    /// Tiempo total jugado acumulado, en segundos.
+    pub play_seconds: u64,
+    /// Nombre corto del core realmente usado al lanzar (ej. "mGBA").
+    pub core: Option<String>,
 }
 
 impl Default for RecentGame {
@@ -128,11 +132,80 @@ impl Default for RecentGame {
             system_tag: String::new(),
             rom_path: PathBuf::new(),
             name: String::new(),
+            play_seconds: 0,
+            core: None,
         }
     }
 }
 
 pub const MAX_RECENT_GAMES: usize = 10;
+
+/// Formatea segundos acumulados de juego en texto corto para la tarjeta (24 px).
+/// 0 -> "00:00". Menos de 1h -> "MM:SS". 1h o más -> "H:MM:SS" (horas sin padding).
+pub fn format_play_seconds(total_seconds: u64) -> String {
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
+    let seconds = total_seconds % 60;
+    if hours == 0 {
+        format!("{minutes:02}:{seconds:02}")
+    } else {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Devuelve nombre corto y legible del core a partir de ruta o nombre de archivo.
+pub fn clean_core_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "AUTO".to_string();
+    }
+    let file = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed);
+    let no_ext = file.strip_suffix(".so").unwrap_or(file);
+    let no_suffix = no_ext.strip_suffix("_libretro").unwrap_or(no_ext);
+    if no_suffix.is_empty() {
+        return "AUTO".to_string();
+    }
+    let mut out = String::with_capacity(no_suffix.len());
+    let mut chars = no_suffix.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '_' || ch == '-' {
+            out.push(' ');
+            continue;
+        }
+        out.push(ch);
+        // Separa camelCase/PascalCase simple: "GenesisPlusGX" -> "Genesis Plus GX" (best effort).
+        if ch.is_ascii_lowercase() {
+            if let Some(next) = chars.peek().copied() {
+                if next.is_ascii_uppercase() {
+                    out.push(' ');
+                }
+            }
+        } else if ch.is_ascii_uppercase() {
+            if let Some(next) = chars.peek().copied() {
+                if next.is_ascii_uppercase() {
+                    if let Some(after) = {
+                        let mut it = chars.clone();
+                        it.next();
+                        it.next()
+                    } {
+                        if after.is_ascii_lowercase() && !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let compact = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        "AUTO".to_string()
+    } else {
+        compact
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WifiNetwork {
@@ -510,6 +583,8 @@ pub struct AppState {
     pub favorite_scroll: usize,
     pub favorite_page: usize,
     pub recent_games: Vec<RecentGame>,
+    /// Metadatos acumulados por juego (tiempo/core), persistidos aunque no estén en recientes.
+    pub game_stats: Vec<RecentGame>,
     /// Fila activa de `Customize` (0 = Background, 1 = Battery Percentage,
     /// 2 = Clock, 3 = Screen Timeout).
     pub customize_sel: usize,
@@ -566,6 +641,7 @@ impl AppState {
             favorite_scroll: 0,
             favorite_page: 1,
             recent_games: Vec::new(),
+            game_stats: Vec::new(),
             customize_sel: 0,
             available_wallpapers: Vec::new(),
             wallpaper: None,
@@ -937,6 +1013,11 @@ impl AppState {
     }
 
     pub fn push_recent(&mut self, system_tag: &str, rom_path: &Path, name: &str) {
+        let existing = self
+            .recent_games
+            .iter()
+            .find(|g| g.rom_path == rom_path)
+            .cloned();
         self.recent_games.retain(|g| g.rom_path != rom_path);
         self.recent_games.insert(
             0,
@@ -944,6 +1025,8 @@ impl AppState {
                 system_tag: system_tag.to_string(),
                 rom_path: rom_path.to_path_buf(),
                 name: name.to_string(),
+                play_seconds: existing.as_ref().map(|g| g.play_seconds).unwrap_or(0),
+                core: existing.and_then(|g| g.core),
             },
         );
         if self.recent_games.len() > MAX_RECENT_GAMES {
@@ -951,6 +1034,91 @@ impl AppState {
         }
         self.recent_sel = 0;
         self.recent_scroll = 0;
+    }
+
+    /// Suma tiempo jugado y actualiza el core usado para un ROM.
+    /// Persiste en recientes, favoritos (si aplica) y `game_stats` (persistente aunque salga de recientes).
+    pub fn record_play_session(
+        &mut self,
+        system_tag: &str,
+        rom_path: &Path,
+        name: &str,
+        elapsed_seconds: u64,
+        core: Option<String>,
+    ) {
+        let clean = core.map(|c| clean_core_name(&c)).filter(|c| c != "AUTO");
+
+        let existing = self.game_meta(system_tag, rom_path).cloned();
+        let play_seconds = existing
+            .as_ref()
+            .map(|g| g.play_seconds)
+            .unwrap_or(0)
+            .saturating_add(elapsed_seconds);
+        let core_name = clean.clone().or_else(|| existing.and_then(|g| g.core));
+
+        let entry = RecentGame {
+            system_tag: system_tag.to_string(),
+            rom_path: rom_path.to_path_buf(),
+            name: name.to_string(),
+            play_seconds,
+            core: core_name.clone(),
+        };
+
+        // Recientes (tope).
+        self.recent_games.retain(|g| g.rom_path != rom_path);
+        self.recent_games.insert(0, entry.clone());
+        if self.recent_games.len() > MAX_RECENT_GAMES {
+            self.recent_games.truncate(MAX_RECENT_GAMES);
+        }
+        self.recent_sel = 0;
+        self.recent_scroll = 0;
+
+        // Favoritos (si existe).
+        for fav in &mut self.favorite_games {
+            if fav.system_tag == system_tag && fav.rom_path.as_path() == rom_path {
+                fav.play_seconds = play_seconds;
+                if let Some(ref c) = core_name {
+                    fav.core = Some(c.clone());
+                }
+                if fav.name.is_empty() {
+                    fav.name = name.to_string();
+                }
+            }
+        }
+
+        // Stats persistentes (no truncado por MAX_RECENT_GAMES).
+        if let Some(stat) = self
+            .game_stats
+            .iter_mut()
+            .find(|g| g.system_tag == system_tag && g.rom_path.as_path() == rom_path)
+        {
+            stat.play_seconds = play_seconds;
+            if let Some(c) = core_name {
+                stat.core = Some(c);
+            }
+            if stat.name.is_empty() {
+                stat.name = name.to_string();
+            }
+        } else {
+            self.game_stats.push(entry);
+        }
+    }
+
+    /// Busca metadatos persistidos (tiempo/core) para un juego.
+    pub fn game_meta(&self, system_tag: &str, rom_path: &Path) -> Option<&RecentGame> {
+        self.game_stats
+            .iter()
+            .find(|g| g.system_tag == system_tag && g.rom_path.as_path() == rom_path)
+            .or_else(|| {
+                self.recent_games
+                    .iter()
+                    .find(|g| g.system_tag == system_tag && g.rom_path.as_path() == rom_path)
+            })
+            .or_else(|| {
+                self.favorite_games
+                    .iter()
+                    .find(|g| g.system_tag == system_tag && g.rom_path.as_path() == rom_path)
+            })
     }
 
     pub fn remove_selected_recent(&mut self) {
@@ -979,28 +1147,34 @@ impl AppState {
         #[derive(Serialize)]
         struct Wrap<'a> {
             games: &'a [RecentGame],
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            game_stats: &'a [RecentGame],
         }
         let text = toml::to_string(&Wrap {
             games: &self.recent_games,
+            game_stats: &self.game_stats,
         })
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         crate::persist::atomic_write_toml(&dir.join(Self::recent_file()), &text)
     }
 
-    pub fn load_recent(dir: &Path) -> Vec<RecentGame> {
+    pub fn load_recent(dir: &Path) -> (Vec<RecentGame>, Vec<RecentGame>) {
         let path = dir.join(Self::recent_file());
         let Some(text) = crate::persist::read_toml_with_backup(&path) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         #[derive(Deserialize, Default)]
         struct Wrap {
             #[serde(default)]
             games: Vec<RecentGame>,
+            #[serde(default)]
+            game_stats: Vec<RecentGame>,
         }
         let mut wrap: Wrap = toml::from_str(&text).unwrap_or_default();
         wrap.games.retain(|g| g.rom_path.is_file());
         wrap.games.truncate(MAX_RECENT_GAMES);
-        wrap.games
+        wrap.game_stats.retain(|g| g.rom_path.is_file());
+        (wrap.games, wrap.game_stats)
     }
 
     /// Position to persist. Settings is never restored directly: it falls back
@@ -2312,11 +2486,15 @@ mod tests {
             system_tag: "NES".into(),
             rom_path: PathBuf::from("/roms/NES/favorite.rom"),
             name: "Favorite".into(),
+            play_seconds: 0,
+            core: None,
         };
         let recent = RecentGame {
             system_tag: "SNES".into(),
             rom_path: PathBuf::from("/roms/SNES/recent.rom"),
             name: "Recent".into(),
+            play_seconds: 0,
+            core: None,
         };
 
         assert_eq!(
@@ -2427,6 +2605,8 @@ mod tests {
             system_tag: "NES".into(),
             rom_path: PathBuf::from("/roms/NES/favorite.rom"),
             name: "Favorite".into(),
+            play_seconds: 0,
+            core: None,
         });
         state.normalize_carousel_route();
         assert_eq!(state.route, Route::Favorites);
@@ -2481,6 +2661,8 @@ mod tests {
             system_tag: "NES".into(),
             rom_path: PathBuf::from("/roms/NES/recent.rom"),
             name: "Recent".into(),
+            play_seconds: 0,
+            core: None,
         });
         state.apply_customize_settings(
             BatteryPercentage::Shown,
@@ -2661,6 +2843,66 @@ mod tests {
             state.handle(Action::Confirm, &catalog, now),
             Effect::Wifi(true)
         );
+    }
+
+    #[test]
+    fn format_play_seconds_is_compact_and_stable() {
+        assert_eq!(format_play_seconds(0), "00:00");
+        assert_eq!(format_play_seconds(59), "00:59");
+        assert_eq!(format_play_seconds(60), "01:00");
+        assert_eq!(format_play_seconds(61), "01:01");
+        assert_eq!(format_play_seconds(3599), "59:59");
+        assert_eq!(format_play_seconds(3600), "1:00:00");
+        assert_eq!(format_play_seconds(3721), "1:02:01");
+    }
+
+    #[test]
+    fn clean_core_name_strips_path_and_libretro_suffix() {
+        assert_eq!(
+            clean_core_name("/mnt/sdcard/.system/cores/mgba_libretro.so"),
+            "mgba"
+        );
+        assert_eq!(clean_core_name("snes9x2010_libretro.so"), "snes9x2010");
+        assert_eq!(clean_core_name(""), "AUTO");
+    }
+
+    #[test]
+    fn recent_game_deserializes_legacy_entries_without_play_stats() {
+        let toml = r#"
+[[games]]
+system_tag = "GBA"
+rom_path = "/roms/GBA/Pokemon.gba"
+name = "Pokemon"
+"#;
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            games: Vec<RecentGame>,
+            #[serde(default)]
+            game_stats: Vec<RecentGame>,
+        }
+        let wrap: Wrap = toml::from_str(toml).expect("legacy recent_games.toml must parse");
+        assert_eq!(wrap.games.len(), 1);
+        assert_eq!(wrap.games[0].play_seconds, 0);
+        assert_eq!(wrap.games[0].core, None);
+        assert!(wrap.game_stats.is_empty());
+    }
+
+    #[test]
+    fn record_play_session_accumulates_time_and_core() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        let rom = PathBuf::from("/roms/GBA/Pokemon.gba");
+        state.record_play_session(
+            "GBA",
+            &rom,
+            "Pokemon",
+            90,
+            Some("/mnt/sdcard/.system/cores/mgba_libretro.so".into()),
+        );
+        state.record_play_session("GBA", &rom, "Pokemon", 30, None);
+        let meta = state.game_meta("GBA", &rom).expect("meta");
+        assert_eq!(meta.play_seconds, 120);
+        assert_eq!(meta.core.as_deref(), Some("mgba"));
     }
 
     #[test]

@@ -206,6 +206,7 @@ pub fn run(
                         if let Some(p) = presenter.as_mut() {
                             p.resync();
                         }
+                        session.finish_launch_session(Instant::now());
                         session.resync();
                         // Resetear last_input_at; dibujar; presentar vía `present`.
                         session.last_input_at = Instant::now();
@@ -219,6 +220,7 @@ pub fn run(
                             p.resync();
                         }
                         log::error!("start-player failed: {error}");
+                        session.finish_launch_session(Instant::now());
                         session.launch_failed(&error.to_string(), now);
                         session.resync();
                         session.last_input_at = Instant::now();
@@ -266,12 +268,26 @@ fn resolve_auto_resume(session: &Session) -> Option<LaunchRequest> {
         .find(|s| s.tag.eq_ignore_ascii_case(&system_tag))?;
     let game = system.games.iter().find(|g| g.path == rom_path)?;
     let plan = start_launcher::resolve(&session.config, &session.paths, system, game).ok()?;
+    let core_name = match &plan {
+        start_launcher::LaunchPlan::Player { core, .. } => {
+            start_core::clean_core_name(&core.to_string_lossy())
+        }
+        start_launcher::LaunchPlan::Pak { script, .. } => {
+            start_core::clean_core_name(&script.to_string_lossy())
+        }
+        start_launcher::LaunchPlan::Mock { .. } => "MOCK".to_string(),
+        start_launcher::LaunchPlan::Command { program, .. } => {
+            start_core::clean_core_name(&program.to_string_lossy())
+        }
+    };
     Some(LaunchRequest {
         plan,
         env: Vec::new(),
         log: None,
         game: game.name.clone(),
         system: system.tag.clone(),
+        rom_path: game.path.clone(),
+        core_name,
     })
 }
 fn present(

@@ -32,6 +32,10 @@ pub struct LaunchRequest {
     /// ROM folder tag (GBA, GBC, GB, NES, SNES, PS, SG).
     #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub system: String,
+    /// Ruta del ROM lanzado (para acumular tiempo y core al volver).
+    pub rom_path: PathBuf,
+    /// Nombre corto del core resuelto.
+    pub core_name: String,
 }
 
 /// Fila con foco candidata a marquee: clave de estado, texto, estilo y ancho útil.
@@ -45,6 +49,16 @@ pub enum Outcome {
     Reset,
     PowerOff,
     Launch(LaunchRequest),
+}
+
+/// Contexto de un lanzamiento activo para registrar tiempo jugado y core al volver.
+#[derive(Debug, Clone)]
+pub struct ActiveLaunch {
+    pub system_tag: String,
+    pub rom_path: PathBuf,
+    pub game_name: String,
+    pub core_name: String,
+    pub started_at: Instant,
 }
 
 /// Backend-independent state and rendering.
@@ -71,6 +85,8 @@ pub struct Session {
     pub input: Vec<(Button, bool)>,
     pub settings: UserSettings,
     pub select_held: bool,
+    /// Contexto del juego lanzado para persistir tiempo/core al volver.
+    pub active_launch: Option<ActiveLaunch>,
     /// Power hold-to-open state. A short release now suspends; the 1.5 s hold
     /// opens the modal and its release is ignored.
     pub power_pressed_at: Option<Instant>,
@@ -214,7 +230,9 @@ impl Session {
         // The switch follows the persisted intent, not the lagging probe.
         state.wifi_intent = settings.wifi;
         state.demo = catalog.demo;
-        state.recent_games = AppState::load_recent(&paths.userdata);
+        let (recent_games, game_stats) = AppState::load_recent(&paths.userdata);
+        state.recent_games = recent_games;
+        state.game_stats = game_stats;
         // Favoritos persistentes junto a `recent_games.toml`.
         state.favorite_games = AppState::load_favorites(&paths.userdata);
         if let Some(nav) = Navigation::load(&paths.userdata) {
@@ -289,6 +307,7 @@ impl Session {
             input: Vec::with_capacity(32),
             settings,
             select_held: false,
+            active_launch: None,
             power_pressed_at: None,
             power_modal_triggered: false,
             power_countdown: None,
@@ -1246,6 +1265,7 @@ impl Session {
     pub fn launch_finished(&mut self, game: &str, status: Option<ExitStatus>, now: Instant) {
         self.repeat.clear();
         self.state.block_input_for(now, Duration::from_millis(350));
+        self.finish_active_launch(now);
         let message = match status {
             Some(status) if status.success() => format!("Returned from {game}"),
             Some(status) => format!("{game} exited with {:?}", status.code()),
@@ -1257,7 +1277,32 @@ impl Session {
 
     pub fn launch_failed(&mut self, error: &str, _now: Instant) {
         self.repeat.clear();
+        self.active_launch = None;
         log::error!("cannot launch: {error}");
+        self.state.dirty = true;
+    }
+
+    fn finish_active_launch(&mut self, now: Instant) {
+        let Some(active) = self.active_launch.take() else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(active.started_at).as_secs();
+        self.state.record_play_session(
+            &active.system_tag,
+            &active.rom_path,
+            &active.game_name,
+            elapsed,
+            Some(active.core_name),
+        );
+        if let Err(error) = self.state.save_recent(&self.paths.userdata) {
+            log::warn!("cannot persist recent play metadata: {error}");
+        }
+    }
+
+    /// Llamado por backend device al volver de start-player in-process.
+    pub fn finish_launch_session(&mut self, now: Instant) {
+        self.repeat.clear();
+        self.finish_active_launch(now);
         self.state.dirty = true;
     }
 
@@ -1812,6 +1857,8 @@ impl Session {
                     system_tag: system.tag.clone(),
                     rom_path: game.path.clone(),
                     name: game.name.clone(),
+                    play_seconds: 0,
+                    core: None,
                 })
             }
             Route::AllGames => {
@@ -1820,6 +1867,8 @@ impl Session {
                     system_tag: system.tag.clone(),
                     rom_path: game.path.clone(),
                     name: game.name.clone(),
+                    play_seconds: 0,
+                    core: None,
                 })
             }
             Route::Favorites => self
@@ -1892,6 +1941,18 @@ impl Session {
 
         match resolve(&self.config, &self.paths, &system, &game) {
             Ok(plan) => {
+                let core_name = match &plan {
+                    LaunchPlan::Player { core, .. } => {
+                        start_core::clean_core_name(&core.to_string_lossy())
+                    }
+                    LaunchPlan::Pak { script, .. } => {
+                        start_core::clean_core_name(&script.to_string_lossy())
+                    }
+                    LaunchPlan::Mock { .. } => "MOCK".to_string(),
+                    LaunchPlan::Command { program, .. } => {
+                        start_core::clean_core_name(&program.to_string_lossy())
+                    }
+                };
                 let mut env = self.paths.child_env();
                 for (key, value) in &self.config.launcher.env {
                     env.push((key.clone(), value.clone()));
@@ -1901,12 +1962,21 @@ impl Session {
                 } else {
                     None
                 };
+                self.active_launch = Some(ActiveLaunch {
+                    system_tag: system.tag.clone(),
+                    rom_path: game.path.clone(),
+                    game_name: game.name.clone(),
+                    core_name: core_name.clone(),
+                    started_at: now,
+                });
                 Outcome::Launch(LaunchRequest {
                     plan,
                     env,
                     log,
                     game: game.name,
                     system: system.tag,
+                    rom_path: game.path,
+                    core_name,
                 })
             }
             Err(error) => {
@@ -2805,6 +2875,8 @@ mod tests {
             system_tag: "NES".into(),
             rom_path: PathBuf::from(format!("/roms/NES/{name}.rom")),
             name: name.into(),
+            play_seconds: 0,
+            core: None,
         }
     }
 

@@ -2655,6 +2655,8 @@ fn draw_game_metadata_card(
     rect: Rect,
     favorite: bool,
     platform: &str,
+    play_seconds: u64,
+    core_label: &str,
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
@@ -2700,6 +2702,7 @@ fn draw_game_metadata_card(
     );
     y += row_h + GAME_META_ROW_GAP;
 
+    let played = start_core::format_play_seconds(play_seconds);
     draw_game_meta_row(
         fb,
         text,
@@ -2708,7 +2711,7 @@ fn draw_game_metadata_card(
         y,
         row_h,
         max_w,
-        "--:--",
+        &played,
         now,
         marquee_started,
     );
@@ -2722,7 +2725,7 @@ fn draw_game_metadata_card(
         y,
         row_h,
         max_w,
-        "AUTO",
+        core_label,
         now,
         marquee_started,
     );
@@ -2825,8 +2828,20 @@ fn draw_favorites_screen(
 
     if let Some(game) = favorites.get(state.favorite_sel) {
         let card = game_meta_card_rect(layout, cover_rect);
-        let platform = &game.system_tag;
-        draw_game_metadata_card(fb, text, card, true, platform, now, state.marquee_started);
+        let meta = state.game_meta(&game.system_tag, &game.rom_path);
+        let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
+        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("AUTO");
+        draw_game_metadata_card(
+            fb,
+            text,
+            card,
+            true,
+            &game.system_tag,
+            play_seconds,
+            core_label,
+            now,
+            state.marquee_started,
+        );
     }
 }
 
@@ -2885,12 +2900,19 @@ fn draw_recent_screen(
     if let Some(game) = recents.get(state.recent_sel) {
         let card = game_meta_card_rect(layout, cover_rect);
         let favorite = state.is_favorite(&game.system_tag, &game.rom_path);
+        let meta = state
+            .game_meta(&game.system_tag, &game.rom_path)
+            .or(Some(game));
+        let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
+        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("AUTO");
         draw_game_metadata_card(
             fb,
             text,
             card,
             favorite,
             &game.system_tag,
+            play_seconds,
+            core_label,
             now,
             state.marquee_started,
         );
@@ -3363,12 +3385,17 @@ fn draw_games_screen(
     {
         let card = game_meta_card_rect(layout, cover_rect);
         let favorite = state.is_favorite(&system.tag, &game.path);
+        let meta = state.game_meta(&system.tag, &game.path);
+        let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
+        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("AUTO");
         draw_game_metadata_card(
             fb,
             text,
             card,
             favorite,
             &system.tag,
+            play_seconds,
+            core_label,
             now,
             state.marquee_started,
         );
@@ -3441,12 +3468,17 @@ fn draw_all_games_screen(
     if let Some((system, game)) = catalog.all_game(state.allgame_sel) {
         let card = game_meta_card_rect(layout, cover_rect);
         let favorite = state.is_favorite(&system.tag, &game.path);
+        let meta = state.game_meta(&system.tag, &game.path);
+        let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
+        let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("AUTO");
         draw_game_metadata_card(
             fb,
             text,
             card,
             favorite,
             &system.tag,
+            play_seconds,
+            core_label,
             now,
             state.marquee_started,
         );
@@ -3585,6 +3617,8 @@ mod tests {
             system_tag: "GBA".into(),
             rom_path: std::path::PathBuf::from(format!("{name}.gba")),
             name: name.into(),
+            play_seconds: 0,
+            core: None,
         }
     }
 
@@ -7020,6 +7054,8 @@ mod tests {
             system_tag: "GBA".into(),
             rom_path: std::path::PathBuf::from("long.gba"),
             name: "A very long recent game title that cannot fit in one row".into(),
+            play_seconds: 0,
+            core: None,
         });
         let start = Instant::now() - Duration::from_millis(2_000);
         state.marquee_started = Some(start);
