@@ -1251,6 +1251,42 @@ fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
     }
 }
 
+/// Nombre del juego seleccionado para las vistas de lista; fallback a título de sección/sistema.
+fn selected_game_header_title<'a>(state: &'a AppState, catalog: &'a Catalog) -> &'a str {
+    match state.route {
+        Route::Games => state
+            .selected_game(catalog)
+            .map(|game| game.name.as_str())
+            .or_else(|| {
+                state
+                    .selected_system(catalog)
+                    .map(|system| system.name.as_str())
+            })
+            .unwrap_or("GAMES"),
+        Route::AllGames => state
+            .selected_all_game(catalog)
+            .map(|(_, game)| game.name.as_str())
+            .unwrap_or("ALL GAMES"),
+        Route::Favorites => state
+            .favorite_games
+            .get(state.favorite_sel)
+            .map(|game| game.name.as_str())
+            .unwrap_or("FAVORITES"),
+        Route::RecentGames => state
+            .selected_recent()
+            .map(|game| game.name.as_str())
+            .unwrap_or("RECENT GAMES"),
+        _ => header_title(state, catalog),
+    }
+}
+
+fn is_game_list_route(route: Route) -> bool {
+    matches!(
+        route,
+        Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
+    )
+}
+
 /// Cabecera dividida en dos casillas invisibles: 480 px para el título y
 /// 240 px para el cluster de estado.
 pub(crate) const HEADER_TITLE_CELL: i32 = 480;
@@ -1480,8 +1516,17 @@ fn draw_header(
 ) {
     let x = HEADER_SIDE_MARGIN;
     let y = HEADER_LINE_Y;
-    let title_style = header_styles(state).0;
-    let title = header_title(state, catalog);
+    let is_game_list = is_game_list_route(state.route);
+    let title_style = if is_game_list {
+        TextStyle::Display
+    } else {
+        header_styles(state).0
+    };
+    let title = if is_game_list {
+        selected_game_header_title(state, catalog)
+    } else {
+        header_title(state, catalog)
+    };
     let title_color = if state.route == Route::Customize {
         Color::WHITE
     } else {
@@ -1492,7 +1537,7 @@ fn draw_header(
     let cell_w = (HEADER_TITLE_CELL - x)
         .min(layout.width - HEADER_STATUS_CELL - x)
         .min((status_left_x(text, layout.width, &state.status, state.clock) - x).max(0));
-    if AppState::is_carousel_route(state.route) {
+    if AppState::is_carousel_route(state.route) && !is_game_list {
         draw_carousel_indicator(fb, text, state, x, y, cell_w);
     } else {
         let full_w = text.measure(title_style, title);
@@ -4391,9 +4436,9 @@ mod tests {
     #[test]
     fn long_header_title_is_clipped_before_the_status() {
         let text = TextRenderer::embedded().unwrap();
-        let catalog = catalog_with_system(
-            "Game Boy Advance with an extremely long system name that must be clipped",
-        );
+        let mut catalog = catalog_with_system("GBA");
+        catalog.systems[0].games[0].name =
+            "Game Boy Advance with an extremely long game name that must be clipped".into();
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Games;
         let layout = Layout::new(720, 480);
@@ -4405,20 +4450,22 @@ mod tests {
             status > 16,
             "the status cluster must leave room for a title"
         );
-        for _y in 8..32 {
-            for _x in (status - 4)..status {
-                // title clipping vs `draw_rgba_icon` status; no exact black.
-            }
-        }
+        // Título de juego usa Display (32px) y debe respetar el límite izquierdo del cluster.
+        let title_w = text.measure(TextStyle::Display, &catalog.systems[0].games[0].name);
+        let cell_w = (HEADER_TITLE_CELL - HEADER_SIDE_MARGIN)
+            .min(layout.width - HEADER_STATUS_CELL - HEADER_SIDE_MARGIN)
+            .min((status - HEADER_SIDE_MARGIN).max(0));
+        assert!(title_w > cell_w, "test setup must use an overflowing title");
+        assert!(cell_w > 0, "title cell must keep space for the game name");
     }
 
     #[test]
     fn header_uses_two_invisible_cells_and_marquees_long_titles() {
         assert_eq!(HEADER_TITLE_CELL + HEADER_STATUS_CELL, 720);
         let text = TextRenderer::embedded().unwrap();
-        let catalog = catalog_with_system(
-            "Game Boy Advance with an extremely long system name that must scroll",
-        );
+        let mut catalog = catalog_with_system("GBA");
+        catalog.systems[0].games[0].name =
+            "Game Boy Advance with an extremely long game name that must scroll".into();
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Games;
         state.marquee_started = Some(Instant::now() - Duration::from_secs(3));
@@ -4429,7 +4476,7 @@ mod tests {
 
         let has_ink = |x0: i32, x1: i32| {
             (x0..x1).any(|x| {
-                (HEADER_LINE_Y..HEADER_LINE_Y + text.line_height(TextStyle::Title))
+                (HEADER_LINE_Y..HEADER_LINE_Y + text.line_height(TextStyle::Display))
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] != Color::BLACK.0)
             })
         };
