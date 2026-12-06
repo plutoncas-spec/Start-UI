@@ -2332,6 +2332,83 @@ fn draw_customize_screen(
     }
 }
 
+/// Frosted glass ligero para tarjetas pequeñas en H700 (4×Cortex-A53).
+///
+/// `draw_blurred_card_bg(canvas, rect, radius, tint_rgba)`:
+///  1. extrae SOLO `rect` del framebuffer ya dibujado (`0x00RRGGBB`, acotado);
+///  2. downsample box a 1/4 escala; `radius` = box blur separable en escala reducida (2 pasadas);
+///  3. bilinear smooth upscale; compone `tint_rgba`; conserva chaflán `GAMES_BADGE_BLOCK`
+///     y el borde sutil `alpha=128` de `draw_chamfered_panel`.
+///
+/// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
+/// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
+pub(crate) fn draw_blurred_card_bg(
+    canvas: &mut Framebuffer,
+    rect: Rect,
+    radius: i32,
+    tint_rgba: [u8; 4],
+) {
+    if rect.w <= 0 || rect.h <= 0 {
+        return;
+    }
+
+    let out_w = rect.w;
+    let out_h = rect.h;
+    let out_len = out_w as usize * out_h as usize * 4;
+    let radius_reduced = radius.max(0);
+
+    let fb_area = Rect::new(0, 0, canvas.width() as i32, canvas.height() as i32);
+    let work = rect.intersect(fb_area);
+    let source = extract_u32_region(canvas, work);
+    let key = FrostedCacheKey {
+        rect,
+        radius: radius_reduced,
+        tint_rgba,
+    };
+
+    let cached = FROSTED_CARD_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache.get(&key).and_then(|entry| {
+            if entry.source == source {
+                Some(entry.rgba.clone())
+            } else {
+                None
+            }
+        })
+    });
+
+    let rgba = if let Some(rgba) = cached {
+        rgba
+    } else {
+        let rgba = if work.is_empty() {
+            vec![0u8; out_len]
+        } else {
+            let scale = FROSTED_BLUR_SCALE_DIVISOR.max(1);
+            let work_w = work.w as usize;
+            let work_h = work.h as usize;
+            let small_w = (work.w / scale).max(1) as usize;
+            let small_h = (work.h / scale).max(1) as usize;
+            let small = downsample_box(&source, work_w, work_h, small_w, small_h);
+            let blurred = box_blur_separable(&small, small_w, small_h, radius_reduced as usize);
+            render_frosted_card(&blurred, small_w, small_h, out_w, out_h, tint_rgba)
+        };
+
+        FROSTED_CARD_CACHE.with(|cache| {
+            cache.borrow_mut().insert(
+                key.clone(),
+                FrostedCacheEntry {
+                    source,
+                    rgba: rgba.clone(),
+                },
+            );
+        });
+        rgba
+    };
+
+    canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &rgba);
+    draw_chamfered_border(canvas, rect.x, rect.y, rect.w, rect.h, GAMES_BADGE_BLOCK);
+}
+
 /// Marco con un bloque de chaflán por esquina: contorno negro al 50 % y relleno
 /// negro con la alfa indicada (160 en el numerador `1 / N`, 204 en el OSD para
 /// igualar la barra inferior del Menú In-Game). Misma geometría en ambos.
@@ -2389,6 +2466,281 @@ pub(crate) fn draw_chamfered_panel(
             }
         }
     }
+}
+
+const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
+const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
+const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
+
+#[derive(Clone, PartialEq, Eq)]
+struct FrostedCacheKey {
+    rect: Rect,
+    radius: i32,
+    tint_rgba: [u8; 4],
+}
+
+impl std::hash::Hash for FrostedCacheKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.rect.x.hash(state);
+        self.rect.y.hash(state);
+        self.rect.w.hash(state);
+        self.rect.h.hash(state);
+        self.radius.hash(state);
+        self.tint_rgba.hash(state);
+    }
+}
+
+struct FrostedCacheEntry {
+    source: Vec<u32>,
+    rgba: Vec<u8>,
+}
+
+thread_local! {
+    static FROSTED_CARD_CACHE:
+        std::cell::RefCell<std::collections::HashMap<FrostedCacheKey, FrostedCacheEntry>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Borde idéntico a `draw_chamfered_panel`, sin relleno.
+fn draw_chamfered_border(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, block: i32) {
+    let block = block.max(1);
+    let cols = w / block;
+    let rows = h / block;
+    let filled = |row: i32, col: i32| {
+        (0..rows).contains(&row)
+            && (0..cols).contains(&col)
+            && !((row == 0 || row == rows - 1) && (col == 0 || col == cols - 1))
+    };
+
+    for row in -1..=rows {
+        for col in -1..=cols {
+            if filled(row, col) {
+                continue;
+            }
+            let touches = (-1..=1)
+                .any(|dr| (-1..=1).any(|dc| (dr != 0 || dc != 0) && filled(row + dr, col + dc)));
+            if touches {
+                fb.fill_rect_alpha(
+                    Rect::new(x + col * block, y + row * block, block, block),
+                    Color::BLACK,
+                    128,
+                );
+            }
+        }
+    }
+}
+
+fn extract_u32_region(canvas: &Framebuffer, work: Rect) -> Vec<u32> {
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let fb_w = canvas.width() as usize;
+    let pixels = canvas.pixels();
+    let mut out = Vec::with_capacity(work.w as usize * work.h as usize);
+    for y in work.y..work.bottom() {
+        for x in work.x..work.right() {
+            let idx = y as usize * fb_w + x as usize;
+            out.push(pixels[idx]);
+        }
+    }
+    out
+}
+
+fn u32_rgb(px: u32) -> [u32; 3] {
+    [(px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF]
+}
+
+/// Box downsample a `out_w x out_h`, promediando el rectángulo fuente de cada salida.
+fn downsample_box(
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    out_w: usize,
+    out_h: usize,
+) -> Vec<[u32; 3]> {
+    let mut out = vec![[0u32; 3]; out_w * out_h];
+    if src.is_empty() || src_w == 0 || src_h == 0 {
+        return out;
+    }
+    for oy in 0..out_h {
+        let y0 = oy * src_h / out_h;
+        let y1 = (((oy + 1) * src_h / out_h).max(y0 + 1)).min(src_h);
+        for ox in 0..out_w {
+            let x0 = ox * src_w / out_w;
+            let x1 = (((ox + 1) * src_w / out_w).max(x0 + 1)).min(src_w);
+            let mut sum = [0u32; 3];
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let rgb = u32_rgb(src[sy * src_w + sx]);
+                    sum[0] = sum[0].saturating_add(rgb[0]);
+                    sum[1] = sum[1].saturating_add(rgb[1]);
+                    sum[2] = sum[2].saturating_add(rgb[2]);
+                    count = count.saturating_add(1);
+                }
+            }
+            if count != 0 {
+                out[oy * out_w + ox] = [
+                    (sum[0] + count / 2) / count,
+                    (sum[1] + count / 2) / count,
+                    (sum[2] + count / 2) / count,
+                ];
+            }
+        }
+    }
+    out
+}
+
+/// Box blur separable, 2 pasadas (horizontal + vertical), con clamping en bordes.
+fn box_blur_separable(src: &[[u32; 3]], w: usize, h: usize, radius: usize) -> Vec<[u32; 3]> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let horizontal = box_blur_horizontal(src, w, h, radius);
+    box_blur_vertical(&horizontal, w, h, radius)
+}
+
+fn box_blur_horizontal(src: &[[u32; 3]], w: usize, h: usize, radius: usize) -> Vec<[u32; 3]> {
+    let mut out = vec![[0u32; 3]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let lo = x.saturating_sub(radius);
+            let hi = x.saturating_add(radius).min(w - 1);
+            let mut sum = [0u32; 3];
+            for sx in lo..=hi {
+                let px = src[y * w + sx];
+                sum[0] = sum[0].saturating_add(px[0]);
+                sum[1] = sum[1].saturating_add(px[1]);
+                sum[2] = sum[2].saturating_add(px[2]);
+            }
+            let count = (hi - lo + 1) as u32;
+            out[y * w + x] = [
+                (sum[0] + count / 2) / count,
+                (sum[1] + count / 2) / count,
+                (sum[2] + count / 2) / count,
+            ];
+        }
+    }
+    out
+}
+
+fn box_blur_vertical(src: &[[u32; 3]], w: usize, h: usize, radius: usize) -> Vec<[u32; 3]> {
+    let mut out = vec![[0u32; 3]; w * h];
+    for y in 0..h {
+        let lo = y.saturating_sub(radius);
+        let hi = y.saturating_add(radius).min(h - 1);
+        let count = (hi - lo + 1) as u32;
+        for x in 0..w {
+            let mut sum = [0u32; 3];
+            for sy in lo..=hi {
+                let px = src[sy * w + x];
+                sum[0] = sum[0].saturating_add(px[0]);
+                sum[1] = sum[1].saturating_add(px[1]);
+                sum[2] = sum[2].saturating_add(px[2]);
+            }
+            out[y * w + x] = [
+                (sum[0] + count / 2) / count,
+                (sum[1] + count / 2) / count,
+                (sum[2] + count / 2) / count,
+            ];
+        }
+    }
+    out
+}
+
+fn render_frosted_card(
+    blurred: &[[u32; 3]],
+    src_w: usize,
+    src_h: usize,
+    out_w: i32,
+    out_h: i32,
+    tint_rgba: [u8; 4],
+) -> Vec<u8> {
+    let mut rgba = vec![0u8; out_w.max(0) as usize * out_h.max(0) as usize * 4];
+    if out_w <= 0 || out_h <= 0 || src_w == 0 || src_h == 0 {
+        return rgba;
+    }
+
+    let tint_a = tint_rgba[3] as u32;
+    let tint_inv = 255u32.saturating_sub(tint_a);
+    let tint_r = tint_rgba[0] as u32;
+    let tint_g = tint_rgba[1] as u32;
+    let tint_b = tint_rgba[2] as u32;
+
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let [r, g, b] = sample_bilinear(blurred, src_w, src_h, x, y, out_w, out_h);
+            let idx = (y as usize * out_w as usize + x as usize) * 4;
+            if chamfered_pixel_inside(x, y, out_w, out_h, GAMES_BADGE_BLOCK) {
+                rgba[idx] = ((tint_r * tint_a + r * tint_inv + 127) / 255).min(255) as u8;
+                rgba[idx + 1] = ((tint_g * tint_a + g * tint_inv + 127) / 255).min(255) as u8;
+                rgba[idx + 2] = ((tint_b * tint_a + b * tint_inv + 127) / 255).min(255) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    rgba
+}
+
+fn chamfered_pixel_inside(x: i32, y: i32, w: i32, h: i32, block: i32) -> bool {
+    let block = block.max(1);
+    let cols = w / block;
+    let rows = h / block;
+    if cols <= 0 || rows <= 0 {
+        return false;
+    }
+    let col = x / block;
+    let row = y / block;
+    (0..rows).contains(&row)
+        && (0..cols).contains(&col)
+        && !((row == 0 || row == rows - 1) && (col == 0 || col == cols - 1))
+}
+
+fn sample_bilinear(
+    src: &[[u32; 3]],
+    src_w: usize,
+    src_h: usize,
+    x: i32,
+    y: i32,
+    out_w: i32,
+    out_h: i32,
+) -> [u32; 3] {
+    let sx = ((x as f32 + 0.5) * src_w as f32 / out_w as f32 - 0.5).max(0.0);
+    let sy = ((y as f32 + 0.5) * src_h as f32 / out_h as f32 - 0.5).max(0.0);
+    let x0 = (sx.floor() as usize).min(src_w - 1);
+    let y0 = (sy.floor() as usize).min(src_h - 1);
+    let x1 = (x0 + 1).min(src_w - 1);
+    let y1 = (y0 + 1).min(src_h - 1);
+    let fx = sx - sx.floor();
+    let fy = sy - sy.floor();
+
+    let c00 = src[y0 * src_w + x0];
+    let c10 = src[y0 * src_w + x1];
+    let c01 = src[y1 * src_w + x0];
+    let c11 = src[y1 * src_w + x1];
+
+    [
+        lerp_channel(
+            lerp_channel(c00[0], c10[0], fx),
+            lerp_channel(c01[0], c11[0], fx),
+            fy,
+        ),
+        lerp_channel(
+            lerp_channel(c00[1], c10[1], fx),
+            lerp_channel(c01[1], c11[1], fx),
+            fy,
+        ),
+        lerp_channel(
+            lerp_channel(c00[2], c10[2], fx),
+            lerp_channel(c01[2], c11[2], fx),
+            fy,
+        ),
+    ]
+}
+
+fn lerp_channel(a: u32, b: u32, t: f32) -> u32 {
+    let v = a as f32 + (b as f32 - a as f32) * t;
+    (v.round() as i32).clamp(0, 255) as u32
 }
 
 #[allow(dead_code)]
@@ -2452,6 +2804,17 @@ fn draw_game_position_counter(
     selected: usize,
     total: usize,
 ) {
+    draw_game_counter_card(fb, text, card, selected, total);
+}
+
+/// Tarjeta contador (`340×44`) con frosted glass; mantiene posición, borde, flechas y texto.
+fn draw_game_counter_card(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    card: Rect,
+    selected: usize,
+    total: usize,
+) {
     if total == 0 {
         return;
     }
@@ -2460,7 +2823,12 @@ fn draw_game_position_counter(
     let panel_w = card.w;
     // Mismo x/w que TARJETA; 10 px de separación vertical con TARJETA.
     let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
-    draw_chamfered_panel(fb, panel_x, panel_y, panel_w, panel_h, 160);
+    draw_blurred_card_bg(
+        fb,
+        Rect::new(panel_x, panel_y, panel_w, panel_h),
+        FROSTED_BLUR_RADIUS_REDUCED,
+        FROSTED_TINT_RGBA,
+    );
 
     let mut label = StackBuf::<16>::new();
     let _ = write!(label, "{} / {}", selected + 1, total);
@@ -2736,7 +3104,7 @@ fn draw_game_metadata_card(
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
-    draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, 160);
+    draw_blurred_card_bg(fb, rect, FROSTED_BLUR_RADIUS_REDUCED, FROSTED_TINT_RGBA);
 
     // Bloque 4 filas centrado horiz/vertical; justificación izquierda (`x` fijo, sin centrado por fila).
     let row_h = 32;
