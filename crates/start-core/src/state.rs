@@ -7,8 +7,11 @@ use crate::catalog::{Catalog, Game, System};
 use crate::input::Action;
 use crate::osd::Osd;
 use crate::power::PowerChoice;
-use crate::settings::{BatteryPercentage, ClockSettings, ClockVisibility, ScreenTimeout};
+use crate::settings::{
+    utc_minutes, BatteryPercentage, ClockAdjustment, ClockSettings, ClockVisibility, ScreenTimeout,
+};
 use crate::status::PlatformSnapshot;
+use crate::timezone::Timezone;
 
 /// Opciones activas del menú principal: las 8 primeras celdas de la cuadrícula.
 pub const MENU_ITEMS: usize = 8;
@@ -104,6 +107,9 @@ pub enum Effect {
     Wifi(bool),
     Bluetooth(bool),
     SetClock(ClockSettings),
+    /// Confirmación de Date & Time (B): reloj por delta + formato + NTP.
+    /// La aplica el Session y de paso sale de la pantalla (pop en core).
+    SetClockAdjustment(ClockAdjustment),
     /// Persistir la visibilidad del porcentaje de batería elegida en `Customize`.
     BatteryPercentage(BatteryPercentage),
     /// Persistir la visibilidad del reloj elegida en `Customize`.
@@ -629,6 +635,12 @@ pub struct AppState {
     /// Contrast step aplicado a la UI (0..=9, 0 = Off), espejo de
     /// `UserSettings.contrast`.
     pub contrast: u8,
+    /// Editor Date & Time en curso (`Route::Clock`); `None` fuera de ella.
+    pub clock_picker: Option<crate::ClockPicker>,
+    /// Formato 24 h activo, espejo de `UserSettings.clock_24h`.
+    pub clock_24h: bool,
+    /// Preferencia de hora de red, espejo de `UserSettings.network_time`.
+    pub network_time: bool,
     /// Vista principal a la que se entra tras confirmar `Route::Splash`
     /// (la configurada/restaurada, p. ej. `Systems` o `RecentGames`).
     pub splash_destination: Route,
@@ -695,6 +707,9 @@ impl AppState {
             boot_splash: true,
             saturation: 0,
             contrast: 0,
+            clock_picker: None,
+            clock_24h: true,
+            network_time: false,
             splash_destination: Route::Systems,
             splash_started_at: None,
             splash_fade_started_at: None,
@@ -1443,11 +1458,12 @@ impl AppState {
             Route::Wifi => self.handle_wifi(action),
             Route::WifiPassword => self.handle_wifi_password(action),
             Route::WifiInfo => self.handle_wifi_info(action),
-            Route::About | Route::Help | Route::Clock => match action {
+            Route::About | Route::Help => match action {
                 Action::Back => Effect::Back,
                 Action::Menu | Action::Start => Effect::None,
                 _ => Effect::None,
             },
+            Route::Clock => self.handle_clock(action),
         };
         self.apply_effect(effect)
     }
@@ -1508,7 +1524,79 @@ impl AppState {
                 self.route = route;
                 Effect::Route(route)
             }
+            Effect::SetClockAdjustment(adj) => {
+                // B confirma y sale (como slot): sincroniza espejos,
+                // cierra el editor y retrocede, como un Back normal.
+                self.clock_24h = adj.clock_24h;
+                if let Some(on) = adj.network_time {
+                    self.network_time = on;
+                }
+                self.clock_picker = None;
+                self.pop_nav();
+                Effect::SetClockAdjustment(adj)
+            }
             other => other,
+        }
+    }
+
+    /// Siembra el editor Date & Time desde el snapshot vivo. `has_saved`
+    /// (red Wi-Fi guardada) decide si se ofrece `Set Automatically`.
+    pub fn open_clock_picker(&mut self, utc_secs: i64, zone: &'static Timezone, has_saved: bool) {
+        self.clock_picker = Some(
+            crate::ClockPicker::new(utc_secs, zone, self.clock_24h)
+                .with_network_time(has_saved.then_some(self.network_time)),
+        );
+    }
+
+    /// Ruta Date & Time: delega en el `ClockPicker` (slot). `B` elige
+    /// ciudad dentro de la lista y fuera de ella CONFIRMA y sale.
+    fn handle_clock(&mut self, action: Action) -> Effect {
+        let Some(picker) = &mut self.clock_picker else {
+            return match action {
+                Action::Back => Effect::Back,
+                _ => Effect::None,
+            };
+        };
+        match action {
+            Action::Up => {
+                picker.up();
+                Effect::None
+            }
+            Action::Down => {
+                picker.down();
+                Effect::None
+            }
+            Action::Left => {
+                picker.left();
+                Effect::None
+            }
+            Action::Right => {
+                picker.right();
+                Effect::None
+            }
+            Action::Confirm => {
+                picker.a();
+                Effect::None
+            }
+            Action::Back => {
+                if picker.b() {
+                    // Elegida la ciudad resaltada: sigue en la pantalla.
+                    Effect::None
+                } else {
+                    // B confirma (semántica slot): delta contra la semilla
+                    // aplicado al ahora del snapshot (resolución 1 min).
+                    let now_secs = utc_minutes(
+                        self.status.year,
+                        self.status.month,
+                        self.status.day,
+                        self.status.hour,
+                        self.status.minute,
+                        self.status.tz_offset,
+                    ) * 60;
+                    Effect::SetClockAdjustment(picker.adjustment(now_secs))
+                }
+            }
+            _ => Effect::None,
         }
     }
 

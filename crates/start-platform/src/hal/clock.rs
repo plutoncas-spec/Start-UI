@@ -8,8 +8,8 @@ pub struct LocalTime {
     pub day: u8,
     pub hour: u8,
     pub minute: u8,
-    /// Hours east of UTC, taken from the active `TZ` rule.
-    pub tz_offset: i8,
+    /// Minutes east of UTC, taken from the active `TZ` rule.
+    pub tz_offset: i16,
     pub valid: bool,
 }
 
@@ -38,7 +38,7 @@ pub fn local_now() -> LocalTime {
             {
                 return LocalTime::default();
             }
-            let tz_offset = (tm.tm_gmtoff / 3600).clamp(-12, 14) as i8;
+            let tz_offset = (tm.tm_gmtoff / 60).clamp(-720, 840) as i16;
             LocalTime {
                 year,
                 month,
@@ -65,6 +65,6 @@ mod tests {
         assert!((1..=31).contains(&time.day));
         assert!(time.hour < 24);
         assert!(time.minute < 60);
-        assert!((-12..=14).contains(&time.tz_offset));
+        assert!((-720..=840).contains(&time.tz_offset));
     }
 }

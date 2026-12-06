@@ -16,7 +16,9 @@ pub struct MockHal {
     pub brightness: u8,
     pub volume: u8,
     pub clock: Option<ClockSettings>,
-    pub tz_offset: Option<i8>,
+    pub tz_offset: Option<i16>,
+    /// Shared so tests can observe `set_network_time` after boxing.
+    pub network_time: Arc<Mutex<Option<bool>>>,
     pub timezone: Option<Timezone>,
 }
 
@@ -31,6 +33,7 @@ impl Default for MockHal {
             volume: 12,
             clock: None,
             tz_offset: None,
+            network_time: Arc::new(Mutex::new(None)),
             timezone: None,
         }
     }
@@ -94,6 +97,7 @@ impl Hal for MockHal {
             hour,
             minute,
             tz_offset,
+            clock_24h: true,
             timezone: zone.id,
             time_valid,
         }
@@ -124,7 +128,7 @@ impl Hal for MockHal {
 
     fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError> {
         self.timezone = Some(zone);
-        self.tz_offset = Some(zone.offset);
+        self.tz_offset = Some(zone.offset as i16 * 60);
         Ok(())
     }
 
@@ -134,6 +138,13 @@ impl Hal for MockHal {
         }
         self.timezone = start_core::timezone_by_name(clock.zone).copied();
         self.clock = Some(clock);
+        Ok(())
+    }
+
+    fn set_network_time(&mut self, on: bool) -> Result<(), HalError> {
+        if let Ok(mut guard) = self.network_time.lock() {
+            *guard = Some(on);
+        }
         Ok(())
     }
 }
@@ -170,7 +181,7 @@ mod tests {
             day: 26,
             hour: 6,
             minute: 30,
-            tz_offset: -5,
+            tz_offset: -300,
             zone: "America/Bogota",
         };
         hal.set_clock(clock).unwrap();
@@ -182,6 +193,6 @@ mod tests {
             (2026, 11, 26)
         );
         assert_eq!((snapshot.hour, snapshot.minute), (6, 30));
-        assert_eq!(snapshot.tz_offset, -5);
+        assert_eq!(snapshot.tz_offset, -300);
     }
 }

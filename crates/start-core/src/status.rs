@@ -40,8 +40,10 @@ pub struct PlatformSnapshot {
     pub day: u8,
     pub hour: u8,
     pub minute: u8,
-    /// Hours east of UTC, from -12 to +14.
-    pub tz_offset: i8,
+    /// Minutes east of UTC (UTC-12..UTC+14), DST-aware via libc.
+    pub tz_offset: i16,
+    /// Cabecera en 24 h (`true`, defecto) o 12 h con AM/PM.
+    pub clock_24h: bool,
     /// Active IANA zone, used to seed the CLOCK editor.
     pub timezone: &'static str,
     pub time_valid: bool,
@@ -64,6 +66,7 @@ impl Default for PlatformSnapshot {
             hour: 0,
             minute: 0,
             tz_offset: 0,
+            clock_24h: true,
             timezone: "Etc/UTC",
             time_valid: false,
         }
@@ -88,6 +91,7 @@ impl PlatformSnapshot {
             hour: 12,
             minute: 0,
             tz_offset: 0,
+            clock_24h: true,
             timezone: "Etc/UTC",
             time_valid: true,
         }

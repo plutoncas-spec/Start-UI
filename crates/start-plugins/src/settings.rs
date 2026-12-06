@@ -15,7 +15,7 @@ const LABELS: [&str; SETTINGS_ITEMS] = [
     "Saturation",
     "Contrast",
     "Volume",
-    "Clock",
+    "Date & Time",
 ];
 
 const WIFI: usize = 0;
@@ -24,7 +24,7 @@ const COLOR_TEMPERATURE: usize = 2;
 const SATURATION: usize = 3;
 const CONTRAST: usize = 4;
 const VOLUME: usize = 5;
-const CLOCK: usize = 6;
+const DATE_TIME: usize = 6;
 
 /// Interactive settings only. Diagnostics moved to the full-screen ABOUT view.
 #[derive(Debug, Default)]
@@ -85,7 +85,7 @@ impl Module for SettingsModule {
             },
             Action::Confirm => match self.sel {
                 WIFI => Effect::Route(Route::Wifi),
-                CLOCK => Effect::Route(Route::Clock),
+                DATE_TIME => Effect::Route(Route::Clock),
                 _ => Effect::None,
             },
             _ => Effect::None,
@@ -130,15 +130,19 @@ impl Module for SettingsModule {
                     let _ = write!(value, "{}/20", ctx.state.status.volume);
                     value.as_str()
                 }
-                CLOCK => {
-                    if ctx.state.status.time_valid {
-                        let _ = write!(
-                            value,
-                            "{:02}:{:02}",
-                            ctx.state.status.hour, ctx.state.status.minute
-                        );
-                    } else {
+                DATE_TIME => {
+                    let status = &ctx.state.status;
+                    if !status.time_valid {
                         let _ = write!(value, "--:--");
+                    } else if ctx.state.clock_24h {
+                        let _ = write!(value, "{:02}:{:02}", status.hour, status.minute);
+                    } else {
+                        let hour12 = match status.hour % 12 {
+                            0 => 12,
+                            h => h,
+                        };
+                        let meridiem = if status.hour < 12 { "AM" } else { "PM" };
+                        let _ = write!(value, "{hour12}:{:02} {meridiem}", status.minute);
                     }
                     value.as_str()
                 }
@@ -200,7 +204,7 @@ mod tests {
                 "Saturation",
                 "Contrast",
                 "Volume",
-                "Clock"
+                "Date & Time"
             ]
         );
         let cfg = Config::default();
@@ -262,6 +266,32 @@ mod tests {
     }
 
     #[test]
+    fn date_time_row_shows_the_current_time_in_12h_format() {
+        let cfg = Config::default();
+        let paths = cfg.resolved();
+        let catalog = Catalog::default();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.status.hour = 13;
+        state.status.minute = 5;
+        state.status.time_valid = true;
+        state.clock_24h = false;
+        let area = Rect::new(16, 60, 688, 360);
+        let mut fb = Framebuffer::new(720, 480);
+        let text = TextRenderer::embedded().unwrap();
+        SettingsModule::new().draw(&ctx(&state, &catalog, &paths), &mut fb, &text, area);
+        // Fila 6 (Date & Time): el valor es "1:05 PM" en blanco (sin foco,
+        // la fila no está seleccionada: gris MUTED).
+        let y0 = block_y(area, SETTINGS_ITEMS) + 6 * ROW_HEIGHT + 4;
+        let value_w = text.measure(TextStyle::Body, "1:05 PM");
+        let right = area.right() - 8;
+        let has_white = (right - value_w..right).any(|x| {
+            (y0..y0 + text.line_height(TextStyle::Body))
+                .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::MUTED.0)
+        });
+        assert!(has_white, "Date & Time row shows 1:05 PM in neutral grey");
+    }
+
+    #[test]
     fn adjustable_settings_rows_use_the_shared_selector() {
         let cfg = Config::default();
         let paths = cfg.resolved();
@@ -305,8 +335,8 @@ mod tests {
             "the idle Volume row has a muted ◀"
         );
 
-        // Clock no cambia su valor con Izquierda/Derecha.
-        for (row, value) in [(CLOCK, "12:00")] {
+        // Date & Time no cambia su valor con Izquierda/Derecha (es una pantalla).
+        for (row, value) in [(DATE_TIME, "12:00")] {
             let x = selector_left(row, value);
             assert!(
                 !has_color(x, x + width, row_y(row), Color::WHITE)
@@ -401,7 +431,7 @@ mod tests {
             Effect::Route(Route::Clock)
         );
 
-        // Con siete filas, bajar desde Clock vuelve a Wi-Fi al reciclar.
+        // Con siete filas, bajar desde Date & Time vuelve a Wi-Fi al reciclar.
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
         assert_eq!(
             module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),

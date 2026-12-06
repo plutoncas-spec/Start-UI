@@ -4,6 +4,7 @@
 //! keeps it cheap to test and easy to reuse from the UI and the launcher.
 
 pub mod catalog;
+pub mod clock_picker;
 pub mod config;
 pub mod input;
 pub mod osd;
@@ -17,6 +18,7 @@ pub mod systems;
 pub mod timezone;
 
 pub use catalog::{Catalog, Game, System};
+pub use clock_picker::{utc_offset_text, ClockPicker, ClockRow, Part as ClockPart, CITY_PAGE};
 pub use config::{Config, ConfigError, LaunchMode, ResolvedPaths};
 pub use input::{Action, Button, Repeat};
 pub use osd::{Osd, OsdKind, OSD_DURATION};
@@ -27,9 +29,9 @@ pub use power::{
 pub use resume::{clear_resume, has_resume, resume_state_path};
 pub use settings::{
     clock_with_timezone, days_in_month, leap_year, local_parts, posix_tz, utc_minutes,
-    BatteryPercentage, ClockSettings, ClockVisibility, ScreenTimeout, UserSettings, BRIGHTNESS_MAX,
-    COLOR_TEMPERATURE_MAX, COLOR_TEMPERATURE_NEUTRAL, CONTRAST_MAX, SATURATION_MAX, TZ_MAX, TZ_MIN,
-    VOLUME_MAX,
+    BatteryPercentage, ClockAdjustment, ClockSettings, ClockVisibility, ScreenTimeout,
+    UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, COLOR_TEMPERATURE_NEUTRAL, CONTRAST_MAX,
+    SATURATION_MAX, TZ_MAX, TZ_MIN, VOLUME_MAX,
 };
 pub use state::{
     clean_core_name, format_play_seconds, menu_cell_active, wifi_osk_layout, AppState, Effect,

@@ -9,7 +9,7 @@ pub mod rfkill;
 pub mod wpa_ctrl;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use start_core::{ClockSettings, PlatformSnapshot, Timezone, WifiRadioState};
@@ -28,6 +28,19 @@ static WIFI_RADIO_STATE: AtomicU8 = AtomicU8::new(WifiRadioState::Disabled as u8
 
 pub fn publish_wifi_radio_state(state: WifiRadioState) {
     WIFI_RADIO_STATE.store(state as u8, Ordering::Release);
+}
+
+/// Último epoch UTC confirmado por una sincronización SNTP en el worker
+/// (0 = ninguno esta sesión). La Session lo consume en su tick de 1 Hz
+/// para persistir `last_known_utc` y refrescar la cabecera al instante.
+static NETWORK_SYNCED_UTC: AtomicI64 = AtomicI64::new(0);
+
+pub fn publish_network_synced_utc(epoch: i64) {
+    NETWORK_SYNCED_UTC.fetch_max(epoch, Ordering::AcqRel);
+}
+
+pub fn network_synced_utc() -> i64 {
+    NETWORK_SYNCED_UTC.load(Ordering::Acquire)
 }
 
 pub fn wifi_radio_state() -> WifiRadioState {
@@ -94,6 +107,9 @@ pub trait Hal {
     /// Apply an IANA zone without changing the wall clock (used at startup).
     fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError>;
     fn set_clock(&mut self, clock: ClockSettings) -> Result<(), HalError>;
+    /// Enable/disable network time sync. Implementations must not block
+    /// the caller on network I/O (the Linux HAL spawns its own thread).
+    fn set_network_time(&mut self, on: bool) -> Result<(), HalError>;
 }
 
 #[derive(Debug, thiserror::Error)]

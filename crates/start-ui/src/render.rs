@@ -293,8 +293,33 @@ fn footer_hints<'a>(
             push("B", back);
         }
         Route::Clock => {
-            push("B", back);
-            push("A", "SAVE");
+            // Hints dinámicos según el estado del picker (como las leyendas
+            // de slot): B elige ciudad en la lista y CONFIRMA fuera de ella.
+            match &state.clock_picker {
+                Some(picker) if picker.choosing() => {
+                    push("B", "SELECT");
+                    push("A", "SELECT");
+                }
+                Some(picker) if picker.editing() => {
+                    push("B", "SAVE");
+                    push("A", "DONE");
+                }
+                Some(picker) => {
+                    push("B", "SAVE");
+                    match picker.row() {
+                        start_core::ClockRow::Date | start_core::ClockRow::Time => {
+                            push("A", "EDIT")
+                        }
+                        start_core::ClockRow::Zone => push("A", "OPEN"),
+                        start_core::ClockRow::NetworkTime => push("A", "TOGGLE"),
+                        start_core::ClockRow::Clock => {}
+                    }
+                }
+                None => {
+                    push("B", back);
+                    push("A", "SAVE");
+                }
+            }
         }
         Route::Wifi => {
             push("X", "SCAN");
@@ -505,11 +530,12 @@ pub fn render(
         Route::Help => draw_help_screen(fb, text, layout),
         Route::RecentGames => draw_recent_screen(fb, text, state, catalog, layout, cover, now),
         Route::Favorites => draw_favorites_screen(fb, text, state, catalog, layout, cover, now),
+        Route::Clock => draw_clock_screen(fb, text, state, layout),
         Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
         Route::WifiPassword => draw_wifi_password_screen(fb, text, state, layout),
         Route::WifiInfo => draw_wifi_info_screen(fb, text, state, layout),
         // The app draws plugin modules between the shell and the overlays.
-        Route::Settings | Route::About | Route::Clock => {}
+        Route::Settings | Route::About => {}
         // Ya retornado arriba, antes del shell.
         Route::Splash => {}
     }
@@ -1553,7 +1579,7 @@ fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
         Route::Settings => "SETTINGS",
         Route::About => "ABOUT",
         Route::Help => "HELP",
-        Route::Clock => "CLOCK",
+        Route::Clock => "DATE & TIME",
         Route::Wifi => "WI-FI",
         Route::WifiPassword => "WIFI PASSWORD",
         Route::WifiInfo => "WI-FI STATUS",
@@ -1721,11 +1747,18 @@ fn bluetooth_fill_ink() -> IconInk {
 
 /// Texto del reloj que se va a pintar; la geometría y el dibujo deben usar el
 /// mismo para que la tinta medida coincida con la tinta visible.
-fn status_time(status: &PlatformSnapshot, out: &mut StackBuf<8>) {
-    if status.time_valid {
+fn status_time(status: &PlatformSnapshot, out: &mut StackBuf<16>) {
+    if !status.time_valid {
+        let _ = write!(out, "--:--");
+    } else if status.clock_24h {
         let _ = write!(out, "{:02}:{:02}", status.hour, status.minute);
     } else {
-        let _ = write!(out, "--:--");
+        let hour12 = match status.hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        let meridiem = if status.hour < 12 { "AM" } else { "PM" };
+        let _ = write!(out, "{hour12}:{:02} {meridiem}", status.minute);
     }
 }
 
@@ -1772,7 +1805,7 @@ fn status_geometry(
     let battery_x = white_right - battery_fill.right;
     let mut cursor = battery_x + battery_fill.left - TEXT_OUTLINE_PX;
 
-    let mut time = StackBuf::<8>::new();
+    let mut time = StackBuf::<16>::new();
     let clock_x = if slots.clock {
         status_time(status, &mut time);
         let (ink_left, ink_right) = clock_ink_bounds(text, time.as_str());
@@ -2338,7 +2371,7 @@ fn draw_status(
     // Right-to-left stack: [batería] GAP [reloj] GAP [Wi-Fi] GAP [BT]. Sólo los
     // elementos visibles consumen el GAP, medido entre píxeles blancos reales.
     if let Some(clock_x) = geom.clock_x {
-        let mut time = StackBuf::<8>::new();
+        let mut time = StackBuf::<16>::new();
         status_time(status, &mut time);
         draw_text_with_drop_shadow(
             fb,
@@ -4331,6 +4364,220 @@ fn draw_recent_screen(
         draw_game_position_counter(fb, text, card, state.recent_sel, recents.len());
     }
 }
+/// Pantalla Date & Time (Route::Clock): filas del `ClockPicker` de core con
+/// selector de franja translúcida tras la fila seleccionada (mismo helper
+/// que Wi-Fi). Al editar, el segmento activo lleva contorno + caret inferior;
+/// en la lista de ciudades hay barra de scroll fina a la derecha.
+fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, layout: &Layout) {
+    let list = layout.list;
+    let Some(picker) = &state.clock_picker else {
+        text.draw_centered(
+            fb,
+            TextStyle::List,
+            layout.width / 2,
+            list.y + list.h / 2,
+            "Set the clock in Settings > Date & Time",
+            theme::MUTED,
+        );
+        return;
+    };
+    let row_h = theme::GAME_ROW_HEIGHT;
+    let left_x = list.x + theme::ROW_TEXT_PAD;
+    let right_x = list.right() - theme::ROW_TEXT_PAD;
+
+    if picker.choosing() {
+        let (start, _len, sel) = picker.window();
+        let visible = picker.visible_cities();
+        let block_h = row_h * visible.len() as i32;
+        let top = list.y + (list.h - block_h).max(0) / 2;
+        let value_right = right_x - 12;
+        for (i, zone) in visible.iter().enumerate() {
+            let y = top + i as i32 * row_h;
+            let row_rect = Rect::new(list.x, y, list.w, row_h - 2 * theme::ROW_INSET);
+            let selected = i == sel;
+            if selected {
+                draw_selection_strip(fb, row_rect);
+            }
+            let fg = if selected {
+                Color::WHITE
+            } else {
+                WIFI_NETWORK_IDLE_COLOR
+            };
+            let text_y = row_rect.y + (row_rect.h - text.line_height(TextStyle::List)) / 2;
+            if selected {
+                text.draw_selected(fb, TextStyle::List, left_x, text_y, zone.city, fg);
+            } else {
+                text.draw(fb, TextStyle::List, left_x, text_y, zone.city, fg);
+            }
+            let offset = i64::from(picker.offset_at(zone));
+            let mut value = StackBuf::<16>::new();
+            let sign = if offset < 0 { '-' } else { '+' };
+            let _ = write!(
+                value,
+                "UTC{sign}{:02}:{:02}",
+                offset.abs() / 60,
+                offset.abs() % 60
+            );
+            let value_w = text.measure(TextStyle::List, value.as_str());
+            let vx = value_right - value_w;
+            if selected {
+                text.draw_selected(fb, TextStyle::List, vx, text_y, value.as_str(), fg);
+            } else {
+                text.draw(fb, TextStyle::List, vx, text_y, value.as_str(), fg);
+            }
+        }
+        // Barra de scroll fina: pista tenue + pulgar a la posición actual.
+        let total = start_core::TIMEZONES.len() as i32;
+        if total > visible.len() as i32 && block_h > 0 {
+            let track = Rect::new(list.right() - 6, top, 4, block_h);
+            fb.fill_rect_alpha(track, theme::DIM, 77);
+            let thumb_h = (block_h * visible.len() as i32 / total).max(8).min(block_h);
+            let along = (start + sel) as f32 / (total - 1) as f32;
+            let thumb_y = top + ((block_h - thumb_h) as f32 * along) as i32;
+            fb.fill_rect(Rect::new(track.x, thumb_y, 4, thumb_h), Color::WHITE);
+        }
+        return;
+    }
+
+    let rows = picker.rows();
+    let block_h = row_h * rows.len() as i32;
+    let top = list.y + (list.h - block_h).max(0) / 2;
+    for (idx, &row_enum) in rows.iter().enumerate() {
+        let y = top + idx as i32 * row_h;
+        let row_rect = Rect::new(list.x, y, list.w, row_h - 2 * theme::ROW_INSET);
+        let selected = row_enum == picker.row();
+        if selected {
+            draw_selection_strip(fb, row_rect);
+        }
+        let fg = if selected {
+            Color::WHITE
+        } else {
+            WIFI_NETWORK_IDLE_COLOR
+        };
+        let text_y = row_rect.y + (row_rect.h - text.line_height(TextStyle::List)) / 2;
+        if selected {
+            text.draw_selected(fb, TextStyle::List, left_x, text_y, row_enum.label(), fg);
+        } else {
+            text.draw(fb, TextStyle::List, left_x, text_y, row_enum.label(), fg);
+        }
+        match row_enum {
+            start_core::ClockRow::Date | start_core::ClockRow::Time => {
+                draw_clock_segments(fb, text, picker, row_enum, right_x, text_y, fg);
+            }
+            _ => {
+                let value_str: &str = match row_enum {
+                    start_core::ClockRow::NetworkTime => {
+                        if picker.network_time() == Some(true) {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    }
+                    start_core::ClockRow::Zone => picker.zone().city,
+                    start_core::ClockRow::Clock => {
+                        if picker.clock_24h() {
+                            "24-Hour"
+                        } else {
+                            "12-Hour"
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let value_w = text.measure(TextStyle::List, value_str);
+                let vx = right_x - value_w;
+                if selected {
+                    text.draw_selected(fb, TextStyle::List, vx, text_y, value_str, fg);
+                } else {
+                    text.draw(fb, TextStyle::List, vx, text_y, value_str, fg);
+                }
+            }
+        }
+    }
+}
+
+/// Valor Date/Time por segmentos, alineado a la derecha: el segmento en
+/// edición se dibuja con contorno y una línea caret blanca bajo la tinta.
+fn draw_clock_segments(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    picker: &start_core::ClockPicker,
+    row: start_core::ClockRow,
+    right_x: i32,
+    text_y: i32,
+    fg: Color,
+) {
+    use start_core::ClockPart as Part;
+    let active = picker.part();
+    let draw =
+        |fb: &mut Framebuffer, segs: &[(Option<Part>, &str)], fg: Color, active: Option<Part>| {
+            let total: i32 = segs
+                .iter()
+                .map(|(_, t)| text.measure(TextStyle::List, t))
+                .sum();
+            let mut x = right_x - total;
+            let line_h = text.line_height(TextStyle::List);
+            for (part, txt) in segs {
+                let w = text.measure(TextStyle::List, txt);
+                if active.is_some() && *part == active {
+                    text.draw_selected(fb, TextStyle::List, x, text_y, txt, Color::WHITE);
+                    fb.fill_rect(Rect::new(x, text_y + line_h + 2, w, 3), Color::WHITE);
+                } else {
+                    text.draw(fb, TextStyle::List, x, text_y, txt, fg);
+                }
+                x += w;
+            }
+        };
+    match row {
+        start_core::ClockRow::Date => {
+            let mut day = StackBuf::<8>::new();
+            let _ = write!(day, "{}", picker.day());
+            let mut year = StackBuf::<8>::new();
+            let _ = write!(year, "{}", picker.year());
+            let segs: [(Option<Part>, &str); 5] = [
+                (
+                    Some(Part::Month),
+                    start_core::clock_picker::month_abbr(picker.month()),
+                ),
+                (None, " "),
+                (Some(Part::Day), day.as_str()),
+                (None, " "),
+                (Some(Part::Year), year.as_str()),
+            ];
+            draw(fb, &segs, fg, active);
+        }
+        start_core::ClockRow::Time => {
+            let mut hour = StackBuf::<8>::new();
+            let mut minute = StackBuf::<8>::new();
+            let _ = write!(minute, "{:02}", picker.minute());
+            if picker.clock_24h() {
+                let _ = write!(hour, "{:02}", picker.hour());
+                let segs: [(Option<Part>, &str); 3] = [
+                    (Some(Part::Hour), hour.as_str()),
+                    (None, ":"),
+                    (Some(Part::Minute), minute.as_str()),
+                ];
+                draw(fb, &segs, fg, active);
+            } else {
+                let h12 = match picker.hour() % 12 {
+                    0 => 12,
+                    h => h,
+                };
+                let _ = write!(hour, "{h12}");
+                let meridiem = if picker.hour() < 12 { "AM" } else { "PM" };
+                let segs: [(Option<Part>, &str); 5] = [
+                    (Some(Part::Hour), hour.as_str()),
+                    (None, ":"),
+                    (Some(Part::Minute), minute.as_str()),
+                    (None, " "),
+                    (Some(Part::Meridiem), meridiem),
+                ];
+                draw(fb, &segs, fg, active);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Gris apagado de las redes no conectadas en la pantalla Wi-Fi.
 const WIFI_NETWORK_IDLE_COLOR: Color = Color::rgb(0x9C, 0xA3, 0xAF);
 /// Relleno gris claro semitransparente de la franja de selección Wi-Fi y
@@ -4343,7 +4590,11 @@ const WIFI_STRIP_RADIUS_PX: f32 = 12.0;
 /// rectángulo redondeado (radio 12) expandido 2 px sobre la fila, con
 /// cobertura anti-aliased SDF y un brillo superior suave. Solo se pinta
 /// tras una fila (~27k píxeles), coste despreciable a 60 FPS.
-fn draw_wifi_selection_strip(fb: &mut Framebuffer, row: Rect) {
+/// Franja de selección translúcida reutilizable (Wi-Fi, Date & Time, …):
+/// rectángulo redondeado radio 12 expandido 2 px sobre la fila, gris claro
+/// `#C9CDD6` alfa 88 con cobertura SDF y brillo superior suave. Una sola
+/// pasada sobre la fila seleccionada: coste despreciable a 60 FPS.
+pub fn draw_selection_strip(fb: &mut Framebuffer, row: Rect) {
     let strip = Rect::new(row.x + 2, row.y - 2, row.w - 4, row.h + 4);
     let x0 = (strip.x - 1).max(0);
     let y0 = (strip.y - 1).max(0);
@@ -4394,7 +4645,7 @@ fn draw_wifi_screen(
     let toggle_row = Rect::new(list.x, list.y, list.w, row_h - 2 * row_inset);
     let toggle_selected = wifi.sel == 0;
     if toggle_selected {
-        draw_wifi_selection_strip(fb, toggle_row);
+        draw_selection_strip(fb, toggle_row);
     }
     let toggle_fg = if toggle_selected || on {
         Color::WHITE
@@ -4463,7 +4714,7 @@ fn draw_wifi_screen(
         let row = Rect::new(list.x, y, list.w, row_h - 2 * row_inset);
         let selected = wifi.sel == i + 1;
         if selected {
-            draw_wifi_selection_strip(fb, row);
+            draw_selection_strip(fb, row);
         }
         let fg = if net.connected {
             Color::WHITE
@@ -5359,7 +5610,83 @@ mod tests {
         state.route = Route::About;
         assert_eq!(header_title(&state, &catalog), "ABOUT");
         state.route = Route::Clock;
-        assert_eq!(header_title(&state, &catalog), "CLOCK");
+        assert_eq!(header_title(&state, &catalog), "DATE & TIME");
+    }
+
+    #[test]
+    fn status_time_formats_24h_and_12h_with_meridiem() {
+        let mut status = start_core::PlatformSnapshot::mock();
+        status.hour = 14;
+        status.minute = 5;
+        status.time_valid = true;
+        status.clock_24h = true;
+        let mut out = StackBuf::<16>::new();
+        status_time(&status, &mut out);
+        assert_eq!(out.as_str(), "14:05");
+        status.clock_24h = false;
+        let mut out = StackBuf::<16>::new();
+        status_time(&status, &mut out);
+        assert_eq!(out.as_str(), "2:05 PM");
+        status.hour = 0;
+        let mut out = StackBuf::<16>::new();
+        status_time(&status, &mut out);
+        assert_eq!(out.as_str(), "12:05 AM");
+        status.time_valid = false;
+        let mut out = StackBuf::<16>::new();
+        status_time(&status, &mut out);
+        assert_eq!(out.as_str(), "--:--");
+    }
+
+    #[test]
+    fn clock_screen_draws_selection_strip_behind_the_selected_row() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = Catalog::default();
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Clock;
+        let zone = start_core::timezone_by_name("Etc/UTC").unwrap();
+        state.clock_picker = Some(
+            start_core::ClockPicker::new(1_796_565_900, zone, true).with_network_time(Some(false)),
+        );
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+        // 5 filas visibles: la primera (Set Automatically) lleva la franja.
+        let row_h = theme::GAME_ROW_HEIGHT;
+        let top = layout.list.y + (layout.list.h - row_h * 5).max(0) / 2;
+        let y = top + row_h / 2;
+        assert_eq!(
+            fb.pixels()[(y * 720 + layout.list.x + 3) as usize],
+            Color::rgb(69, 71, 74).0,
+            "selection strip fills behind the selected clock row"
+        );
+    }
+
+    #[test]
+    fn clock_footer_hints_follow_the_picker_state() {
+        let catalog = Catalog::default();
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Clock;
+        let zone = start_core::timezone_by_name("Etc/UTC").unwrap();
+        state.clock_picker = Some(
+            start_core::ClockPicker::new(1_796_565_900, zone, true).with_network_time(Some(false)),
+        );
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
+        let hints = footer_hints(&state, &catalog, false, &mut buf);
+        assert_eq!(hints[0].action, "SAVE");
+        assert_eq!(hints[1].action, "TOGGLE", "NetworkTime row selected");
+        state.clock_picker.as_mut().unwrap().down();
+        state.clock_picker.as_mut().unwrap().a();
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
+        let hints = footer_hints(&state, &catalog, false, &mut buf);
+        assert_eq!(hints[0].action, "SAVE");
+        assert_eq!(hints[1].action, "DONE", "editing a segment");
     }
 
     #[test]

@@ -21,8 +21,11 @@ pub const COLOR_TEMPERATURE_NEUTRAL: u8 = 50;
 /// mirroring the slot global screen settings.
 pub const SATURATION_MAX: u8 = 9;
 pub const CONTRAST_MAX: u8 = 9;
-pub const TZ_MIN: i8 = -12;
-pub const TZ_MAX: i8 = 14;
+/// UTC offsets are stored in MINUTES east of UTC (range UTC-12..UTC+14),
+/// so half/quarter-hour zones such as St. John's (-03:30) or Kathmandu
+/// (+05:45) survive a round-trip instead of being truncated to hours.
+pub const TZ_MIN: i16 = -720;
+pub const TZ_MAX: i16 = 840;
 
 /// Visibilidad del porcentaje numérico junto al icono de la batería.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -152,7 +155,8 @@ pub struct UserSettings {
     pub volume: u8,
     /// Colour-temperature grade applied by the renderer, not by the panel HAL.
     pub color_temperature: u8,
-    pub tz_offset: i8,
+    /// Minutes east of UTC for `timezone` (see `TZ_MIN`/`TZ_MAX`).
+    pub tz_offset: i16,
     /// IANA zone selected in CLOCK. Older files only have `tz_offset`, so the
     /// field stays optional until `clamped()` resolves a representative zone.
     #[serde(default)]
@@ -185,6 +189,26 @@ pub struct UserSettings {
     /// Contrast step: 0 = Off (neutral), 9 = maximum boost.
     #[serde(default)]
     pub contrast: u8,
+    /// Formato de la hora de cabecera y del editor: 24 h (defecto) o 12 h.
+    #[serde(default = "default_clock_24h")]
+    pub clock_24h: bool,
+    /// Sincronizar por red (SNTP/timedatectl) en vez de ajuste manual.
+    #[serde(default)]
+    pub network_time: bool,
+    /// El usuario ya confirmó un ajuste de reloj alguna vez; si es `false`
+    /// y el año del sistema es < 2020 se abre `Route::Clock` al arrancar.
+    #[serde(default)]
+    pub clock_set: bool,
+    /// Último instante UTC (epoch s) conocido bueno; al arrancar, si el
+    /// reloj del sistema va por detrás, se adelanta hasta aquí para no
+    /// amanecer en 1970 en un H700 sin batería de RTC.
+    #[serde(default)]
+    pub last_known_utc: Option<i64>,
+}
+
+/// Defecto de `clock_24h`: 24 horas, el formato histórico de la cabecera.
+fn default_clock_24h() -> bool {
+    true
 }
 
 /// Defecto de `boot_splash` para archivos `settings.toml` anteriores a la opción.
@@ -210,6 +234,10 @@ impl Default for UserSettings {
             pinned_screen: None,
             saturation: 0,
             contrast: 0,
+            clock_24h: true,
+            network_time: false,
+            clock_set: false,
+            last_known_utc: None,
         }
     }
 }
@@ -283,6 +311,10 @@ impl UserSettings {
                 pinned_screen: None,
                 saturation: 0,
                 contrast: 0,
+                clock_24h: true,
+                network_time: false,
+                clock_set: false,
+                last_known_utc: None,
             }
             .clamped(),
         )
@@ -295,6 +327,13 @@ impl UserSettings {
     }
 
     pub fn clamped(mut self) -> Self {
+        // Migración única: los archivos anteriores guardaban `tz_offset` en
+        // HORAS y sin `timezone`. Un valor en -12..=14 sin zona no puede ser
+        // un offset real en minutos (salvo 0), así que se escala a minutos.
+        // Los archivos actuales siempre llevan `timezone`, no se tocan.
+        if self.timezone.is_none() && (-12..=14).contains(&self.tz_offset) {
+            self.tz_offset *= 60;
+        }
         self.brightness = self.brightness.min(BRIGHTNESS_MAX);
         self.volume = self.volume.min(VOLUME_MAX);
         self.color_temperature = self.color_temperature.min(COLOR_TEMPERATURE_MAX);
@@ -327,8 +366,8 @@ pub struct ClockSettings {
     pub day: u8,
     pub hour: u8,
     pub minute: u8,
-    /// Offset actually in force for `zone` at the edited instant.
-    pub tz_offset: i8,
+    /// Offset actually in force for `zone` at the edited instant, in minutes.
+    pub tz_offset: i16,
     pub zone: &'static str,
 }
 
@@ -362,6 +401,36 @@ impl ClockSettings {
         }
     }
 
+    /// Local wall clock for a UTC epoch instant in `zone` (seconds are
+    /// dropped: the editor works at minute resolution, like slot).
+    pub fn from_utc_secs(utc_secs: i64, zone: &'static Timezone) -> Self {
+        let utc_min = utc_secs.div_euclid(60);
+        let offset =
+            timezone_offset_at(zone.id, utc_min).unwrap_or_else(|| zone.offset as i16 * 60);
+        let (year, month, day, hour, minute) = local_parts(utc_min, offset);
+        Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            tz_offset: offset,
+            zone: zone.id,
+        }
+    }
+
+    /// UTC epoch seconds (minute-aligned) represented by these local fields.
+    pub fn utc_secs(&self) -> i64 {
+        utc_minutes(
+            self.year,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.tz_offset,
+        ) * 60
+    }
+
     pub fn valid(&self) -> bool {
         (1970..=2100).contains(&self.year)
             && (1..=12).contains(&self.month)
@@ -369,8 +438,7 @@ impl ClockSettings {
             && self.day <= days_in_month(self.year, self.month)
             && self.hour < 24
             && self.minute < 60
-            && self.tz_offset >= TZ_MIN
-            && self.tz_offset <= TZ_MAX
+            && (TZ_MIN..=TZ_MAX).contains(&self.tz_offset)
             && timezone_by_name(self.zone).is_some()
     }
 }
@@ -390,13 +458,13 @@ pub fn leap_year(year: u16) -> bool {
 }
 
 /// Minutes since 1970-01-01 00:00 UTC represented by a local wall clock.
-pub fn utc_minutes(year: u16, month: u8, day: u8, hour: u8, minute: u8, offset: i8) -> i64 {
-    days_from_civil(year, month, day) * 1440 + hour as i64 * 60 + minute as i64 - offset as i64 * 60
+pub fn utc_minutes(year: u16, month: u8, day: u8, hour: u8, minute: u8, offset_min: i16) -> i64 {
+    days_from_civil(year, month, day) * 1440 + hour as i64 * 60 + minute as i64 - offset_min as i64
 }
 
 /// Local wall clock for a UTC instant, clamped to the editor's 1970..2100 range.
-pub fn local_parts(utc_minutes: i64, offset: i8) -> (u16, u8, u8, u8, u8) {
-    let total = utc_minutes + offset as i64 * 60;
+pub fn local_parts(utc_minutes: i64, offset_min: i16) -> (u16, u8, u8, u8, u8) {
+    let total = utc_minutes + offset_min as i64;
     let days = total
         .div_euclid(1440)
         .clamp(days_from_civil(1970, 1, 1), days_from_civil(2100, 12, 31));
@@ -419,7 +487,7 @@ pub fn clock_with_timezone(clock: ClockSettings, zone: &'static Timezone) -> Clo
         clock.minute,
         clock.tz_offset,
     );
-    let offset = timezone_offset_at(zone.id, utc).unwrap_or(zone.offset);
+    let offset = timezone_offset_at(zone.id, utc).unwrap_or_else(|| zone.offset as i16 * 60);
     let (year, month, day, hour, minute) = local_parts(utc, offset);
     ClockSettings {
         year,
@@ -433,7 +501,7 @@ pub fn clock_with_timezone(clock: ClockSettings, zone: &'static Timezone) -> Clo
 }
 
 /// Days since the Unix epoch (Howard Hinnant's civil-date algorithm).
-fn days_from_civil(year: u16, month: u8, day: u8) -> i64 {
+pub(crate) fn days_from_civil(year: u16, month: u8, day: u8) -> i64 {
     let year = year as i64 - i64::from(month <= 2);
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
@@ -443,7 +511,7 @@ fn days_from_civil(year: u16, month: u8, day: u8) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-fn civil_from_days(days: i64) -> (u16, u8, u8) {
+pub(crate) fn civil_from_days(days: i64) -> (u16, u8, u8) {
     let shifted = days + 719_468;
     let era = if shifted >= 0 {
         shifted
@@ -462,16 +530,33 @@ fn civil_from_days(days: i64) -> (u16, u8, u8) {
     (year as u16, month as u8, day as u8)
 }
 
-/// POSIX `TZ` string: the sign is the inverse of the UTC offset.
-pub fn posix_tz(offset: i8) -> String {
-    let offset = offset.clamp(TZ_MIN, TZ_MAX);
+/// POSIX `TZ` string for a fixed offset in MINUTES: the sign is the
+/// inverse of the UTC offset, and `:MM` appears for non-hour offsets.
+pub fn posix_tz(offset_min: i16) -> String {
+    let offset = offset_min.clamp(TZ_MIN, TZ_MAX);
     if offset == 0 {
-        "UTC0".to_string()
-    } else if offset > 0 {
-        format!("UTC-{}", offset)
-    } else {
-        format!("UTC+{}", -offset)
+        return "UTC0".to_string();
     }
+    let (sign, abs) = if offset > 0 {
+        ("-", offset)
+    } else {
+        ("+", -offset)
+    };
+    if abs % 60 == 0 {
+        format!("UTC{sign}{}", abs / 60)
+    } else {
+        format!("UTC{sign}{}:{:02}", abs / 60, abs % 60)
+    }
+}
+
+/// Nueva confirmación del editor Date & Time: reloj a aplicar (ya con el
+/// delta de slot aplicado), formato elegido y preferencia de hora de red
+/// (`None` = la pantalla no la ofrecía, se conserva la guardada).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockAdjustment {
+    pub clock: ClockSettings,
+    pub clock_24h: bool,
+    pub network_time: Option<bool>,
 }
 
 fn numeric_setting(text: &str, key: &str) -> Option<i32> {
@@ -493,7 +578,7 @@ mod tests {
             brightness: 9,
             volume: 3,
             color_temperature: 80,
-            tz_offset: -5,
+            tz_offset: -300,
             timezone: None,
             battery_percentage: BatteryPercentage::Shown,
             clock: ClockVisibility::Hidden,
@@ -503,6 +588,10 @@ mod tests {
             pinned_screen: Some(Route::RecentGames),
             saturation: 4,
             contrast: 7,
+            clock_24h: false,
+            network_time: true,
+            clock_set: true,
+            last_known_utc: Some(1_700_000_000),
         }
         .clamped();
         settings.save(dir.path()).unwrap();
@@ -526,6 +615,15 @@ mod tests {
             7,
             "contrast must survive a save/load cycle"
         );
+        let loaded_clock = UserSettings::load(dir.path()).unwrap();
+        assert!(!loaded_clock.clock_24h, "12-hour format must persist");
+        assert!(loaded_clock.network_time, "network_time must persist");
+        assert!(loaded_clock.clock_set, "clock_set must persist");
+        assert_eq!(
+            loaded_clock.last_known_utc,
+            Some(1_700_000_000),
+            "last_known_utc must persist"
+        );
         assert_eq!(
             UserSettings::load(dir.path()).unwrap().battery_percentage,
             BatteryPercentage::Shown
@@ -535,7 +633,7 @@ mod tests {
             ClockVisibility::Hidden
         );
         assert!(UserSettings::load(dir.path()).unwrap().bluetooth);
-        assert_eq!(settings.timezone(), timezone_by_offset(-5));
+        assert_eq!(settings.timezone(), timezone_by_offset(-300));
 
         let corrupt = UserSettings {
             brightness: 99,
@@ -543,7 +641,7 @@ mod tests {
             color_temperature: 250,
             saturation: 250,
             contrast: 250,
-            tz_offset: 99,
+            tz_offset: 9999,
             ..settings
         }
         .clamped();
@@ -569,6 +667,28 @@ mod tests {
         assert_eq!(loaded.clock, ClockVisibility::Shown);
         assert_eq!(loaded.pinned_screen, None);
         assert_eq!((loaded.saturation, loaded.contrast), (0, 0));
+        assert!(
+            loaded.clock_24h,
+            "archivos antiguos: formato 24 h por defecto"
+        );
+        assert!(!loaded.network_time && !loaded.clock_set && loaded.last_known_utc.is_none());
+    }
+
+    #[test]
+    fn legacy_hour_offsets_migrate_to_minutes() {
+        // Archivo anterior a los minutos: tz_offset en HORAS y sin timezone.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(UserSettings::FILE),
+            "brightness = 7\nvolume = 12\ntz_offset = -5\n",
+        )
+        .unwrap();
+        let loaded = UserSettings::load(dir.path()).unwrap();
+        assert_eq!(
+            loaded.tz_offset, -300,
+            "las -5 horas antiguas pasan a minutos"
+        );
+        assert_eq!(loaded.timezone().id, "America/Bogota");
     }
 
     #[test]
@@ -648,9 +768,11 @@ mod tests {
         let last = crate::timezone::TIMEZONES.last().unwrap().id;
         assert_eq!(crate::timezone::step_timezone(first, -1), last);
         assert_eq!(crate::timezone::step_timezone(last, 1), first);
-        assert_eq!(posix_tz(-5), "UTC+5");
+        assert_eq!(posix_tz(-300), "UTC+5");
         assert_eq!(posix_tz(0), "UTC0");
-        assert_eq!(posix_tz(14), "UTC-14");
+        assert_eq!(posix_tz(840), "UTC-14");
+        assert_eq!(posix_tz(345), "UTC-5:45");
+        assert_eq!(posix_tz(-210), "UTC+3:30");
     }
 
     #[test]
@@ -661,7 +783,7 @@ mod tests {
             day: 28,
             hour: 23,
             minute: 59,
-            tz_offset: -5,
+            tz_offset: -300,
             zone: "America/Bogota",
         };
         assert!(settings.valid());
@@ -676,7 +798,7 @@ mod tests {
         }
         .valid());
         assert!(!ClockSettings {
-            tz_offset: -13,
+            tz_offset: -780,
             ..settings
         }
         .valid());
@@ -700,7 +822,7 @@ mod tests {
             zone: "Etc/UTC",
         };
         let shifted = clock_with_timezone(clock, bogota);
-        assert_eq!(shifted.tz_offset, -5);
+        assert_eq!(shifted.tz_offset, -300);
         assert_eq!(shifted.zone, "America/Bogota");
         assert_eq!(
             (
@@ -738,7 +860,7 @@ mod tests {
             zone: "Etc/UTC",
         };
         let shifted = clock_with_timezone(clock, tokyo);
-        assert_eq!(shifted.tz_offset, 9);
+        assert_eq!(shifted.tz_offset, 540);
         assert_eq!(
             (
                 shifted.year,

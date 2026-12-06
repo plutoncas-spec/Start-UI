@@ -2199,9 +2199,13 @@ pub fn timezone_by_index(index: usize) -> Option<&'static Timezone> {
     TIMEZONES.get(index)
 }
 
-pub fn timezone_by_offset(offset: i8) -> &'static Timezone {
-    let offset = offset.clamp(TZ_MIN, TZ_MAX);
-    let index = (offset - TZ_MIN) as usize;
+/// Representative zone for a fixed offset in MINUTES (the historical
+/// signature took whole hours; the minute value is rounded to the nearest
+/// hour before consulting the `BY_OFFSET` table).
+pub fn timezone_by_offset(offset_min: i16) -> &'static Timezone {
+    let hours = (offset_min.clamp(TZ_MIN, TZ_MAX).unsigned_abs() as i32 + 30) / 60;
+    let hours = if offset_min < 0 { -hours } else { hours }.clamp(-12, 14);
+    let index = (hours + 12) as usize;
     let name = BY_OFFSET.get(index).copied().unwrap_or("Etc/UTC");
     timezone_by_name(name).unwrap_or(&TIMEZONES[0])
 }
@@ -2223,8 +2227,9 @@ pub fn with_timezone_lock<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Offset actually in force at a UTC instant, including DST.
-pub fn timezone_offset_at(name: &str, utc_minutes: i64) -> Option<i8> {
+/// Offset in MINUTES actually in force at a UTC instant, including DST
+/// (e.g. Kathmandu +345, St. John's -210 in standard time).
+pub fn timezone_offset_at(name: &str, utc_minutes: i64) -> Option<i16> {
     with_timezone_lock(|| {
         let previous = std::env::var_os("TZ");
         let value = CString::new(name).ok()?;
@@ -2236,7 +2241,7 @@ pub fn timezone_offset_at(name: &str, utc_minutes: i64) -> Option<i8> {
             if libc::localtime_r(&stamp, &mut tm).is_null() {
                 None
             } else {
-                Some((tm.tm_gmtoff / 3600).clamp(TZ_MIN as i64, TZ_MAX as i64) as i8)
+                Some((tm.tm_gmtoff / 60).clamp(TZ_MIN as i64, TZ_MAX as i64) as i16)
             }
         };
         match previous {
@@ -2254,17 +2259,23 @@ pub fn set_process_timezone(zone: &Timezone) {
         let value = if Path::new("/usr/share/zoneinfo").join(zone.id).is_file() {
             zone.id.to_string()
         } else {
-            posix_tz(zone.offset)
+            posix_tz(zone.offset as i16 * 60)
         };
         std::env::set_var("TZ", value);
         unsafe { tzset() };
     });
 }
 
-/// Print the compact `UTC-5 Bogota` label used by the CLOCK row.
-pub fn timezone_label(zone: &Timezone, offset: i8) -> String {
+/// Print the compact `UTC-5 Bogota` / `UTC+5:45 Kathmandu` label used by
+/// the City row. `offset` is in minutes east of UTC.
+pub fn timezone_label(zone: &Timezone, offset: i16) -> String {
     let sign = if offset < 0 { '-' } else { '+' };
-    format!("UTC{}{} {}", sign, offset.unsigned_abs(), zone.city)
+    let abs = offset.unsigned_abs();
+    if abs % 60 == 0 {
+        format!("UTC{sign}{} {}", abs / 60, zone.city)
+    } else {
+        format!("UTC{sign}{}:{:02} {}", abs / 60, abs % 60, zone.city)
+    }
 }
 
 #[cfg(test)]
@@ -2290,9 +2301,9 @@ mod tests {
     #[test]
     fn labels_include_offset_and_city() {
         let bogota = timezone_by_name("America/Bogota").unwrap();
-        assert_eq!(timezone_label(bogota, -5), "UTC-5 Bogota");
+        assert_eq!(timezone_label(bogota, -300), "UTC-5 Bogota");
         let tokyo = timezone_by_name("Asia/Tokyo").unwrap();
-        assert_eq!(timezone_label(tokyo, 9), "UTC+9 Tokyo");
+        assert_eq!(timezone_label(tokyo, 540), "UTC+9 Tokyo");
     }
 
     #[test]
@@ -2311,6 +2322,6 @@ mod tests {
     fn bogota_offset_is_five_hours_west() {
         // 2026-01-15 12:00 UTC. Bogota has no DST, so this is stable.
         let utc = 29_474_640;
-        assert_eq!(timezone_offset_at("America/Bogota", utc), Some(-5));
+        assert_eq!(timezone_offset_at("America/Bogota", utc), Some(-300));
     }
 }

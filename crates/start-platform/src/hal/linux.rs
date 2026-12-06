@@ -17,7 +17,10 @@ use super::clock;
 use super::netlink;
 use super::rfkill::{self, Radio};
 use super::wpa_ctrl;
-use super::{publish_wifi_radio_state, wifi_radio_state, Hal, HalError, WifiControl};
+use super::{
+    publish_network_synced_utc, publish_wifi_radio_state, wifi_radio_state, Hal, HalError,
+    WifiControl,
+};
 
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/axp2202-battery/capacity";
 const BATTERY_VOLTAGE: &str = "/sys/class/power_supply/axp2202-battery/voltage_now";
@@ -337,6 +340,7 @@ impl Hal for LinuxHal {
             hour: time.hour,
             minute: time.minute,
             tz_offset: time.tz_offset,
+            clock_24h: true,
             timezone: self.timezone.id,
             time_valid: time.valid,
         }
@@ -414,6 +418,120 @@ impl Hal for LinuxHal {
         }
         Ok(())
     }
+
+    fn set_network_time(&mut self, on: bool) -> Result<(), HalError> {
+        // Como en slot: el trabajo de red corre en su propio hilo; el hilo
+        // de UI nunca espera a DNS/UDP ni a timedatectl.
+        std::thread::spawn(move || {
+            if let Err(error) = apply_network_time(on) {
+                log::warn!("network time {on}: {error}");
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Servidores SNTP del plan H700 (sin demonios: el rootfs RG34XX no trae
+/// systemd-timesyncd, y `timedatectl` solo se usa si ya existe en la imagen).
+const SNTP_SERVERS: [&str; 2] = ["pool.ntp.org", "time.cloudflare.com"];
+const NTP_EPOCH_OFFSET: i64 = 2_208_988_800;
+const TIMEDATECTL: &str = "/usr/bin/timedatectl";
+
+fn apply_network_time(on: bool) -> Result<(), HalError> {
+    if on {
+        if Path::new(TIMEDATECTL).is_file() {
+            match timedatectl_set_ntp(true) {
+                Ok(()) => return Ok(()),
+                Err(error) => log::warn!("timedatectl set-ntp yes failed ({error}); SNTP propio"),
+            }
+        }
+        let epoch = SNTP_SERVERS
+            .iter()
+            .find_map(|server| sntp_query_once(server).ok().flatten())
+            .ok_or_else(|| {
+                HalError::Device("SNTP sin respuesta en pool.ntp.org/cloudflare".into())
+            })?;
+        run("date", &["-s", &format!("@{epoch}")])?;
+        publish_network_synced_utc(epoch);
+        if let Err(error) = run("hwclock", &["-u", "-w"]) {
+            log::warn!("RTC write failed after SNTP: {error}");
+        }
+        let _ = set_timesyncd_ntp(Path::new("/etc"), true);
+        Ok(())
+    } else if Path::new(TIMEDATECTL).is_file() {
+        timedatectl_set_ntp(false).map_err(|error| {
+            log::warn!("timedatectl set-ntp no failed: {error}");
+            error
+        })
+    } else {
+        set_timesyncd_ntp(Path::new("/etc"), false)
+            .map(|_| ())
+            .map_err(|source| HalError::Io {
+                path: PathBuf::from("/etc/systemd/timesyncd.conf"),
+                source,
+            })
+    }
+}
+
+fn timedatectl_set_ntp(on: bool) -> Result<(), HalError> {
+    let want = if on { "yes" } else { "no" };
+    let now = Command::new(TIMEDATECTL)
+        .args(["show", "-p", "NTP", "--value"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    if now.as_deref() == Some(want) {
+        return Ok(());
+    }
+    let status = Command::new(TIMEDATECTL)
+        .args(["set-ntp", want])
+        .status()
+        .map_err(|e| HalError::Device(format!("timedatectl set-ntp {want}: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(HalError::Device(format!(
+            "timedatectl set-ntp {want} failed"
+        )))
+    }
+}
+
+/// Una consulta SNTP (RFC 5905, paquete de 48 bytes) con timeout corto.
+/// Devuelve el epoch UTC del servidor o `None` si la respuesta no vale.
+fn sntp_query_once(host: &str) -> Result<Option<i64>, HalError> {
+    use std::net::UdpSocket;
+    let socket =
+        UdpSocket::bind("0.0.0.0:0").map_err(|e| HalError::Device(format!("SNTP socket: {e}")))?;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| HalError::Device(format!("SNTP timeout: {e}")))?;
+    socket
+        .connect((host, 123))
+        .map_err(|e| HalError::Device(format!("SNTP connect {host}: {e}")))?;
+    // LI=0, VN=3, Mode=3 (cliente) = 0x23; el resto ceros.
+    let mut packet = [0u8; 48];
+    packet[0] = 0x23;
+    socket
+        .send(&packet)
+        .map_err(|e| HalError::Device(format!("SNTP send {host}: {e}")))?;
+    let mut response = [0u8; 48];
+    match socket.recv(&mut response) {
+        Ok(n) => Ok(parse_sntp_response(&response[..n])),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Extrae el epoch Unix del campo *transmit timestamp* (bytes 40..48).
+/// Acepta solo instantes plausibles (2020..2100) para no fiarse de basura.
+fn parse_sntp_response(packet: &[u8]) -> Option<i64> {
+    if packet.len() < 48 {
+        return None;
+    }
+    let secs = u32::from_be_bytes([packet[40], packet[41], packet[42], packet[43]]) as i64;
+    let epoch = secs - NTP_EPOCH_OFFSET;
+    (1_577_836_800..4_102_444_800)
+        .contains(&epoch)
+        .then_some(epoch)
 }
 
 fn date_stamp(clock: &ClockSettings) -> String {
@@ -452,7 +570,10 @@ fn read_zone_name(root: &Path) -> Option<String> {
 
 /// Escribe `/etc/TZ`, `/etc/timezone` y `/etc/localtime` sin subprocesses.
 fn apply_zone(root: &Path, zone: Timezone) -> io::Result<()> {
-    fs::write(root.join("TZ"), format!("{}\n", posix_tz(zone.offset)))?;
+    fs::write(
+        root.join("TZ"),
+        format!("{}\n", posix_tz(zone.offset as i16 * 60)),
+    )?;
     fs::write(root.join("timezone"), format!("{}\n", zone.id))?;
     let target = Path::new(ZONEINFO_DIR).join(zone.id);
     if target.is_file() {
@@ -467,6 +588,12 @@ fn apply_zone(root: &Path, zone: Timezone) -> io::Result<()> {
 /// Equivalente nativo de `timedatectl set-ntp false`: vacía las claves NTP de
 /// `timesyncd.conf` conservando el resto del fichero.
 fn disable_ntp(root: &Path) -> io::Result<bool> {
+    set_timesyncd_ntp(root, false)
+}
+
+/// Escribe (o vacía) `NTP=`/`FallbackNTP=` en `timesyncd.conf` según `on`,
+/// conservando el resto del fichero. Sin fichero no hay nada que hacer.
+fn set_timesyncd_ntp(root: &Path, on: bool) -> io::Result<bool> {
     let path = root.join("systemd/timesyncd.conf");
     let Ok(text) = fs::read_to_string(&path) else {
         return Ok(false);
@@ -477,10 +604,18 @@ fn disable_ntp(root: &Path) -> io::Result<bool> {
         let key = line.trim_start();
         let replacement = if !key.starts_with('#') && key.starts_with("NTP=") {
             changed = true;
-            "NTP="
+            if on {
+                "NTP=pool.ntp.org"
+            } else {
+                "NTP="
+            }
         } else if !key.starts_with('#') && key.starts_with("FallbackNTP=") {
             changed = true;
-            "FallbackNTP="
+            if on {
+                "FallbackNTP=time.cloudflare.com"
+            } else {
+                "FallbackNTP="
+            }
         } else {
             line
         };
@@ -601,7 +736,8 @@ mod tests {
     fn timezone_ids_are_iana_and_posix_tz_stays_inverted() {
         assert_eq!(timezone_by_name("America/Bogota").unwrap().offset, -5);
         assert_eq!(timezone_by_name("Asia/Tokyo").unwrap().offset, 9);
-        assert_eq!(posix_tz(-5), "UTC+5");
+        assert_eq!(posix_tz(-300), "UTC+5");
+        assert_eq!(posix_tz(345), "UTC-5:45");
     }
 
     #[test]
@@ -671,6 +807,29 @@ mod tests {
     }
 
     #[test]
+    fn sntp_response_parses_the_transmit_timestamp_and_rejects_garbage() {
+        let epoch = 1_735_689_600i64; // 2025-01-01T00:00:00Z
+        let mut packet = [0u8; 48];
+        packet[40..44].copy_from_slice(&((epoch + NTP_EPOCH_OFFSET) as u32).to_be_bytes());
+        assert_eq!(parse_sntp_response(&packet), Some(epoch));
+        assert_eq!(parse_sntp_response(&packet[..20]), None);
+        assert_eq!(parse_sntp_response(&[0u8; 48]), None);
+    }
+
+    #[test]
+    fn ntp_can_be_reenabled_in_timesyncd_conf() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("systemd");
+        fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("timesyncd.conf");
+        fs::write(&conf, "[Time]\nNTP=\nFallbackNTP=\n").unwrap();
+        assert!(set_timesyncd_ntp(root.path(), true).unwrap());
+        let text = fs::read_to_string(&conf).unwrap();
+        assert!(text.contains("NTP=pool.ntp.org"), "{text}");
+        assert!(text.contains("FallbackNTP=time.cloudflare.com"), "{text}");
+    }
+
+    #[test]
     fn date_stamp_is_padded_for_date_dash_s() {
         let clock = ClockSettings {
             year: 2026,
@@ -678,7 +837,7 @@ mod tests {
             day: 6,
             hour: 7,
             minute: 8,
-            tz_offset: -5,
+            tz_offset: -300,
             zone: "America/Bogota",
         };
         assert_eq!(date_stamp(&clock), "2026-11-06 07:08:00");

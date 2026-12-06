@@ -9,14 +9,15 @@ use start_platform::{netlink, wpa_ctrl};
 use start_core::state::RecentGame;
 use start_core::{
     countdown_for, countdown_seconds, hold_reached, in_resume_guard, is_short_power_release,
-    move_selection, Action, AppState, BatteryPercentage, Button, Catalog, ClockVisibility, Config,
+    move_selection, timezone_by_name, timezone_by_offset, utc_minutes, Action, AppState,
+    BatteryPercentage, Button, Catalog, ClockAdjustment, ClockSettings, ClockVisibility, Config,
     Effect, Navigation, OsdKind, PowerChoice, Repeat, ResolvedPaths, Route, ScreenTimeout,
     UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, CONTRAST_MAX, SATURATION_MAX, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
 use start_platform::Hal;
-use start_plugins::{AboutModule, ClockModule, ModuleCtx, Registry, SettingsModule};
+use start_plugins::{AboutModule, ModuleCtx, Registry, SettingsModule};
 use start_ui::backdrop::list_general_backgrounds;
 use start_ui::{theme, Backdrops, CoverCache, Layout, POWER_ITEMS};
 
@@ -170,7 +171,6 @@ fn plugin_id(route: Route) -> Option<&'static str> {
     match route {
         Route::Settings => Some("settings"),
         Route::About => Some("about"),
-        Route::Clock => Some("clock"),
         Route::Systems
         | Route::Games
         | Route::AllGames
@@ -180,6 +180,7 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         | Route::Wifi
         | Route::WifiPassword
         | Route::WifiInfo
+        | Route::Clock
         | Route::Help
         | Route::Splash
         | Route::Menu => None,
@@ -216,6 +217,30 @@ impl Session {
             if let Err(error) = hal.set_bluetooth(settings.bluetooth) {
                 log::warn!("cannot restore Bluetooth: {error}");
             }
+            // H700 sin batería de RTC: si el reloj del sistema quedó por
+            // detrás del último instante conocido guardado, se adelanta
+            // antes del primer frame para nunca amanecer en 1970.
+            if let Some(last) = settings.last_known_utc {
+                let now_utc = utc_minutes(
+                    state.status.year,
+                    state.status.month,
+                    state.status.day,
+                    state.status.hour,
+                    state.status.minute,
+                    state.status.tz_offset,
+                ) * 60;
+                if now_utc < last {
+                    let clock = ClockSettings::from_utc_secs(last, settings.timezone());
+                    if let Err(error) = hal.set_clock(clock) {
+                        log::warn!("cannot restore last known time: {error}");
+                    }
+                }
+            }
+            if settings.network_time {
+                if let Err(error) = hal.set_network_time(true) {
+                    log::warn!("cannot start network time at boot: {error}");
+                }
+            }
             state.status = hal.snapshot();
             state.status.color_temperature = settings.color_temperature;
             settings
@@ -236,12 +261,19 @@ impl Session {
                 pinned_screen: None,
                 saturation: 0,
                 contrast: 0,
+                clock_24h: true,
+                network_time: false,
+                clock_set: false,
+                last_known_utc: None,
             }
         };
         // The switch follows the persisted intent, not the lagging probe.
         state.wifi_intent = settings.wifi;
         state.saturation = settings.saturation;
         state.contrast = settings.contrast;
+        state.clock_24h = settings.clock_24h;
+        state.network_time = settings.network_time;
+        state.status.clock_24h = settings.clock_24h;
         state.demo = catalog.demo;
         let (recent_games, game_stats) = AppState::load_recent(&paths.userdata);
         state.recent_games = recent_games;
@@ -312,7 +344,6 @@ impl Session {
         let mut modules = Registry::new();
         modules.register(Box::new(SettingsModule::new()));
         modules.register(Box::new(AboutModule::new()));
-        modules.register(Box::new(ClockModule::new()));
 
         let font_name = if config.ui.font.as_os_str().is_empty() {
             "embedded Press Start 2P".to_string()
@@ -955,10 +986,19 @@ impl Session {
     }
 
     pub fn refresh_status(&mut self, now: Instant) {
+        // SNTP completado en el worker: persistir el nuevo `last_known_utc`
+        // y forzar el snapshot de este mismo tick (cabecera al instante).
+        let synced = start_platform::network_synced_utc();
+        if synced > self.settings.last_known_utc.unwrap_or(0) {
+            self.settings.last_known_utc = Some(synced);
+            self.save_settings();
+            self.next_status = now;
+        }
         if now >= self.next_status {
             let mut snap = self.hal.snapshot();
             // Colour grade is a renderer setting, not a HAL reading.
             snap.color_temperature = self.settings.color_temperature;
+            snap.clock_24h = self.settings.clock_24h;
             if snap != self.state.status {
                 self.state.status = snap;
                 self.state.dirty = true;
@@ -1287,6 +1327,12 @@ impl Session {
                     self.state.dirty = true;
                     // refresh scan in background to update connected flags/signal
                     if ok {
+                        // Hora de red: una sincronización por conexión.
+                        if self.settings.network_time {
+                            if let Err(error) = self.hal.set_network_time(true) {
+                                log::warn!("cannot start network time sync: {error}");
+                            }
+                        }
                         self.wifi_scan();
                     }
                 }
@@ -1311,6 +1357,7 @@ impl Session {
                         // snapshot is now an atomic read, so this is cheap.
                         let mut snap = self.hal.snapshot();
                         snap.color_temperature = self.settings.color_temperature;
+                        snap.clock_24h = self.settings.clock_24h;
                         self.state.status = snap;
                         // Entering the network list while Wi-Fi was off starts
                         // the radio first; scan once it is actually up.
@@ -1443,8 +1490,24 @@ impl Session {
             self.settings.screen_timeout,
             self.settings.boot_splash,
         );
+        // Primera configuración (o RTC muerto < 2020): abrir Date & Time
+        // directamente, como slot abre su pantalla de reloj al arrancar.
+        let forced_clock = !self.settings.clock_set && self.state.status.year < 2020;
+        if forced_clock {
+            self.state.route = Route::Clock;
+            self.seed_clock();
+        } else if self.state.route == Route::Clock {
+            // Restaurada desde navigation.toml sin pasar por el efecto
+            // Route(Clock) que siembra el picker.
+            self.seed_clock();
+        }
         if self.settings.boot_splash {
             self.state.enter_splash(Instant::now());
+            if forced_clock {
+                // enter_splash solo destina a rutas del carrusel; el
+                // forzado debe aterrizar en Date & Time tras el splash.
+                self.state.splash_destination = Route::Clock;
+            }
         }
     }
 
@@ -1600,6 +1663,10 @@ impl Session {
                 self.apply_clock(clock);
                 Outcome::None
             }
+            Effect::SetClockAdjustment(adj) => {
+                self.apply_clock_adjustment(adj);
+                Outcome::None
+            }
             Effect::WifiScan => {
                 self.wifi_scan();
                 Outcome::None
@@ -1637,20 +1704,31 @@ impl Session {
         }
     }
 
-    /// Seed the date/time editor from the live status when it opens.
+    /// Siembra el editor Date & Time (en core) desde el snapshot vivo.
     fn seed_clock(&mut self) {
-        if let Some(module) = self.modules.get_mut("clock") {
-            let ctx = ModuleCtx {
-                state: &self.state,
-                catalog: &self.catalog,
-                paths: &self.paths,
-                backend: self.backend,
-                launch_mode: &self.launch_mode,
-                font: &self.font_name,
-                back_route: self.state.settings_return,
-            };
-            module.enter(&ctx);
-        }
+        let status = &self.state.status;
+        let utc_secs = utc_minutes(
+            status.year,
+            status.month,
+            status.day,
+            status.hour,
+            status.minute,
+            status.tz_offset,
+        ) * 60;
+        let zone = timezone_by_name(status.timezone)
+            .unwrap_or_else(|| timezone_by_offset(status.tz_offset));
+        let has_saved = self.wifi_has_saved();
+        self.state.open_clock_picker(utc_secs, zone, has_saved);
+    }
+
+    /// ¿Hay una red Wi-Fi guardada/configurada? Decide si Date & Time
+    /// ofrece `Set Automatically` (equivalente al `has_saved` de slot):
+    /// red conectada conocida, SSID en curso o radio ya configurada.
+    fn wifi_has_saved(&self) -> bool {
+        self.state.wifi.networks.iter().any(|n| n.connected)
+            || !self.state.wifi.ssid.is_empty()
+            || (self.settings.wifi
+                && (self.state.status.wifi_state.is_on() || self.state.status.wifi == Some(true)))
     }
 
     fn apply_brightness(&mut self, level: u8) {
@@ -1770,9 +1848,59 @@ impl Session {
                 self.state.status.time_valid = clock.valid();
                 self.settings.tz_offset = clock.tz_offset;
                 self.settings.timezone = Some(clock.zone.to_string());
+                self.settings.clock_set = true;
+                self.settings.last_known_utc = Some(clock.utc_secs());
                 self.save_settings();
+                // Snapshot inmediato: la cabecera refleja la nueva hora y
+                // zona en este mismo frame, sin esperar al tick de 1 s.
+                let mut snap = self.hal.snapshot();
+                snap.color_temperature = self.settings.color_temperature;
+                snap.clock_24h = self.settings.clock_24h;
+                self.state.status = snap;
             }
             Err(error) => log::error!("cannot set clock: {error}"),
+        }
+        self.state.dirty = true;
+    }
+
+    /// Aplica la confirmación de Date & Time: formato 12/24 h y preferencia
+    /// NTP siempre; la hora manual solo si no hay hora de red (con red activa
+    /// el ajuste por delta ya trae el "ahora" y no se toca el reloj).
+    fn apply_clock_adjustment(&mut self, adj: ClockAdjustment) {
+        self.state.clock_24h = adj.clock_24h;
+        self.settings.clock_24h = adj.clock_24h;
+        let network_changed = adj
+            .network_time
+            .is_some_and(|on| on != self.settings.network_time);
+        if let Some(on) = adj.network_time {
+            self.settings.network_time = on;
+            self.state.network_time = on;
+        }
+        if adj.network_time == Some(true) {
+            self.settings.clock_set = true;
+            if let Some(zone) = timezone_by_name(adj.clock.zone) {
+                self.settings.tz_offset = adj.clock.tz_offset;
+                self.settings.timezone = Some(adj.clock.zone.to_string());
+                if let Err(error) = self.hal.set_timezone(*zone) {
+                    log::warn!("cannot apply timezone: {error}");
+                }
+            }
+            self.settings.last_known_utc = Some(adj.clock.utc_secs());
+            self.save_settings();
+            if let Err(error) = self.hal.set_network_time(true) {
+                log::warn!("cannot start network time sync: {error}");
+            }
+            let mut snap = self.hal.snapshot();
+            snap.color_temperature = self.settings.color_temperature;
+            snap.clock_24h = self.settings.clock_24h;
+            self.state.status = snap;
+        } else {
+            self.apply_clock(adj.clock);
+            if network_changed {
+                if let Err(error) = self.hal.set_network_time(false) {
+                    log::warn!("cannot stop network time sync: {error}");
+                }
+            }
         }
         self.state.dirty = true;
     }
@@ -2036,6 +2164,21 @@ impl Session {
     /// `sync` final lo hace `system::perform` antes de cortar).
     pub fn save_before_power(&mut self) {
         self.settings.pinned_screen = self.state.pinned_route;
+        // Último instante bueno conocido: nunca perder el avance del
+        // reloj (ni el de un SNTP recién aplicado) al apagar.
+        let status = &self.state.status;
+        let now_utc = utc_minutes(
+            status.year,
+            status.month,
+            status.day,
+            status.hour,
+            status.minute,
+            status.tz_offset,
+        ) * 60;
+        let best = now_utc.max(start_platform::network_synced_utc());
+        if best > self.settings.last_known_utc.unwrap_or(0) {
+            self.settings.last_known_utc = Some(best);
+        }
         self.save_navigation_now();
         self.save_settings();
     }
@@ -2620,7 +2763,7 @@ mod tests {
             day: 26,
             hour: 6,
             minute: 30,
-            tz_offset: -5,
+            tz_offset: -300,
             zone: "America/Bogota",
         };
         session.apply_wifi(true);
@@ -2629,17 +2772,119 @@ mod tests {
         assert_eq!(session.state.status.wifi, Some(true));
         session.apply_clock(clock);
         assert_eq!(session.state.status.hour, 6);
-        assert_eq!(session.state.status.tz_offset, -5);
+        assert_eq!(session.state.status.tz_offset, -300);
         assert_eq!(session.state.status.timezone, "America/Bogota");
 
         let saved = UserSettings::load(&session.paths.userdata).unwrap();
         assert!(saved.wifi);
         assert_eq!(saved.brightness, 7);
-        assert_eq!(saved.tz_offset, -5);
+        assert_eq!(saved.tz_offset, -300);
         assert_eq!(
             saved.timezone(),
             start_core::timezone_by_name("America/Bogota").unwrap()
         );
+        assert!(saved.clock_set, "apply_clock marks the clock as set");
+        assert_eq!(saved.last_known_utc, Some(clock.utc_secs()));
+    }
+
+    #[test]
+    fn clock_adjustment_persists_format_and_network_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let mock = MockHal::new();
+        let network_time = mock.network_time.clone();
+        let mut session = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(mock),
+            "test",
+        );
+        session.wifi_startup_pending = false;
+
+        // Set Automatically On: no toca la hora manual, persiste formato +
+        // NTP, marca clock_set y dispara set_network_time en el HAL.
+        session.apply_clock_adjustment(ClockAdjustment {
+            clock: ClockSettings {
+                year: 2026,
+                month: 12,
+                day: 6,
+                hour: 9,
+                minute: 5,
+                tz_offset: -300,
+                zone: "America/Bogota",
+            },
+            clock_24h: false,
+            network_time: Some(true),
+        });
+        let saved = UserSettings::load(&session.paths.userdata).unwrap();
+        assert!(!saved.clock_24h, "12-hour format persisted");
+        assert!(saved.network_time, "network_time persisted");
+        assert!(saved.clock_set);
+        assert!(saved.last_known_utc.is_some());
+        assert_eq!(*network_time.lock().unwrap(), Some(true));
+        assert!(!session.state.status.clock_24h, "header snapshot uses 12 h");
+
+        // Manual (red a Off): aplica la hora por el HAL y desactiva NTP.
+        let manual = ClockSettings {
+            year: 2026,
+            month: 12,
+            day: 6,
+            hour: 15,
+            minute: 30,
+            tz_offset: -300,
+            zone: "America/Bogota",
+        };
+        session.apply_clock_adjustment(ClockAdjustment {
+            clock: manual,
+            clock_24h: true,
+            network_time: Some(false),
+        });
+        let saved = UserSettings::load(&session.paths.userdata).unwrap();
+        assert!(saved.clock_24h);
+        assert!(!saved.network_time);
+        assert_eq!(saved.last_known_utc, Some(manual.utc_secs()));
+        assert_eq!(*network_time.lock().unwrap(), Some(false));
+        assert_eq!(session.state.status.hour, 15);
+    }
+
+    #[test]
+    fn unset_clock_before_2020_forces_the_clock_screen_at_startup() {
+        use start_platform::Hal as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let mut mock = MockHal::new();
+        mock.set_clock(ClockSettings {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            tz_offset: 0,
+            zone: "Etc/UTC",
+        })
+        .unwrap();
+        let mut session = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(mock),
+            "test",
+        );
+        session.wifi_startup_pending = false;
+        session.apply_startup_screen();
+        assert_eq!(
+            session.state.splash_destination,
+            Route::Clock,
+            "first boot lands on Date & Time after the splash"
+        );
+        assert!(session.state.clock_picker.is_some(), "picker is seeded");
     }
 
     #[test]
