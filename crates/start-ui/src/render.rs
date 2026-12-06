@@ -65,7 +65,7 @@ pub const GAMES_LIST_GAP: i32 = 24;
 /// Ancho fijo de la tarjeta de metadatos (`TARJETA` + `CONTADOR`).
 const GAME_META_CARD_WIDTH_PX: i32 = 340;
 /// Separación vertical entre `TARJETA` y `CONTADOR`.
-const GAME_CARDS_GAP_PX: i32 = 10;
+const GAME_CARDS_GAP_PX: i32 = 20;
 /// Desplazamiento horizontal de las tarjetas respecto al margen izquierdo.
 const GAME_CARD_RIGHT_SHIFT_PX: i32 = 10;
 /// Desplazamiento vertical en conjunto de portada + tarjetas.
@@ -76,13 +76,13 @@ const GAME_POSITION_COUNTER_HEIGHT: i32 = 44;
 const GAME_POSITION_TRI_HEIGHT: i32 = 11;
 /// Padding interno de la tarjeta de metadatos.
 const GAME_META_CARD_PAD_X: i32 = 14;
-const GAME_META_CARD_PAD_Y: i32 = 12;
-const GAME_META_ROW_GAP: i32 = 8;
+const GAME_META_CARD_PAD_Y: i32 = 14;
+const GAME_META_ROW_GAP: i32 = 10;
 const GAME_META_ICON_GAP: i32 = 15;
 /// Margen izquierdo interno del bloque 4 filas; derecho usa `GAME_META_CARD_PAD_X`.
 const GAME_META_LIST_LEFT_PAD: i32 = 22;
-/// Iconos de la tarjeta: `GAME_META_ICON_SIZE_PX`, nearest.
-const GAME_META_ICON_SIZE_PX: i32 = 48;
+/// Iconos de la tarjeta: nativos `24×24`, `GAME_META_ICON_SIZE_PX`, `1:1`.
+const GAME_META_ICON_SIZE_PX: i32 = 24;
 /// Sombra interior opaca del círculo: equivalente a
 /// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
 const BADGE_INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
@@ -1731,7 +1731,7 @@ fn platform_rgba() -> &'static start_gfx::RgbaIcon {
 }
 #[allow(dead_code)]
 fn clock_meta_rgba() -> &'static start_gfx::RgbaIcon {
-    CLOCK_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/clok.png")))
+    CLOCK_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/clock.png")))
 }
 #[allow(dead_code)]
 fn core_rgba() -> &'static start_gfx::RgbaIcon {
@@ -2743,7 +2743,7 @@ fn meta_icon_touches(
         .any(|(ox, oy)| meta_icon_mask(icon, dx + ox, dy + oy, out_w, out_h, src_w, src_h))
 }
 
-/// Icono RGBA 24 px -> 25 px nearest + contorno pixel-art 1 px como la fuente.
+/// Icono RGBA nativo 24 px -> 24 px `1:1`, sin reescalado + contorno pixel-art 1 px como la fuente.
 fn draw_meta_icon_outlined(
     fb: &mut Framebuffer,
     x: i32,
@@ -2879,14 +2879,13 @@ fn draw_game_meta_row(
     marquee_started: Option<Instant>,
 ) {
     let icon_w = GAME_META_ICON_SIZE_PX;
-    let icon_h = GAME_META_ICON_SIZE_PX;
     // `max_w` disponible en la tarjeta; `max_w` pasado ya descuenta padding `card`.
     let available_w = max_w.max(0);
     let text_max_w = (available_w - icon_w - GAME_META_ICON_GAP).max(0);
     // Todos los iconos comparten la misma x (columna vertical); justificación izquierda.
     let row_x = x;
-    // Centra icono + etiqueta verticalmente en la fila; icono `row_h`, texto 24 px.
-    let icon_y = y + (row_h - icon_h).max(0) / 2;
+    // Centra icono nativo 24 px + etiqueta 24 px verticalmente en la fila de `row_h`.
+    let icon_y = y + (row_h - 24) / 2;
     draw_meta_icon_outlined(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
     let text_y = y + (row_h - 24) / 2;
@@ -2919,7 +2918,7 @@ fn draw_game_metadata_card(
     draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, 160);
 
     // Bloque 4 filas centrado horiz/vertical; justificación izquierda (`x` fijo, sin centrado por fila).
-    let row_h = GAME_META_ICON_SIZE_PX;
+    let row_h = 32;
     let total_rows_h = 4 * row_h + 3 * GAME_META_ROW_GAP;
     let x = rect.x + GAME_META_LIST_LEFT_PAD;
     let mut y = rect.y + (rect.h - total_rows_h).max(0) / 2;
@@ -3005,7 +3004,7 @@ fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 32]) -> &'a str {
 }
 
 fn game_meta_card_rect(layout: &Layout, cover_rect: Option<Rect>) -> Rect {
-    let row_h = GAME_META_ICON_SIZE_PX; // TextStyle::List=24; icono `row_h`.
+    let row_h = 32;
     let row_gap = GAME_META_ROW_GAP;
     let pad_y = GAME_META_CARD_PAD_Y;
     // Compacta: 4 filas + padding simétrico, sin espacio vacío inferior.
