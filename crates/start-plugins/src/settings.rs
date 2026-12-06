@@ -7,13 +7,24 @@ use start_ui::theme;
 use crate::registry::{Module, ModuleCtx};
 use crate::rows::{block_y, draw_adjustable_value, draw_label, draw_value, StackBuf, ROW_HEIGHT};
 
-pub const SETTINGS_ITEMS: usize = 4;
-const LABELS: [&str; SETTINGS_ITEMS] = ["Wi-Fi", "Brightness", "Volume", "Clock"];
+pub const SETTINGS_ITEMS: usize = 7;
+const LABELS: [&str; SETTINGS_ITEMS] = [
+    "Wi-Fi",
+    "Brightness",
+    "Color Temperature",
+    "Saturation",
+    "Contrast",
+    "Volume",
+    "Clock",
+];
 
 const WIFI: usize = 0;
 const BRIGHTNESS: usize = 1;
-const VOLUME: usize = 2;
-const CLOCK: usize = 3;
+const COLOR_TEMPERATURE: usize = 2;
+const SATURATION: usize = 3;
+const CONTRAST: usize = 4;
+const VOLUME: usize = 5;
+const CLOCK: usize = 6;
 
 /// Interactive settings only. Diagnostics moved to the full-screen ABOUT view.
 #[derive(Debug, Default)]
@@ -51,12 +62,22 @@ impl Module for SettingsModule {
             Action::Left => match self.sel {
                 WIFI => Effect::Wifi(false),
                 BRIGHTNESS => Effect::Brightness(ctx.state.status.brightness.saturating_sub(1)),
+                COLOR_TEMPERATURE => {
+                    Effect::ColorTemperature(ctx.state.status.color_temperature.saturating_sub(5))
+                }
+                SATURATION => Effect::Saturation(ctx.state.saturation.saturating_sub(1)),
+                CONTRAST => Effect::Contrast(ctx.state.contrast.saturating_sub(1)),
                 VOLUME => Effect::Volume(-1),
                 _ => Effect::None,
             },
             Action::Right => match self.sel {
                 WIFI => Effect::Wifi(true),
                 BRIGHTNESS => Effect::Brightness((ctx.state.status.brightness + 1).min(10)),
+                COLOR_TEMPERATURE => {
+                    Effect::ColorTemperature((ctx.state.status.color_temperature + 5).min(100))
+                }
+                SATURATION => Effect::Saturation((ctx.state.saturation + 1).min(9)),
+                CONTRAST => Effect::Contrast((ctx.state.contrast + 1).min(9)),
                 VOLUME => Effect::Volume(1),
                 _ => Effect::None,
             },
@@ -83,6 +104,26 @@ impl Module for SettingsModule {
                     let _ = write!(value, "{}/10", ctx.state.status.brightness);
                     value.as_str()
                 }
+                COLOR_TEMPERATURE => {
+                    let _ = write!(value, "{}/100", ctx.state.status.color_temperature);
+                    value.as_str()
+                }
+                SATURATION => {
+                    if ctx.state.saturation == 0 {
+                        "Off"
+                    } else {
+                        let _ = write!(value, "{}", ctx.state.saturation);
+                        value.as_str()
+                    }
+                }
+                CONTRAST => {
+                    if ctx.state.contrast == 0 {
+                        "Off"
+                    } else {
+                        let _ = write!(value, "{}", ctx.state.contrast);
+                        value.as_str()
+                    }
+                }
                 VOLUME => {
                     let _ = write!(value, "{}/20", ctx.state.status.volume);
                     value.as_str()
@@ -107,9 +148,13 @@ impl Module for SettingsModule {
             // y el resto gris estándar.
             draw_label(fb, text, area, y, label, selected, active);
             let color = theme::focus_color(selected, active);
-            // Wi-Fi, Brightness y Volume se ajustan con Izquierda/Derecha;
-            // Clock es un salto de pantalla, no un valor ajustable.
-            if matches!(index, WIFI | BRIGHTNESS | VOLUME) {
+            // Wi-Fi, Brightness, Color Temperature, Saturation, Contrast y
+            // Volume se ajustan con Izquierda/Derecha; Clock es un salto de
+            // pantalla, no un valor ajustable.
+            if matches!(
+                index,
+                WIFI | BRIGHTNESS | COLOR_TEMPERATURE | SATURATION | CONTRAST | VOLUME
+            ) {
                 draw_adjustable_value(fb, text, area, y, value, color, selected);
             } else {
                 draw_value(fb, text, area, y, value, color, selected);
@@ -143,8 +188,19 @@ mod tests {
     }
 
     #[test]
-    fn settings_has_only_the_four_interactive_rows() {
-        assert_eq!(LABELS, ["Wi-Fi", "Brightness", "Volume", "Clock"]);
+    fn settings_rows_include_color_saturation_and_contrast() {
+        assert_eq!(
+            LABELS,
+            [
+                "Wi-Fi",
+                "Brightness",
+                "Color Temperature",
+                "Saturation",
+                "Contrast",
+                "Volume",
+                "Clock"
+            ]
+        );
         let cfg = Config::default();
         let paths = cfg.resolved();
         let catalog = Catalog::default();
@@ -289,6 +345,39 @@ mod tests {
         );
 
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(module.sel, COLOR_TEMPERATURE);
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::ColorTemperature(45)
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::ColorTemperature(55)
+        );
+
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(module.sel, SATURATION);
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::Saturation(0)
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::Saturation(1)
+        );
+
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(module.sel, CONTRAST);
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::Contrast(0)
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::Contrast(1)
+        );
+
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
         assert_eq!(
             module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
             Effect::Volume(-1)
@@ -304,7 +393,7 @@ mod tests {
             Effect::Route(Route::Clock)
         );
 
-        // Con cuatro filas, bajar desde Clock vuelve a Wi-Fi al reciclar.
+        // Con siete filas, bajar desde Clock vuelve a Wi-Fi al reciclar.
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
         assert_eq!(
             module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),

@@ -357,6 +357,10 @@ pub struct Launch {
     pub game: String,
     /// Renderer colour grade inherited from the launcher (0..=100, 50 neutral).
     pub color_temperature: u8,
+    /// Saturation step inherited from the launcher (0..=9, 0 = Off).
+    pub saturation: u8,
+    /// Contrast step inherited from the launcher (0..=9, 0 = Off).
+    pub contrast: u8,
     /// Userdata directory used to persist M+D-pad colour-temperature changes.
     pub userdata: PathBuf,
 }
@@ -556,6 +560,10 @@ struct Ui {
     resume_tick: Option<Instant>,
     /// `Screen Timeout` persistido, leído al abrir el menú.
     screen_timeout: ScreenTimeout,
+    /// Saturation/contrast steps heredados del launcher (0..=9, 0 = Off);
+    /// grado de color de sesión, no leído del HAL al refrescar el estado.
+    saturation: u8,
+    contrast: u8,
     /// Última pulsación vista: reinicia el temporizador de inactividad.
     last_input_at: Instant,
     /// Copia limpia del frame del juego: se rellena al abrir el menú o el modal
@@ -578,7 +586,7 @@ struct Ui {
 }
 
 impl Ui {
-    fn new(volume: u8, color_temperature: u8) -> Self {
+    fn new(volume: u8, color_temperature: u8, saturation: u8, contrast: u8) -> Self {
         let mut hal: Box<dyn Hal> = Box::new(LinuxHal::new());
         let mut ui = Self {
             menu: false,
@@ -605,6 +613,8 @@ impl Ui {
             power_down_at_suspend: false,
             resume_tick: None,
             screen_timeout: ScreenTimeout::OneMin,
+            saturation: saturation.min(9),
+            contrast: contrast.min(9),
             last_input_at: Instant::now(),
             menu_backdrop: Vec::new(),
             menu_prefs: None,
@@ -813,6 +823,7 @@ pub fn run(
     // `gpu` viene prestado desde start-app; NO se abre ni se cierra aquí.
     if let Some(g) = gpu.as_mut() {
         g.set_color_temperature(launch.color_temperature);
+        g.set_saturation_contrast(launch.saturation, launch.contrast);
     }
     let t_gpu = t0.elapsed();
     if let Some(g) = gpu.as_ref() {
@@ -834,7 +845,12 @@ pub fn run(
     pad.sync_volume();
     pad.set_caps(caps);
     pad.set_controls(controls);
-    let mut ui = Ui::new(pad.volume(), launch.color_temperature);
+    let mut ui = Ui::new(
+        pad.volume(),
+        launch.color_temperature,
+        launch.saturation,
+        launch.contrast,
+    );
     if let Some(brightness) = UserSettings::load(&launch.userdata)
         .or_else(|| UserSettings::from_nextui(&launch.userdata))
         .map(|s| s.brightness.min(BRIGHTNESS_MAX))
@@ -936,7 +952,7 @@ pub fn run(
                 ui.frontend.screen_scaling,
                 &mut game_frame,
             );
-            game_frame.apply_color_temperature(ui.status.color_temperature);
+            game_frame.apply_color_grade(ui.status.color_temperature, ui.saturation, ui.contrast);
             if let Some(device) = presenter.as_mut() {
                 device.present(&game_frame)?;
             }
@@ -1458,7 +1474,11 @@ pub fn run(
                 };
                 restore_menu_backdrop(&ui, &mut game_frame, &core);
                 render_in_game(&mut game_frame, text, &menu, &layout);
-                game_frame.apply_color_temperature(ui.status.color_temperature);
+                game_frame.apply_color_grade(
+                    ui.status.color_temperature,
+                    ui.saturation,
+                    ui.contrast,
+                );
             } else {
                 // CERRAR menú in-game: sin animación; cierre instantáneo.
                 ui.menu = false;
@@ -1518,7 +1538,7 @@ pub fn run(
                 .filter(|seconds| *seconds > 0);
             restore_menu_backdrop(&ui, &mut game_frame, &core);
             render_power_screen(&mut game_frame, text, selected, seconds, &layout);
-            game_frame.apply_color_temperature(ui.status.color_temperature);
+            game_frame.apply_color_grade(ui.status.color_temperature, ui.saturation, ui.contrast);
             if let Some(device) = presenter.as_mut() {
                 device.present(&game_frame)?;
             }
@@ -1713,7 +1733,7 @@ pub fn run(
             if let Some((kind, value)) = ui.osd.visible(now) {
                 start_ui::draw_osd(&mut game_frame, &layout, kind, value);
             }
-            game_frame.apply_color_temperature(ui.status.color_temperature);
+            game_frame.apply_color_grade(ui.status.color_temperature, ui.saturation, ui.contrast);
             // Menú in-game dibuja sobre game_frame CPU; `gpu` no se cierra.
             if let Some(g) = gpu.as_mut() {
                 g.present_framebuffer(
@@ -1770,6 +1790,7 @@ pub fn run(
             let osd = ui.osd.visible(now);
             if let Some(g) = gpu.as_mut() {
                 g.set_color_temperature(ui.status.color_temperature);
+                g.set_saturation_contrast(ui.saturation, ui.contrast);
                 if let Some((kind, value)) = osd {
                     // Fase 4: composición del OSD en GPU sin doble escalado.
                     // Si hay shader activo, usamos present_with_active_shader_and_osd
@@ -1855,7 +1876,11 @@ pub fn run(
                 if let Some((kind, value)) = osd {
                     start_ui::draw_osd(&mut game_frame, &layout, kind, value);
                 }
-                game_frame.apply_color_temperature(ui.status.color_temperature);
+                game_frame.apply_color_grade(
+                    ui.status.color_temperature,
+                    ui.saturation,
+                    ui.contrast,
+                );
                 if let Some(device) = presenter.as_mut() {
                     device.present(&game_frame)?;
                 }
@@ -3390,6 +3415,8 @@ mod tests {
             power_down_at_suspend: false,
             resume_tick: None,
             screen_timeout: ScreenTimeout::OneMin,
+            saturation: 0,
+            contrast: 0,
             last_input_at: Instant::now(),
             menu_backdrop: Vec::new(),
             menu_prefs: None,

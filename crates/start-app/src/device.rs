@@ -273,6 +273,8 @@ pub fn run(
                     system: request.system.clone(),
                     game: request.game.clone(),
                     color_temperature: session.settings.color_temperature,
+                    saturation: session.settings.saturation,
+                    contrast: session.settings.contrast,
                     userdata: session.paths.userdata.clone(),
                 };
                 let ui_frame = session.fb.clone();

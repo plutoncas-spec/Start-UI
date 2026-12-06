@@ -17,6 +17,10 @@ pub const VOLUME_MAX: u8 = 20;
 /// Soft colour grade: 0 = warm, 50 = neutral, 100 = cool.
 pub const COLOR_TEMPERATURE_MAX: u8 = 100;
 pub const COLOR_TEMPERATURE_NEUTRAL: u8 = 50;
+/// Saturation/contrast steps: 0 = Off (neutral), 9 = maximum boost,
+/// mirroring the slot global screen settings.
+pub const SATURATION_MAX: u8 = 9;
+pub const CONTRAST_MAX: u8 = 9;
 pub const TZ_MIN: i8 = -12;
 pub const TZ_MAX: i8 = 14;
 
@@ -175,6 +179,12 @@ pub struct UserSettings {
     /// fijar/desfijar para que nunca se pierda al apagar o reiniciar.
     #[serde(default)]
     pub pinned_screen: Option<Route>,
+    /// Saturation step: 0 = Off (neutral), 9 = maximum boost.
+    #[serde(default)]
+    pub saturation: u8,
+    /// Contrast step: 0 = Off (neutral), 9 = maximum boost.
+    #[serde(default)]
+    pub contrast: u8,
 }
 
 /// Defecto de `boot_splash` para archivos `settings.toml` anteriores a la opción.
@@ -198,6 +208,8 @@ impl Default for UserSettings {
             wallpaper: None,
             boot_splash: true,
             pinned_screen: None,
+            saturation: 0,
+            contrast: 0,
         }
     }
 }
@@ -269,6 +281,8 @@ impl UserSettings {
                 wallpaper: None,
                 boot_splash: true,
                 pinned_screen: None,
+                saturation: 0,
+                contrast: 0,
             }
             .clamped(),
         )
@@ -284,6 +298,8 @@ impl UserSettings {
         self.brightness = self.brightness.min(BRIGHTNESS_MAX);
         self.volume = self.volume.min(VOLUME_MAX);
         self.color_temperature = self.color_temperature.min(COLOR_TEMPERATURE_MAX);
+        self.saturation = self.saturation.min(SATURATION_MAX);
+        self.contrast = self.contrast.min(CONTRAST_MAX);
         self.tz_offset = self.tz_offset.clamp(TZ_MIN, TZ_MAX);
         self.screen_timeout = ScreenTimeout::from_minutes(self.screen_timeout.minutes());
         // Solo las pantallas del carrusel pueden fijarse con `Pin`.
@@ -485,6 +501,8 @@ mod tests {
             wallpaper: None,
             boot_splash: false,
             pinned_screen: Some(Route::RecentGames),
+            saturation: 4,
+            contrast: 7,
         }
         .clamped();
         settings.save(dir.path()).unwrap();
@@ -496,6 +514,18 @@ mod tests {
         );
         let raw = std::fs::read_to_string(dir.path().join(UserSettings::FILE)).unwrap();
         assert!(raw.contains("pinned_screen = \"recentgames\""), "{raw}");
+        assert!(raw.contains("saturation = 4"), "{raw}");
+        assert!(raw.contains("contrast = 7"), "{raw}");
+        assert_eq!(
+            UserSettings::load(dir.path()).unwrap().saturation,
+            4,
+            "saturation must survive a save/load cycle"
+        );
+        assert_eq!(
+            UserSettings::load(dir.path()).unwrap().contrast,
+            7,
+            "contrast must survive a save/load cycle"
+        );
         assert_eq!(
             UserSettings::load(dir.path()).unwrap().battery_percentage,
             BatteryPercentage::Shown
@@ -511,6 +541,8 @@ mod tests {
             brightness: 99,
             volume: 99,
             color_temperature: 250,
+            saturation: 250,
+            contrast: 250,
             tz_offset: 99,
             ..settings
         }
@@ -518,6 +550,8 @@ mod tests {
         assert_eq!(corrupt.brightness, BRIGHTNESS_MAX);
         assert_eq!(corrupt.volume, VOLUME_MAX);
         assert_eq!(corrupt.color_temperature, COLOR_TEMPERATURE_MAX);
+        assert_eq!(corrupt.saturation, SATURATION_MAX);
+        assert_eq!(corrupt.contrast, CONTRAST_MAX);
         assert_eq!(corrupt.tz_offset, TZ_MAX);
         assert_eq!(UserSettings::load(&dir.path().join("missing")), None);
     }
@@ -534,6 +568,7 @@ mod tests {
         assert_eq!(loaded.battery_percentage, BatteryPercentage::Hidden);
         assert_eq!(loaded.clock, ClockVisibility::Shown);
         assert_eq!(loaded.pinned_screen, None);
+        assert_eq!((loaded.saturation, loaded.contrast), (0, 0));
     }
 
     #[test]

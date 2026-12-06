@@ -97,6 +97,10 @@ pub enum Effect {
     Volume(i8),
     /// Absolute soft colour grade, 0..=100 (50 = neutral).
     ColorTemperature(u8),
+    /// Absolute saturation step, 0..=9 (0 = Off/neutral).
+    Saturation(u8),
+    /// Absolute contrast step, 0..=9 (0 = Off/neutral).
+    Contrast(u8),
     Wifi(bool),
     Bluetooth(bool),
     SetClock(ClockSettings),
@@ -618,6 +622,12 @@ pub struct AppState {
     /// Interruptor `Boot Splash` de `Customize` / `settings.toml`
     /// (por defecto `true`).
     pub boot_splash: bool,
+    /// Saturation step aplicado a la UI (0..=9, 0 = Off), espejo de
+    /// `UserSettings.saturation`.
+    pub saturation: u8,
+    /// Contrast step aplicado a la UI (0..=9, 0 = Off), espejo de
+    /// `UserSettings.contrast`.
+    pub contrast: u8,
     /// Vista principal a la que se entra tras confirmar `Route::Splash`
     /// (la configurada/restaurada, p. ej. `Systems` o `RecentGames`).
     pub splash_destination: Route,
@@ -682,6 +692,8 @@ impl AppState {
             clock: ClockVisibility::Shown,
             screen_timeout: ScreenTimeout::OneMin,
             boot_splash: true,
+            saturation: 0,
+            contrast: 0,
             splash_destination: Route::Systems,
             splash_started_at: None,
             splash_fade_started_at: None,

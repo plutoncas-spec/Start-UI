@@ -47,8 +47,20 @@ impl Framebuffer {
     /// asignaciones. 50 es neutro; 0 calcienta y 100 enfría. Se llama al final
     /// del composido para que no altere tipografías, métricas ni geometría.
     pub fn apply_color_temperature(&mut self, percent: u8) {
+        self.apply_color_grade(percent, 0, 0);
+    }
+
+    /// Post-proceso de color completo en una sola pasada: temperatura
+    /// (`percent`: 50 neutro, 0 cálido, 100 frío), saturación
+    /// (`0..=9`, mezcla contra luma con factor `1.0 + step/9*0.6`) y
+    /// contraste (`0..=9`, escala `(c-0.5)*(1.0+step/9*0.2)+0.5` con clamp),
+    /// las mismas fórmulas que el shader del emulador. En estado neutro
+    /// (`50/0/0`) no toca ningún píxel: coste cero.
+    pub fn apply_color_grade(&mut self, percent: u8, saturation: u8, contrast: u8) {
+        let saturation = saturation.min(9);
+        let contrast = contrast.min(9);
         let delta = (percent.min(100) as i32) - 50;
-        if delta == 0 {
+        if delta == 0 && saturation == 0 && contrast == 0 {
             return;
         }
         // Negative delta (warm) boosts red and cuts blue; positive does the reverse.
@@ -57,17 +69,29 @@ impl Framebuffer {
         let r_factor = 256 + warm_or_cool;
         let g_factor = 256 - green as i32;
         let b_factor = 256 - warm_or_cool;
+        let sat_factor = 1.0f32 + (saturation as f32 / 9.0) * 0.6;
+        let con_factor = 1.0f32 + (contrast as f32 / 9.0) * 0.2;
+        let scale = |channel: u8, factor: i32| -> u32 {
+            ((channel as i32 * factor + 128) / 256).clamp(0, 255) as u32
+        };
         for pixel in &mut self.pixels {
             let color = Color(*pixel);
-            let scale = |channel: u8, factor: i32| -> u8 {
-                ((channel as i32 * factor + 128) / 256).clamp(0, 255) as u8
-            };
-            *pixel = Color::rgb(
-                scale(color.r(), r_factor),
-                scale(color.g(), g_factor),
-                scale(color.b(), b_factor),
-            )
-            .0;
+            let mut r = scale(color.r(), r_factor) as f32;
+            let mut g = scale(color.g(), g_factor) as f32;
+            let mut b = scale(color.b(), b_factor) as f32;
+            if saturation != 0 {
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                r = luma + (r - luma) * sat_factor;
+                g = luma + (g - luma) * sat_factor;
+                b = luma + (b - luma) * sat_factor;
+            }
+            if contrast != 0 {
+                r = (r - 127.5) * con_factor + 127.5;
+                g = (g - 127.5) * con_factor + 127.5;
+                b = (b - 127.5) * con_factor + 127.5;
+            }
+            let clamp255 = |value: f32| value.round().clamp(0.0, 255.0) as u32;
+            *pixel = (clamp255(r) << 16) | (clamp255(g) << 8) | clamp255(b);
         }
     }
 
@@ -362,6 +386,37 @@ mod tests {
         let cool = Color(fb.pixels()[0]);
         assert!(cool.b() > cool.r(), "cool grade must favour blue");
         assert_eq!(cool.r(), warm.b());
+    }
+
+    #[test]
+    fn color_grade_is_neutral_at_defaults_and_boosts_when_active() {
+        let base = Color::rgb(200, 100, 50);
+        let mut fb = Framebuffer::new(1, 1);
+
+        // Neutro completo (50/0/0): ni un píxel cambia.
+        fb.clear(base);
+        fb.apply_color_grade(50, 0, 0);
+        assert_eq!(fb.pixels()[0], base.0);
+
+        // Solo saturación al máximo (factor 1.6 contra la luma 117.65):
+        // r = 117.65 + 82.35*1.6 = 249.4, g = 89.4, b = 9.4.
+        fb.clear(base);
+        fb.apply_color_grade(50, 9, 0);
+        assert_eq!(fb.pixels()[0], Color::rgb(249, 89, 9).0);
+
+        // Solo contraste al máximo (factor 1.2 alrededor de 127.5):
+        // 214.5 -> 215, 94.5 -> 95, 34.5 -> 35.
+        fb.clear(base);
+        fb.apply_color_grade(50, 0, 9);
+        assert_eq!(fb.pixels()[0], Color::rgb(215, 95, 35).0);
+
+        // Fuera de rango se clampea a los topes 9.
+        fb.clear(base);
+        fb.apply_color_grade(50, 250, 250);
+        let clamped = Color(fb.pixels()[0]);
+        fb.clear(base);
+        fb.apply_color_grade(50, 9, 9);
+        assert_eq!(clamped.0, fb.pixels()[0]);
     }
 
     #[test]

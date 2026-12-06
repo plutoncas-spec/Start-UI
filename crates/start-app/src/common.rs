@@ -11,7 +11,7 @@ use start_core::{
     countdown_for, countdown_seconds, hold_reached, in_resume_guard, is_short_power_release,
     move_selection, Action, AppState, BatteryPercentage, Button, Catalog, ClockVisibility, Config,
     Effect, Navigation, OsdKind, PowerChoice, Repeat, ResolvedPaths, Route, ScreenTimeout,
-    UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, VOLUME_MAX,
+    UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, CONTRAST_MAX, SATURATION_MAX, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
@@ -234,10 +234,14 @@ impl Session {
                 wallpaper: None,
                 boot_splash: true,
                 pinned_screen: None,
+                saturation: 0,
+                contrast: 0,
             }
         };
         // The switch follows the persisted intent, not the lagging probe.
         state.wifi_intent = settings.wifi;
+        state.saturation = settings.saturation;
+        state.contrast = settings.contrast;
         state.demo = catalog.demo;
         let (recent_games, game_stats) = AppState::load_recent(&paths.userdata);
         state.recent_games = recent_games;
@@ -554,8 +558,11 @@ impl Session {
 
     /// Soft grade goes last so it never changes text metrics or geometry.
     fn apply_color_grade(&mut self) {
-        self.fb
-            .apply_color_temperature(self.state.status.color_temperature);
+        self.fb.apply_color_grade(
+            self.state.status.color_temperature,
+            self.state.saturation,
+            self.state.contrast,
+        );
     }
 
     /// Drain queued samples, apply auto-repeat and return at most one effect.
@@ -994,6 +1001,8 @@ impl Session {
         }
         self.state.screen_timeout = self.settings.screen_timeout;
         self.state.boot_splash = self.settings.boot_splash;
+        self.state.saturation = self.settings.saturation;
+        self.state.contrast = self.settings.contrast;
         self.state.pinned_route = self.settings.pinned_screen;
         self.state.wifi_intent = self.settings.wifi;
         self.state.status = self.hal.snapshot();
@@ -1522,6 +1531,22 @@ impl Session {
             }
             Effect::ColorTemperature(value) => {
                 self.apply_color_temperature(value);
+                Outcome::None
+            }
+            Effect::Saturation(value) => {
+                let value = value.min(SATURATION_MAX);
+                self.state.saturation = value;
+                self.settings.saturation = value;
+                self.save_settings();
+                self.state.dirty = true;
+                Outcome::None
+            }
+            Effect::Contrast(value) => {
+                let value = value.min(CONTRAST_MAX);
+                self.state.contrast = value;
+                self.settings.contrast = value;
+                self.save_settings();
+                self.state.dirty = true;
                 Outcome::None
             }
             Effect::BatteryPercentage(value) => {

@@ -95,6 +95,8 @@ struct ShaderProgram {
     frame_count_int: bool,
     bright: GLint,
     temp: GLint,
+    saturation: GLint,
+    contrast: GLint,
     /// `(nombre, ubicación, valor actual)` de cada `#pragma parameter`.
     params: Vec<(String, GLint, f32)>,
     a_pos: GLint,
@@ -136,9 +138,15 @@ pub struct Gpu {
     u_tex: GLint,
     u_effect: GLint,
     u_temp: GLint,
+    u_saturation: GLint,
+    u_contrast: GLint,
     u_bright: GLint,
     /// -1.0 = warm, 0.0 = neutral, 1.0 = cool.
     temp: f32,
+    /// Saturation boost `0.0..=0.6` (step/9*0.6) and contrast boost
+    /// `0.0..=0.2` (step/9*0.2); both 0 = neutral.
+    saturation: f32,
+    contrast: f32,
     /// Modo de escalado elegido en `Frontend` (1 = Aspect, el histórico).
     front_scaling: u8,
     /// Screen Effect: 0 None, 1 Line, 2 Grid.
@@ -495,7 +503,7 @@ impl Gpu {
             );
 
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
-            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uEffect;uniform float uTemp;uniform float uBright;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=c.bgr;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*warm-0.12*cool,1.0-0.05*abs(uTemp),1.0-0.18*warm+0.15*cool);rgb=rgb*max(tint,vec3(0.0));gl_FragColor=vec4(clamp(rgb*uBright,0.0,1.0),1.0);}\0";
+            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uEffect;uniform float uTemp;uniform float uSaturation;uniform float uContrast;uniform float uBright;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=c.bgr;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*warm-0.12*cool,1.0-0.05*abs(uTemp),1.0-0.18*warm+0.15*cool);rgb=rgb*max(tint,vec3(0.0));float luma=dot(rgb,vec3(0.2126,0.7152,0.0722));rgb=mix(vec3(luma),rgb,1.0+uSaturation);rgb=(rgb-0.5)*(1.0+uContrast)+0.5;gl_FragColor=vec4(clamp(rgb*uBright,0.0,1.0),1.0);}\0";
             let prog = make_prog(
                 gl_create_shader,
                 gl_shader_source,
@@ -515,6 +523,8 @@ impl Gpu {
             let u_bright_name = b"uBright\0";
             let u_phosphor_name = b"uPhosphor\0";
             let u_temp_name = b"uTemp\0";
+            let u_saturation_name = b"uSaturation\0";
+            let u_contrast_name = b"uContrast\0";
             let u_effect_name = b"uEffect\0";
             let a_pos = gl_get_attrib_location(prog, a_pos_name.as_ptr().cast());
             let a_uv = gl_get_attrib_location(prog, a_uv_name.as_ptr().cast());
@@ -522,6 +532,8 @@ impl Gpu {
             let u_bright = gl_get_uniform_location(prog, u_bright_name.as_ptr().cast());
             let u_phosphor = gl_get_uniform_location(prog, u_phosphor_name.as_ptr().cast());
             let u_temp = gl_get_uniform_location(prog, u_temp_name.as_ptr().cast());
+            let u_saturation = gl_get_uniform_location(prog, u_saturation_name.as_ptr().cast());
+            let u_contrast = gl_get_uniform_location(prog, u_contrast_name.as_ptr().cast());
             let u_effect = gl_get_uniform_location(prog, u_effect_name.as_ptr().cast());
             let mut vbo = 0u32;
             gl_gen_buffers(1, &mut vbo);
@@ -551,6 +563,8 @@ impl Gpu {
             gl_uniform1f(u_bright, 1.0);
             gl_uniform1f(u_phosphor, 0.0);
             gl_uniform1f(u_temp, 0.0);
+            gl_uniform1f(u_saturation, 0.0);
+            gl_uniform1f(u_contrast, 0.0);
             gl_uniform1f(u_effect, 0.0);
             gl_active_texture(GL_TEXTURE0);
             gl_bind_texture(GL_TEXTURE_2D, tex);
@@ -578,9 +592,13 @@ impl Gpu {
                 u_tex,
                 u_effect,
                 u_temp,
+                u_saturation,
+                u_contrast,
                 u_bright,
                 // no-op: clean shader, no color vars
                 temp: 0.0,
+                saturation: 0.0,
+                contrast: 0.0,
                 front_scaling: 1,
                 front_effect: 0,
                 vbo,
@@ -646,6 +664,14 @@ impl Gpu {
     /// 0..=100 soft colour grade; 50 is neutral. Mirrors the UI framebuffer tint.
     pub fn set_color_temperature(&mut self, percent: u8) {
         self.temp = (percent.min(100) as f32 - 50.0) / 50.0;
+    }
+
+    /// Saturation/contrast steps (0..=9, 0 = Off), stored as shader boosts
+    /// with the same tops as the launcher UI: saturation `step/9*0.6`,
+    /// contrast `step/9*0.2`.
+    pub fn set_saturation_contrast(&mut self, saturation: u8, contrast: u8) {
+        self.saturation = (saturation.min(9) as f32 / 9.0) * 0.6;
+        self.contrast = (contrast.min(9) as f32 / 9.0) * 0.2;
     }
 
     /// Opciones seguras de `Frontend` (Fase B). `smooth == false` y
@@ -768,6 +794,8 @@ impl Gpu {
                         frame_count_int: is_int_uniform(&source, "FrameCount"),
                         bright: uniform(self.gl_get_uniform_location, program, "uBright"),
                         temp: uniform(self.gl_get_uniform_location, program, "uTemp"),
+                        saturation: uniform(self.gl_get_uniform_location, program, "uSaturation"),
+                        contrast: uniform(self.gl_get_uniform_location, program, "uContrast"),
                         params,
                         a_pos,
                         a_uv,
@@ -1163,6 +1191,8 @@ impl Gpu {
             (self.gl_use_program)(self.prog);
             // OSD neutro: sin temperatura (negro puro preservado).
             (self.gl_uniform1f)(self.u_temp, 0.0);
+            (self.gl_uniform1f)(self.u_saturation, 0.0);
+            (self.gl_uniform1f)(self.u_contrast, 0.0);
             (self.gl_uniform1f)(self.u_effect, 0.0);
             (self.gl_active_texture)(GL_TEXTURE0);
             (self.gl_bind_texture)(GL_TEXTURE_2D, self.osd_tex);
@@ -1373,6 +1403,12 @@ impl Gpu {
                     if program.temp >= 0 {
                         (self.gl_uniform1f)(program.temp, self.temp);
                     }
+                    if program.saturation >= 0 {
+                        (self.gl_uniform1f)(program.saturation, self.saturation);
+                    }
+                    if program.contrast >= 0 {
+                        (self.gl_uniform1f)(program.contrast, self.contrast);
+                    }
                     for (_, location, value) in &program.params {
                         if *location >= 0 {
                             (self.gl_uniform1f)(*location, *value);
@@ -1422,10 +1458,14 @@ impl Gpu {
                 bind_fb(GL_FRAMEBUFFER, 0);
                 (self.gl_use_program)(self.prog);
                 (self.gl_uniform1f)(self.u_temp, self.temp);
+                (self.gl_uniform1f)(self.u_saturation, self.saturation);
+                (self.gl_uniform1f)(self.u_contrast, self.contrast);
                 chain.frame_count = chain.frame_count.wrapping_add(1);
             } else {
                 // Camino simple sin shaders: un solo pase al rectángulo destino.
                 (self.gl_uniform1f)(self.u_temp, self.temp);
+                (self.gl_uniform1f)(self.u_saturation, self.saturation);
+                (self.gl_uniform1f)(self.u_contrast, self.contrast);
                 (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
                 (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
                 (self.gl_buffer_data)(
@@ -1552,6 +1592,8 @@ impl Gpu {
             let _ = phosphor;
             (self.gl_uniform1f)(self.u_bright, brightness.clamp(0.0, 1.5));
             (self.gl_uniform1f)(self.u_temp, self.temp);
+            (self.gl_uniform1f)(self.u_saturation, self.saturation);
+            (self.gl_uniform1f)(self.u_contrast, self.contrast);
             (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
             let fw = self.w as f32;
             let fh = self.h as f32;
@@ -1944,6 +1986,8 @@ fn builtin_uniforms(source: &str, params: &[ShaderParam]) -> String {
         ("FrameCount", "float"),
         ("uBright", "float"),
         ("uTemp", "float"),
+        ("uSaturation", "float"),
+        ("uContrast", "float"),
     ] {
         if !has_word(source, name) {
             header.push_str(&format!("uniform {kind} {name};"));
