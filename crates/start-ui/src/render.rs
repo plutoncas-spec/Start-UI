@@ -4331,6 +4331,50 @@ fn draw_recent_screen(
         draw_game_position_counter(fb, text, card, state.recent_sel, recents.len());
     }
 }
+/// Gris apagado de las redes no conectadas en la pantalla Wi-Fi.
+const WIFI_NETWORK_IDLE_COLOR: Color = Color::rgb(0x9C, 0xA3, 0xAF);
+/// Relleno gris claro semitransparente de la franja de selección Wi-Fi y
+/// su alfa máxima; el borde superior lleva un velo blanco aún más tenue.
+const WIFI_STRIP_COLOR: Color = Color::rgb(0xC9, 0xCD, 0xD6);
+const WIFI_STRIP_ALPHA: u8 = 88;
+const WIFI_STRIP_RADIUS_PX: f32 = 12.0;
+
+/// Franja de selección translúcida tras la fila Wi-Fi seleccionada:
+/// rectángulo redondeado (radio 12) expandido 2 px sobre la fila, con
+/// cobertura anti-aliased SDF y un brillo superior suave. Solo se pinta
+/// tras una fila (~27k píxeles), coste despreciable a 60 FPS.
+fn draw_wifi_selection_strip(fb: &mut Framebuffer, row: Rect) {
+    let strip = Rect::new(row.x + 2, row.y - 2, row.w - 4, row.h + 4);
+    let x0 = (strip.x - 1).max(0);
+    let y0 = (strip.y - 1).max(0);
+    let x1 = (strip.right() + 1).min(fb.width() as i32);
+    let y1 = (strip.bottom() + 1).min(fb.height() as i32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let coverage = rounded_rect_coverage(x, y, strip, WIFI_STRIP_RADIUS_PX);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let alpha = (coverage * WIFI_STRIP_ALPHA as f32).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let idx = y as usize * fb.width() as usize + x as usize;
+            fb.pixels_mut()[idx] = WIFI_STRIP_COLOR.blend(Color(fb.pixels()[idx]), alpha).0;
+        }
+    }
+    // Brillo vítreo superior, recortado por el radio de las esquinas.
+    let highlight = Rect::new(
+        strip.x + WIFI_STRIP_RADIUS_PX as i32,
+        strip.y + 2,
+        strip.w - 2 * WIFI_STRIP_RADIUS_PX as i32,
+        2,
+    );
+    if highlight.w > 0 {
+        fb.fill_rect_alpha(highlight, Color::WHITE, 30);
+    }
+}
+
 fn draw_wifi_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -4340,6 +4384,53 @@ fn draw_wifi_screen(
 ) {
     let wifi = &state.wifi;
     let list = layout.list;
+    let on = state.wifi_intent;
+    let row_h = theme::GAME_ROW_HEIGHT;
+    let row_inset = theme::ROW_INSET;
+    let left_x = list.x + theme::ROW_TEXT_PAD;
+    let right_x = list.right() - theme::ROW_TEXT_PAD;
+
+    // Fila 0: interruptor On/Off, siempre visible.
+    let toggle_row = Rect::new(list.x, list.y, list.w, row_h - 2 * row_inset);
+    let toggle_selected = wifi.sel == 0;
+    if toggle_selected {
+        draw_wifi_selection_strip(fb, toggle_row);
+    }
+    let toggle_fg = if toggle_selected || on {
+        Color::WHITE
+    } else {
+        WIFI_NETWORK_IDLE_COLOR
+    };
+    let toggle_text_y = toggle_row.y + (toggle_row.h - text.line_height(TextStyle::List)) / 2;
+    draw_list_text(
+        fb,
+        text,
+        TextStyle::List,
+        left_x,
+        toggle_text_y,
+        (right_x - left_x - 80).max(40),
+        "Wi-Fi",
+        toggle_fg,
+        toggle_selected,
+        now,
+        state.marquee_started,
+        left_x,
+    );
+    let toggle_value = if on { "On" } else { "Off" };
+    let toggle_value_w = text.measure(TextStyle::Body, toggle_value);
+    text.draw(
+        fb,
+        TextStyle::Body,
+        right_x - toggle_value_w,
+        toggle_text_y,
+        toggle_value,
+        toggle_fg,
+    );
+
+    // Sin Wi-Fi encendido no hay lista debajo del interruptor.
+    if !on {
+        return;
+    }
 
     if wifi.networks.is_empty() {
         let msg = if wifi.scanning() {
@@ -4349,35 +4440,37 @@ fn draw_wifi_screen(
         } else {
             wifi.status.as_str()
         };
+        let below_top = list.y + row_h;
         text.draw_centered(
             fb,
             TextStyle::Body,
             layout.width / 2,
-            list.y + (list.h - text.line_height(TextStyle::List)) / 2,
+            below_top + (list.bottom() - below_top - text.line_height(TextStyle::List)) / 2,
             msg,
             theme::MUTED,
         );
         return;
     }
 
-    // Misma geometría que Games: list_rect, GAME_ROW_HEIGHT, game_rows y margen inferior.
-    let end = (wifi.scroll + layout.game_rows).min(wifi.networks.len());
+    // Lista de redes bajo el interruptor: misma geometría que Games menos
+    // la fila del interruptor. Conectada en blanco puro; el resto, gris
+    // apagado. Sin morado en ningún texto de la lista.
+    let visible_rows = (layout.game_rows - 1).max(1);
+    let end = (wifi.scroll + visible_rows).min(wifi.networks.len());
     for (vis, i) in (wifi.scroll..end).enumerate() {
         let net = &wifi.networks[i];
-        let y = list.y + vis as i32 * theme::GAME_ROW_HEIGHT;
-        let row = Rect::new(
-            list.x,
-            y,
-            list.w,
-            theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET,
-        );
-        let selected = i == wifi.sel;
-        // Misma regla que el Menu: foco blanco; sin foco, la red conectada
-        // usa el violeta global y las demás el gris estándar.
-        let fg = theme::focus_color(selected, net.connected);
+        let y = list.y + row_h + vis as i32 * row_h;
+        let row = Rect::new(list.x, y, list.w, row_h - 2 * row_inset);
+        let selected = wifi.sel == i + 1;
+        if selected {
+            draw_wifi_selection_strip(fb, row);
+        }
+        let fg = if net.connected {
+            Color::WHITE
+        } else {
+            WIFI_NETWORK_IDLE_COLOR
+        };
         let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
-        let left_x = row.x + theme::ROW_TEXT_PAD;
-        let right_x = row.right() - theme::ROW_TEXT_PAD;
 
         let mut right = StackBuf::<32>::new();
         if net.connected {
@@ -4400,8 +4493,6 @@ fn draw_wifi_screen(
         let content_x = if net.secured && !net.connected {
             let lock_w = icon_box();
             let lock_x = (right_draw_x - 8 - lock_w - icon_outline()).max(left_x + 40);
-            // Misma altura que Start.ttf, escalado entero y el color, sombra
-            // interior y contorno de la fila (con o sin foco).
             draw_icon_24_styled(
                 fb,
                 lock_x,
@@ -8474,12 +8565,13 @@ mod tests {
     }
 
     #[test]
-    fn wifi_list_focus_wins_over_connected_purple() {
+    fn wifi_list_connected_is_white_others_are_grey_with_selection_strip() {
         let text = TextRenderer::embedded().unwrap();
         let catalog = Catalog::default();
         let layout = Layout::new(720, 480);
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Wifi;
+        state.wifi_intent = true;
         state.wifi.networks = vec![
             start_core::WifiNetwork {
                 ssid: "Home".into(),
@@ -8494,33 +8586,65 @@ mod tests {
                 connected: false,
             },
         ];
-        state.wifi.sel = 0;
-
-        let mut fb = Framebuffer::new(720, 480);
-        fb.clear(Color::BLACK);
-        draw(&mut fb, &text, &state, &catalog, &layout);
-        let name_w = text.measure(TextStyle::Body, "Home");
-        let left = layout.list.x + theme::ROW_TEXT_PAD;
+        let grey = Color::rgb(0x9C, 0xA3, 0xAF);
         let row_h = theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET;
-        let text_y = layout.list.y + (row_h - text.line_height(TextStyle::List)) / 2;
-        let has_color = |fb: &Framebuffer, color: Color| {
+        let text_y = |row_index: i32| {
+            layout.list.y
+                + row_index * theme::GAME_ROW_HEIGHT
+                + (row_h - text.line_height(TextStyle::List)) / 2
+        };
+        let has_color = |fb: &Framebuffer, row_index: i32, label: &str, color: Color| {
+            let name_w = text.measure(TextStyle::List, label);
+            let left = layout.list.x + theme::ROW_TEXT_PAD;
             (left..left + name_w).any(|x| {
-                (text_y..text_y + text.line_height(TextStyle::Body))
+                (text_y(row_index)..text_y(row_index) + text.line_height(TextStyle::List))
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0)
             })
         };
+
+        // Guest seleccionada (fila 2 = interruptor + red 1): Home conectada
+        // sigue en blanco puro sin foco, Guest no conectada en gris, y
+        // ningún píxel morado en ninguna de las dos.
+        state.wifi.sel = 2;
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
         assert!(
-            has_color(&fb, Color::WHITE),
-            "focused connected SSID is white"
+            has_color(&fb, 1, "Home", Color::WHITE),
+            "idle connected SSID is pure white"
+        );
+        assert!(
+            has_color(&fb, 2, "Guest", grey),
+            "unconnected SSID is muted grey"
+        );
+        assert!(
+            !has_color(&fb, 1, "Home", theme::ACTIVE) && !has_color(&fb, 2, "Guest", theme::ACTIVE),
+            "no purple highlight anywhere in the network list"
+        );
+        // Franja translúcida tras la fila seleccionada: a la izquierda del
+        // texto se compone el gris claro (alfa 88) sobre el fondo negro.
+        let strip_y = text_y(2) + text.line_height(TextStyle::List) / 2;
+        assert_eq!(
+            fb.pixels()[(strip_y * 720 + layout.list.x + 3) as usize],
+            Color::rgb(69, 71, 74).0,
+            "selection strip fills behind the selected row"
         );
 
-        state.wifi.sel = 1;
-        let mut idle_fb = Framebuffer::new(720, 480);
-        idle_fb.clear(Color::BLACK);
-        draw(&mut idle_fb, &text, &state, &catalog, &layout);
+        // Con el interruptor seleccionado (fila 0) la franja va tras él y
+        // la lista sigue visible debajo.
+        state.wifi.sel = 0;
+        let mut toggle_fb = Framebuffer::new(720, 480);
+        toggle_fb.clear(Color::BLACK);
+        draw(&mut toggle_fb, &text, &state, &catalog, &layout);
+        let toggle_strip_y = text_y(0) + text.line_height(TextStyle::List) / 2;
+        assert_eq!(
+            toggle_fb.pixels()[(toggle_strip_y * 720 + layout.list.x + 3) as usize],
+            Color::rgb(69, 71, 74).0,
+            "selection strip also covers the On/Off row"
+        );
         assert!(
-            has_color(&idle_fb, theme::ACTIVE),
-            "idle connected SSID is purple"
+            has_color(&toggle_fb, 1, "Home", Color::WHITE),
+            "connected network stays white below the toggle"
         );
     }
 
@@ -8537,34 +8661,41 @@ mod tests {
             secured: true,
             connected: false,
         }];
-        state.wifi.sel = 0;
+        state.wifi_intent = true;
+        state.wifi.sel = 1;
 
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
 
         let row_h = theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET;
-        let text_y = layout.list.y + (row_h - text.line_height(TextStyle::Body)) / 2;
+        let text_y = layout.list.y
+            + theme::GAME_ROW_HEIGHT
+            + (row_h - text.line_height(TextStyle::List)) / 2;
         let left_x = layout.list.x + theme::ROW_TEXT_PAD;
         let right_x = layout.list.x + layout.list.w - theme::ROW_TEXT_PAD;
         let pct = " 80%";
         let right_draw_x = right_x - text.measure(TextStyle::Body, pct);
         let lock_w = icon_box();
         let lock_x = right_draw_x - 8 - lock_w - icon_outline();
-        let icon_y = text_y + (text.line_height(TextStyle::Body) - lock_w) / 2;
+        let icon_y = text_y + (text.line_height(TextStyle::List) - lock_w) / 2;
         let px = |x: i32, y: i32| Color(fb.pixels()[(y * 720 + x) as usize]);
 
-        // Interior ink of ICON_LOCK_24 at (4,10), with the focused fill.
+        // Interior ink of ICON_LOCK_24 at (4,10), with the idle grey fill
+        // of an unconnected network.
         assert_ne!(ICON_LOCK_24[10] & (1u32 << (23 - 4)), 0);
-        assert_eq!(px(lock_x + 4, icon_y + 10), Color::WHITE);
-        // The old "LOCK" label is gone: no ink between the SSID and the glyph.
+        assert_eq!(px(lock_x + 4, icon_y + 10), WIFI_NETWORK_IDLE_COLOR);
+        // The old "LOCK" label is gone: between the SSID and the glyph only
+        // the translucent selection strip shows, with no text ink.
         let name_end = left_x + text.measure(TextStyle::List, "Home");
         assert!((name_end + 8..lock_x - 4).all(|x| {
-            (text_y..text_y + text.line_height(TextStyle::List)).all(|y| px(x, y) == Color::BLACK)
+            (text_y..text_y + text.line_height(TextStyle::List))
+                .all(|y| px(x, y) == Color::rgb(69, 71, 74))
         }));
-        // The signal percentage is still drawn at the right edge.
+        // The signal percentage is still drawn at the right edge, in grey.
         assert!((right_draw_x..right_x).any(|x| {
-            (text_y..text_y + text.line_height(TextStyle::Body)).any(|y| px(x, y) == Color::WHITE)
+            (text_y..text_y + text.line_height(TextStyle::Body))
+                .any(|y| px(x, y) == WIFI_NETWORK_IDLE_COLOR)
         }));
     }
 

@@ -1159,7 +1159,12 @@ impl Session {
             // El menú principal ya no usa marquee: dibuja el nombre de la celda
             // enfocada centrado bajo la cabecera, con `draw_plain`.
             Route::Wifi => {
-                let net = self.state.wifi.networks.get(self.state.wifi.sel)?;
+                // `sel` 0 = interruptor; las redes empiezan en la fila 1.
+                let net = self
+                    .state
+                    .wifi
+                    .networks
+                    .get(self.state.wifi.sel.checked_sub(1)?)?;
                 let left_x = self.layout.list.x + pad;
                 let right_x = self.layout.list.right() - pad;
                 let status = if net.connected {
@@ -1249,7 +1254,7 @@ impl Session {
                     } else {
                         String::new()
                     };
-                    if self.state.wifi.sel >= self.state.wifi.networks.len() {
+                    if self.state.wifi.sel > self.state.wifi.networks.len() {
                         self.state.wifi.sel = 0;
                         self.state.wifi.scroll = 0;
                     }
@@ -1580,6 +1585,11 @@ impl Session {
             }
             Effect::Wifi(on) => {
                 self.apply_wifi(on);
+                // Encender desde la propia pantalla Wi-Fi lanza el escaneo
+                // para poblar la lista bajo el interruptor.
+                if on && self.state.route == Route::Wifi {
+                    self.wifi_scan();
+                }
                 Outcome::None
             }
             Effect::Bluetooth(on) => {
@@ -1830,7 +1840,14 @@ impl Session {
             self.wifi_connect_with_password();
             return;
         }
-        let Some(net) = self.state.wifi.networks.get(self.state.wifi.sel).cloned() else {
+        let Some(net) = self
+            .state
+            .wifi
+            .sel
+            .checked_sub(1)
+            .and_then(|index| self.state.wifi.networks.get(index))
+            .cloned()
+        else {
             return;
         };
         self.state.wifi.ssid = net.ssid.clone();

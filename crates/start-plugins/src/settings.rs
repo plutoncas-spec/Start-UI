@@ -60,7 +60,9 @@ impl Module for SettingsModule {
                 Effect::None
             }
             Action::Left => match self.sel {
-                WIFI => Effect::Wifi(false),
+                // La fila Wi-Fi no alterna el radio: Izquierda no hace nada
+                // y Derecha/A entran en su pantalla (hay interruptor allí).
+                WIFI => Effect::None,
                 BRIGHTNESS => Effect::Brightness(ctx.state.status.brightness.saturating_sub(1)),
                 COLOR_TEMPERATURE => {
                     Effect::ColorTemperature(ctx.state.status.color_temperature.saturating_sub(5))
@@ -71,7 +73,7 @@ impl Module for SettingsModule {
                 _ => Effect::None,
             },
             Action::Right => match self.sel {
-                WIFI => Effect::Wifi(true),
+                WIFI => Effect::Route(Route::Wifi),
                 BRIGHTNESS => Effect::Brightness((ctx.state.status.brightness + 1).min(10)),
                 COLOR_TEMPERATURE => {
                     Effect::ColorTemperature((ctx.state.status.color_temperature + 5).min(100))
@@ -97,8 +99,8 @@ impl Module for SettingsModule {
             let mut value = StackBuf::<128>::new();
             let value: &str = match index {
                 WIFI => match ctx.state.status.wifi {
-                    Some(true) => "online",
-                    _ => "offline",
+                    Some(true) => "Online >",
+                    _ => "Offline >",
                 },
                 BRIGHTNESS => {
                     let _ = write!(value, "{}/10", ctx.state.status.brightness);
@@ -143,17 +145,17 @@ impl Module for SettingsModule {
                 _ => "",
             };
             let selected = index == self.sel;
-            let active = index == WIFI && matches!(ctx.state.status.wifi, Some(true));
-            // Misma regla que el Menu: foco blanco; sin foco, Wi-Fi ON violeta
-            // y el resto gris estándar.
+            // Sin morado en ninguna fila: foco blanco, resto gris neutro.
+            let active = false;
             draw_label(fb, text, area, y, label, selected, active);
             let color = theme::focus_color(selected, active);
-            // Wi-Fi, Brightness, Color Temperature, Saturation, Contrast y
-            // Volume se ajustan con Izquierda/Derecha; Clock es un salto de
-            // pantalla, no un valor ajustable.
+            // Brightness, Color Temperature, Saturation, Contrast y Volume
+            // se ajustan con Izquierda/Derecha; Wi-Fi se muestra como valor
+            // plano `Online >`/`Offline >` que entra a su pantalla con
+            // A/Derecha, y Clock es un salto de pantalla.
             if matches!(
                 index,
-                WIFI | BRIGHTNESS | COLOR_TEMPERATURE | SATURATION | CONTRAST | VOLUME
+                BRIGHTNESS | COLOR_TEMPERATURE | SATURATION | CONTRAST | VOLUME
             ) {
                 draw_adjustable_value(fb, text, area, y, value, color, selected);
             } else {
@@ -226,17 +228,17 @@ mod tests {
             (first_y..first_y + text.line_height(TextStyle::Body))
                 .any(|y| px(x, y) == theme::SELECTED.0)
         }));
-        let online_w = text.measure(TextStyle::Body, "online");
+        let value_w = text.measure(TextStyle::Body, "Offline >");
         let value_right = area.right() - 8;
         let has_value_color = |fb: &Framebuffer, color: Color| {
-            (value_right - online_w..value_right).any(|x| {
+            (value_right - value_w..value_right).any(|x| {
                 (first_y..first_y + text.line_height(TextStyle::Body))
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0)
             })
         };
         assert!(
             has_value_color(&fb, Color::WHITE),
-            "the focused Wi-Fi row is pure white even when ON"
+            "the focused Wi-Fi row is pure white"
         );
 
         let mut module = SettingsModule::new();
@@ -245,8 +247,12 @@ mod tests {
         idle_fb.clear(Color::BLACK);
         module.draw(&ctx(&state, &catalog, &paths), &mut idle_fb, &text, area);
         assert!(
-            has_value_color(&idle_fb, theme::ACTIVE),
-            "unfocused Wi-Fi ON uses the global active colour"
+            has_value_color(&idle_fb, theme::MUTED),
+            "unfocused Wi-Fi value is neutral grey, never purple"
+        );
+        assert!(
+            !has_value_color(&idle_fb, theme::ACTIVE),
+            "no purple highlight may appear on the Wi-Fi row"
         );
         assert_eq!(text.line_height(TextStyle::Body), 16);
         assert!(
@@ -321,13 +327,15 @@ mod tests {
         state.status.volume = 10;
         let mut module = SettingsModule::new();
 
+        // La fila Wi-Fi nunca alterna el radio con la cruceta: Izquierda no
+        // hace nada y Derecha entra en su pantalla, igual que `A`.
         assert_eq!(
             module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
-            Effect::Wifi(false)
+            Effect::None
         );
         assert_eq!(
             module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
-            Effect::Wifi(true)
+            Effect::Route(Route::Wifi)
         );
         assert_eq!(
             module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),

@@ -506,6 +506,7 @@ pub struct WifiInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WifiUiState {
     pub networks: Vec<WifiNetwork>,
+    /// Fila seleccionada: 0 = interruptor On/Off; `n > 0` = red `n - 1`.
     pub sel: usize,
     pub scroll: usize,
     pub job: WifiJobState,
@@ -1820,20 +1821,29 @@ impl AppState {
     }
 
     fn handle_wifi(&mut self, action: Action) -> Effect {
-        let count = self.wifi.networks.len();
+        // Fila 0: interruptor On/Off. Filas 1..: redes escaneadas.
+        let rows = self.wifi.networks.len() + 1;
         match action {
             Action::Up => {
-                self.move_wifi(-1, count);
+                self.move_wifi(-1, rows);
                 Effect::None
             }
             Action::Down => {
-                self.move_wifi(1, count);
+                self.move_wifi(1, rows);
                 Effect::None
             }
             Action::Back => Effect::Back,
             Action::Menu | Action::Start => Effect::None,
             Action::X => Effect::WifiScan,
-            Action::Confirm => Effect::WifiConnect,
+            Action::Confirm | Action::Left | Action::Right => {
+                if self.wifi.sel == 0 {
+                    Effect::Wifi(!self.wifi_intent)
+                } else if action == Action::Confirm {
+                    Effect::WifiConnect
+                } else {
+                    Effect::None
+                }
+            }
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -2116,13 +2126,17 @@ impl AppState {
             self.allgame_scroll = scroll_to(self.allgame_sel, self.allgame_scroll, game_rows);
         }
 
+        // `wifi.sel` 0 = interruptor On/Off; 1..=count = redes.
         let wifi_count = self.wifi.networks.len();
-        if wifi_count == 0 {
-            self.wifi.sel = 0;
-            self.wifi.scroll = 0;
+        let visible_network_rows = game_rows.max(1).saturating_sub(1).max(1);
+        self.wifi.sel = self.wifi.sel.min(wifi_count);
+        if self.wifi.sel == 0 {
+            self.wifi.scroll = self
+                .wifi
+                .scroll
+                .min(wifi_count.saturating_sub(visible_network_rows));
         } else {
-            self.wifi.sel = self.wifi.sel.min(wifi_count - 1);
-            self.wifi.scroll = scroll_to(self.wifi.sel, self.wifi.scroll, game_rows.max(1));
+            self.wifi.scroll = scroll_to(self.wifi.sel - 1, self.wifi.scroll, visible_network_rows);
         }
         self.wifi.osk_row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1);
         self.wifi.osk_col = self.wifi.osk_col.min(WIFI_OSK_COLS - 1);
@@ -2200,8 +2214,18 @@ impl AppState {
             return;
         }
         self.wifi.sel = wrap(self.wifi.sel, delta, count);
-        let rows = self.game_page.max(1);
-        self.wifi.scroll = scroll_to(self.wifi.sel, self.wifi.scroll, rows);
+        // `scroll` indexa solo redes; la fila 0 es el interruptor fijo.
+        let visible_network_rows = self.game_page.max(1).saturating_sub(1).max(1);
+        if self.wifi.sel == 0 {
+            self.wifi.scroll = self.wifi.scroll.min(
+                self.wifi
+                    .networks
+                    .len()
+                    .saturating_sub(visible_network_rows),
+            );
+        } else {
+            self.wifi.scroll = scroll_to(self.wifi.sel - 1, self.wifi.scroll, visible_network_rows);
+        }
     }
 
     pub fn wifi_key_at(&self) -> WifiOskKey {
@@ -3318,6 +3342,55 @@ name = "Pokemon"
         let meta = state.game_meta("GBA", &rom).expect("meta");
         assert_eq!(meta.play_seconds, 120);
         assert_eq!(meta.core.as_deref(), Some("mgba"));
+    }
+
+    #[test]
+    fn wifi_screen_first_row_toggles_and_network_rows_connect() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::Wifi;
+        state.wifi_intent = false;
+        state.wifi.networks = vec![
+            WifiNetwork {
+                ssid: "Home".into(),
+                signal: 80,
+                secured: true,
+                connected: true,
+            },
+            WifiNetwork {
+                ssid: "Guest".into(),
+                signal: 50,
+                secured: false,
+                connected: false,
+            },
+        ];
+        assert_eq!(state.wifi.sel, 0, "la selección arranca en el interruptor");
+
+        // A, Izquierda y Derecha alternan el interruptor en la fila 0.
+        for action in [Action::Confirm, Action::Left, Action::Right] {
+            assert_eq!(
+                state.handle(action, &catalog, now),
+                Effect::Wifi(true),
+                "{action:?} must toggle Wi-Fi on"
+            );
+        }
+
+        // Abajo se mueve a la primera red; A conecta (no alterna el radio).
+        assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
+        assert_eq!(state.wifi.sel, 1);
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::WifiConnect
+        );
+        assert_eq!(state.handle(Action::Left, &catalog, now), Effect::None);
+
+        // Abajo otra vez: segunda red; arriba vuelve y el wrap pasa por el
+        // interruptor sin salir de la pantalla.
+        assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
+        assert_eq!(state.wifi.sel, 2);
+        assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
+        assert_eq!(state.wifi.sel, 0);
     }
 
     #[test]
