@@ -73,6 +73,11 @@ pub struct Session {
     pub cover_cache: CoverCache,
     /// Última selección buscada en `.media`; evita `read_dir` en cada frame.
     cover_lookup_key: Option<(Route, usize, usize, usize)>,
+    /// Última pantalla/contexto ya volcado a `navigation.toml`.
+    last_saved_navigation: Navigation,
+    /// Desde cuándo `navigation()` difiere de lo guardado (debounce 500 ms
+    /// para no escribir en cada desplazamiento de selección).
+    navigation_change_since: Option<Instant>,
     /// Cadencia explícita del marquee (30 FPS) cuando el texto no cabe.
     next_marquee_paint: Option<Instant>,
     pub state: AppState,
@@ -228,6 +233,7 @@ impl Session {
                 screen_timeout: ScreenTimeout::OneMin,
                 wallpaper: None,
                 boot_splash: true,
+                pinned_screen: None,
             }
         };
         // The switch follows the persisted intent, not the lagging probe.
@@ -247,6 +253,14 @@ impl Session {
             );
             state.restore(nav, &catalog);
         }
+        // La pantalla fijada (`Pin`) se restaura desde `settings.toml`,
+        // validada contra las listas ya cargadas en este arranque.
+        state.pinned_route = settings.pinned_screen.filter(|route| match route {
+            Route::Favorites => !state.favorite_games.is_empty(),
+            Route::RecentGames => !state.recent_games.is_empty(),
+            Route::Systems | Route::Games | Route::AllGames => true,
+            _ => false,
+        });
         state.apply_customize_settings(
             settings.battery_percentage,
             settings.clock,
@@ -286,6 +300,10 @@ impl Session {
         };
         let cover_cache = CoverCache::none().with_disk_cache_dir(cover_cache_dir);
         let cover_lookup_key = None;
+        // Foto inicial ya persistida/restaurada: el debounce de `tick` solo
+        // escribe cuando la posición visible cambie de verdad.
+        let last_saved_navigation = state.navigation();
+        let navigation_change_since = None;
         let next_marquee_paint = None;
         let mut modules = Registry::new();
         modules.register(Box::new(SettingsModule::new()));
@@ -309,6 +327,8 @@ impl Session {
             backdrops,
             cover_cache,
             cover_lookup_key,
+            last_saved_navigation,
+            navigation_change_since,
             next_marquee_paint,
             state,
             modules,
@@ -861,6 +881,11 @@ impl Session {
         if self.select_held && button == Button::Y && AppState::is_carousel_route(self.state.route)
         {
             self.state.toggle_pin_current(now);
+            // Persistencia inmediata y atómica (`tmp` + `sync_all` +
+            // `rename` en `atomic_write_toml`): el pin nunca se pierde al
+            // apagar o reiniciar, aunque se corte la corriente acto seguido.
+            self.settings.pinned_screen = self.state.pinned_route;
+            self.save_settings();
             self.state.dirty = true;
             return Outcome::None;
         }
@@ -969,6 +994,7 @@ impl Session {
         }
         self.state.screen_timeout = self.settings.screen_timeout;
         self.state.boot_splash = self.settings.boot_splash;
+        self.state.pinned_route = self.settings.pinned_screen;
         self.state.wifi_intent = self.settings.wifi;
         self.state.status = self.hal.snapshot();
         // Neither value comes from the HAL: temperature is a renderer grade,
@@ -997,6 +1023,24 @@ impl Session {
         // entrada (o el siguiente cambio de estado) y se percibía retraso.
         if self.cover_cache.poll() {
             self.state.dirty = true;
+        }
+        // Última pantalla con debounce de 500 ms: al cambiar de selección
+        // no se escribe en cada pulsación, pero si el usuario se queda en
+        // la nueva pantalla (o apaga justo después, ver `save_before_power`)
+        // su posición queda guardada para el siguiente arranque.
+        let nav = self.state.navigation();
+        if nav != self.last_saved_navigation {
+            match self.navigation_change_since {
+                None => self.navigation_change_since = Some(now),
+                Some(since)
+                    if now.saturating_duration_since(since) >= Duration::from_millis(500) =>
+                {
+                    self.save_navigation(&nav);
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.navigation_change_since = None;
         }
         // El icono de Pin se apaga a los 3 s aunque el pin siga activo.
         if self
@@ -1435,7 +1479,7 @@ impl Session {
     /// bypass modules and the navigation state machine entirely.
     fn apply_effect(&mut self, effect: Effect, now: Instant) -> Outcome {
         if matches!(effect, Effect::Launch) {
-            let _ = self.state.navigation().save(&self.paths.userdata);
+            self.save_navigation_now();
         }
 
         match effect {
@@ -1463,7 +1507,7 @@ impl Session {
                     }
                     self.wifi_scan();
                 }
-                let _ = self.state.navigation().save(&self.paths.userdata);
+                self.save_navigation_now();
                 self.state.dirty = true;
                 Outcome::None
             }
@@ -1926,6 +1970,32 @@ impl Session {
         if let Err(error) = self.settings.save(&self.paths.userdata) {
             log::warn!("cannot persist settings: {error}");
         }
+    }
+
+    /// Vuelca una posición de navegación (escritura atómica en
+    /// `navigation.toml`) y la recuerda como última guardada.
+    fn save_navigation(&mut self, nav: &Navigation) {
+        if let Err(error) = nav.save(&self.paths.userdata) {
+            log::warn!("cannot persist navigation: {error}");
+        } else {
+            self.last_saved_navigation = *nav;
+            self.navigation_change_since = None;
+        }
+    }
+
+    /// Guarda ya la pantalla/contexto actuales, sin esperar al debounce.
+    fn save_navigation_now(&mut self) {
+        let nav = self.state.navigation();
+        self.save_navigation(&nav);
+    }
+
+    /// Volcado garantizado antes de apagar/reiniciar: última pantalla con
+    /// su contexto y la pantalla fijada, ambos de forma atómica (el
+    /// `sync` final lo hace `system::perform` antes de cortar).
+    pub fn save_before_power(&mut self) {
+        self.settings.pinned_screen = self.state.pinned_route;
+        self.save_navigation_now();
+        self.save_settings();
     }
 
     fn selected_carousel_game(&self) -> Option<RecentGame> {
@@ -2841,6 +2911,43 @@ mod tests {
         settle_wifi(&mut session, now);
         assert_eq!(session.state.status.wifi, Some(true));
         assert!(UserSettings::load(&session.paths.userdata).unwrap().wifi);
+    }
+
+    #[test]
+    fn pinned_screen_persists_immediately_and_reloads_on_boot() {
+        let (dir, mut session) = session();
+        let now = Instant::now();
+        assert_eq!(session.state.route, Route::Systems);
+
+        session.select_held = true;
+        session.dispatch_press(Button::Y, now);
+        assert_eq!(session.state.pinned_route, Some(Route::Systems));
+        assert_eq!(
+            UserSettings::load(&session.paths.userdata)
+                .unwrap()
+                .pinned_screen,
+            Some(Route::Systems),
+            "el pin debe estar en disco al instante, sin esperar a apagar"
+        );
+
+        // Un arranque nuevo con el mismo userdata lo recupera, y Splash
+        // (activado por defecto) aterriza en la última pantalla, no en el pin.
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let mut booted = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(MockHal::new()),
+            "test",
+        );
+        assert_eq!(booted.state.pinned_route, Some(Route::Systems));
+        booted.apply_startup_screen();
+        assert_eq!(booted.state.route, Route::Splash);
+        assert_eq!(booted.state.splash_destination, Route::Systems);
+        assert_eq!(booted.state.pinned_route, Some(Route::Systems));
     }
 
     #[test]

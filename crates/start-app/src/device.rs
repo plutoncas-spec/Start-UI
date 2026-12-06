@@ -399,6 +399,9 @@ fn run_power_action(
         "{} selected; blacking the framebuffer and acting",
         action.as_str()
     );
+    // Antes de cortar: última pantalla/contexto y pin a disco (atómico);
+    // `system::perform` hace el `sync` final antes de reiniciar/apagar.
+    session.save_before_power();
     session.fb.clear(Color::BLACK);
     if let Err(error) = present(gpu, presenter, &session.fb) {
         log::warn!(

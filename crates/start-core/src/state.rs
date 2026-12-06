@@ -524,14 +524,22 @@ impl WifiUiState {
     }
 }
 
-/// Position saved before a launch so Start-UI can restore the exact screen and
-/// game after the native player exits.
+/// Última pantalla del usuario y su contexto básico, persistida para
+/// restaurarla siempre al arrancar (haya o no pantalla fijada). Los
+/// archivos antiguos solo traen `route`/`system_sel`/`game_sel`: el resto
+/// cae a cero por `#[serde(default)]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Navigation {
     pub route: Route,
     pub system_sel: usize,
     pub game_sel: usize,
+    /// Índice en `AllGames`.
+    pub allgame_sel: usize,
+    /// Índice en `Favorites`.
+    pub favorite_sel: usize,
+    /// Índice en `RecentGames`.
+    pub recent_sel: usize,
 }
 
 impl Navigation {
@@ -796,16 +804,15 @@ impl AppState {
         self.clock = clock;
         self.screen_timeout = screen_timeout;
         self.boot_splash = boot_splash;
-        self.reset_to_systems();
+        // Sin reset de navegación: al arrancar debe sobrevivir la última
+        // pantalla restaurada (ver `restore`), no volver siempre a Systems.
     }
 
-    /// Vista principal configurada a la que debe llevar Splash: la ruta
-    /// restaurada como nivel principal o, si el usuario fijó Recents con
-    /// pin y hay recientes, `RecentGames`. Nunca `Splash` ni una pestaña vacía.
+    /// Vista a la que debe llevar Splash: siempre la última pantalla del
+    /// usuario (la restaurada al arrancar), haya o no pantalla fijada.
+    /// El pin no impone destino aquí; solo se vuelve a él con su atajo
+    /// (`L1`/`R1`). Nunca `Splash` ni una pestaña vacía.
     fn splash_home_route(&self) -> Route {
-        if self.pinned_route == Some(Route::RecentGames) && !self.recent_games.is_empty() {
-            return Route::RecentGames;
-        }
         let route = match self.route {
             Route::Systems
             | Route::Games
@@ -1314,32 +1321,42 @@ impl AppState {
         (wrap.games, wrap.game_stats)
     }
 
-    /// Position to persist. Settings is never restored directly: it falls back
-    /// to the screen that opened it.
+    /// Última pantalla a persistir, con su contexto básico. Las rutas
+    /// principales del carrusel se guardan tal cual; las transitorias
+    /// (`Splash`, `Menu`, `Settings` y demás subpantallas/modales) guardan
+    /// la pantalla principal de origen (`settings_return` normalizado a
+    /// una ruta del carrusel, o `Systems`), para que al reiniciar siempre
+    /// se restaure la última pantalla real del usuario.
     pub fn navigation(&self) -> Navigation {
+        let origin = match self.route {
+            Route::Systems
+            | Route::Games
+            | Route::AllGames
+            | Route::Favorites
+            | Route::RecentGames => self.route,
+            _ => self.settings_return,
+        };
+        let route = match origin {
+            Route::Systems
+            | Route::Games
+            | Route::AllGames
+            | Route::Favorites
+            | Route::RecentGames => origin,
+            _ => Route::Systems,
+        };
         Navigation {
-            route: if matches!(
-                self.route,
-                Route::Splash
-                    | Route::Settings
-                    | Route::About
-                    | Route::Clock
-                    | Route::RecentGames
-                    | Route::AllGames
-                    | Route::Customize
-                    | Route::Wifi
-                    | Route::WifiPassword
-            ) {
-                self.settings_return
-            } else {
-                self.route
-            },
+            route,
             system_sel: self.system_sel,
             game_sel: self.game_sel,
+            allgame_sel: self.allgame_sel,
+            favorite_sel: self.favorite_sel,
+            recent_sel: self.recent_sel,
         }
     }
 
-    /// Apply a saved position, clamping it to the catalog discovered on boot.
+    /// Aplica la última pantalla persistida, siempre (haya pin o no),
+    /// clampando cada índice a lo que exista al arrancar. Una pestaña
+    /// guardada que ya no existe (vacía) cae a `Systems`.
     pub fn restore(&mut self, nav: Navigation, catalog: &Catalog) {
         self.system_sel = nav.system_sel.min(catalog.systems.len().saturating_sub(1));
         let games = catalog.game_count(self.system_sel);
@@ -1348,12 +1365,33 @@ impl AppState {
         } else {
             nav.game_sel.min(games - 1)
         };
+        let total_games = catalog.total_games();
+        self.allgame_sel = if total_games == 0 {
+            0
+        } else {
+            nav.allgame_sel.min(total_games - 1)
+        };
+        self.favorite_sel = if self.favorite_games.is_empty() {
+            0
+        } else {
+            nav.favorite_sel.min(self.favorite_games.len() - 1)
+        };
+        self.recent_sel = if self.recent_games.is_empty() {
+            0
+        } else {
+            nav.recent_sel.min(self.recent_games.len() - 1)
+        };
         self.system_scroll = 0;
         self.game_scroll = 0;
-        self.route = if nav.route == Route::Games && games > 0 {
-            Route::Games
-        } else {
-            Route::Systems
+        self.allgame_scroll = 0;
+        self.favorite_scroll = 0;
+        self.recent_scroll = 0;
+        self.route = match nav.route {
+            Route::Games if games > 0 => Route::Games,
+            Route::AllGames if total_games > 0 => Route::AllGames,
+            Route::Favorites if !self.favorite_games.is_empty() => Route::Favorites,
+            Route::RecentGames if !self.recent_games.is_empty() => Route::RecentGames,
+            _ => Route::Systems,
         };
         self.settings_return = self.route;
         self.overlay = Overlay::None;
@@ -2854,7 +2892,7 @@ mod tests {
     }
 
     #[test]
-    fn applying_customize_settings_always_starts_on_systems() {
+    fn applying_customize_settings_preserves_the_current_screen() {
         let mut state = AppState::new(PlatformSnapshot::mock());
         state.route = Route::AllGames;
         state.allgame_sel = 5;
@@ -2872,10 +2910,11 @@ mod tests {
             ScreenTimeout::FiveMin,
             false,
         );
-        assert_eq!(state.route, Route::Systems);
-        assert!(state.nav_stack.is_empty());
-        assert_eq!(state.allgame_sel, 0);
-        assert_eq!(state.allgame_scroll, 0);
+        // Sin reset: la última pantalla restaurada sobrevive a las prefs,
+        // para poder abrir siempre donde estaba el usuario al apagar.
+        assert_eq!(state.route, Route::AllGames);
+        assert_eq!(state.allgame_sel, 5);
+        assert_eq!(state.allgame_scroll, 3);
         assert_eq!(state.battery_percentage, BatteryPercentage::Shown);
         assert_eq!(state.clock, ClockVisibility::Hidden);
         assert_eq!(state.screen_timeout, ScreenTimeout::FiveMin);
@@ -2912,10 +2951,13 @@ mod tests {
     }
 
     #[test]
-    fn splash_destination_honours_a_pinned_recents_tab() {
+    fn splash_destination_is_the_restored_screen_even_with_a_pin() {
         let t0 = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
+        // Hay pin en Recents, pero la última pantalla restaurada es AllGames:
+        // Splash debe llevar a AllGames (el pin solo manda con su atajo).
         state.pinned_route = Some(Route::RecentGames);
+        state.route = Route::AllGames;
         state.recent_games.push(RecentGame {
             system_tag: "NES".into(),
             rom_path: PathBuf::from("/roms/NES/recent.rom"),
@@ -2924,8 +2966,9 @@ mod tests {
             core: None,
         });
         state.enter_splash(t0);
-        assert_eq!(state.splash_destination, Route::RecentGames);
-        assert_eq!(state.navigation().route, Route::RecentGames);
+        assert_eq!(state.splash_destination, Route::AllGames);
+        assert_eq!(state.navigation().route, Route::AllGames);
+        assert_eq!(state.pinned_route, Some(Route::RecentGames));
     }
 
     #[test]
@@ -2995,6 +3038,7 @@ mod tests {
                 route: Route::Games,
                 system_sel: 99,
                 game_sel: 99,
+                ..Default::default()
             },
             &catalog,
         );
@@ -3011,10 +3055,119 @@ mod tests {
             route: Route::Games,
             system_sel: 3,
             game_sel: 7,
+            allgame_sel: 2,
+            favorite_sel: 1,
+            recent_sel: 4,
         };
         nav.save(&dir).unwrap();
         assert_eq!(Navigation::load(&dir), Some(nav));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_screen_and_context_restore_without_any_pin() {
+        let catalog = catalog();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::AllGames;
+        state.system_sel = 0;
+        state.game_sel = 2;
+        state.allgame_sel = 2;
+        state.favorite_sel = 1;
+        state.recent_sel = 1;
+        state.favorite_games.push(RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("/roms/NES/fav.rom"),
+            name: "Fav".into(),
+            play_seconds: 0,
+            core: None,
+        });
+        state.favorite_games.push(RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("/roms/NES/fav2.rom"),
+            name: "Fav2".into(),
+            play_seconds: 0,
+            core: None,
+        });
+        state.recent_games.push(RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("/roms/NES/recent.rom"),
+            name: "Recent".into(),
+            play_seconds: 0,
+            core: None,
+        });
+        state.recent_games.push(RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("/roms/NES/recent2.rom"),
+            name: "Recent2".into(),
+            play_seconds: 0,
+            core: None,
+        });
+        assert_eq!(state.pinned_route, None);
+
+        let saved = state.navigation();
+        assert_eq!(saved.route, Route::AllGames);
+        assert_eq!(saved.allgame_sel, 2);
+
+        let mut fresh = AppState::new(PlatformSnapshot::mock());
+        fresh.favorite_games = state.favorite_games.clone();
+        fresh.recent_games = state.recent_games.clone();
+        fresh.restore(saved, &catalog);
+        assert_eq!(fresh.route, Route::AllGames);
+        assert_eq!(fresh.system_sel, 0);
+        assert_eq!(fresh.game_sel, 2);
+        assert_eq!(fresh.allgame_sel, 2);
+        assert_eq!(fresh.favorite_sel, 1);
+        assert_eq!(fresh.recent_sel, 1);
+        assert_eq!(fresh.pinned_route, None);
+
+        // Favorites/RecentGames restauran su ruta cuando hay elementos…
+        for route in [Route::Favorites, Route::RecentGames] {
+            let mut fresh = AppState::new(PlatformSnapshot::mock());
+            fresh.favorite_games = state.favorite_games.clone();
+            fresh.recent_games = state.recent_games.clone();
+            fresh.restore(
+                Navigation {
+                    route,
+                    favorite_sel: 1,
+                    recent_sel: 1,
+                    ..Default::default()
+                },
+                &catalog,
+            );
+            assert_eq!(fresh.route, route);
+        }
+
+        // …y caen a Systems si la lista quedó vacía.
+        let mut fresh = AppState::new(PlatformSnapshot::mock());
+        fresh.restore(
+            Navigation {
+                route: Route::Favorites,
+                ..Default::default()
+            },
+            &catalog,
+        );
+        assert_eq!(fresh.route, Route::Systems);
+    }
+
+    #[test]
+    fn transient_routes_persist_their_origin_screen() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.settings_return = Route::Games;
+        for route in [
+            Route::Splash,
+            Route::Menu,
+            Route::Settings,
+            Route::Customize,
+            Route::Help,
+            Route::Wifi,
+        ] {
+            state.route = route;
+            assert_eq!(
+                state.navigation().route,
+                Route::Games,
+                "{route:?} must persist its origin screen"
+            );
+        }
     }
 
     #[test]

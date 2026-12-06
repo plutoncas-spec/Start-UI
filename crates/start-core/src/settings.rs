@@ -8,6 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::state::Route;
 use crate::status::PlatformSnapshot;
 use crate::timezone::{timezone_by_name, timezone_by_offset, timezone_offset_at, Timezone};
 
@@ -169,6 +170,11 @@ pub struct UserSettings {
     /// archivos antiguos: por defecto `true` (ver [`default_boot_splash`]).
     #[serde(default = "default_boot_splash")]
     pub boot_splash: bool,
+    /// Pantalla fijada con `Select + Y` (`Pin`); ausente/`None` en archivos
+    /// antiguos = ninguna pantalla fijada. Se guarda al instante al
+    /// fijar/desfijar para que nunca se pierda al apagar o reiniciar.
+    #[serde(default)]
+    pub pinned_screen: Option<Route>,
 }
 
 /// Defecto de `boot_splash` para archivos `settings.toml` anteriores a la opción.
@@ -191,6 +197,7 @@ impl Default for UserSettings {
             screen_timeout: ScreenTimeout::OneMin,
             wallpaper: None,
             boot_splash: true,
+            pinned_screen: None,
         }
     }
 }
@@ -261,6 +268,7 @@ impl UserSettings {
                 screen_timeout: ScreenTimeout::OneMin,
                 wallpaper: None,
                 boot_splash: true,
+                pinned_screen: None,
             }
             .clamped(),
         )
@@ -278,6 +286,17 @@ impl UserSettings {
         self.color_temperature = self.color_temperature.min(COLOR_TEMPERATURE_MAX);
         self.tz_offset = self.tz_offset.clamp(TZ_MIN, TZ_MAX);
         self.screen_timeout = ScreenTimeout::from_minutes(self.screen_timeout.minutes());
+        // Solo las pantallas del carrusel pueden fijarse con `Pin`.
+        self.pinned_screen = self.pinned_screen.filter(|route| {
+            matches!(
+                route,
+                Route::Systems
+                    | Route::Games
+                    | Route::AllGames
+                    | Route::Favorites
+                    | Route::RecentGames
+            )
+        });
         let zone = self.timezone();
         self.timezone = Some(zone.id.to_string());
         self
@@ -465,10 +484,18 @@ mod tests {
             screen_timeout: ScreenTimeout::TenMin,
             wallpaper: None,
             boot_splash: false,
+            pinned_screen: Some(Route::RecentGames),
         }
         .clamped();
         settings.save(dir.path()).unwrap();
         assert_eq!(UserSettings::load(dir.path()), Some(settings.clone()));
+        assert_eq!(
+            UserSettings::load(dir.path()).unwrap().pinned_screen,
+            Some(Route::RecentGames),
+            "the pinned screen must survive a save/load cycle"
+        );
+        let raw = std::fs::read_to_string(dir.path().join(UserSettings::FILE)).unwrap();
+        assert!(raw.contains("pinned_screen = \"recentgames\""), "{raw}");
         assert_eq!(
             UserSettings::load(dir.path()).unwrap().battery_percentage,
             BatteryPercentage::Shown
@@ -506,6 +533,7 @@ mod tests {
         let loaded = UserSettings::load(dir.path()).unwrap();
         assert_eq!(loaded.battery_percentage, BatteryPercentage::Hidden);
         assert_eq!(loaded.clock, ClockVisibility::Shown);
+        assert_eq!(loaded.pinned_screen, None);
     }
 
     #[test]

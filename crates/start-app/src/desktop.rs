@@ -311,12 +311,14 @@ impl ApplicationHandler for App {
                 return;
             }
             Outcome::Reset => {
+                self.session.save_before_power();
                 self.save_sim_state();
                 log::info!("power screen: Reset selected (desktop preview exits only)");
                 event_loop.exit();
                 return;
             }
             Outcome::PowerOff => {
+                self.session.save_before_power();
                 self.save_sim_state();
                 log::info!("power screen: Power Off selected (desktop preview exits only)");
                 event_loop.exit();
