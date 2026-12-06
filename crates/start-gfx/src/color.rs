@@ -8,7 +8,7 @@ pub const INNER_SHADOW: Color = Color(0xB4B4BE);
 
 impl Color {
     pub const BLACK: Color = Color(0x000000);
-    pub const WHITE: Color = Color(0xF2F2F2);
+    pub const WHITE: Color = Color(0xFFFFFF);
     pub const FG: Color = Color(0xE6E6E6);
     pub const MUTED: Color = Color(0x8C8C8C);
     pub const DIM: Color = Color(0x5A5A5A);

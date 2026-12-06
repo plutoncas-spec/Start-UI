@@ -2,14 +2,12 @@ use fontdue::{Font, FontSettings};
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
-use crate::rect::Rect;
 
 /// Sombra interior opaca del texto con foco: equivalente a
 /// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
 /// Los iconos bitmap reutilizan exactamente este color para heredar el
 /// tratamiento del texto seleccionado.
 pub const TEXT_SELECTED_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
-const INNER_SHADOW: Color = TEXT_SELECTED_SHADOW;
 
 const ATLAS_WIDTH: usize = 512;
 const FIRST_CHAR: usize = 0x20;
@@ -310,33 +308,6 @@ pub struct TextRenderer {
 }
 
 impl TextRenderer {
-    /// Comprueba si un píxel pertenece al relleno de cualquiera de los glifos
-    /// del texto, usando exactamente las mismas posiciones que `draw`.
-    fn text_fg(atlas: &Atlas, text: &str, origin_x: i32, baseline: i32, px: i32, py: i32) -> bool {
-        let mut pen = origin_x;
-        for ch in text.chars() {
-            let glyph = atlas.glyph(ch);
-            if glyph.w > 0 && glyph.h > 0 {
-                let local_x = px - (pen + glyph.left as i32);
-                let local_y = py - (baseline + glyph.top as i32);
-                if local_x >= 0
-                    && local_y >= 0
-                    && local_x < glyph.w as i32
-                    && local_y < glyph.h as i32
-                {
-                    let idx = (glyph.y as usize + local_y as usize) * ATLAS_WIDTH
-                        + glyph.x as usize
-                        + local_x as usize;
-                    if atlas.pixels[idx] != 0 {
-                        return true;
-                    }
-                }
-            }
-            pen += glyph.advance as i32;
-        }
-        false
-    }
-
     pub fn from_bytes(data: &[u8]) -> Result<Self, TextError> {
         let font = Font::from_bytes(data, FontSettings::default()).map_err(TextError::Font)?;
         let atlases = [
@@ -927,34 +898,6 @@ impl TextRenderer {
             pen += glyph.advance as i32;
         }
 
-        // 3. Sombra interior opaca, estrictamente dentro del relleno y calculada
-        // sobre la silueta completa del texto, no sobre cada glifo por separado.
-        let clip_right = clip_x + clip_w;
-        let mut pen = x;
-        for ch in text.chars() {
-            let glyph = atlas.glyph(ch);
-            if glyph.w > 0 && glyph.h > 0 {
-                let start = glyph.y as usize * ATLAS_WIDTH + glyph.x as usize;
-                for row in 0..glyph.h as usize {
-                    for col in 0..glyph.w as usize {
-                        if atlas.pixels[start + row * ATLAS_WIDTH + col] == 0 {
-                            continue;
-                        }
-                        let px = pen + glyph.left as i32 + col as i32;
-                        let py = baseline + glyph.top as i32 + row as i32;
-                        if px < clip_x || px >= clip_right || py < 0 || py >= clip_h {
-                            continue;
-                        }
-                        let has_left = Self::text_fg(atlas, text, x, baseline, px - 1, py);
-                        let has_down = Self::text_fg(atlas, text, x, baseline, px, py + 1);
-                        if !has_left || !has_down {
-                            fb.fill_rect(Rect::new(px, py, 1, 1), INNER_SHADOW);
-                        }
-                    }
-                }
-            }
-            pen += glyph.advance as i32;
-        }
         pen
     }
 
@@ -1174,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_text_adds_only_a_one_pixel_inner_shadow() {
+    fn selected_text_has_no_inner_shadow_and_matches_unselected() {
         let text = TextRenderer::embedded().unwrap();
         let background = Color::rgb(40, 40, 40);
         let mut plain = Framebuffer::new(160, 48);
@@ -1184,36 +1127,13 @@ mod tests {
         focused.clear(background);
         text.draw_selected(&mut focused, TextStyle::Body, 20, 8, "A", Color::WHITE);
 
-        let ink = text.glyph_ink(TextStyle::Body, 'A');
-        let left = 20 + ink.offset_x;
-        let top = 8 + ink.offset_y;
-        let px = |fb: &Framebuffer, x: i32, y: i32| fb.pixels()[(y * 160 + x) as usize];
-
-        assert!(
-            plain.pixels().iter().all(|p| *p != INNER_SHADOW.0),
-            "unselected text never gets the inner shadow"
+        // `draw_selected` mantiene contorno externo + relleno puro, sin sombra interior.
+        assert_eq!(
+            plain.pixels(),
+            focused.pixels(),
+            "selected text must not add inner shadow"
         );
-
-        let mut shadowed = 0;
-        for y in (top - 3)..(top + ink.height + 3) {
-            for x in (left - 3)..(left + ink.width + 3) {
-                let base = px(&plain, x, y);
-                let got = px(&focused, x, y);
-                if base == Color::WHITE.0 {
-                    let left_inside = px(&plain, x - 1, y) == Color::WHITE.0;
-                    let down_inside = px(&plain, x, y + 1) == Color::WHITE.0;
-                    if !left_inside || !down_inside {
-                        assert_eq!(got, INNER_SHADOW.0, "inner shadow at ({x},{y})");
-                        shadowed += 1;
-                    } else {
-                        assert_eq!(got, Color::WHITE.0, "interior stays pure white");
-                    }
-                } else {
-                    assert_eq!(got, base, "the outer outline must stay intact");
-                }
-            }
-        }
-        assert!(shadowed > 0, "the selected glyph must have an inner shadow");
+        assert!(focused.pixels().contains(&Color::WHITE.0));
     }
 
     #[test]

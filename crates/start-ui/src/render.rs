@@ -6999,19 +6999,6 @@ mod tests {
                 ),
                 "{seconds} must be pure white at the top centre"
             );
-            // La sombra interior del texto seleccionado es `#8C8C8C` en el
-            // renderer, distinta del gris frío de los medallones.
-            assert!(
-                has_color(
-                    &fb,
-                    Color::rgb(0x8C, 0x8C, 0x8C),
-                    left,
-                    right,
-                    POWER_COUNTDOWN_Y,
-                    number_bottom
-                ),
-                "{seconds} must use the selected-text inner shadow"
-            );
 
             // Aviso 2x justo debajo de las opciones.
             let notice_y = block_y + block_h + POWER_NOTICE_GAP;
