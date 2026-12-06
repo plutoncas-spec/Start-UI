@@ -2804,6 +2804,65 @@ fn draw_meta_icon_outlined(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_meta_label_plain(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    text_x: i32,
+    text_y: i32,
+    max_w: i32,
+    label: &str,
+    color: Color,
+    now: Instant,
+    marquee_started: Option<Instant>,
+) {
+    let full_w = text.measure(TextStyle::List, label);
+    if full_w > max_w {
+        let start = marquee_started.unwrap_or(now);
+        let elapsed = now.saturating_duration_since(start).as_millis() as i32;
+        let sep = "   ";
+        let sep_w = text.measure(TextStyle::List, sep);
+        let cycle = (full_w + sep_w).max(1);
+        let pause_ms = 800i32;
+        let speed_px_per_s = 40i32;
+        let offset = if elapsed <= pause_ms {
+            0
+        } else {
+            ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle
+        };
+        let mut draw_x = text_x - offset;
+        for _ in 0..2 {
+            text.draw_clipped(
+                fb,
+                TextStyle::List,
+                draw_x,
+                text_y,
+                text_x,
+                max_w,
+                label,
+                color,
+            );
+            draw_x += full_w;
+            text.draw_clipped(
+                fb,
+                TextStyle::List,
+                draw_x,
+                text_y,
+                text_x,
+                max_w,
+                sep,
+                color,
+            );
+            draw_x += sep_w;
+            if draw_x >= text_x + max_w {
+                break;
+            }
+        }
+    } else {
+        text.draw_truncated(fb, TextStyle::List, text_x, text_y, max_w, label, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_game_meta_row(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -2828,19 +2887,17 @@ fn draw_game_meta_row(
     draw_meta_icon_outlined(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
     let text_y = y + (row_h - text.line_height(TextStyle::List)).max(0) / 2;
-    draw_list_text(
+    // Etiqueta blanco puro como el icono; `draw_truncated`/`draw_clipped`, sin sombra interior `TEXT_SELECTED_SHADOW`.
+    draw_meta_label_plain(
         fb,
         text,
-        TextStyle::List,
         text_x,
         text_y,
         text_max_w,
         label,
-        theme::HEADER,
-        true,
+        theme::SELECTED,
         now,
         marquee_started,
-        text_x,
     );
 }
 
