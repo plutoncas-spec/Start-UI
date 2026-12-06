@@ -359,6 +359,10 @@ impl Session {
     }
 
     fn update_cover_cache(&mut self) {
+        // Nunca bloquear el frame: incorporar lo que el trabajador ya tenga
+        // listo, aunque la selección no haya cambiado desde el frame anterior.
+        self.cover_cache.poll();
+
         let key = match self.state.route {
             Route::Games => Some((
                 Route::Games,
@@ -375,37 +379,65 @@ impl Session {
             return;
         }
         self.cover_lookup_key = key;
+
+        let neighbor_indices = |sel: usize| {
+            [
+                Some(sel),
+                sel.checked_add(1),
+                sel.checked_sub(1),
+                sel.checked_add(2),
+            ]
+        };
+        let mut roms: Vec<PathBuf> = Vec::new();
         match self.state.route {
             Route::Games => {
-                let path = self
-                    .state
-                    .selected_game(&self.catalog)
-                    .and_then(|g| start_ui::find_cover(&g.path));
-                self.cover_cache.ensure(path);
+                let games = self.catalog.games(self.state.system_sel);
+                for index in neighbor_indices(self.state.game_sel).into_iter().flatten() {
+                    if let Some(game) = games.get(index) {
+                        roms.push(game.path.clone());
+                    }
+                }
             }
             Route::AllGames => {
-                let path = self
-                    .state
-                    .selected_all_game(&self.catalog)
-                    .and_then(|(_, g)| start_ui::find_cover(&g.path));
-                self.cover_cache.ensure(path);
+                for index in neighbor_indices(self.state.allgame_sel)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some((_, game)) = self.catalog.all_game(index) {
+                        roms.push(game.path.clone());
+                    }
+                }
             }
             Route::Favorites => {
-                let path = self
-                    .state
-                    .favorite_games
-                    .get(self.state.favorite_sel)
-                    .and_then(|g| start_ui::find_cover(&g.rom_path));
-                self.cover_cache.ensure(path);
+                for index in neighbor_indices(self.state.favorite_sel)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(game) = self.state.favorite_games.get(index) {
+                        roms.push(game.rom_path.clone());
+                    }
+                }
             }
             Route::RecentGames => {
-                let path = self
-                    .state
-                    .selected_recent()
-                    .and_then(|g| start_ui::find_cover(&g.rom_path));
-                self.cover_cache.ensure(path);
+                for index in neighbor_indices(self.state.recent_sel)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(game) = self.state.recent_games.get(index) {
+                        roms.push(game.rom_path.clone());
+                    }
+                }
             }
             _ => self.cover_cache.clear(),
+        }
+
+        if let Some((first, neighbors)) = roms.split_first() {
+            // La selección va primero en la cola FIFO del trabajador; sus
+            // vecinas (`+1`, `-1`, `+2`) se solicitan después, como prefetch.
+            self.cover_cache.ensure_rom(Some(first));
+            self.cover_cache.prefetch_roms(neighbors);
+        } else if key.is_some() {
+            self.cover_cache.ensure_rom(None);
         }
     }
 

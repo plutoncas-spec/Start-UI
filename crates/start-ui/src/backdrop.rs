@@ -4,10 +4,13 @@
 //! screen then copies that cached frame, so drawing stays allocation-free and
 //! cannot flicker. No per-system art is loaded or cached at all.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::OnceLock;
+use std::thread;
 
 use image::ImageFormat;
 use start_gfx::{Color, Framebuffer};
@@ -222,38 +225,170 @@ pub struct CoverImage {
     pub rgba: Vec<u8>,
 }
 
-/// Caché de 1 slot para la carátula del juego seleccionado en Games.
-/// La actualización (decode) debe hacerse fuera del render para no asignar en frame.
+/// Capacidad de la caché LRU de portadas ya procesadas (`300×300` RGBA).
+pub(crate) const COVER_CACHE_CAPACITY: usize = 32;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CoverKey {
+    Rom(PathBuf),
+    Cover(PathBuf),
+}
+
+/// Caché LRU asíncrona de portadas para la navegación en `Games` y similares.
+///
+/// La lectura de disco, la decodificación, el reescalado a `300×300` y la
+/// aplicación de `cover_mask.png` ocurren en un hilo trabajador (`std::thread`
+/// + `mpsc`); el hilo principal nunca se bloquea esperándolas. Mientras una
+/// portada no ha llegado, [`CoverCache::image`] devuelve `None` y la vista
+/// dibuja fondo/sombra sin la carátula. Llamar a [`CoverCache::poll`] una vez
+/// por frame incorpora los resultados ya listos del trabajador.
 pub struct CoverCache {
-    path: Option<PathBuf>,
-    image: Option<CoverImage>,
+    current: Option<CoverKey>,
+    /// Más reciente primero; incluye ausencias (`None`) para no rebuscar en disco.
+    entries: Vec<(CoverKey, Option<CoverImage>)>,
+    pending: HashSet<CoverKey>,
+    request_tx: Option<Sender<CoverKey>>,
+    result_rx: Option<Receiver<(CoverKey, Option<CoverImage>)>>,
 }
 
 impl CoverCache {
     pub fn none() -> Self {
         Self {
-            path: None,
-            image: None,
+            current: None,
+            entries: Vec::new(),
+            pending: HashSet::new(),
+            request_tx: None,
+            result_rx: None,
         }
     }
 
     pub fn image(&self) -> Option<&CoverImage> {
-        self.image.as_ref()
+        let current = self.current.as_ref()?;
+        self.entries
+            .iter()
+            .find(|(key, _)| key == current)
+            .and_then(|(_, image)| image.as_ref())
     }
 
     pub fn clear(&mut self) {
-        self.path = None;
-        self.image = None;
+        self.current = None;
     }
 
-    /// Actualiza el slot si la ruta cambió. Decodifica, normaliza a 300x300
-    /// con Lanczos3 si hace falta y aplica la máscara de esquinas en caché.
-    pub fn ensure(&mut self, path: Option<PathBuf>) {
-        if self.path == path {
+    /// Incorpora sin bloquear los resultados que el trabajador ya haya enviado.
+    pub fn poll(&mut self) {
+        let mut ready = Vec::new();
+        if let Some(rx) = self.result_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => ready.push(result),
+                    Err(_) => break,
+                }
+            }
+        }
+        for (key, image) in ready {
+            self.pending.remove(&key);
+            self.insert(key, image);
+        }
+    }
+
+    /// Marca `rom` como selección actual y la solicita al trabajador si falta.
+    pub fn ensure_rom(&mut self, rom: Option<&Path>) {
+        self.poll();
+        let key = rom.map(|path| CoverKey::Rom(path.to_path_buf()));
+        if self.current == key {
+            if let Some(key) = key {
+                self.touch(&key);
+            }
             return;
         }
-        self.path = path.clone();
-        self.image = path.and_then(|p| decode_cover(&p));
+        self.current = key.clone();
+        if let Some(key) = key {
+            if !self.touch(&key) {
+                self.request_one(key);
+            }
+        }
+    }
+
+    /// Precarga portadas vecinas en segundo plano, en el orden dado.
+    pub fn prefetch_roms(&mut self, roms: &[PathBuf]) {
+        self.poll();
+        for rom in roms {
+            self.request_one(CoverKey::Rom(rom.clone()));
+        }
+    }
+
+    /// Compatibilidad: selecciona directamente una ruta de portada ya resuelta.
+    pub fn ensure(&mut self, path: Option<PathBuf>) {
+        self.poll();
+        let key = path.map(CoverKey::Cover);
+        if self.current == key {
+            if let Some(key) = key {
+                self.touch(&key);
+            }
+            return;
+        }
+        self.current = key.clone();
+        if let Some(key) = key {
+            if !self.touch(&key) {
+                self.request_one(key);
+            }
+        }
+    }
+
+    fn touch(&mut self, key: &CoverKey) -> bool {
+        let Some(pos) = self.entries.iter().position(|(k, _)| k == key) else {
+            return false;
+        };
+        let entry = self.entries.remove(pos);
+        self.entries.insert(0, entry);
+        true
+    }
+
+    fn insert(&mut self, key: CoverKey, image: Option<CoverImage>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        self.entries.insert(0, (key, image));
+        self.entries.truncate(COVER_CACHE_CAPACITY);
+    }
+
+    fn request_one(&mut self, key: CoverKey) {
+        let cached = self.entries.iter().any(|(k, _)| k == &key);
+        if cached || !self.pending.insert(key.clone()) {
+            return;
+        }
+        self.spawn_worker();
+        let sent = self
+            .request_tx
+            .as_ref()
+            .map(|tx| tx.send(key.clone()))
+            .unwrap_or(Err(std::sync::mpsc::SendError(key.clone())));
+        if sent.is_err() {
+            self.pending.remove(&key);
+            self.request_tx = None;
+            self.result_rx = None;
+        }
+    }
+
+    fn spawn_worker(&mut self) {
+        if self.request_tx.is_some() {
+            return;
+        }
+        let (request_tx, request_rx) = channel::<CoverKey>();
+        let (result_tx, result_rx) = channel::<(CoverKey, Option<CoverImage>)>();
+        thread::spawn(move || {
+            while let Ok(key) = request_rx.recv() {
+                let image = match &key {
+                    CoverKey::Rom(rom) => find_cover(rom).and_then(|path| decode_cover(&path)),
+                    CoverKey::Cover(path) => decode_cover(path),
+                };
+                if result_tx.send((key, image)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.request_tx = Some(request_tx);
+        self.result_rx = Some(result_rx);
     }
 }
 
@@ -318,7 +453,7 @@ fn cover_mask_alpha() -> &'static [u8] {
                 img.resize_exact(
                     COVER_SIZE_PX,
                     COVER_SIZE_PX,
-                    image::imageops::FilterType::Lanczos3,
+                    image::imageops::FilterType::Triangle,
                 )
             }
             .into_rgba8()
@@ -409,7 +544,7 @@ fn box_blur_alpha(src: &[u8], width: usize, height: usize, radius: i32) -> Vec<u
     out
 }
 
-/// Decodifica una portada, la normaliza a `300x300` con Lanczos3 si no mide
+/// Decodifica una portada, la normaliza a `300x300` con `Triangle` si no mide
 /// ya eso y le aplica la máscara de esquinas redondeadas antes de cachearla.
 fn decode_cover(path: &Path) -> Option<CoverImage> {
     let file = fs::File::open(path).ok()?;
@@ -420,7 +555,7 @@ fn decode_cover(path: &Path) -> Option<CoverImage> {
         image.resize_exact(
             COVER_SIZE_PX,
             COVER_SIZE_PX,
-            image::imageops::FilterType::Lanczos3,
+            image::imageops::FilterType::Triangle,
         )
     };
     let mut rgba = image.into_rgba8().into_raw();
@@ -681,6 +816,78 @@ mod tests {
         };
         assert_eq!(px(0, 0)[3], 0, "corner alpha masked out");
         assert_eq!(px(150, 150), &[200, 30, 30, 255], "centre keeps RGB");
+    }
+
+    fn temp_rom_with_cover(dir: &Path, stem: &str) -> PathBuf {
+        let rom_dir = dir.join(stem);
+        let media = rom_dir.join(".media");
+        fs::create_dir_all(&media).unwrap();
+        let img = image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 255]));
+        img.save(media.join(format!("{stem}.png"))).unwrap();
+        rom_dir.join(format!("{stem}.rom"))
+    }
+
+    #[test]
+    fn cover_cache_loads_asynchronously_and_prefetches_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms: Vec<PathBuf> = ["game0", "game1", "game2", "game3"]
+            .into_iter()
+            .map(|stem| temp_rom_with_cover(dir.path(), stem))
+            .collect();
+
+        let mut cache = CoverCache::none();
+        cache.ensure_rom(Some(&roms[1]));
+        cache.prefetch_roms(&[roms[2].clone(), roms[0].clone(), roms[3].clone()]);
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cache.poll();
+            if cache.image().is_some() && cache.entries.len() >= 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let image = cache.image().expect("selected cover loaded by worker");
+        assert_eq!(image.width, COVER_SIZE_PX);
+        assert_eq!(image.height, COVER_SIZE_PX);
+        assert_eq!(cache.entries.len(), 4);
+        assert!(
+            cache.entries.iter().all(|(_, image)| image.is_some()),
+            "selection and neighbours must all be cached processed"
+        );
+    }
+
+    #[test]
+    fn cover_cache_lru_keeps_32_most_recent() {
+        let mut cache = CoverCache::none();
+        for index in 0..40 {
+            cache.insert(
+                CoverKey::Rom(PathBuf::from(format!("/roms/{index}.rom"))),
+                Some(CoverImage {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0, 0, 0, 255],
+                }),
+            );
+        }
+
+        assert_eq!(cache.entries.len(), COVER_CACHE_CAPACITY);
+        assert_eq!(COVER_CACHE_CAPACITY, 32);
+        assert!(matches!(
+            &cache.entries[0].0,
+            CoverKey::Rom(path) if path == Path::new("/roms/39.rom")
+        ));
+        assert!(!cache
+            .entries
+            .iter()
+            .any(|(key, _)| key == &CoverKey::Rom(PathBuf::from("/roms/0.rom"))));
+
+        assert!(cache.touch(&CoverKey::Rom(PathBuf::from("/roms/8.rom"))));
+        assert!(matches!(
+            &cache.entries[0].0,
+            CoverKey::Rom(path) if path == Path::new("/roms/8.rom")
+        ));
     }
 
     #[test]
