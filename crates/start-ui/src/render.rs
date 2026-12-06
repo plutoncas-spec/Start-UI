@@ -11,7 +11,7 @@ use start_core::{
 use start_gfx::{
     draw_icon_24_styled, draw_rgba_icon, icon_fill_ink, icon_ink, rgba_icon, Color, Framebuffer,
     IconInk, Rect, TextRenderer, TextStyle, TileIcon, ICON_BLUETOOTH_24, ICON_BT_PNG, ICON_LOCK_24,
-    ICON_TILE_SIZE, ICON_WIFI_24, ICON_WIFI_PNG, INNER_SHADOW, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
+    ICON_TILE_SIZE, ICON_WIFI_24, ICON_WIFI_PNG, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
@@ -70,10 +70,8 @@ const GAME_CARDS_GAP_PX: i32 = 20;
 const GAME_CARD_RIGHT_SHIFT_PX: i32 = 10;
 /// Desplazamiento vertical en conjunto de portada + tarjetas.
 const GAME_CARDS_LIFT_PX: i32 = 20;
-/// Altura del contador de posición (`1 / N` + `▲▼`) sobre la barra inferior.
+/// Altura del contador de posición (`1 / N` + flechas PNG) sobre la barra inferior.
 const GAME_POSITION_COUNTER_HEIGHT: i32 = 44;
-/// Alto de triángulos pixel-art `▲/▼`.
-const GAME_POSITION_TRI_HEIGHT: i32 = 11;
 /// Padding interno de la tarjeta de metadatos.
 const GAME_META_CARD_PAD_X: i32 = 14;
 const GAME_META_CARD_PAD_Y: i32 = 14;
@@ -122,114 +120,18 @@ pub fn draw_list_cursor(
 ) {
 }
 
-/// Lado de la máscara cuadrada: el triángulo más grande (Display, 4×) mide 13×20.
-const SELECTOR_MASK_SIDE: usize = 32;
-
 /// Altura del selector: la tinta de la `a` minúscula, siempre `5 * scale`.
 fn selector_scale(text: &TextRenderer, style: TextStyle) -> i32 {
     (text.glyph_ink(style, 'a').height / 5).max(1)
 }
 
-/// Ancho hasta el vértice de un triángulo equilátero de altura `h`:
-/// `round(h * sqrt(3) / 2)`. Con `h = 5 * scale` da 9 px en 2× y 13 px en 3×,
-/// de modo que la base vertical y los dos lados inclinados miden lo mismo.
-fn selector_triangle_width(height: i32) -> i32 {
-    ((height as f32) * 0.8660254).round().max(1.0) as i32
-}
-
-/// Máscaras espejo de `◀` y `▶`, recortadas en una rejilla de píxel entero.
-fn selector_triangle_masks(
-    height: i32,
-    width: i32,
-) -> (
-    [[bool; SELECTOR_MASK_SIDE]; SELECTOR_MASK_SIDE],
-    [[bool; SELECTOR_MASK_SIDE]; SELECTOR_MASK_SIDE],
-) {
-    let mut left = [[false; SELECTOR_MASK_SIDE]; SELECTOR_MASK_SIDE];
-    let mut right = [[false; SELECTOR_MASK_SIDE]; SELECTOR_MASK_SIDE];
-    let center = (height - 1) as f32 / 2.0;
-    let reach = (width - 1) as f32;
-    for row in 0..height {
-        let distance = ((row as f32 - center).abs() / center.max(1.0) * reach).round() as i32;
-        for col in distance.min(width - 1)..width {
-            left[row as usize][col as usize] = true;
-            right[row as usize][(width - 1 - col) as usize] = true;
-        }
-    }
-    (left, right)
-}
-
-/// Dibuja un triángulo con contorno negro de 1 px al 50 % y, si está
-/// seleccionado, sombra interior de 1 px en izquierda y abajo.
-fn draw_selector_triangle(
-    fb: &mut Framebuffer,
-    x: i32,
-    y: i32,
-    height: i32,
-    width: i32,
-    mask: &[[bool; SELECTOR_MASK_SIDE]; SELECTOR_MASK_SIDE],
-    selected: bool,
-) {
-    let inside = |row: i32, col: i32| {
-        row >= 0 && row < height && col >= 0 && col < width && mask[row as usize][col as usize]
-    };
-
-    // Contorno: se dibuja una sola vez por píxel para no acumular alfa.
-    let mut outline = [[false; SELECTOR_MASK_SIDE]; SELECTOR_MASK_SIDE];
-    for row in 0..height {
-        for col in 0..width {
-            if !inside(row, col) {
-                continue;
-            }
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if !inside(row + dy, col + dx) {
-                        outline[(row + dy + 1) as usize][(col + dx + 1) as usize] = true;
-                    }
-                }
-            }
-        }
-    }
-    for (row, cells) in outline.iter().enumerate().take((height + 2) as usize) {
-        for (col, &set) in cells.iter().enumerate().take((width + 2) as usize) {
-            if set {
-                fb.fill_rect_alpha(
-                    Rect::new(x + col as i32 - 1, y + row as i32 - 1, 1, 1),
-                    Color::BLACK,
-                    TEXT_OUTLINE_ALPHA,
-                );
-            }
-        }
-    }
-
-    let ink = if selected { Color::WHITE } else { theme::MUTED };
-    for row in 0..height {
-        for col in 0..width {
-            if inside(row, col) {
-                fb.fill_rect(Rect::new(x + col, y + row, 1, 1), ink);
-            }
-        }
-    }
-    if selected {
-        for row in 0..height {
-            for col in 0..width {
-                if inside(row, col) && (!inside(row, col - 1) || !inside(row + 1, col)) {
-                    fb.fill_rect(Rect::new(x + col, y + row, 1, 1), INNER_SHADOW);
-                }
-            }
-        }
-    }
-}
-
 /// Selector horizontal compartido por todas las filas ajustables:
 /// `◀ valor ▶`, alineado por su borde derecho a `right`.
 ///
-/// Los triángulos son equiláteros, miden la tinta de la `a` minúscula
-/// (`5 * scale`) y se centran verticalmente con ella. Hay `4 * scale` px limpios
-/// entre cada triángulo y el valor. Con foco son blanco puro con contorno negro
-/// al 50 % y sombra interior; sin foco, `theme::MUTED` sin sombra. El color del
-/// valor lo elige la lista (así Wi-Fi ON conserva su violeta), pero el selector
-/// sigue siempre la misma regla de foco.
+/// Las flechas son los PNG pixel-art `Left.png`/`Right.png` a escala nativa
+/// `24x24`, tintadas con alfa (blanco con foco, `theme::MUTED` sin foco) y
+/// contorno negro opaco de 1 px. Se centran verticalmente sobre la tinta de
+/// la `a` minúscula y dejan `4 * scale` px limpios junto al valor.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_adjustable_value(
     fb: &mut Framebuffer,
@@ -243,40 +145,41 @@ pub fn draw_adjustable_value(
     value_color: Color,
 ) -> i32 {
     let scale = selector_scale(text, style);
-    let height = 5 * scale;
-    let width = selector_triangle_width(height);
     let gap = 4 * scale;
+    let left_icon = arrow_left_rgba();
+    let right_icon = arrow_right_rgba();
+    let left_ink = rgba_alpha_ink(left_icon);
+    let right_ink = rgba_alpha_ink(right_icon);
+    let left_w = left_ink.width() + 2 * TEXT_OUTLINE_PX;
+    let right_w = right_ink.width() + 2 * TEXT_OUTLINE_PX;
     let available = max_value_w.max(0);
     let text_w = text.measure(style, value).min(available);
-    let text_x = right - width - gap - text_w;
+    let text_x = right - right_w - gap - text_w;
     let a_ink = text.glyph_ink(style, 'a');
-    let tri_y = y + a_ink.offset_y + (a_ink.height - height) / 2;
-    let (left_mask, right_mask) = selector_triangle_masks(height, width);
+    let center_y = y + a_ink.offset_y + a_ink.height / 2;
+    let arrow_color = if selected { Color::WHITE } else { theme::MUTED };
 
-    draw_selector_triangle(
+    let left_visual_x = text_x - gap - left_w;
+    draw_arrow_icon(
         fb,
-        text_x - gap - width,
-        tri_y,
-        height,
-        width,
-        &left_mask,
-        selected,
+        left_visual_x + TEXT_OUTLINE_PX - left_ink.left,
+        center_y - (left_ink.top + left_ink.bottom) / 2,
+        left_icon,
+        arrow_color,
     );
     if selected {
         text.draw_truncated_selected(fb, style, text_x, y, text_w, value, value_color);
     } else {
         text.draw_truncated(fb, style, text_x, y, text_w, value, value_color);
     }
-    draw_selector_triangle(
+    draw_arrow_icon(
         fb,
-        text_x + text_w + gap,
-        tri_y,
-        height,
-        width,
-        &right_mask,
-        selected,
+        text_x + text_w + gap + TEXT_OUTLINE_PX - right_ink.left,
+        center_y - (right_ink.top + right_ink.bottom) / 2,
+        right_icon,
+        arrow_color,
     );
-    text_x - gap - width
+    left_visual_x
 }
 
 fn selected_game_has_resume(state: &AppState, catalog: &Catalog) -> bool {
@@ -1054,9 +957,16 @@ fn render_options(
                     view.marquee_started,
                     left,
                 );
-                let arrow = ">";
-                let x = right - text.measure(style, arrow);
-                text.draw(fb, style, x, y, arrow, color);
+                let arrow_icon = arrow_right_rgba();
+                let arrow_ink = rgba_alpha_ink(arrow_icon);
+                let arrow_w = arrow_ink.width() + 2 * TEXT_OUTLINE_PX;
+                draw_arrow_icon(
+                    fb,
+                    right - arrow_w + TEXT_OUTLINE_PX - arrow_ink.left,
+                    y + line_h / 2 - (arrow_ink.top + arrow_ink.bottom) / 2,
+                    arrow_icon,
+                    color,
+                );
             }
             InGameOptionRowKind::Value => {
                 draw_list_text(
@@ -1837,6 +1747,35 @@ impl BatteryIconKind {
     }
 }
 
+static ARROW_UP_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static ARROW_DOWN_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static ARROW_LEFT_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static ARROW_RIGHT_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+
+fn arrow_up_rgba() -> &'static start_gfx::RgbaIcon {
+    ARROW_UP_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/up.png")))
+}
+fn arrow_down_rgba() -> &'static start_gfx::RgbaIcon {
+    ARROW_DOWN_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/down.png")))
+}
+fn arrow_left_rgba() -> &'static start_gfx::RgbaIcon {
+    ARROW_LEFT_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/Left.png")))
+}
+fn arrow_right_rgba() -> &'static start_gfx::RgbaIcon {
+    ARROW_RIGHT_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/Right.png")))
+}
+
+/// Flecha PNG nativa `24x24`: alfa tintado (blanco puro si `color` lo es) y
+/// contorno exterior negro opaco de 1 px, igual que batería/Wi-Fi/BT.
+fn draw_arrow_icon(fb: &mut Framebuffer, x: i32, y: i32, icon: &start_gfx::RgbaIcon, color: Color) {
+    debug_assert_eq!(icon.width as i32, BATTERY_ICON_SIZE_PX);
+    debug_assert_eq!(icon.height as i32, BATTERY_ICON_SIZE_PX);
+    draw_meta_icon_outlined(fb, x, y, icon, color);
+}
+
 /// Fila de metadato de tarjeta: `[icono 24x24] + gap + texto`.
 /// Infra de Fase 1; el dibujo de la tarjeta se conecta en fases posteriores.
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -2506,27 +2445,6 @@ fn draw_favorite_marker(fb: &mut Framebuffer, text: &TextRenderer, right_x: i32,
     );
 }
 
-fn draw_pixel_triangle_up(fb: &mut Framebuffer, cx: i32, top_y: i32, height: i32, color: Color) {
-    // Triángulo pixel-art nítido (sin unicode): filas escalonadas.
-    let height = height.max(3);
-    for row in 0..height {
-        let half = row;
-        let y = top_y + row;
-        let w = 1 + half * 2;
-        fb.fill_rect(Rect::new(cx - half, y, w, 1), color);
-    }
-}
-
-fn draw_pixel_triangle_down(fb: &mut Framebuffer, cx: i32, top_y: i32, height: i32, color: Color) {
-    let height = height.max(3);
-    for row in 0..height {
-        let half = height - 1 - row;
-        let y = top_y + row;
-        let w = 1 + half * 2;
-        fb.fill_rect(Rect::new(cx - half, y, w, 1), color);
-    }
-}
-
 fn draw_game_position_counter(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -2569,21 +2487,25 @@ fn draw_game_position_counter(
     } else {
         theme::MUTED
     };
-    let tri_top = panel_y + (panel_h - GAME_POSITION_TRI_HEIGHT) / 2;
-    let left_cx = panel_x + GAME_META_CARD_PAD_X + GAME_POSITION_TRI_HEIGHT / 2 + 1;
-    let right_cx = panel_x + panel_w - GAME_META_CARD_PAD_X - GAME_POSITION_TRI_HEIGHT / 2 - 2;
-    draw_pixel_triangle_up(
+    let up_icon = arrow_up_rgba();
+    let down_icon = arrow_down_rgba();
+    let up_ink = rgba_alpha_ink(up_icon);
+    let down_ink = rgba_alpha_ink(down_icon);
+    let arrow_y = panel_y + (panel_h - BATTERY_ICON_SIZE_PX) / 2;
+    let left_cx = panel_x + GAME_META_CARD_PAD_X + 6;
+    let right_cx = panel_x + panel_w - GAME_META_CARD_PAD_X - 7;
+    draw_arrow_icon(
         fb,
-        left_cx,
-        tri_top,
-        GAME_POSITION_TRI_HEIGHT,
+        left_cx - (up_ink.left + up_ink.right) / 2,
+        arrow_y,
+        up_icon,
         arrow_color_up,
     );
-    draw_pixel_triangle_down(
+    draw_arrow_icon(
         fb,
-        right_cx,
-        tri_top,
-        GAME_POSITION_TRI_HEIGHT,
+        right_cx - (down_ink.left + down_ink.right) / 2,
+        arrow_y,
+        down_icon,
         arrow_color_down,
     );
 }
@@ -5957,8 +5879,7 @@ mod tests {
             true,
             theme::SELECTED,
         );
-        let scale = selector_scale(&text, style);
-        let width = selector_triangle_width(5 * scale);
+        let width = rgba_alpha_ink(arrow_left_rgba()).width() + 2 * TEXT_OUTLINE_PX;
         assert!(width > 0);
         for x in left_x..left_x + width {
             for yy in y..y + text.line_height(style) {
@@ -6013,10 +5934,9 @@ mod tests {
     }
 
     #[test]
-    fn adjustable_selector_triangles_are_equilateral_and_match_the_a_ink() {
+    fn adjustable_selector_uses_native_png_arrows_centered_on_a() {
         let text = TextRenderer::embedded().unwrap();
         let background = Color::rgb(40, 40, 40);
-        let outline = Color::BLACK.blend(background, TEXT_OUTLINE_ALPHA).0;
 
         for style in [
             TextStyle::Small,
@@ -6025,21 +5945,13 @@ mod tests {
             TextStyle::Display,
         ] {
             let a = text.glyph_ink(style, 'a');
-            let scale = selector_scale(&text, style);
-            let height = 5 * scale;
-            let width = selector_triangle_width(height);
-            let gap = 4 * scale;
-            assert_eq!(a.height, height, "the selector height is the lowercase a");
-            let equilateral = ((height as f32) * 0.8660254).round().max(1.0) as i32;
-            assert_eq!(
-                width, equilateral,
-                "{style:?}: {width}px wide for a {height}px equilateral triangle"
-            );
-            assert_eq!(
-                width,
-                ((height as f32) * 3.0_f32.sqrt() / 2.0).round().max(1.0) as i32,
-                "the width is exactly round(h * sqrt(3)/2)"
-            );
+            let gap = 4 * selector_scale(&text, style);
+            let left_ink = rgba_alpha_ink(arrow_left_rgba());
+            let right_ink = rgba_alpha_ink(arrow_right_rgba());
+            let visual_w = left_ink.width() + 2 * TEXT_OUTLINE_PX;
+            assert_eq!(visual_w, right_ink.width() + 2 * TEXT_OUTLINE_PX);
+            assert_eq!(arrow_left_rgba().width as i32, BATTERY_ICON_SIZE_PX);
+            assert_eq!(arrow_right_rgba().height as i32, BATTERY_ICON_SIZE_PX);
 
             let mut selected = Framebuffer::new(160, 80);
             selected.clear(background);
@@ -6057,48 +5969,52 @@ mod tests {
                 Color::WHITE,
             );
             let value_w = text.measure(style, "X");
-            let text_x = right - width - gap - value_w;
-            assert_eq!(left_x, text_x - gap - width);
-            assert_eq!(text_x + value_w + gap + width, right);
-            let tri_y = y + a.offset_y + (a.height - height) / 2;
-            assert_eq!(
-                tri_y + height / 2,
-                y + a.offset_y + a.height / 2,
-                "the triangle is centred with the lowercase a"
-            );
+            let text_x = right - visual_w - gap - value_w;
+            assert_eq!(left_x, text_x - gap - visual_w);
+            assert_eq!(text_x + value_w + gap + visual_w, right);
 
+            let center_y = y + a.offset_y + a.height / 2;
+            let box_y = center_y - (left_ink.top + left_ink.bottom) / 2;
             let ink_at = |fb: &Framebuffer, x: i32, y: i32| fb.pixels()[(y * 160 + x) as usize];
-            let is_ink = |color: u32| color == Color::WHITE.0 || color == INNER_SHADOW.0;
-            let rows: Vec<i32> = (tri_y - 2..tri_y + height + 2)
-                .filter(|&py| (left_x..left_x + width).any(|px| is_ink(ink_at(&selected, px, py))))
+            let rows: Vec<i32> = (box_y - 2..box_y + BATTERY_ICON_SIZE_PX + 2)
+                .filter(|&py| {
+                    (left_x..left_x + visual_w)
+                        .any(|px| ink_at(&selected, px, py) == Color::WHITE.0)
+                })
                 .collect();
-            assert_eq!(rows.first(), Some(&tri_y), "{style:?}: triangle top");
+            assert_eq!(
+                rows.first(),
+                Some(&(box_y + left_ink.top)),
+                "{style:?}: left arrow ink top centred on a"
+            );
             assert_eq!(
                 rows.last(),
-                Some(&(tri_y + height - 1)),
-                "{style:?}: triangle bottom"
+                Some(&(box_y + left_ink.bottom)),
+                "{style:?}: left arrow ink bottom centred on a"
             );
-
-            let apex_y = tri_y + height / 2;
-            let apex_x = (left_x..left_x + width)
-                .find(|&px| is_ink(ink_at(&selected, px, apex_y)))
-                .expect("the triangle has a visible apex");
+            let apex_y = center_y;
+            let apex_x = (left_x..left_x + visual_w)
+                .find(|&px| ink_at(&selected, px, apex_y) == Color::WHITE.0)
+                .expect("the left arrow has a visible apex");
             assert_eq!(
                 ink_at(&selected, apex_x - 1, apex_y),
-                outline,
-                "exactly 1 px of black at 50% surrounds the triangle"
+                Color::BLACK.0,
+                "exactly 1 px of black outline before the apex"
             );
             assert!(
-                (left_x..left_x + width)
-                    .flat_map(|px| (tri_y..tri_y + height).map(move |py| (px, py)))
-                    .any(|(px, py)| ink_at(&selected, px, py) == INNER_SHADOW.0),
-                "{style:?}: the selected triangle has a 1 px inner shadow"
-            );
-            assert!(
-                (text_x - gap + 1..text_x - 1).all(|px| {
-                    (tri_y..tri_y + height).all(|py| !is_ink(ink_at(&selected, px, py)))
+                (text_x - gap..text_x).all(|px| {
+                    (box_y..box_y + BATTERY_ICON_SIZE_PX)
+                        .all(|py| ink_at(&selected, px, py) != Color::WHITE.0)
                 }),
-                "{style:?}: {gap} px of clean space before the value"
+                "{style:?}: {gap} px clean before the value"
+            );
+            let right_visual_x = text_x + value_w + gap;
+            assert!(
+                (right_visual_x..right_visual_x + visual_w).any(|px| {
+                    (box_y..box_y + BATTERY_ICON_SIZE_PX)
+                        .any(|py| ink_at(&selected, px, py) == Color::WHITE.0)
+                }),
+                "{style:?}: right arrow must be drawn"
             );
 
             let mut idle = Framebuffer::new(160, 80);
@@ -6115,16 +6031,15 @@ mod tests {
                 theme::MUTED,
             );
             assert!(
-                (left_x..left_x + width)
-                    .flat_map(|px| (tri_y..tri_y + height).map(move |py| (px, py)))
-                    .any(|(px, py)| ink_at(&idle, px, py) == theme::MUTED.0),
-                "{style:?}: idle triangles use TEXT_MUTED"
+                (left_x..left_x + visual_w).any(|px| {
+                    (box_y..box_y + BATTERY_ICON_SIZE_PX)
+                        .any(|py| ink_at(&idle, px, py) == theme::MUTED.0)
+                }),
+                "{style:?}: idle arrows use MUTED"
             );
             assert!(
-                idle.pixels()
-                    .iter()
-                    .all(|px| *px != Color::WHITE.0 && *px != INNER_SHADOW.0),
-                "{style:?}: idle selector is white-free and shadow-free"
+                idle.pixels().iter().all(|px| *px != Color::WHITE.0),
+                "{style:?}: idle selector must not be white"
             );
         }
     }
@@ -6168,12 +6083,15 @@ mod tests {
             "the focused label must be pure white"
         );
 
-        let scale = selector_scale(&text, style);
-        let height = 5 * scale;
-        let width = selector_triangle_width(height);
-        let gap = 4 * scale;
+        let gap = 4 * selector_scale(&text, style);
+        let arrow_ink = rgba_alpha_ink(arrow_left_rgba());
+        let width = arrow_ink.width() + 2 * TEXT_OUTLINE_PX;
+        let height = arrow_ink.height() + 2 * TEXT_OUTLINE_PX;
         let a_ink = text.glyph_ink(style, 'a');
-        let tri_y = |row: usize| row_y(row) + a_ink.offset_y + (a_ink.height - height) / 2;
+        let tri_y = |row: usize| {
+            let center_y = row_y(row) + a_ink.offset_y + a_ink.height / 2;
+            center_y - (arrow_ink.top + arrow_ink.bottom) / 2 + arrow_ink.top - TEXT_OUTLINE_PX
+        };
         let right = layout.width - HINT_SIDE_MARGIN;
         let check_row = |fb: &Framebuffer, row: usize, value: &str, focused: bool| {
             let y = row_y(row);
@@ -6771,7 +6689,7 @@ mod tests {
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Customize;
         state.customize_sel = 3;
-        let style = TextStyle::Body;
+        let style = TextStyle::List;
         let line_h = text.line_height(style);
         let row_gap = line_h + 12;
         let block_h = CUSTOMIZE_ROWS as i32 * line_h + (CUSTOMIZE_ROWS as i32 - 1) * row_gap;
@@ -6785,7 +6703,7 @@ mod tests {
             let right = layout.width - HINT_SIDE_MARGIN;
             let value_w = text.measure(style, value.label());
             let value_x = right
-                - selector_triangle_width(5 * selector_scale(&text, style))
+                - (rgba_alpha_ink(arrow_right_rgba()).width() + 2 * TEXT_OUTLINE_PX)
                 - 4 * selector_scale(&text, style)
                 - value_w;
             assert!(
@@ -6931,8 +6849,7 @@ mod tests {
             true,
             theme::SELECTED,
         );
-        let scale = selector_scale(&text, style);
-        let width = selector_triangle_width(5 * scale);
+        let width = rgba_alpha_ink(arrow_left_rgba()).width() + 2 * TEXT_OUTLINE_PX;
         for x in left_x..left_x + width {
             for y in value_y..value_y + line_h {
                 assert_eq!(px(&fb, x, y), px(&expected, x, y), "selector at {x},{y}");
