@@ -78,8 +78,10 @@ const GAME_POSITION_TRI_HEIGHT: i32 = 11;
 const GAME_META_CARD_PAD_X: i32 = 14;
 const GAME_META_CARD_PAD_Y: i32 = 14;
 const GAME_META_ROW_GAP: i32 = 10;
-const GAME_META_ICON_GAP: i32 = 11;
-/// Iconos de la tarjeta: 24 px -> siguiente entero 25 px, nearest.
+const GAME_META_ICON_GAP: i32 = 15;
+/// Margen izquierdo interno del bloque 4 filas; derecho usa `GAME_META_CARD_PAD_X`.
+const GAME_META_LIST_LEFT_PAD: i32 = 22;
+/// Iconos de la tarjeta: `GAME_META_ICON_SIZE_PX`, nearest.
 const GAME_META_ICON_SIZE_PX: i32 = 32;
 /// Sombra interior opaca del círculo: equivalente a
 /// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
@@ -2856,14 +2858,15 @@ fn draw_game_metadata_card(
 ) {
     draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, 160);
 
-    // Conjunto icono+etiqueta centrado en la fila; justificación izquierda (`x` fijo).
+    // Bloque 4 filas centrado horiz/vertical; justificación izquierda (`x` fijo, sin centrado por fila).
     let row_h = text
         .line_height(TextStyle::List)
         .max(24)
         .max(GAME_META_ICON_SIZE_PX);
-    let x = rect.x + GAME_META_CARD_PAD_X;
-    let mut y = rect.y + GAME_META_CARD_PAD_Y;
-    let max_w = (rect.w - GAME_META_CARD_PAD_X * 2).max(0);
+    let total_rows_h = 4 * row_h + 3 * GAME_META_ROW_GAP;
+    let x = rect.x + GAME_META_LIST_LEFT_PAD;
+    let mut y = rect.y + (rect.h - total_rows_h).max(0) / 2;
+    let max_w = (rect.w - GAME_META_LIST_LEFT_PAD - GAME_META_CARD_PAD_X).max(0);
 
     let (fav_icon, fav_label) = if favorite {
         (favorite_rgba(), "FAVORITE")
