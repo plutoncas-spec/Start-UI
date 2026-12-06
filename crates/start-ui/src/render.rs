@@ -3159,8 +3159,9 @@ fn draw_customize_screen(
 ///  1. extrae SOLO `rect` del framebuffer ya dibujado (`0x00RRGGBB`, acotado);
 ///  2. downsample box a 1/4 escala; `radius` = box blur separable en escala reducida (2 pasadas);
 ///  3. bilinear smooth upscale; compone `tint_rgba`; dibuja detrás la sombra
-///     difuminada SDF cacheada y recorta con la cobertura SDF suavizada
-///     `CARD_CORNER_RADIUS_PX`, sin contorno exterior.
+///     difuminada SDF cacheada, recorta con la cobertura SDF suavizada
+///     `CARD_CORNER_RADIUS_PX` y remata con el anillo cristalino blanco
+///     translúcido exterior (2 px, alfa como el de las portadas).
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
@@ -3225,10 +3226,12 @@ pub(crate) fn draw_blurred_card_bg(
             canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &entry.rgba);
         }
     });
+    draw_card_crystalline_ring(canvas, rect, CARD_CORNER_RADIUS_PX);
 }
 
 /// Fondo cristalino exacto de las tarjetas de juegos, para reutilizarlo en el
-/// OSD: mismo tinte, mismo radio SDF y misma sombra difuminada.
+/// OSD: mismo tinte, mismo radio SDF, misma sombra difuminada y mismo
+/// anillo cristalino exterior translúcido.
 pub(crate) fn draw_frosted_card_bg(fb: &mut Framebuffer, rect: Rect) {
     draw_blurred_card_bg(fb, rect, FROSTED_BLUR_RADIUS_REDUCED, FROSTED_TINT_RGBA);
 }
@@ -3398,6 +3401,78 @@ fn draw_card_drop_shadow(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
         canvas.blit_rgba(
             rect.x - margin,
             rect.y - margin + DROP_SHADOW_OFFSET_Y,
+            texture.width,
+            texture.height,
+            &texture.rgba,
+        );
+    });
+}
+
+/// Ancho del anillo cristalino exterior de las tarjetas frosted, en px:
+/// se extiende 2 px fuera del borde redondeado, como el anillo de las
+/// portadas (`cover_ring`), con su misma alfa máxima translúcida.
+const CARD_RING_WIDTH_PX: f32 = 2.0;
+const CARD_RING_CACHE_CAPACITY: usize = 8;
+
+thread_local! {
+    static CARD_RING_CACHE:
+        std::cell::RefCell<Vec<(i32, i32, u32, crate::backdrop::CoverImage)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Anillo cristalino de una tarjeta, cacheado por `(w, h, radius)`: blanco
+/// puro translúcido solo en la banda exterior al rectángulo redondeado.
+/// La cobertura del anillo es la del rectángulo expandido 2 px menos la
+/// del rectángulo original (mismo criterio que `cover_ring` en las
+/// portadas), así que el perfil cae suavemente a ambos lados del borde
+/// con anti-aliasing SDF y nunca cubre el interior opaco de la tarjeta.
+fn draw_card_crystalline_ring(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
+    let margin = CARD_RING_WIDTH_PX as i32;
+    CARD_RING_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = (rect.w, rect.h, radius.to_bits());
+        let pos = cache.iter().position(|(w, h, r, _)| (*w, *h, *r) == key);
+        let idx = if let Some(pos) = pos {
+            let entry = cache.remove(pos);
+            cache.insert(0, entry);
+            0
+        } else {
+            let width = (rect.w + 2 * margin).max(1) as usize;
+            let height = (rect.h + 2 * margin).max(1) as usize;
+            let bounds = Rect::new(0, 0, rect.w, rect.h);
+            let mut rgba = vec![0u8; width * height * 4];
+            for cy in 0..height {
+                for cx in 0..width {
+                    let lx = cx as i32 - margin;
+                    let ly = cy as i32 - margin;
+                    let sdf = rounded_rect_sdf(lx, ly, bounds, radius);
+                    let inside = (0.5 - sdf).clamp(0.0, 1.0);
+                    let expanded = (0.5 - (sdf - CARD_RING_WIDTH_PX)).clamp(0.0, 1.0);
+                    let ring = (expanded - inside).max(0.0);
+                    if ring <= 0.0 {
+                        continue;
+                    }
+                    let idx = (cy * width + cx) * 4;
+                    rgba[idx] = 255;
+                    rgba[idx + 1] = 255;
+                    rgba[idx + 2] = 255;
+                    rgba[idx + 3] =
+                        (ring * crate::backdrop::COVER_RING_MAX_ALPHA as f32).round() as u8;
+                }
+            }
+            let texture = crate::backdrop::CoverImage {
+                width: width as u32,
+                height: height as u32,
+                rgba,
+            };
+            cache.insert(0, (rect.w, rect.h, radius.to_bits(), texture));
+            cache.truncate(CARD_RING_CACHE_CAPACITY);
+            0
+        };
+        let texture = &cache[idx].3;
+        canvas.blit_rgba(
+            rect.x - margin,
+            rect.y - margin,
             texture.width,
             texture.height,
             &texture.rgba,
@@ -5877,7 +5952,7 @@ mod tests {
     }
 
     #[test]
-    fn card_has_drop_shadow_without_outer_ring() {
+    fn card_has_drop_shadow_and_crystalline_outer_ring() {
         let background = Color::rgb(40, 40, 40);
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(background);
@@ -5890,18 +5965,31 @@ mod tests {
         );
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
-        // Sin anillo exterior: fuera de la silueta solo queda la sombra
-        // difuminada oscureciendo el fondo, que se desvanece hacia fuera.
-        assert_eq!(px(180, 19), Color::rgb(34, 34, 34).0, "drop shadow only");
-        assert!(px(180, 18) < background.0, "drop shadow above the card");
+        // Anillo cristalino: las dos filas justo fuera del borde superior
+        // quedan aclaradas por el blanco translúcido (alfa ≤ 62) por
+        // encima de la sombra, y la tercera fila ya solo tiene la sombra
+        // difuminada oscureciendo el fondo.
+        assert!(
+            px(180, 19) > background.0,
+            "crystalline ring just outside the top edge"
+        );
+        assert!(
+            px(180, 18) > background.0,
+            "crystalline ring outer row above the card"
+        );
         assert!(
             px(180, 17) < background.0,
             "only the drop shadow reaches here"
         );
         assert_eq!(px(180, 12), background.0, "drop shadow support ends");
-        assert!(px(12, 22) < background.0, "corner drop shadow fade");
+        assert_ne!(
+            px(12, 22),
+            background.0,
+            "the ring follows the rounded corner"
+        );
 
-        // El interior conserva exactamente el frosted glass, sin el anillo.
+        // El interior conserva exactamente el frosted glass, sin el anillo:
+        // la fila superior interior no se aclara con el contorno exterior.
         assert_eq!(px(180, 20), Color::rgb(51, 51, 51).0);
         assert_eq!(px(180, 42), Color::rgb(51, 51, 51).0);
     }
@@ -6617,15 +6705,16 @@ mod tests {
             "the floating OSD rectangle must use the exact card frosted tint"
         );
 
-        // Sin anillo exterior: sobre el borde superior solo queda la sombra.
+        // Anillo cristalino: justo sobre el borde superior el blanco
+        // translúcido (alfa 62) se compone sobre la sombra (34 -> 88).
         let mut ring_fb = Framebuffer::new(720, 480);
         ring_fb.clear(Color::rgb(40, 40, 40));
         draw_osd(&mut ring_fb, &layout, OsdKind::Volume, 100);
         let center_x = rect.x + rect.w / 2;
         assert_eq!(
             ring_fb.pixels()[((rect.y - 1) * 720 + center_x) as usize],
-            Color::rgb(34, 34, 34).0,
-            "above the panel only the drop shadow remains, with no outer ring"
+            Color::rgb(88, 88, 88).0,
+            "the crystalline ring sits just above the panel edge"
         );
         assert!(
             ring_fb.pixels()[((rect.y - 3) * 720 + center_x) as usize] < Color::rgb(40, 40, 40).0,
