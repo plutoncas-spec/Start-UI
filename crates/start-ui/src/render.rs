@@ -87,9 +87,9 @@ const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
 /// Estilo único de las etiquetas de los medallones inferiores
 /// (16 px, contorno de 1 px).
 const HINT_LABEL_STYLE: TextStyle = TextStyle::Body;
-/// Estilo de las 4 etiquetas de la tarjeta superior de juegos: el mismo
-/// de 24 px que la tarjeta del contador (`List`), dibujado sin contorno.
-const GAME_META_LABEL_STYLE: TextStyle = TextStyle::List;
+/// Estilo de las 4 etiquetas de la tarjeta superior de juegos: 16 px
+/// (`Body`, 2× nativo de la rejilla de 8 px), dibujado sin contorno.
+const GAME_META_LABEL_STYLE: TextStyle = TextStyle::Body;
 /// Clean gap between the badge and its 16 px label.
 const HINT_KEY_ACTION_GAP: i32 = 8;
 /// Standard left/right margin of the interface on a 720 px screen.
@@ -4046,12 +4046,13 @@ fn draw_game_meta_row(
     let text_max_w = (available_w - icon_w - GAME_META_ICON_GAP).max(0);
     // Todos los iconos comparten la misma x (columna vertical); justificación izquierda.
     let row_x = x;
-    // Icono nativo 24 px y etiqueta de 24 px: misma altura, alineados
-    // exactamente (`text_y = icon_y`, sin desplazamiento vertical).
+    // Icono nativo 24 px; etiqueta de 16 px centrada respecto al icono:
+    // `text_y = icon_y + (24 - 16) / 2`.
     let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
     draw_rgba_icon(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
-    let text_y = icon_y;
+    let text_h = text.line_height(GAME_META_LABEL_STYLE);
+    let text_y = icon_y + (GAME_META_ICON_SIZE_PX - text_h).max(0) / 2;
     // Etiqueta blanco puro como el icono, limpia y sin contorno de 1 px.
     draw_meta_label_plain(
         fb,
@@ -5999,24 +6000,24 @@ mod tests {
     }
 
     #[test]
-    fn metadata_labels_use_the_counter_24px_style() {
+    fn metadata_labels_use_the_16px_style() {
         let text = TextRenderer::embedded().unwrap();
-        // Las etiquetas de la tarjeta de metadatos usan el mismo estilo de
-        // 24 px que el contador `1 / N` (`List`, sin contorno al dibujarse
-        // con `draw_plain`); las de los medallones inferiores siguen a 16 px.
-        assert_eq!(GAME_META_LABEL_STYLE, TextStyle::List);
-        assert_eq!(text.line_height(GAME_META_LABEL_STYLE), 24);
+        // Las etiquetas de la tarjeta de metadatos vuelven a 16 px (`Body`,
+        // 2× nativo de la rejilla de 8 px), dibujadas sin contorno con
+        // `draw_plain`, igual que las de los medallones inferiores.
+        assert_eq!(GAME_META_LABEL_STYLE, TextStyle::Body);
+        assert_eq!(text.line_height(GAME_META_LABEL_STYLE), 16);
         assert_eq!(HINT_LABEL_STYLE, TextStyle::Body);
         assert_eq!(text.line_height(HINT_LABEL_STYLE), 16);
-        // Icono y etiqueta miden ambos 24 px: alineados sin desplazamiento.
+        // Centradas respecto al icono de 24 px: `(24 - 16) / 2 = 4`.
         assert_eq!(
-            GAME_META_ICON_SIZE_PX - text.line_height(GAME_META_LABEL_STYLE),
-            0
+            (GAME_META_ICON_SIZE_PX - text.line_height(GAME_META_LABEL_STYLE)) / 2,
+            4
         );
     }
 
     #[test]
-    fn metadata_card_long_labels_stay_inside_the_card_at_24px() {
+    fn metadata_card_long_labels_stay_inside_the_card_at_16px() {
         let text = TextRenderer::embedded().unwrap();
         let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
         // Ancho útil de texto tras icono, gap y paddings de la tarjeta.
