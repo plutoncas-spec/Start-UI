@@ -16,13 +16,13 @@ pub const MENU_ITEMS: usize = 8;
 pub const MENU_COLS: usize = 4;
 pub const MENU_ROWS: usize = 4;
 pub const MENU_CELLS: usize = MENU_COLS * MENU_ROWS;
-pub const MENU_GAMES: usize = 0;
-pub const MENU_RECENT_GAMES: usize = 1;
-pub const MENU_SETTINGS: usize = 2;
-pub const MENU_CUSTOMIZE: usize = 3;
-pub const MENU_WIFI: usize = 4;
-pub const MENU_BLUETOOTH: usize = 5;
-pub const MENU_REBOOT: usize = 6;
+pub const MENU_SETTINGS: usize = 0;
+pub const MENU_CUSTOMIZE: usize = 1;
+pub const MENU_WIFI: usize = 2;
+pub const MENU_BLUETOOTH: usize = 3;
+pub const MENU_HELP: usize = 4;
+pub const MENU_ABOUT: usize = 5;
+pub const MENU_RESET: usize = 6;
 pub const MENU_POWER_OFF: usize = 7;
 /// Filas de `Customize`: Background, Battery Percentage, Clock, Screen Timeout.
 pub const CUSTOMIZE_ROWS: usize = 4;
@@ -41,6 +41,7 @@ pub enum Route {
     Customize,
     Settings,
     About,
+    Help,
     Clock,
     Wifi,
     WifiPassword,
@@ -1253,7 +1254,7 @@ impl AppState {
             Route::Wifi => self.handle_wifi(action),
             Route::WifiPassword => self.handle_wifi_password(action),
             Route::WifiInfo => self.handle_wifi_info(action),
-            Route::About | Route::Clock => match action {
+            Route::About | Route::Help | Route::Clock => match action {
                 Action::Back => Effect::Back,
                 Action::Menu | Action::Start => Effect::None,
                 _ => Effect::None,
@@ -1313,7 +1314,7 @@ impl AppState {
                     self.route
                 };
                 if route == Route::Menu {
-                    self.menu_sel = MENU_GAMES;
+                    self.menu_sel = MENU_SETTINGS;
                 }
                 self.route = route;
                 Effect::Route(route)
@@ -1329,8 +1330,6 @@ impl AppState {
                 Effect::None
             }
             Action::Confirm => match self.menu_sel {
-                MENU_GAMES => Effect::Route(Route::AllGames),
-                MENU_RECENT_GAMES => Effect::Route(Route::RecentGames),
                 MENU_SETTINGS => Effect::Route(Route::Settings),
                 MENU_CUSTOMIZE => Effect::Route(Route::Customize),
                 // A toggles the *intent*. If the previous attempt failed the
@@ -1338,7 +1337,9 @@ impl AppState {
                 // asks for the opposite instead of retrying the same state.
                 MENU_WIFI => Effect::Wifi(!self.wifi_intent),
                 MENU_BLUETOOTH => Effect::Bluetooth(self.status.bluetooth != Some(true)),
-                MENU_REBOOT => Effect::PowerScreen(PowerChoice::Reset),
+                MENU_HELP => Effect::Route(Route::Help),
+                MENU_ABOUT => Effect::Route(Route::About),
+                MENU_RESET => Effect::PowerScreen(PowerChoice::Reset),
                 MENU_POWER_OFF => Effect::PowerScreen(PowerChoice::PowerOff),
                 _ => Effect::None,
             },
@@ -2191,9 +2192,7 @@ mod tests {
         assert_eq!(state.route, Route::Games);
         state.handle(Action::Menu, &catalog, now);
         assert_eq!(state.route, Route::Menu);
-        // Games -> Recent Games -> Settings en la primera fila.
-        state.handle(Action::Right, &catalog, now);
-        state.handle(Action::Right, &catalog, now);
+        // Al entrar al menú, la selección vuelve a la primera celda: Settings.
         assert_eq!(state.menu_sel, MENU_SETTINGS);
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
@@ -2212,13 +2211,13 @@ mod tests {
     fn menu_offers_eight_grid_cells_and_two_switches() {
         assert_eq!(MENU_ITEMS, 8);
         assert_eq!(MENU_CELLS, 16);
-        assert_eq!(MENU_GAMES, 0);
-        assert_eq!(MENU_RECENT_GAMES, 1);
-        assert_eq!(MENU_SETTINGS, 2);
-        assert_eq!(MENU_CUSTOMIZE, 3);
-        assert_eq!(MENU_WIFI, 4);
-        assert_eq!(MENU_BLUETOOTH, 5);
-        assert_eq!(MENU_REBOOT, 6);
+        assert_eq!(MENU_SETTINGS, 0);
+        assert_eq!(MENU_CUSTOMIZE, 1);
+        assert_eq!(MENU_WIFI, 2);
+        assert_eq!(MENU_BLUETOOTH, 3);
+        assert_eq!(MENU_HELP, 4);
+        assert_eq!(MENU_ABOUT, 5);
+        assert_eq!(MENU_RESET, 6);
         assert_eq!(MENU_POWER_OFF, 7);
 
         let catalog = catalog();
@@ -2226,7 +2225,7 @@ mod tests {
         let mut state = AppState::new(PlatformSnapshot::mock());
         state.handle(Action::Menu, &catalog, now);
         assert_eq!(state.route, Route::Menu);
-        assert_eq!(state.menu_sel, MENU_GAMES);
+        assert_eq!(state.menu_sel, MENU_SETTINGS);
 
         // Izquierda/derecha recorren en bucle todas las celdas activas y
         // arriba/abajo saltan entre las dos filas.
@@ -2235,26 +2234,24 @@ mod tests {
             assert_eq!(state.menu_sel, expected);
         }
         state.handle(Action::Right, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_GAMES, "right wraps 7 -> 0");
+        assert_eq!(state.menu_sel, MENU_SETTINGS, "right wraps 7 -> 0");
 
         for expected in (0..MENU_ITEMS).rev() {
             state.handle(Action::Left, &catalog, now);
             assert_eq!(state.menu_sel, expected);
         }
-        assert_eq!(state.menu_sel, MENU_GAMES);
+        assert_eq!(state.menu_sel, MENU_SETTINGS);
         state.handle(Action::Left, &catalog, now);
         assert_eq!(state.menu_sel, MENU_POWER_OFF, "left wraps 0 -> 7");
 
         state.menu_sel = MENU_BLUETOOTH;
         state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_RECENT_GAMES);
-        state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_RECENT_GAMES, "up stops on the top row");
+        assert_eq!(state.menu_sel, MENU_BLUETOOTH, "up stops on the top row");
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.menu_sel, MENU_BLUETOOTH);
+        assert_eq!(state.menu_sel, MENU_POWER_OFF);
         state.handle(Action::Down, &catalog, now);
         assert_eq!(
-            state.menu_sel, MENU_BLUETOOTH,
+            state.menu_sel, MENU_POWER_OFF,
             "down stops on the bottom row"
         );
 
@@ -2276,8 +2273,8 @@ mod tests {
         );
         assert_eq!(state.route, Route::Menu);
 
-        // Reboot y Power Off reutilizan la pantalla de apagado existente.
-        state.menu_sel = MENU_REBOOT;
+        // Reset y Power reutilizan la pantalla de apagado existente.
+        state.menu_sel = MENU_RESET;
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
             Effect::PowerScreen(PowerChoice::Reset)
@@ -2294,10 +2291,10 @@ mod tests {
         let catalog = catalog();
         let now = Instant::now();
         for (selection, route) in [
-            (MENU_GAMES, Route::AllGames),
-            (MENU_RECENT_GAMES, Route::RecentGames),
             (MENU_SETTINGS, Route::Settings),
             (MENU_CUSTOMIZE, Route::Customize),
+            (MENU_HELP, Route::Help),
+            (MENU_ABOUT, Route::About),
         ] {
             let mut state = AppState::new(PlatformSnapshot::mock());
             state.route = Route::Menu;

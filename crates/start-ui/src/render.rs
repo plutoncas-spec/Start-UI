@@ -4,14 +4,13 @@ use std::time::Instant;
 
 use start_core::{
     state_view_inner_width, AppState, BatteryPercentage, Catalog, ClockVisibility,
-    PlatformSnapshot, Route, CUSTOMIZE_ROWS, MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_GAMES,
-    MENU_ITEMS, MENU_POWER_OFF, MENU_REBOOT, MENU_RECENT_GAMES, MENU_SETTINGS, MENU_WIFI,
-    STATE_VIEW_BORDER, STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
+    PlatformSnapshot, Route, CUSTOMIZE_ROWS, MENU_ABOUT, MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_HELP,
+    MENU_ITEMS, MENU_POWER_OFF, MENU_RESET, MENU_SETTINGS, MENU_WIFI, STATE_VIEW_BORDER,
+    STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
 use start_gfx::{
     draw_icon_24_styled, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk, Rect,
-    TextRenderer, TextStyle, TileIcon, ICON_BT_PNG, ICON_LOCK_24, ICON_TILE_SIZE, ICON_WIFI_PNG,
-    TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
+    TextRenderer, TextStyle, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
@@ -287,7 +286,7 @@ fn footer_hints<'a>(
             push("B", back);
             push("A", "SELECT");
         }
-        Route::About => {
+        Route::About | Route::Help => {
             push("B", back);
         }
         Route::Clock => {
@@ -492,6 +491,7 @@ pub fn render(
         Route::Games => draw_games_screen(fb, text, state, catalog, layout, cover, now),
         Route::AllGames => draw_all_games_screen(fb, text, state, catalog, layout, cover, now),
         Route::Customize => draw_customize_screen(fb, text, state, layout),
+        Route::Help => draw_help_screen(fb, text, layout),
         Route::RecentGames => draw_recent_screen(fb, text, state, catalog, layout, cover, now),
         Route::Favorites => draw_favorites_screen(fb, text, state, catalog, layout, cover, now),
         Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
@@ -538,16 +538,16 @@ pub fn render_overlays(
     }
 }
 
-/// Etiquetas del menú principal en el orden de la cuadrícula 4x4.
+/// Etiquetas del menú principal en el orden de la cuadrícula 4x2.
 pub const MENU_ITEM_LABELS: [&str; MENU_ITEMS] = [
-    "All Games",
-    "Recent Games",
     "Settings",
     "Customize",
     "Wi-Fi",
     "Bluetooth",
-    "Reboot",
-    "Power Off",
+    "Help",
+    "About",
+    "Reset",
+    "Power",
 ];
 /// Opciones de la Pantalla de Apagado, compartida por Start-UI y start-player.
 pub const POWER_ITEMS: [&str; 2] = ["Power Off", "Reset"];
@@ -1180,6 +1180,7 @@ fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
         Route::Customize => "CUSTOMIZE",
         Route::Settings => "SETTINGS",
         Route::About => "ABOUT",
+        Route::Help => "HELP",
         Route::Clock => "CLOCK",
         Route::Wifi => "WI-FI",
         Route::WifiPassword => "WIFI PASSWORD",
@@ -1660,13 +1661,13 @@ static CLOCK_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 static CORE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 
 fn wifi_rgba() -> &'static start_gfx::RgbaIcon {
-    WIFI_RGBA.get_or_init(|| rgba_icon(ICON_WIFI_PNG))
+    WIFI_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/wifi.png")))
 }
 fn bt_rgba() -> &'static start_gfx::RgbaIcon {
-    BT_RGBA.get_or_init(|| rgba_icon(ICON_BT_PNG))
+    BT_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/bluetooth.png")))
 }
 fn pin_rgba() -> &'static start_gfx::RgbaIcon {
-    PIN_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pin.png")))
+    PIN_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/pin.png")))
 }
 #[allow(dead_code)]
 fn favorite_rgba() -> &'static start_gfx::RgbaIcon {
@@ -1681,7 +1682,7 @@ fn unfavorite_rgba() -> &'static start_gfx::RgbaIcon {
 #[allow(dead_code)]
 fn platform_rgba() -> &'static start_gfx::RgbaIcon {
     PLATFORM_RGBA
-        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/plataforma.png")))
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/joystick.png")))
 }
 #[allow(dead_code)]
 fn clock_meta_rgba() -> &'static start_gfx::RgbaIcon {
@@ -1690,6 +1691,47 @@ fn clock_meta_rgba() -> &'static start_gfx::RgbaIcon {
 #[allow(dead_code)]
 fn core_rgba() -> &'static start_gfx::RgbaIcon {
     CORE_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/core.png")))
+}
+
+static WIFI_OFF_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static BLUETOOTH_OFF_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static SETTINGS_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static CUSTOMIZE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static HELP_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static ABOUT_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static RESET_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static POWER_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+
+fn wifi_off_rgba() -> &'static start_gfx::RgbaIcon {
+    WIFI_OFF_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/wifi off.png")))
+}
+fn bluetooth_off_rgba() -> &'static start_gfx::RgbaIcon {
+    BLUETOOTH_OFF_RGBA.get_or_init(|| {
+        rgba_icon(include_bytes!(
+            "../../../assets/pixel icons/bluetooth-off.png"
+        ))
+    })
+}
+fn settings_rgba() -> &'static start_gfx::RgbaIcon {
+    SETTINGS_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/settings.png")))
+}
+fn customize_rgba() -> &'static start_gfx::RgbaIcon {
+    CUSTOMIZE_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/customize.png")))
+}
+fn help_rgba() -> &'static start_gfx::RgbaIcon {
+    HELP_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/help.png")))
+}
+fn about_rgba() -> &'static start_gfx::RgbaIcon {
+    ABOUT_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/about.png")))
+}
+fn reset_rgba() -> &'static start_gfx::RgbaIcon {
+    RESET_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/reset.png")))
+}
+fn power_rgba() -> &'static start_gfx::RgbaIcon {
+    POWER_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/power.png")))
 }
 
 static BATTERY_CHARGING_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
@@ -2714,30 +2756,27 @@ pub(crate) fn draw_blurred_card_bg(
 
     let fb_area = Rect::new(0, 0, canvas.width() as i32, canvas.height() as i32);
     let work = rect.intersect(fb_area);
-    let source = extract_u32_region(canvas, work);
+    // Hash en streaming de la fuente: comparar aciertos sin extraer un
+    // `Vec` ni clonar el RGBA cacheado en cada frame.
+    let source_hash = hash_framebuffer_region(canvas, work);
     let key = FrostedCacheKey {
         rect,
         radius: radius_reduced,
         tint_rgba,
     };
 
-    let cached = FROSTED_CARD_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        cache.get(&key).and_then(|entry| {
-            if entry.source == source {
-                Some(entry.rgba.clone())
-            } else {
-                None
-            }
-        })
+    let hit = FROSTED_CARD_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&key)
+            .map(|entry| entry.source_hash == source_hash)
+            .unwrap_or(false)
     });
-
-    let rgba = if let Some(rgba) = cached {
-        rgba
-    } else {
+    if !hit {
         let rgba = if work.is_empty() {
             vec![0u8; out_len]
         } else {
+            let source = extract_u32_region(canvas, work);
             let scale = FROSTED_BLUR_SCALE_DIVISOR.max(1);
             let work_w = work.w as usize;
             let work_h = work.h as usize;
@@ -2749,19 +2788,18 @@ pub(crate) fn draw_blurred_card_bg(
         };
 
         FROSTED_CARD_CACHE.with(|cache| {
-            cache.borrow_mut().insert(
-                key.clone(),
-                FrostedCacheEntry {
-                    source,
-                    rgba: rgba.clone(),
-                },
-            );
+            cache
+                .borrow_mut()
+                .insert(key.clone(), FrostedCacheEntry { source_hash, rgba });
         });
-        rgba
-    };
+    }
 
     draw_card_drop_shadow(canvas, rect, CARD_CORNER_RADIUS_PX);
-    canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &rgba);
+    FROSTED_CARD_CACHE.with(|cache| {
+        if let Some(entry) = cache.borrow().get(&key) {
+            canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &entry.rgba);
+        }
+    });
 }
 
 /// Fondo cristalino exacto de las tarjetas de juegos, para reutilizarlo en el
@@ -2854,7 +2892,7 @@ impl std::hash::Hash for FrostedCacheKey {
 }
 
 struct FrostedCacheEntry {
-    source: Vec<u32>,
+    source_hash: u64,
     rgba: Vec<u8>,
 }
 
@@ -2940,6 +2978,30 @@ fn draw_card_drop_shadow(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
             &texture.rgba,
         );
     });
+}
+
+/// Hash FNV-1a en streaming de una región del framebuffer, sin asignar.
+fn hash_framebuffer_region(canvas: &Framebuffer, work: Rect) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(work.w as u32 as u64);
+    mix(work.h as u32 as u64);
+    if work.is_empty() {
+        return hash;
+    }
+    let fb_w = canvas.width() as usize;
+    let pixels = canvas.pixels();
+    for y in work.y..work.bottom() {
+        for x in work.x..work.right() {
+            for byte in pixels[y as usize * fb_w + x as usize].to_le_bytes() {
+                mix(u64::from(byte));
+            }
+        }
+    }
+    hash
 }
 
 fn extract_u32_region(canvas: &Framebuffer, work: Rect) -> Vec<u32> {
@@ -4422,12 +4484,20 @@ fn draw_all_games_screen(
     }
 }
 
-/// Full-screen main menu: a 4x4 invisible grid of 100 px cells. Only the first
-/// two rows (200 px) hold active actions and that block is centred vertically
-/// between the header and the footer; the reserved rows draw nothing. Each
-/// active cell shows a 72 px pixel-art icon tinted white when focused and grey
-/// otherwise. The selected name sits centred above the grid in plain 32 px
-/// Display type, with no outline, inner shadow, panel, fill or border anywhere.
+/// Lado de cada tarjeta cristalina del menú principal, dentro de su celda
+/// de `MENU_CELL_SIZE` px con separación simétrica.
+const MENU_CARD_SIZE_PX: i32 = 84;
+/// Tinte más oscuro para las tarjetas no seleccionadas del menú.
+const MENU_CARD_DIM_TINT_RGBA: [u8; 4] = [0, 0, 0, 205];
+
+/// Full-screen main menu: a 4x2 grid of 100 px cells, each holding an 84 px
+/// frosted-glass card (same style as the game cards, with its cached drop
+/// shadow) and a native 24x24 icon centred inside it. Only the first two
+/// rows (200 px) hold active actions and that block is centred vertically
+/// between the header and the footer; the reserved rows draw nothing. The
+/// selected card uses the brighter card tint and a full-brightness icon; the
+/// others use a darker tint and a muted icon. The selected name sits centred
+/// above the grid in 32 px Display type with its cached drop shadow.
 fn draw_menu_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -4436,57 +4506,99 @@ fn draw_menu_screen(
     _now: Instant,
 ) {
     let (grid_x, grid_y) = layout.menu_grid_origin();
-    let icon_pad = (MENU_CELL_SIZE - ICON_TILE_SIZE as i32) / 2;
+    let card_pad = (MENU_CELL_SIZE - MENU_CARD_SIZE_PX) / 2;
     let cols = start_core::MENU_COLS as i32;
 
     for index in 0..MENU_ITEMS {
-        let Some(icon) = menu_tile_icon(state, index) else {
+        let Some(icon) = menu_card_icon(state, index) else {
             continue;
         };
         let col = index as i32 % cols;
         let row = index as i32 / cols;
-        let x = grid_x + col * MENU_CELL_SIZE + icon_pad;
-        let y = grid_y + row * MENU_CELL_SIZE + icon_pad;
-        let color = if index == state.menu_sel {
+        let card = Rect::new(
+            grid_x + col * MENU_CELL_SIZE + card_pad,
+            grid_y + row * MENU_CELL_SIZE + card_pad,
+            MENU_CARD_SIZE_PX,
+            MENU_CARD_SIZE_PX,
+        );
+        let selected = index == state.menu_sel;
+        let tint = if selected {
+            FROSTED_TINT_RGBA
+        } else {
+            MENU_CARD_DIM_TINT_RGBA
+        };
+        draw_blurred_card_bg(fb, card, FROSTED_BLUR_RADIUS_REDUCED, tint);
+        let icon_x = card.x + (MENU_CARD_SIZE_PX - icon.width as i32) / 2;
+        let icon_y = card.y + (MENU_CARD_SIZE_PX - icon.height as i32) / 2;
+        let color = if selected {
             theme::SELECTED
         } else {
             theme::MUTED
         };
-        draw_rgba_icon(fb, x, y, icon.rgba(), color);
+        draw_rgba_icon(fb, icon_x, icon_y, icon, color);
     }
 
     if let Some(label) = MENU_ITEM_LABELS.get(state.menu_sel) {
         let style = TextStyle::Display;
         let x = (layout.width - text.measure(style, label)) / 2;
         let y = layout.menu_label_y(text.line_height(style));
-        text.draw_plain(fb, style, x, y, label, theme::SELECTED);
+        draw_text_with_drop_shadow(fb, text, x, y, style, label, theme::SELECTED);
     }
 }
 
-/// Icono de cada celda. Wi-Fi y Bluetooth eligen la variante `off` cuando el
-/// estado está apagado; las celdas reservadas (índices 8..15) devuelven `None`.
-fn menu_tile_icon(state: &AppState, index: usize) -> Option<TileIcon> {
+/// Pantalla de ayuda: atajos principales de la consola, en una lista limpia
+/// estilo Customize, centrada en el área de contenido.
+fn draw_help_screen(fb: &mut Framebuffer, text: &TextRenderer, layout: &Layout) {
+    let lines = [
+        "SELECT + Y - Favorite game",
+        "SELECT (hold) - Alternate hints",
+        "L / R - Change system",
+        "A - Open / confirm",
+        "B - Back",
+        "M - Menu",
+    ];
+    let style = TextStyle::List;
+    let line_h = text.line_height(style);
+    let pitch = line_h + 12;
+    let block_h = (lines.len() as i32 - 1) * pitch + line_h;
+    let top = layout.list.y + (layout.list.h - block_h) / 2;
+    for (index, line) in lines.iter().enumerate() {
+        let x = (layout.width - text.measure(style, line)) / 2;
+        text.draw(
+            fb,
+            style,
+            x,
+            top + index as i32 * pitch,
+            line,
+            theme::HEADER,
+        );
+    }
+}
+
+/// Icono de cada tarjeta del menú. Wi-Fi y Bluetooth eligen la variante `off`
+/// cuando el estado está apagado; las celdas reservadas devuelven `None`.
+fn menu_card_icon(state: &AppState, index: usize) -> Option<&'static start_gfx::RgbaIcon> {
     Some(match index {
-        MENU_GAMES => TileIcon::Games,
-        MENU_RECENT_GAMES => TileIcon::RecentGames,
-        MENU_SETTINGS => TileIcon::Settings,
-        MENU_CUSTOMIZE => TileIcon::Customize,
+        MENU_SETTINGS => settings_rgba(),
+        MENU_CUSTOMIZE => customize_rgba(),
         MENU_WIFI => {
             if state.wifi_intent {
-                TileIcon::Wifi
+                wifi_rgba()
             } else {
-                TileIcon::WifiOff
+                wifi_off_rgba()
             }
         }
         MENU_BLUETOOTH => {
             if state.status.bluetooth == Some(true) {
-                TileIcon::Bluetooth
+                bt_rgba()
             } else {
-                TileIcon::BluetoothOff
+                bluetooth_off_rgba()
             }
         }
-        MENU_REBOOT => TileIcon::Reboot,
-        MENU_POWER_OFF => TileIcon::PowerOff,
+        MENU_HELP => help_rgba(),
+        MENU_ABOUT => about_rgba(),
+        MENU_RESET => reset_rgba(),
+        MENU_POWER_OFF => power_rgba(),
         _ => return None,
     })
 }
@@ -4914,10 +5026,10 @@ mod tests {
         assert_eq!(
             bluetooth_ink(),
             IconInk {
-                left: 4,
-                top: 0,
-                right: 17,
-                bottom: 21
+                left: 5,
+                top: 1,
+                right: 18,
+                bottom: 22
             }
         );
         assert_eq!(wifi_fill_ink(), wifi_ink());
@@ -7413,22 +7525,24 @@ mod tests {
     }
 
     #[test]
-    fn menu_is_a_centered_4x4_icon_grid_without_a_panel() {
+    fn menu_is_a_centered_4x2_frosted_card_grid() {
         let text = TextRenderer::embedded().unwrap();
         let catalog = catalog_with_system("Game Boy Advance");
         let layout = Layout::new(720, 480);
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Menu;
-        state.menu_sel = MENU_GAMES;
+        state.menu_sel = MENU_SETTINGS;
         state.wifi_intent = false;
         state.status.bluetooth = Some(false);
 
         let (grid_x, grid_y) = layout.menu_grid_origin();
         assert_eq!((grid_x, grid_y), (160, 148));
         assert_eq!(MENU_CELL_SIZE, 100);
-        assert_eq!(ICON_TILE_SIZE, 72);
-        let icon_pad = (MENU_CELL_SIZE - ICON_TILE_SIZE as i32) / 2;
-        assert_eq!(icon_pad, 14);
+        assert_eq!(MENU_CARD_SIZE_PX, 84);
+        let card_pad = (MENU_CELL_SIZE - MENU_CARD_SIZE_PX) / 2;
+        assert_eq!(card_pad, 8);
+        let icon_pad = card_pad + (MENU_CARD_SIZE_PX - 24) / 2;
+        assert_eq!(icon_pad, 38);
 
         // Las dos filas activas (200 px) quedan centradas entre cabecera y
         // footer, con el mismo aire arriba y abajo.
@@ -7445,24 +7559,34 @@ mod tests {
 
         assert_eq!(header_title(&state, &catalog), "START-UI");
 
-        // Los ocho iconos se pintan 72x72 en el origen exacto de su celda.
+        // Los ocho iconos nativos de 24x24 se centran dentro de su tarjeta
+        // frosted de 84x84; el seleccionado va a pleno brillo y el resto atenuado.
         for index in 0..MENU_ITEMS {
             let col = index as i32 % 4;
             let row = index as i32 / 4;
+            let card_x = grid_x + col * MENU_CELL_SIZE + card_pad;
+            let card_y = grid_y + row * MENU_CELL_SIZE + card_pad;
             let x = grid_x + col * MENU_CELL_SIZE + icon_pad;
             let y = grid_y + row * MENU_CELL_SIZE + icon_pad;
-            let expected = if index == MENU_GAMES {
+            let expected = if index == MENU_SETTINGS {
                 theme::SELECTED
             } else {
                 theme::MUTED
             };
-            let has_ink = (x..x + ICON_TILE_SIZE as i32)
-                .any(|sx| (y..y + ICON_TILE_SIZE as i32).any(|sy| px(sx, sy) == expected.0));
-            assert!(has_ink, "cell {index} must be a {expected:?} 72x72 icon");
+            let has_ink = (x..x + 24).any(|sx| (y..y + 24).any(|sy| px(sx, sy) == expected.0));
+            assert!(
+                has_ink,
+                "cell {index} must be a native 24x24 {expected:?} icon"
+            );
+            assert_ne!(
+                px(card_x + MENU_CARD_SIZE_PX / 2, card_y + 10),
+                Color::BLACK.0,
+                "cell {index} must have frosted card fill"
+            );
             assert_eq!(
                 px(grid_x + col * MENU_CELL_SIZE, grid_y + row * MENU_CELL_SIZE),
                 Color::BLACK.0,
-                "cells have no fill or border"
+                "outside the card only its shadow over black remains"
             );
         }
 
@@ -7491,7 +7615,7 @@ mod tests {
             grid_y - (label_y + line_h),
             "the label keeps symmetric air above the grid"
         );
-        let label = MENU_ITEM_LABELS[MENU_GAMES];
+        let label = MENU_ITEM_LABELS[MENU_SETTINGS];
         let label_w = text.measure(style, label);
         let label_x = (layout.width - label_w) / 2;
         assert!(
@@ -7501,17 +7625,17 @@ mod tests {
         );
 
         // Al mover el foco cambia el nombre superior.
-        state.menu_sel = MENU_RECENT_GAMES;
-        let mut recent_fb = Framebuffer::new(720, 480);
-        recent_fb.clear(Color::BLACK);
-        draw(&mut recent_fb, &text, &state, &catalog, &layout);
-        let recent = MENU_ITEM_LABELS[MENU_RECENT_GAMES];
-        let recent_w = text.measure(style, recent);
-        let recent_x = (layout.width - recent_w) / 2;
+        state.menu_sel = MENU_ABOUT;
+        let mut about_fb = Framebuffer::new(720, 480);
+        about_fb.clear(Color::BLACK);
+        draw(&mut about_fb, &text, &state, &catalog, &layout);
+        let about = MENU_ITEM_LABELS[MENU_ABOUT];
+        let about_w = text.measure(style, about);
+        let about_x = (layout.width - about_w) / 2;
         assert!(
-            (recent_x..recent_x + recent_w).any(|x| {
+            (about_x..about_x + about_w).any(|x| {
                 (label_y..label_y + line_h)
-                    .any(|y| recent_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+                    .any(|y| about_fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
             }),
             "the focused name must follow the selection"
         );
@@ -7555,23 +7679,29 @@ mod tests {
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.wifi_intent = true;
         state.status.bluetooth = Some(true);
-        assert_eq!(menu_tile_icon(&state, MENU_WIFI), Some(TileIcon::Wifi));
-        assert_eq!(
-            menu_tile_icon(&state, MENU_BLUETOOTH),
-            Some(TileIcon::Bluetooth)
-        );
+        assert!(std::ptr::eq(
+            menu_card_icon(&state, MENU_WIFI).unwrap(),
+            wifi_rgba()
+        ));
+        assert!(std::ptr::eq(
+            menu_card_icon(&state, MENU_BLUETOOTH).unwrap(),
+            bt_rgba()
+        ));
 
         state.wifi_intent = false;
         state.status.bluetooth = Some(false);
-        assert_eq!(menu_tile_icon(&state, MENU_WIFI), Some(TileIcon::WifiOff));
-        assert_eq!(
-            menu_tile_icon(&state, MENU_BLUETOOTH),
-            Some(TileIcon::BluetoothOff)
-        );
+        assert!(std::ptr::eq(
+            menu_card_icon(&state, MENU_WIFI).unwrap(),
+            wifi_off_rgba()
+        ));
+        assert!(std::ptr::eq(
+            menu_card_icon(&state, MENU_BLUETOOTH).unwrap(),
+            bluetooth_off_rgba()
+        ));
 
         // Sólo las ocho primeras celdas tienen icono.
         for index in MENU_ITEMS..start_core::MENU_CELLS {
-            assert_eq!(menu_tile_icon(&state, index), None);
+            assert!(menu_card_icon(&state, index).is_none());
         }
 
         // La variante elegida cambia los píxeles que se dibujan en la celda.
@@ -7579,11 +7709,11 @@ mod tests {
         let catalog = Catalog::default();
         let layout = Layout::new(720, 480);
         let (grid_x, grid_y) = layout.menu_grid_origin();
-        let icon_pad = (MENU_CELL_SIZE - ICON_TILE_SIZE as i32) / 2;
+        let icon_pad = (MENU_CELL_SIZE - MENU_CARD_SIZE_PX) / 2 + (MENU_CARD_SIZE_PX - 24) / 2;
         let render = |wifi: bool, bluetooth: bool| {
             let mut app = AppState::new(start_core::PlatformSnapshot::mock());
             app.route = Route::Menu;
-            app.menu_sel = MENU_GAMES;
+            app.menu_sel = MENU_SETTINGS;
             app.wifi_intent = wifi;
             app.status.bluetooth = Some(bluetooth);
             let mut fb = Framebuffer::new(720, 480);
@@ -7595,15 +7725,15 @@ mod tests {
         let wifi_on = render(true, false);
         let bt_on = render(false, true);
         let cell_differs = |a: &Framebuffer, b: &Framebuffer, x: i32, y: i32| {
-            (x..x + ICON_TILE_SIZE as i32).any(|sx| {
-                (y..y + ICON_TILE_SIZE as i32).any(|sy| {
+            (x..x + 24).any(|sx| {
+                (y..y + 24).any(|sy| {
                     a.pixels()[(sy * 720 + sx) as usize] != b.pixels()[(sy * 720 + sx) as usize]
                 })
             })
         };
-        let wifi_x = grid_x + icon_pad;
-        let wifi_y = grid_y + MENU_CELL_SIZE + icon_pad;
-        let bt_x = grid_x + MENU_CELL_SIZE + icon_pad;
+        let wifi_x = grid_x + 2 * MENU_CELL_SIZE + icon_pad;
+        let wifi_y = grid_y + icon_pad;
+        let bt_x = grid_x + 3 * MENU_CELL_SIZE + icon_pad;
         assert!(
             cell_differs(&off, &wifi_on, wifi_x, wifi_y),
             "Wi-Fi off must use a different icon asset"

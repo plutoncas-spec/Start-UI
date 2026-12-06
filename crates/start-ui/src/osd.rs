@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use start_core::OsdKind;
 use start_gfx::{
     draw_rgba_icon, icon_ink, icon_scale_for_text_height, rgba_icon, Framebuffer, IconInk, Rect,
-    RgbaIcon, TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_BRIGHTNESS_PNG, ICON_COLOR_TEMP_24,
-    ICON_NATIVE_HEIGHT, ICON_TEMP_PNG, ICON_VOLUME_PNG, TEXT_OUTLINE_PX,
+    RgbaIcon, TextRenderer, TextStyle, ICON_BRIGHTNESS_24, ICON_COLOR_TEMP_24, ICON_NATIVE_HEIGHT,
+    TEXT_OUTLINE_PX,
 };
 
 use crate::{render::draw_frosted_card_bg, theme};
@@ -210,9 +210,15 @@ fn osd_icon(kind: OsdKind) -> &'static RgbaIcon {
     static BRIGHTNESS: OnceLock<RgbaIcon> = OnceLock::new();
     static TEMP: OnceLock<RgbaIcon> = OnceLock::new();
     match kind {
-        OsdKind::Volume => VOLUME.get_or_init(|| rgba_icon(ICON_VOLUME_PNG)),
-        OsdKind::Brightness => BRIGHTNESS.get_or_init(|| rgba_icon(ICON_BRIGHTNESS_PNG)),
-        OsdKind::ColorTemperature => TEMP.get_or_init(|| rgba_icon(ICON_TEMP_PNG)),
+        OsdKind::Volume => VOLUME
+            .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/volume.png"))),
+        // Brillo y temperatura comparten el icono de pantalla disponible en
+        // la ruta unificada (`moon.png`); no hay un `sun`/`temp` separado.
+        OsdKind::Brightness => BRIGHTNESS
+            .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/moon.png"))),
+        OsdKind::ColorTemperature => {
+            TEMP.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/moon.png")))
+        }
     }
 }
 

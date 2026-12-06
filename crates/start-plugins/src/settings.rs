@@ -7,14 +7,13 @@ use start_ui::theme;
 use crate::registry::{Module, ModuleCtx};
 use crate::rows::{block_y, draw_adjustable_value, draw_label, draw_value, StackBuf, ROW_HEIGHT};
 
-pub const SETTINGS_ITEMS: usize = 5;
-const LABELS: [&str; SETTINGS_ITEMS] = ["Wi-Fi", "Brightness", "Volume", "Clock", "About"];
+pub const SETTINGS_ITEMS: usize = 4;
+const LABELS: [&str; SETTINGS_ITEMS] = ["Wi-Fi", "Brightness", "Volume", "Clock"];
 
 const WIFI: usize = 0;
 const BRIGHTNESS: usize = 1;
 const VOLUME: usize = 2;
 const CLOCK: usize = 3;
-const ABOUT: usize = 4;
 
 /// Interactive settings only. Diagnostics moved to the full-screen ABOUT view.
 #[derive(Debug, Default)]
@@ -64,7 +63,6 @@ impl Module for SettingsModule {
             Action::Confirm => match self.sel {
                 WIFI => Effect::Route(Route::Wifi),
                 CLOCK => Effect::Route(Route::Clock),
-                ABOUT => Effect::Route(Route::About),
                 _ => Effect::None,
             },
             _ => Effect::None,
@@ -110,7 +108,7 @@ impl Module for SettingsModule {
             draw_label(fb, text, area, y, label, selected, active);
             let color = theme::focus_color(selected, active);
             // Wi-Fi, Brightness y Volume se ajustan con Izquierda/Derecha;
-            // Clock y About son saltos de pantalla, no valores ajustables.
+            // Clock es un salto de pantalla, no un valor ajustable.
             if matches!(index, WIFI | BRIGHTNESS | VOLUME) {
                 draw_adjustable_value(fb, text, area, y, value, color, selected);
             } else {
@@ -145,8 +143,8 @@ mod tests {
     }
 
     #[test]
-    fn settings_has_only_the_five_interactive_rows() {
-        assert_eq!(LABELS, ["Wi-Fi", "Brightness", "Volume", "Clock", "About"]);
+    fn settings_has_only_the_four_interactive_rows() {
+        assert_eq!(LABELS, ["Wi-Fi", "Brightness", "Volume", "Clock"]);
         let cfg = Config::default();
         let paths = cfg.resolved();
         let catalog = Catalog::default();
@@ -245,8 +243,8 @@ mod tests {
             "the idle Volume row has a muted ◀"
         );
 
-        // Clock y About no cambian su valor con Izquierda/Derecha.
-        for (row, value) in [(CLOCK, "12:00"), (ABOUT, "")] {
+        // Clock no cambia su valor con Izquierda/Derecha.
+        for (row, value) in [(CLOCK, "12:00")] {
             let x = selector_left(row, value);
             assert!(
                 !has_color(x, x + width, row_y(row), Color::WHITE)
@@ -306,10 +304,11 @@ mod tests {
             Effect::Route(Route::Clock)
         );
 
+        // Con cuatro filas, bajar desde Clock vuelve a Wi-Fi al reciclar.
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
         assert_eq!(
             module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
-            Effect::Route(Route::About)
+            Effect::Route(Route::Wifi)
         );
         assert_eq!(
             module.handle(Action::Back, &ctx(&state, &catalog, &paths)),

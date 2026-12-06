@@ -175,6 +175,7 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         | Route::Wifi
         | Route::WifiPassword
         | Route::WifiInfo
+        | Route::Help
         | Route::Menu => None,
     }
 }
@@ -2029,8 +2030,7 @@ mod tests {
     use super::*;
     use start_core::{
         BatteryPercentage, Catalog, Config, UserSettings, MENU_BLUETOOTH, MENU_CUSTOMIZE,
-        MENU_GAMES, MENU_POWER_OFF, MENU_REBOOT, MENU_SETTINGS, MENU_WIFI, POWER_HOLD,
-        POWER_RELEASE_GUARD,
+        MENU_POWER_OFF, MENU_RESET, MENU_SETTINGS, MENU_WIFI, POWER_HOLD, POWER_RELEASE_GUARD,
     };
     use start_gfx::TextRenderer;
     use start_platform::MockHal;
@@ -2186,20 +2186,19 @@ mod tests {
     }
 
     #[test]
-    fn menu_all_games_opens_the_global_list_and_b_returns_to_the_menu() {
+    fn menu_settings_opens_settings_and_b_returns_to_the_menu() {
         let (_dir, mut session) = session();
         let now = Instant::now();
 
         session.dispatch(Action::Menu, now);
         assert_eq!(session.state.route, Route::Menu);
-        assert_eq!(session.state.menu_sel, MENU_GAMES);
+        assert_eq!(session.state.menu_sel, MENU_SETTINGS);
         session.dispatch(Action::Confirm, now);
-        assert_eq!(session.state.route, Route::AllGames);
+        assert_eq!(session.state.route, Route::Settings);
         assert_eq!(session.state.nav_stack.last().unwrap().route, Route::Menu);
 
         session.dispatch_press(Button::B, now);
-        assert_eq!(session.state.route, Route::AllGames);
-        assert_eq!(session.state.nav_stack.last().unwrap().route, Route::Menu);
+        assert_eq!(session.state.route, Route::Menu);
     }
 
     #[test]
@@ -2745,12 +2744,12 @@ mod tests {
         let now = Instant::now();
         session.dispatch(Action::Menu, now);
 
-        session.state.menu_sel = MENU_REBOOT;
+        session.state.menu_sel = MENU_RESET;
         session.dispatch(Action::Confirm, now);
         assert_eq!(
             session.state.power_modal,
             Some(PowerChoice::Reset.index()),
-            "Reboot must preselect Reset in the existing power screen"
+            "Reset must preselect Reset in the existing power screen"
         );
         assert!(session.power_countdown.is_none());
 
