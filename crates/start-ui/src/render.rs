@@ -78,7 +78,7 @@ const GAME_POSITION_TRI_HEIGHT: i32 = 11;
 const GAME_META_CARD_PAD_X: i32 = 14;
 const GAME_META_CARD_PAD_Y: i32 = 14;
 const GAME_META_ROW_GAP: i32 = 10;
-const GAME_META_ICON_GAP: i32 = 10;
+const GAME_META_ICON_GAP: i32 = 11;
 /// Iconos de la tarjeta: 24 px -> siguiente entero 25 px, nearest.
 const GAME_META_ICON_SIZE_PX: i32 = 32;
 /// Sombra interior opaca del círculo: equivalente a
@@ -2816,12 +2816,19 @@ fn draw_game_meta_row(
 ) {
     let icon_w = GAME_META_ICON_SIZE_PX;
     let icon_h = GAME_META_ICON_SIZE_PX;
-    // Centra icono + etiqueta: icono `row_h`, texto 24 px verticalmente con icono.
+    // `max_w` disponible en la tarjeta; `max_w` pasado ya descuenta padding `card`.
+    let available_w = max_w.max(0);
+    let text_max_w = (available_w - icon_w - GAME_META_ICON_GAP).max(0);
+    let full_w = text.measure(TextStyle::List, label);
+    let rendered_w = full_w.min(text_max_w);
+    let content_w = icon_w + GAME_META_ICON_GAP + rendered_w;
+    // Centra horizontalmente el conjunto icono+espacio+etiqueta; justificación izquierda dentro.
+    let row_x = x + (available_w - content_w).max(0) / 2;
+    // Centra icono + etiqueta verticalmente en la fila; icono `row_h`, texto 24 px.
     let icon_y = y + (row_h - icon_h).max(0) / 2;
-    draw_meta_icon_outlined(fb, x, icon_y, icon, theme::SELECTED);
-    let text_x = x + icon_w + GAME_META_ICON_GAP;
+    draw_meta_icon_outlined(fb, row_x, icon_y, icon, theme::SELECTED);
+    let text_x = row_x + icon_w + GAME_META_ICON_GAP;
     let text_y = y + (row_h - text.line_height(TextStyle::List)).max(0) / 2;
-    let text_max_w = (max_w - icon_w - GAME_META_ICON_GAP).max(0);
     draw_list_text(
         fb,
         text,
