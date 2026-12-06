@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use image::ImageFormat;
 use start_gfx::{Color, Framebuffer};
@@ -244,23 +244,24 @@ enum CoverKey {
 /// curso de decodificación no se puede cancelar, pero solo hay una.
 #[derive(Default)]
 struct CoverWorkQueue {
-    stack: Vec<CoverKey>,
+    /// Pila LIFO de `(clave, instante de encolado)` para medir `queue_wait`.
+    stack: Vec<(CoverKey, std::time::Instant)>,
     shutdown: bool,
 }
 
 impl CoverWorkQueue {
     /// Apila una clave de prefetch si no está ya en cola.
-    fn push_prefetch(&mut self, key: CoverKey) {
-        if !self.stack.contains(&key) {
-            self.stack.push(key);
+    fn push_prefetch(&mut self, key: CoverKey, enqueued_at: std::time::Instant) {
+        if !self.stack.iter().any(|(queued, _)| queued == &key) {
+            self.stack.push((key, enqueued_at));
         }
     }
 
     /// Deja `key` como lo próximo a procesar, cancelando el resto de la
     /// cola. Devuelve las claves canceladas para limpiar `pending`.
-    fn push_priority(&mut self, key: CoverKey) -> Vec<CoverKey> {
+    fn push_priority(&mut self, key: CoverKey, enqueued_at: std::time::Instant) -> Vec<CoverKey> {
         let mut removed = Vec::new();
-        self.stack.retain(|queued| {
+        self.stack.retain(|(queued, _)| {
             if queued == &key {
                 true
             } else {
@@ -268,8 +269,8 @@ impl CoverWorkQueue {
                 false
             }
         });
-        if !self.stack.contains(&key) {
-            self.stack.push(key);
+        if !self.stack.iter().any(|(queued, _)| queued == &key) {
+            self.stack.push((key, enqueued_at));
         }
         removed
     }
@@ -278,7 +279,7 @@ impl CoverWorkQueue {
     /// canceladas para limpiar `pending`.
     fn cancel_except(&mut self, keep: Option<&CoverKey>) -> Vec<CoverKey> {
         let mut removed = Vec::new();
-        self.stack.retain(|queued| {
+        self.stack.retain(|(queued, _)| {
             if Some(queued) == keep {
                 true
             } else {
@@ -289,9 +290,118 @@ impl CoverWorkQueue {
         removed
     }
 
-    fn take_next(&mut self) -> Option<CoverKey> {
+    fn take_next(&mut self) -> Option<(CoverKey, std::time::Instant)> {
         self.stack.pop()
     }
+}
+
+/// Telemetría de una solicitud de portada, medida con `Instant` en el
+/// trabajador y completada con la latencia de presentación en el hilo
+/// principal. Se vuelca como una línea por portada (ver
+/// [`log_cover_telemetry`]).
+#[derive(Debug, Clone)]
+pub struct CoverTelemetry {
+    pub name: String,
+    pub orig_w: u32,
+    pub orig_h: u32,
+    /// `RAM_HIT`, `DISK_CACHE_HIT` o `DISK_CACHE_MISS`.
+    pub source: &'static str,
+    /// Motivo exacto del miss (`no_cache_file`, `stamp_mtime_mismatch`…)
+    /// o vacío en los hits.
+    pub miss_reason: &'static str,
+    pub queue_wait_ms: u128,
+    pub disk_read_decode_ms: u128,
+    pub resize_ms: u128,
+    pub mask_ms: u128,
+    pub cache_write_ms: u128,
+    pub total_worker_ms: u128,
+    /// Instante en que el trabajador terminó de procesar la portada.
+    pub finished_at: std::time::Instant,
+}
+
+impl CoverTelemetry {
+    fn blank(name: String, finished_at: std::time::Instant) -> Self {
+        Self {
+            name,
+            orig_w: 0,
+            orig_h: 0,
+            source: "DISK_CACHE_MISS",
+            miss_reason: "",
+            queue_wait_ms: 0,
+            disk_read_decode_ms: 0,
+            resize_ms: 0,
+            mask_ms: 0,
+            cache_write_ms: 0,
+            total_worker_ms: 0,
+            finished_at,
+        }
+    }
+}
+
+/// Escribe una línea de telemetría en `stderr` y, en builds de dispositivo,
+/// también en `/tmp/start-ui-covers.log`.
+fn log_cover_line(line: &str) {
+    eprintln!("{line}");
+    #[cfg(feature = "device")]
+    {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/start-ui-covers.log")
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+/// Vuelca la línea completa de una portada procesada por el trabajador.
+/// `present_latency_ms` es el tiempo desde que el trabajador terminó la
+/// portada hasta que el hilo principal la presentó, si ya se presentó
+/// cuando se escribió la caché; `-1` si aún no constaba.
+pub fn log_cover_telemetry(telemetry: &CoverTelemetry, present_latency_ms: Option<u128>) {
+    let present = match present_latency_ms {
+        Some(ms) => ms.to_string(),
+        None => "-1".to_string(),
+    };
+    log_cover_line(&format!(
+        "cover name={} source={} miss_reason={} orig={}x{} queue_wait_ms={} disk_read_decode_ms={} resize_ms={} mask_ms={} cache_write_ms={} total_worker_ms={} present_latency_ms={}",
+        telemetry.name,
+        telemetry.source,
+        if telemetry.miss_reason.is_empty() {
+            "-"
+        } else {
+            telemetry.miss_reason
+        },
+        telemetry.orig_w,
+        telemetry.orig_h,
+        telemetry.queue_wait_ms,
+        telemetry.disk_read_decode_ms,
+        telemetry.resize_ms,
+        telemetry.mask_ms,
+        telemetry.cache_write_ms,
+        telemetry.total_worker_ms,
+        present,
+    ));
+}
+
+/// Vuelca la latencia de presentación medida en el hilo principal cuando
+/// el frame con la portada se dibuja/presenta tras recibirla.
+pub fn log_cover_present(name: &str, present_latency_ms: u128) {
+    log_cover_line(&format!(
+        "cover-present name={name} present_latency_ms={present_latency_ms}"
+    ));
+}
+
+/// Nombre visible de una clave de portada para la telemetría.
+fn cover_key_name(key: &CoverKey) -> String {
+    let path = match key {
+        CoverKey::Rom(rom) => rom,
+        CoverKey::Cover(cover) => cover,
+    };
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "?".to_string())
 }
 
 /// Cola compartida entre el hilo principal y el trabajador.
@@ -336,7 +446,14 @@ pub struct CoverCache {
     /// [`CoverCache::invalidate_changed_media_dirs`].
     media_mtimes: HashMap<PathBuf, SystemTime>,
     worker_queue: Option<SharedCoverQueue>,
-    result_rx: Option<Receiver<(CoverKey, Option<CoverImage>)>>,
+    result_rx: Option<Receiver<(CoverKey, Option<CoverImage>, Option<CoverTelemetry>)>>,
+    /// Telemetría de la selección actual ya incorporada, pendiente de que
+    /// el hilo principal la presente y vuelque `present_latency_ms`.
+    current_telemetry: Option<CoverTelemetry>,
+    /// `(finished_at, presented_at)` de la última portada presentada,
+    /// compartido con el trabajador para cerrar su latencia al terminar
+    /// de escribir la caché en disco.
+    presented_at: Arc<Mutex<Option<(Instant, Instant)>>>,
 }
 
 impl Drop for CoverCache {
@@ -358,6 +475,8 @@ impl CoverCache {
             media_mtimes: HashMap::new(),
             worker_queue: None,
             result_rx: None,
+            current_telemetry: None,
+            presented_at: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -371,25 +490,63 @@ impl CoverCache {
 
     pub fn clear(&mut self) {
         self.current = None;
+        self.current_telemetry = None;
+        *self.presented_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.deferred_prefetch.clear();
         self.cancel_queued_except(None);
     }
 
     /// Incorpora sin bloquear los resultados que el trabajador ya haya
     /// enviado y, si la selección actual ya ha terminado, libera el
-    /// prefetch de vecinas que estaba diferido.
-    pub fn poll(&mut self) {
+    /// prefetch de vecinas que estaba diferido. Devuelve `true` si llegó
+    /// algún resultado nuevo, para que el bucle principal repinte en el
+    /// acto sin esperar a la siguiente entrada.
+    pub fn poll(&mut self) -> bool {
         let mut ready = Vec::new();
         if let Some(rx) = self.result_rx.as_ref() {
             while let Ok(result) = rx.try_recv() {
                 ready.push(result);
             }
         }
-        for (key, image) in ready {
+        let changed = !ready.is_empty();
+        for (key, image, telemetry) in ready {
             self.pending.remove(&key);
+            let is_current = self.current.as_ref() == Some(&key);
+            let has_image = image.is_some();
             self.insert(key, image);
+            if is_current && has_image {
+                self.current_telemetry = telemetry;
+            }
         }
         self.submit_deferred_prefetch_if_ready();
+        changed
+    }
+
+    /// ¿Hay portadas pedidas aún sin resultado? Lo usa el bucle principal
+    /// para acortar su espera mientras el trabajador está ocupado.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Toma la telemetría de la portada actual recién incorporada (o de un
+    /// `RAM_HIT` al seleccionarla), para medir su latencia de presentación.
+    pub fn take_current_telemetry(&mut self) -> Option<CoverTelemetry> {
+        self.current_telemetry.take()
+    }
+
+    /// Marca que la portada actual se está presentando ahora, para que el
+    /// trabajador pueda cerrar su `present_latency_ms` al terminar de
+    /// escribir la caché en disco ya con la imagen en pantalla.
+    pub fn note_presented(&self, now: Instant) {
+        if let Some(telemetry) = self.current_telemetry.as_ref() {
+            let mut slot = self
+                .presented_at
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some((telemetry.finished_at, now));
+            }
+        }
     }
 
     fn current_finished(&self) -> bool {
@@ -454,6 +611,8 @@ impl CoverCache {
             // anterior: se cancelan para que el trabajador solo procese
             // la nueva selección (estilo pila LIFO).
             self.deferred_prefetch.clear();
+            self.current_telemetry = None;
+            *self.presented_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
             self.cancel_queued_except(key.as_ref());
         }
         let Some(key) = key else {
@@ -461,7 +620,20 @@ impl CoverCache {
         };
         match self.entries.iter().position(|(k, _)| k == &key) {
             Some(pos) if self.entries[pos].1.is_some() => {
+                // Acierto en RAM: telemetría a cero salvo la presentación,
+                // que mide el hilo principal en este mismo frame.
+                let (w, h) = self.entries[pos]
+                    .1
+                    .as_ref()
+                    .map(|image| (image.width, image.height))
+                    .unwrap_or((0, 0));
                 self.touch(&key);
+                let mut telemetry = CoverTelemetry::blank(cover_key_name(&key), Instant::now());
+                telemetry.source = "RAM_HIT";
+                telemetry.orig_w = w;
+                telemetry.orig_h = h;
+                telemetry.finished_at = Instant::now();
+                self.current_telemetry = Some(telemetry);
             }
             Some(pos) => {
                 if changed {
@@ -526,7 +698,7 @@ impl CoverCache {
         if let Some(shared) = self.worker_queue.clone() {
             lock_cover_queue(&shared)
                 .stack
-                .retain(|key| !entry_in_media_dir(key, dir));
+                .retain(|(key, _)| !entry_in_media_dir(key, dir));
         }
     }
 
@@ -578,9 +750,9 @@ impl CoverCache {
         let removed = {
             let mut queue = lock_cover_queue(&shared);
             if priority {
-                queue.push_priority(key.clone())
+                queue.push_priority(key.clone(), Instant::now())
             } else {
-                queue.push_prefetch(key.clone());
+                queue.push_prefetch(key.clone(), Instant::now());
                 Vec::new()
             }
         };
@@ -614,7 +786,7 @@ impl CoverCache {
         {
             let mut queue = lock_cover_queue(&shared);
             for key in fresh.iter().rev() {
-                queue.push_prefetch(key.clone());
+                queue.push_prefetch(key.clone(), Instant::now());
             }
         }
         shared.1.notify_all();
@@ -640,16 +812,18 @@ impl CoverCache {
         let shared: SharedCoverQueue =
             Arc::new((Mutex::new(CoverWorkQueue::default()), Condvar::new()));
         let worker_queue = shared.clone();
-        let (result_tx, result_rx) = channel::<(CoverKey, Option<CoverImage>)>();
+        let presented_at = self.presented_at.clone();
+        let (result_tx, result_rx) =
+            channel::<(CoverKey, Option<CoverImage>, Option<CoverTelemetry>)>();
         thread::spawn(move || loop {
-            let key = {
+            let (key, enqueued_at) = {
                 let mut queue = lock_cover_queue(&worker_queue);
                 loop {
                     if queue.shutdown {
                         return;
                     }
-                    if let Some(key) = queue.take_next() {
-                        break key;
+                    if let Some(next) = queue.take_next() {
+                        break next;
                     }
                     queue = worker_queue
                         .1
@@ -657,13 +831,40 @@ impl CoverCache {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
             };
-            let image = match &key {
-                CoverKey::Rom(rom) => find_cover(rom).and_then(|path| load_cover_cached(&path)),
-                CoverKey::Cover(path) => load_cover_cached(path),
-            };
-            if result_tx.send((key, image)).is_err() {
+            let popped_at = Instant::now();
+            let (image, mut telemetry, write_payload) =
+                process_cover_key(&key, enqueued_at, popped_at);
+            telemetry.finished_at = Instant::now();
+            // La portada se envía al hilo principal ANTES de escribir el
+            // `.bin` en la microSD: la escritura (con su `sync`) nunca
+            // retrasa la aparición en pantalla.
+            if result_tx
+                .send((key, image, Some(telemetry.clone())))
+                .is_err()
+            {
                 return;
             }
+            if let Some((path, write_image)) = write_payload {
+                let write_start = Instant::now();
+                if let Err(error) = write_cover_disk_cache(&path, &write_image) {
+                    log::debug!("cannot persist cover cache for {}: {error}", path.display());
+                }
+                telemetry.cache_write_ms = write_start.elapsed().as_millis();
+            }
+            telemetry.total_worker_ms = popped_at.elapsed().as_millis();
+            let present_latency_ms = {
+                let slot = presented_at
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                slot.and_then(|(finished_at, presented_at)| {
+                    (finished_at == telemetry.finished_at).then(|| {
+                        presented_at
+                            .saturating_duration_since(finished_at)
+                            .as_millis()
+                    })
+                })
+            };
+            log_cover_telemetry(&telemetry, present_latency_ms);
         });
         self.worker_queue = Some(shared);
         self.result_rx = Some(result_rx);
@@ -917,8 +1118,13 @@ const COVER_DISK_CACHE_HEADER_LEN: usize = 32;
 /// Bytes RGBA crudos de una portada ya procesada: `300 × 300 × 4`.
 const COVER_DISK_CACHE_BYTES: usize = (COVER_SIZE_PX * COVER_SIZE_PX * 4) as usize;
 
-/// `mtime` + tamaño del archivo original, para invalidar la caché en disco
-/// en cuanto el usuario reemplaza la imagen de la portada.
+/// Sello del archivo original para validar la caché en disco: `mtime`
+/// redondeado a 2 segundos (la precisión de FAT32/exFAT en la microSD:
+/// DOS time guarda los segundos en pasos de 2) y tamaño. Redondear aquí
+/// hace que el mismo archivo produzca siempre el mismo sello en FAT y en
+/// ext4, sin falsos misses por diferencias sub-segundo entre sistemas de
+/// archivos, y las entradas ya escritas en FAT (segundos pares, nanos 0)
+/// siguen validando tal cual.
 fn cover_original_stamp(path: &Path) -> Option<(u64, u32, u64)> {
     let metadata = fs::metadata(path).ok()?;
     let since = metadata
@@ -926,7 +1132,8 @@ fn cover_original_stamp(path: &Path) -> Option<(u64, u32, u64)> {
         .ok()?
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()?;
-    Some((since.as_secs(), since.subsec_nanos(), metadata.len()))
+    let secs = since.as_secs();
+    Some((secs - (secs % 2), 0, metadata.len()))
 }
 
 /// Ruta de la entrada persistente: `<media>/.cache/<stem>.bin`.
@@ -956,36 +1163,76 @@ fn remove_file_best_effort(path: &Path, what: &str) {
 /// Lee la portada ya procesada de `.media/.cache/` si la cabecera coincide
 /// con el `mtime`/tamaño actuales del original. Solo lee el raster crudo
 /// (360 KB) directamente al buffer destino, sin decodificar ni copiarlo.
+#[cfg(test)]
 fn read_cover_disk_cache(path: &Path) -> Option<CoverImage> {
-    let (secs, nanos, original_len) = cover_original_stamp(path)?;
-    let mut file = fs::File::open(cover_disk_cache_path(path)?).ok()?;
-    if file.metadata().ok()?.len() != (COVER_DISK_CACHE_HEADER_LEN + COVER_DISK_CACHE_BYTES) as u64
+    read_cover_disk_cache_reason(path).0
+}
+
+/// Como [`read_cover_disk_cache`], pero devuelve también el motivo exacto
+/// del miss para la telemetría (`no_cache_file`, `bad_magic`,
+/// `stamp_mtime_mismatch`, `stamp_size_mismatch`, …; vacío en acierto).
+fn read_cover_disk_cache_reason(path: &Path) -> (Option<CoverImage>, &'static str) {
+    let Some((secs, nanos, original_len)) = cover_original_stamp(path) else {
+        return (None, "original_missing");
+    };
+    let Some(cache_path) = cover_disk_cache_path(path) else {
+        return (None, "no_cache_path");
+    };
+    let mut file = match fs::File::open(&cache_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (None, "no_cache_file")
+        }
+        Err(_) => return (None, "cache_open_error"),
+    };
+    if file.metadata().map(|meta| meta.len()).unwrap_or(0)
+        != (COVER_DISK_CACHE_HEADER_LEN + COVER_DISK_CACHE_BYTES) as u64
     {
-        return None;
+        return (None, "bad_cache_size");
     }
     let mut header = [0u8; COVER_DISK_CACHE_HEADER_LEN];
-    file.read_exact(&mut header).ok()?;
-    if &header[0..4] != COVER_DISK_CACHE_MAGIC {
-        return None;
+    if file.read_exact(&mut header).is_err() {
+        return (None, "cache_read_error");
     }
-    let cached_secs = u64::from_le_bytes(header[4..12].try_into().ok()?);
-    let cached_nanos = u32::from_le_bytes(header[12..16].try_into().ok()?);
-    let cached_len = u64::from_le_bytes(header[16..24].try_into().ok()?);
-    let width = u32::from_le_bytes(header[24..28].try_into().ok()?);
-    let height = u32::from_le_bytes(header[28..32].try_into().ok()?);
-    if (cached_secs, cached_nanos, cached_len) != (secs, nanos, original_len)
-        || width != COVER_SIZE_PX
-        || height != COVER_SIZE_PX
-    {
-        return None;
+    if &header[0..4] != COVER_DISK_CACHE_MAGIC {
+        return (None, "bad_magic");
+    }
+    let Some(cached_secs) = header[4..12].try_into().ok().map(u64::from_le_bytes) else {
+        return (None, "bad_header");
+    };
+    let Some(cached_nanos) = header[12..16].try_into().ok().map(u32::from_le_bytes) else {
+        return (None, "bad_header");
+    };
+    let Some(cached_len) = header[16..24].try_into().ok().map(u64::from_le_bytes) else {
+        return (None, "bad_header");
+    };
+    let Some(width) = header[24..28].try_into().ok().map(u32::from_le_bytes) else {
+        return (None, "bad_header");
+    };
+    let Some(height) = header[28..32].try_into().ok().map(u32::from_le_bytes) else {
+        return (None, "bad_header");
+    };
+    if (cached_secs, cached_nanos) != (secs, nanos) {
+        return (None, "stamp_mtime_mismatch");
+    }
+    if cached_len != original_len {
+        return (None, "stamp_size_mismatch");
+    }
+    if width != COVER_SIZE_PX || height != COVER_SIZE_PX {
+        return (None, "bad_dims");
     }
     let mut rgba = vec![0u8; COVER_DISK_CACHE_BYTES];
-    file.read_exact(&mut rgba).ok()?;
-    Some(CoverImage {
-        width,
-        height,
-        rgba,
-    })
+    if file.read_exact(&mut rgba).is_err() {
+        return (None, "cache_read_error");
+    }
+    (
+        Some(CoverImage {
+            width,
+            height,
+            rgba,
+        }),
+        "",
+    )
 }
 
 /// Guarda la portada ya procesada junto a su original con escritura segura
@@ -1055,9 +1302,26 @@ fn write_cover_disk_cache(path: &Path, image: &CoverImage) -> std::io::Result<()
     Ok(())
 }
 
-/// Portada procesada reutilizando la caché persistente si sigue vigente;
-/// si no, se decodifica una vez y el resultado se guarda para la próxima.
-fn load_cover_cached(path: &Path) -> Option<CoverImage> {
+/// Resultado cronometrado de cargar una portada desde disco, sin escribir
+/// todavía la caché persistente (eso lo decide el llamante: el trabajador
+/// primero envía la imagen al hilo principal y escribe después).
+struct TimedCoverLoad {
+    image: CoverImage,
+    orig_w: u32,
+    orig_h: u32,
+    source: &'static str,
+    miss_reason: &'static str,
+    disk_read_decode_ms: u128,
+    resize_ms: u128,
+    mask_ms: u128,
+    needs_write: bool,
+}
+
+/// Carga una portada reutilizando la caché persistente si sigue vigente;
+/// si no, la decodifica cronometrando cada fase. No escribe el `.bin`:
+/// devuelve `needs_write` para que el trabajador lo haga tras enviar la
+/// imagen al hilo principal.
+fn load_cover_timed(path: &Path) -> Option<TimedCoverLoad> {
     if cover_original_stamp(path).is_none() {
         // El original ya no existe: su entrada en disco nunca podrá
         // validar otra vez, así que se limpia en vez de dejarla huérfana.
@@ -1076,26 +1340,127 @@ fn load_cover_cached(path: &Path) -> Option<CoverImage> {
     if let Some(tmp_path) = cover_disk_cache_path(path).map(|p| cover_disk_cache_tmp_path(&p)) {
         remove_file_best_effort(&tmp_path, "orphaned temporary cover cache");
     }
-    if let Some(image) = read_cover_disk_cache(path) {
-        return Some(image);
+
+    let read_start = Instant::now();
+    // Dimensiones originales leyendo solo la cabecera de la imagen.
+    let (orig_w, orig_h) = image::ImageReader::open(path)
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .unwrap_or((0, 0));
+    let (cached, miss_reason) = read_cover_disk_cache_reason(path);
+    if let Some(image) = cached {
+        return Some(TimedCoverLoad {
+            image,
+            orig_w,
+            orig_h,
+            source: "DISK_CACHE_HIT",
+            miss_reason: "",
+            disk_read_decode_ms: read_start.elapsed().as_millis(),
+            resize_ms: 0,
+            mask_ms: 0,
+            needs_write: false,
+        });
     }
-    let image = decode_cover(path)?;
-    // La caché es oportunista: si el disco no admite escritura se sigue
-    // usando la portada recién decodificada y simplemente se reintentará
-    // la próxima vez, sin perder la imagen por este fallo.
-    if let Err(error) = write_cover_disk_cache(path, &image) {
-        log::debug!("cannot persist cover cache for {}: {error}", path.display());
+    let cache_attempt_ms = read_start.elapsed().as_millis();
+    let (image, decoded_w, decoded_h, decode_ms, resize_ms, mask_ms) = decode_cover_timed(path)?;
+    Some(TimedCoverLoad {
+        image,
+        orig_w: decoded_w,
+        orig_h: decoded_h,
+        source: "DISK_CACHE_MISS",
+        miss_reason,
+        disk_read_decode_ms: cache_attempt_ms + decode_ms,
+        resize_ms,
+        mask_ms,
+        needs_write: true,
+    })
+}
+
+/// Portada procesada reutilizando la caché persistente si sigue vigente;
+/// si no, se decodifica una vez y el resultado se guarda para la próxima.
+/// (Ruta completa para tests; el trabajador usa `load_cover_timed` para
+/// enviar al hilo principal antes de escribir la caché.)
+#[cfg(test)]
+fn load_cover_cached(path: &Path) -> Option<CoverImage> {
+    let timed = load_cover_timed(path)?;
+    let image = timed.image;
+    if timed.needs_write {
+        // La caché es oportunista: si el disco no admite escritura se
+        // sigue usando la portada recién decodificada y simplemente se
+        // reintentará la próxima vez, sin perder la imagen por este fallo.
+        if let Err(error) = write_cover_disk_cache(path, &image) {
+            log::debug!("cannot persist cover cache for {}: {error}", path.display());
+        }
     }
     Some(image)
 }
 
-/// Decodifica una portada, la normaliza a `300x300` con `Triangle` si no mide
-/// ya eso y le aplica la máscara de esquinas redondeadas antes de cachearla.
-/// El enmascarado se hace en sitio sobre el buffer ya escalado, sin copias
-/// intermedias extra más allá de la conversión a RGBA de la propia librería.
-fn decode_cover(path: &Path) -> Option<CoverImage> {
+/// Procesa una clave en el trabajador midiendo cada fase. Devuelve la
+/// imagen (si la hay), su telemetría sin cerrar (el llamante fija
+/// `cache_write_ms`/`total_worker_ms` tras enviar y escribir) y, cuando la
+/// portada viene de decodificar, la ruta y una copia para persistirla en
+/// disco *después* de enviar el resultado al hilo principal.
+fn process_cover_key(
+    key: &CoverKey,
+    enqueued_at: Instant,
+    popped_at: Instant,
+) -> (
+    Option<CoverImage>,
+    CoverTelemetry,
+    Option<(PathBuf, CoverImage)>,
+) {
+    let mut telemetry = CoverTelemetry::blank(cover_key_name(key), popped_at);
+    telemetry.queue_wait_ms = popped_at.saturating_duration_since(enqueued_at).as_millis();
+
+    let resolve_start = Instant::now();
+    let cover_path = match key {
+        CoverKey::Rom(rom) => find_cover(rom),
+        CoverKey::Cover(path) => Some(path.clone()),
+    };
+    let resolve_ms = resolve_start.elapsed().as_millis();
+    let Some(cover_path) = cover_path else {
+        telemetry.miss_reason = "no_cover_file";
+        telemetry.disk_read_decode_ms = resolve_ms;
+        telemetry.finished_at = Instant::now();
+        return (None, telemetry, None);
+    };
+
+    match load_cover_timed(&cover_path) {
+        Some(timed) => {
+            telemetry.orig_w = timed.orig_w;
+            telemetry.orig_h = timed.orig_h;
+            telemetry.source = timed.source;
+            telemetry.miss_reason = timed.miss_reason;
+            telemetry.disk_read_decode_ms = resolve_ms + timed.disk_read_decode_ms;
+            telemetry.resize_ms = timed.resize_ms;
+            telemetry.mask_ms = timed.mask_ms;
+            telemetry.finished_at = Instant::now();
+            let write_payload = timed.needs_write.then(|| (cover_path, timed.image.clone()));
+            (Some(timed.image), telemetry, write_payload)
+        }
+        None => {
+            telemetry.miss_reason = "decode_error";
+            telemetry.disk_read_decode_ms = resolve_ms;
+            telemetry.finished_at = Instant::now();
+            (None, telemetry, None)
+        }
+    }
+}
+
+/// Decodifica una portada cronometrando decode/resize/máscara. La
+/// normaliza a `300x300` con `Triangle` si no mide ya eso y le aplica la
+/// máscara de esquinas redondeadas antes de cachearla. El enmascarado se
+/// hace en sitio sobre el buffer ya escalado, sin copias intermedias
+/// extra más allá de la conversión a RGBA de la propia librería.
+#[allow(clippy::type_complexity)]
+fn decode_cover_timed(path: &Path) -> Option<(CoverImage, u32, u32, u128, u128, u128)> {
+    let decode_start = Instant::now();
     let file = fs::File::open(path).ok()?;
     let image = image::load(BufReader::new(file), ImageFormat::Png).ok()?;
+    let decode_ms = decode_start.elapsed().as_millis();
+    let (orig_w, orig_h) = (image.width(), image.height());
+
+    let resize_start = Instant::now();
     let image = if image.width() == COVER_SIZE_PX && image.height() == COVER_SIZE_PX {
         image
     } else {
@@ -1106,15 +1471,34 @@ fn decode_cover(path: &Path) -> Option<CoverImage> {
         )
     };
     let mut rgba = image.into_rgba8().into_raw();
+    let resize_ms = resize_start.elapsed().as_millis();
+
+    let mask_start = Instant::now();
     let mask = cover_mask_alpha();
     if mask.len() == (COVER_SIZE_PX * COVER_SIZE_PX) as usize {
         apply_cover_mask(&mut rgba, mask);
     }
-    Some(CoverImage {
-        width: COVER_SIZE_PX,
-        height: COVER_SIZE_PX,
-        rgba,
-    })
+    let mask_ms = mask_start.elapsed().as_millis();
+
+    Some((
+        CoverImage {
+            width: COVER_SIZE_PX,
+            height: COVER_SIZE_PX,
+            rgba,
+        },
+        orig_w,
+        orig_h,
+        decode_ms,
+        resize_ms,
+        mask_ms,
+    ))
+}
+
+/// Decodifica una portada, la normaliza a `300x300` con `Triangle` si no mide
+/// ya eso y le aplica la máscara de esquinas redondeadas antes de cachearla.
+#[cfg(test)]
+fn decode_cover(path: &Path) -> Option<CoverImage> {
+    decode_cover_timed(path).map(|(image, ..)| image)
 }
 
 /// Decodifica una miniatura PNG y la ajusta al visor con vecino más cercano.
@@ -1370,34 +1754,36 @@ mod tests {
     #[test]
     fn cover_work_queue_is_lifo_and_priority_cancels_obsolete() {
         let key = |name: &str| CoverKey::Rom(PathBuf::from(name));
+        let now = Instant::now();
         let mut queue = CoverWorkQueue::default();
+        let pop_key = |queue: &mut CoverWorkQueue| queue.take_next().map(|(key, _)| key);
 
-        queue.push_prefetch(key("a"));
-        queue.push_prefetch(key("b"));
+        queue.push_prefetch(key("a"), now);
+        queue.push_prefetch(key("b"), now);
         assert_eq!(
-            queue.take_next(),
+            pop_key(&mut queue),
             Some(key("b")),
             "el último en entrar sale primero"
         );
 
-        queue.push_prefetch(key("c"));
-        queue.push_prefetch(key("d"));
-        let removed = queue.push_priority(key("sel"));
+        queue.push_prefetch(key("c"), now);
+        queue.push_prefetch(key("d"), now);
+        let removed = queue.push_priority(key("sel"), now);
         assert_eq!(removed, vec![key("a"), key("c"), key("d")]);
-        assert_eq!(queue.take_next(), Some(key("sel")));
-        assert_eq!(queue.take_next(), None);
+        assert_eq!(pop_key(&mut queue), Some(key("sel")));
+        assert_eq!(pop_key(&mut queue), None);
 
         // Una clave ya encolada promovida a prioridad se queda arriba.
-        queue.push_prefetch(key("x"));
-        queue.push_prefetch(key("y"));
-        let removed = queue.push_priority(key("x"));
+        queue.push_prefetch(key("x"), now);
+        queue.push_prefetch(key("y"), now);
+        let removed = queue.push_priority(key("x"), now);
         assert_eq!(removed, vec![key("y")]);
-        assert_eq!(queue.take_next(), Some(key("x")));
+        assert_eq!(pop_key(&mut queue), Some(key("x")));
 
-        queue.push_prefetch(key("a"));
-        queue.push_prefetch(key("b"));
+        queue.push_prefetch(key("a"), now);
+        queue.push_prefetch(key("b"), now);
         assert_eq!(queue.cancel_except(None), vec![key("a"), key("b")]);
-        assert_eq!(queue.take_next(), None);
+        assert_eq!(pop_key(&mut queue), None);
     }
 
     #[test]
@@ -1557,7 +1943,20 @@ mod tests {
         cache.ensure_rom(Some(&roms[1]));
         cache.ensure_rom(Some(&roms[2]));
 
-        poll_until(&mut cache, |cache| cache.image().is_some());
+        // `poll()` debe señalar la llegada para que el bucle principal
+        // repinte en el acto sin esperar a la siguiente entrada.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_change = false;
+        while Instant::now() < deadline {
+            if cache.poll() {
+                saw_change = true;
+            }
+            if cache.image().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(saw_change, "poll must report newly arrived covers");
         let image = cache.image().expect("latest selection must win");
         assert_eq!((image.width, image.height), (COVER_SIZE_PX, COVER_SIZE_PX));
         assert_eq!(

@@ -352,6 +352,11 @@ impl ApplicationHandler for App {
         if let Some(deadline) = self.session.state.next_splash_deadline(now) {
             next = next.min(deadline);
         }
+        // Portadas en vuelo: sondear al trabajador a ritmo de frame para
+        // presentar la imagen en cuanto llegue, sin esperar 250 ms.
+        if self.session.cover_cache.has_pending() {
+            next = next.min(now + Duration::from_millis(16));
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
 }

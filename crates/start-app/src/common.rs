@@ -455,6 +455,14 @@ impl Session {
         self.state
             .ensure_visible(self.layout.rows, self.layout.game_rows, &self.catalog);
         self.update_cover_cache();
+        // Telemetría: la portada actual se está presentando en este frame.
+        self.cover_cache.note_presented(now);
+        if let Some(telemetry) = self.cover_cache.take_current_telemetry() {
+            let latency = now
+                .saturating_duration_since(telemetry.finished_at)
+                .as_millis();
+            start_ui::log_cover_present(&telemetry.name, latency);
+        }
 
         if let Some(selected) = self.state.power_modal {
             self.backdrops.draw(&mut self.fb);
@@ -976,6 +984,12 @@ impl Session {
 
     pub fn tick(&mut self, now: Instant) {
         self.state.tick(now);
+        // Despertar al llegar una portada: sin esto, si el trabajador termina
+        // entre pulsaciones, la imagen no se repintaba hasta la siguiente
+        // entrada (o el siguiente cambio de estado) y se percibía retraso.
+        if self.cover_cache.poll() {
+            self.state.dirty = true;
+        }
         // El icono de Pin se apaga a los 3 s aunque el pin siga activo.
         if self
             .state

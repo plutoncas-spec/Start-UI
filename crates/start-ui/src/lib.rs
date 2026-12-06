@@ -9,7 +9,10 @@ pub mod osd;
 pub mod render;
 pub mod theme;
 
-pub use backdrop::{decode_scaled_png, find_cover, Backdrops, CoverCache, CoverImage};
+pub use backdrop::{
+    decode_scaled_png, find_cover, log_cover_present, log_cover_telemetry, Backdrops, CoverCache,
+    CoverImage, CoverTelemetry,
+};
 pub use layout::Layout;
 pub use render::{
     draw_adjustable_value, draw_list_cursor, draw_osd, draw_splash_screen, render, render_in_game,
