@@ -14,19 +14,33 @@ use start_gfx::{
 };
 
 use crate::{
-    render::{draw_chamfered_panel, draw_rgba_icon_outlined_scaled, IN_GAME_BAR_BG_ALPHA},
+    render::{draw_frosted_card_bg, draw_rgba_icon_outlined_scaled},
     theme,
 };
 
 /// Caja visible del glifo a escala 1, compartida con la cabecera.
 pub(crate) const OSD_ICON_BOX: i32 = ICON_NATIVE_HEIGHT;
-/// El OSD usa el doble de la matriz nativa (`48×48`); los iconos de estado siguen en ×1.
-pub(crate) const OSD_ICON_SCALE: u32 = 2; // 2x 24x24 -> 48x48
+/// El OSD usa la matriz nativa sin reescalar (`24×24`, ×1), como la cabecera.
+pub(crate) const OSD_ICON_SCALE: u32 = 1; // 1:1 24x24 nativo
 pub(crate) const OSD_GAP: i32 = 8;
-/// Relleno horizontal del panel, medido desde las siluetas con contorno.
+/// Relleno horizontal base del panel, medido desde las siluetas con contorno.
 pub(crate) const OSD_PAD_X: i32 = 8;
-/// Relleno vertical del panel, medido desde las siluetas con contorno.
+/// Relleno vertical base del panel, medido desde las siluetas con contorno.
 pub(crate) const OSD_PAD_Y: i32 = 4;
+/// Ampliación extra del panel respecto a la caja mínima, repartida al centrar.
+pub(crate) const OSD_EXTRA_W_PX: i32 = 5;
+/// Ampliación extra del panel respecto a la caja mínima, repartida al centrar.
+pub(crate) const OSD_EXTRA_H_PX: i32 = 5;
+
+/// Relleno horizontal efectivo con el contenido ya centrado en la tarjeta.
+pub(crate) fn osd_content_pad_x() -> i32 {
+    OSD_PAD_X + OSD_EXTRA_W_PX / 2
+}
+
+/// Relleno vertical efectivo con el contenido ya centrado en la tarjeta.
+pub(crate) fn osd_content_pad_y() -> i32 {
+    OSD_PAD_Y + OSD_EXTRA_H_PX / 2
+}
 /// Bajada vertical del OSD respecto a su posición centrada en la cabecera.
 pub(crate) const OSD_Y_OFFSET_PX: i32 = 10;
 /// Barra más larga para aprovechar la zona superior derecha.
@@ -57,7 +71,7 @@ pub(crate) fn icon_outline() -> i32 {
     TEXT_OUTLINE_PX * icon_scale() as i32
 }
 
-/// Caja del icono del OSD a ×2.
+/// Caja del icono del OSD a escala nativa 1:1.
 #[cfg(test)]
 pub(crate) fn osd_icon_box() -> i32 {
     OSD_ICON_BOX * OSD_ICON_SCALE as i32
@@ -68,9 +82,8 @@ pub(crate) fn osd_icon_outline() -> i32 {
     TEXT_OUTLINE_PX
 }
 
-/// Silueta real de un icono del OSD a ×2, en coordenadas relativas al origen
-/// de su caja de 48 px. Incluye el contorno de 4 px de `draw_icon_24`, por eso
-/// puede ser más estrecha que la caja: brillo la llena, temperatura mide 32 px.
+/// Silueta real de un icono del OSD a ×1, en coordenadas relativas al origen
+/// de su caja de 24 px. Incluye el contorno de 1 px del dibujo escalado.
 pub(crate) fn osd_icon_silhouette(bitmap: &[u32; 24]) -> IconInk {
     let ink = icon_ink(bitmap);
     let scale = OSD_ICON_SCALE as i32;
@@ -137,20 +150,23 @@ fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u
     }
 }
 
-/// Rectángulo del OSD: 8 px de relleno a los lados y 4 px arriba y abajo,
-/// medidos desde la silueta real del icono más ancho (brillo) y desde la del
-/// icono de temperatura. El conjunto se centra horizontalmente en la pantalla
-/// y verticalmente en la cabecera (con `OSD_Y_OFFSET_PX` hacia abajo para
-/// no tocar el borde superior); si el panel es más alto que la cabecera, el
-/// borde superior se fija a la cabecera antes de aplicar esa bajada.
-/// El icono de 48 px (silueta de ~42 px) queda dentro de la franja superior
-/// a la tira del título del juego.
+/// Rectángulo del OSD: caja mínima (rellenos de 8 px a los lados y 4 px
+/// arriba/abajo desde las siluetas reales) ampliada en +5 px de ancho y
+/// +5 px de alto, con el contenido centrado en la tarjeta resultante. El
+/// conjunto se centra horizontalmente en la pantalla y verticalmente en la
+/// cabecera (con `OSD_Y_OFFSET_PX` hacia abajo para no tocar el borde
+/// superior); si el panel es más alto que la cabecera, el borde superior se
+/// fija a la cabecera antes de aplicar esa bajada.
 pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
     let wide = osd_widest_icon_silhouette();
     let tall = osd_reference_icon_silhouette();
-    // Lucide `lucide-sun` (stroke-width=2 alfa) no llena la caja 48 como el bitmap 1-bit.
-    let rect_w = OSD_PAD_X + wide.width() + OSD_GAP + osd_bar_silhouette_width() + OSD_PAD_X;
-    let rect_h = OSD_PAD_Y + tall.height() + OSD_PAD_Y;
+    let rect_w = OSD_PAD_X
+        + wide.width()
+        + OSD_GAP
+        + osd_bar_silhouette_width()
+        + OSD_PAD_X
+        + OSD_EXTRA_W_PX;
+    let rect_h = OSD_PAD_Y + tall.height() + OSD_PAD_Y + OSD_EXTRA_H_PX;
     let x = (layout.width - rect_w) / 2;
     let y =
         (layout.header.y + (layout.header.h - rect_h) / 2).max(layout.header.y) + OSD_Y_OFFSET_PX;
@@ -158,31 +174,31 @@ pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
 }
 
 /// OSD temporal flotante bajo la cabecera: el panel enmarca el icono 24×24, el
-/// hueco y la barra con 8 px a los lados y 4 px arriba y abajo. El hueco lo manda
-/// la silueta de brillo, la más ancha; la altura y el margen inferior, la de
-/// temperatura. Ni el marco ni la barra se mueven al cambiar de modo.
+/// hueco y la barra, con el contenido centrado. El hueco lo manda la silueta
+/// de brillo, la más ancha; la altura, la de temperatura. Ni el marco ni la
+/// barra se mueven al cambiar de modo.
 pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdKind, value: u8) {
     let rect = osd_rect(layout);
     let wide = osd_widest_icon_silhouette();
     let tall = osd_reference_icon_silhouette();
 
-    // La caja se sitúa para que la silueta de brillo arranque a 8 px del borde
-    // izquierdo y la de temperatura a 4 px del borde superior.
-    let icon_x = rect.x + OSD_PAD_X - wide.left;
-    let icon_y = rect.y + OSD_PAD_Y - tall.top;
+    // Contenido centrado: la silueta de brillo arranca al relleno efectivo
+    // y la de temperatura al relleno vertical efectivo.
+    let icon_x = rect.x + osd_content_pad_x() - wide.left;
+    let icon_y = rect.y + osd_content_pad_y() - tall.top;
 
     // Hueco de 8 px desde el bucle derecho de la silueta más ancha. La barra
-    // fina se centra verticalmente respecto a la caja 48×48 del icono.
+    // fina se centra verticalmente respecto a la caja 24×24 del icono.
     let bar_silhouette_x = icon_x + wide.right + 1 + OSD_GAP;
     let icon_size = OSD_ICON_BOX * OSD_ICON_SCALE as i32;
     let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
     // Centro vertical exacto con el icono: mismo eje horizontal central.
     let bar_y = icon_y + (icon_size - OSD_BAR_HEIGHT) / 2;
 
-    // Mismo RGBA que el fondo de la barra de medallones del Menú In-Game.
-    draw_chamfered_panel(fb, rect.x, rect.y, rect.w, rect.h, IN_GAME_BAR_BG_ALPHA);
+    // Mismo fondo cristalino que las tarjetas de la vista de juegos.
+    draw_frosted_card_bg(fb, rect);
 
-    // PNG RGBA nativo 24×24 -> 48×48 nearest `2x`; `osd_icon_silhouette` conserva geometría.
+    // PNG RGBA nativo 24×24 a escala 1:1; `osd_icon_silhouette` conserva geometría.
     // El decodificado vive en caché: sin esto cada frame filtraría 2 KB por
     // icono por el `Box::leak` de `load_rgba_icon`.
     draw_rgba_icon_outlined_scaled(

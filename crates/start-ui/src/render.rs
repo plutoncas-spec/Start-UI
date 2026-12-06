@@ -2368,9 +2368,15 @@ pub(crate) fn draw_blurred_card_bg(
     draw_card_outer_ring(canvas, rect, CARD_CORNER_RADIUS_PX);
 }
 
+/// Fondo cristalino exacto de las tarjetas de juegos, para reutilizarlo en el
+/// OSD: mismo tinte, mismo radio SDF y mismo anillo blanco translúcido.
+pub(crate) fn draw_frosted_card_bg(fb: &mut Framebuffer, rect: Rect) {
+    draw_blurred_card_bg(fb, rect, FROSTED_BLUR_RADIUS_REDUCED, FROSTED_TINT_RGBA);
+}
+
 /// Marco con un bloque de chaflán por esquina: contorno negro al 50 % y relleno
-/// negro con la alfa indicada (160 en el numerador `1 / N`, 204 en el OSD para
-/// igualar la barra inferior del Menú In-Game). Misma geometría en ambos.
+/// negro con la alfa indicada (160 en el numerador `1 / N`, 204 en la barra
+/// inferior del Menú In-Game). Misma geometría en ambos.
 pub(crate) fn draw_chamfered_panel(
     fb: &mut Framebuffer,
     x: i32,
@@ -3978,10 +3984,11 @@ fn stroke_rect(fb: &mut Framebuffer, rect: Rect, color: Color) {
 mod tests {
     use super::*;
     use crate::osd::{
-        icon_scale, osd_bar_silhouette_width, osd_icon_box, osd_icon_silhouette, osd_rect,
-        osd_reference_icon_silhouette, osd_widest_icon_silhouette, OSD_BAR_FILL_HEIGHT,
-        OSD_BAR_FRAME, OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_GAP, OSD_ICON_BOX, OSD_ICON_SCALE,
-        OSD_PAD_X, OSD_PAD_Y, OSD_Y_OFFSET_PX,
+        icon_scale, osd_bar_silhouette_width, osd_content_pad_x, osd_content_pad_y, osd_icon_box,
+        osd_icon_silhouette, osd_rect, osd_reference_icon_silhouette, osd_widest_icon_silhouette,
+        OSD_BAR_FILL_HEIGHT, OSD_BAR_FRAME, OSD_BAR_HEIGHT, OSD_BAR_WIDTH, OSD_EXTRA_H_PX,
+        OSD_EXTRA_W_PX, OSD_GAP, OSD_ICON_BOX, OSD_ICON_SCALE, OSD_PAD_X, OSD_PAD_Y,
+        OSD_Y_OFFSET_PX,
     };
     use start_core::{OsdKind, WifiRadioState};
     use start_gfx::{
@@ -5196,8 +5203,8 @@ mod tests {
         let rect = osd_rect(&layout);
         let wide = osd_widest_icon_silhouette();
         let tall = osd_reference_icon_silhouette();
-        let _icon_x = rect.x + OSD_PAD_X - wide.left;
-        let _icon_y = rect.y + OSD_PAD_Y - tall.top;
+        let _icon_x = rect.x + osd_content_pad_x() - wide.left;
+        let _icon_y = rect.y + osd_content_pad_y() - tall.top;
         // `lucide` alfa; sin sombra interior en el icono OSD.
     }
 
@@ -5259,12 +5266,20 @@ mod tests {
         );
         assert_eq!(
             rect.w,
-            OSD_PAD_X + wide.width() + OSD_GAP + osd_bar_silhouette_width() + OSD_PAD_X
+            OSD_PAD_X
+                + wide.width()
+                + OSD_GAP
+                + osd_bar_silhouette_width()
+                + OSD_PAD_X
+                + OSD_EXTRA_W_PX
         );
-        assert_eq!(rect.h, OSD_PAD_Y + tall.height() + OSD_PAD_Y);
+        assert_eq!(
+            rect.h,
+            OSD_PAD_Y + tall.height() + OSD_PAD_Y + OSD_EXTRA_H_PX
+        );
         assert!(rect_w <= 240, "status cell width <= HEADER_STATUS_CELL");
         // La silueta del icono no se corta arriba ni tapa la tira del título.
-        assert!(y + OSD_PAD_Y >= layout.header.y);
+        assert!(y + osd_content_pad_y() >= layout.header.y);
         assert!(
             y + rect_h
                 <= layout.header.h
@@ -5282,10 +5297,10 @@ mod tests {
         });
         assert!(inside, "the OSD must be drawn inside its floating panel");
 
-        // El panel enmarca las siluetas reales con 5 px a los lados y 2 px
-        // arriba y abajo: brillo manda el hueco y temperatura la altura.
-        let icon_x = x + OSD_PAD_X - wide.left;
-        let icon_y = y + OSD_PAD_Y - tall.top;
+        // El panel enmarca las siluetas reales ya centradas (+5 px extra
+        // repartidos): brillo manda el hueco y temperatura la altura.
+        let icon_x = x + osd_content_pad_x() - wide.left;
+        let icon_y = y + osd_content_pad_y() - tall.top;
         let wide_left = icon_x + wide.left;
         let wide_right = icon_x + wide.right;
         let tall_top = icon_y + tall.top;
@@ -5294,13 +5309,16 @@ mod tests {
         let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
         let bar_y = icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - OSD_BAR_HEIGHT) / 2;
         let bar_silhouette_right = bar_silhouette_x + osd_bar_silhouette_width() - 1;
-        assert_eq!(wide_left, x + OSD_PAD_X);
-        assert_eq!(tall_top, y + OSD_PAD_Y);
-        assert_eq!(tall_bottom, y + OSD_PAD_Y + tall.height() - 1);
+        assert_eq!(wide_left, x + osd_content_pad_x());
+        assert_eq!(tall_top, y + osd_content_pad_y());
+        assert_eq!(tall_bottom, y + osd_content_pad_y() + tall.height() - 1);
         assert_eq!(bar_silhouette_x - wide_right - 1, OSD_GAP);
-        assert_eq!(x + rect_w - 1 - bar_silhouette_right, OSD_PAD_X);
+        assert_eq!(
+            x + rect_w - 1 - bar_silhouette_right,
+            OSD_PAD_X + OSD_EXTRA_W_PX - OSD_EXTRA_W_PX / 2
+        );
         // OSD centrado en la cabecera.
-        assert_eq!(icon_y, y + OSD_PAD_Y - tall.top);
+        assert_eq!(icon_y, y + osd_content_pad_y() - tall.top);
         assert_eq!(
             bar_y,
             icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - OSD_BAR_HEIGHT) / 2
@@ -5350,8 +5368,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(OSD_ICON_SCALE, 2); // 2x
-        assert_eq!(osd_icon_box(), 48); // 2x 24x24
+        assert_eq!(OSD_ICON_SCALE, 1); // native 1:1
+        assert_eq!(osd_icon_box(), 24); // native 24x24
                                         // `lucide` 18x18 alfa.
         assert!(wide.width() > 0 && tall.height() > 0);
 
@@ -5378,8 +5396,8 @@ mod tests {
         let rect = osd_rect(&layout);
         let wide = osd_widest_icon_silhouette();
         let tall = osd_reference_icon_silhouette();
-        let icon_x = rect.x + OSD_PAD_X - wide.left;
-        let icon_y = rect.y + OSD_PAD_Y - tall.top;
+        let icon_x = rect.x + osd_content_pad_x() - wide.left;
+        let icon_y = rect.y + osd_content_pad_y() - tall.top;
         let bar_x = icon_x + wide.right + 1 + OSD_GAP + TEXT_OUTLINE_PX;
         let bar_y = icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - OSD_BAR_HEIGHT) / 2;
 
@@ -5439,8 +5457,8 @@ mod tests {
         let rect = osd_rect(&layout);
         let wide = osd_widest_icon_silhouette();
         let tall = osd_reference_icon_silhouette();
-        let icon_x = rect.x + OSD_PAD_X - wide.left;
-        let icon_y = rect.y + OSD_PAD_Y - tall.top;
+        let icon_x = rect.x + osd_content_pad_x() - wide.left;
+        let icon_y = rect.y + osd_content_pad_y() - tall.top;
         let bar_silhouette_x = icon_x + wide.right + 1 + OSD_GAP;
 
         for (kind, bitmap) in [
@@ -5457,34 +5475,45 @@ mod tests {
         }
 
         assert_eq!(bar_silhouette_x - (icon_x + wide.right) - 1, OSD_GAP);
-        assert_eq!(icon_y + tall.top, rect.y + OSD_PAD_Y);
-        assert_eq!(icon_y + tall.bottom, rect.y + rect.h - OSD_PAD_Y - 1);
+        assert_eq!(icon_y + tall.top, rect.y + osd_content_pad_y());
+        assert_eq!(
+            icon_y + tall.bottom,
+            rect.y + rect.h - (OSD_PAD_Y + OSD_EXTRA_H_PX - OSD_EXTRA_H_PX / 2) - 1
+        );
     }
 
     #[test]
-    fn osd_panel_uses_the_in_game_footer_rgba() {
-        assert_eq!(IN_GAME_BAR_BG_ALPHA, 204, "Color::BLACK with alpha 204");
+    fn osd_panel_uses_the_card_frosted_tint() {
         let layout = Layout::new(720, 480);
+        let rect = osd_rect(&layout);
 
-        let mut bar = Framebuffer::new(720, 480);
-        bar.clear(Color::WHITE);
-        let bar_h = BADGE_DIAMETER + 16;
-        let bar_y = layout.height - bar_h;
-        draw_bottom_bar(&mut bar, &layout, bar_y, bar_h);
-        let bar_pixel = bar.pixels()[(bar_y * 720 + 10) as usize];
-
+        // Interior frosted sobre fondo blanco: mismo tinte que las tarjetas.
         let mut osd = Framebuffer::new(720, 480);
         osd.clear(Color::WHITE);
         draw_osd(&mut osd, &layout, OsdKind::Volume, 100);
-        let rect = osd_rect(&layout);
-        // Relleno puro del panel, sobre la barra y lejos de los chaflanes.
-        let panel_x = rect.x + OSD_PAD_X / 2;
-        let panel_y = rect.y + OSD_PAD_Y / 2;
+        let panel_x = rect.x + 5;
+        let panel_y = rect.y + rect.h / 2;
         let panel_pixel = osd.pixels()[(panel_y * 720 + panel_x) as usize];
-
         assert_eq!(
-            panel_pixel, bar_pixel,
-            "the floating OSD rectangle must use the exact in-game footer RGBA"
+            panel_pixel,
+            Color::rgb(119, 119, 119).0,
+            "the floating OSD rectangle must use the exact card frosted tint"
+        );
+
+        // Anillo blanco translúcido de 2 px justo fuera del borde superior.
+        let mut ring_fb = Framebuffer::new(720, 480);
+        ring_fb.clear(Color::rgb(40, 40, 40));
+        draw_osd(&mut ring_fb, &layout, OsdKind::Volume, 100);
+        let center_x = rect.x + rect.w / 2;
+        assert_eq!(
+            ring_fb.pixels()[((rect.y - 1) * 720 + center_x) as usize],
+            Color::rgb(92, 92, 92).0,
+            "outer ring must match the card ring"
+        );
+        assert_eq!(
+            ring_fb.pixels()[((rect.y - 3) * 720 + center_x) as usize],
+            Color::rgb(40, 40, 40).0,
+            "outer ring is only 2 px thick"
         );
     }
 
@@ -5499,8 +5528,8 @@ mod tests {
         let rect = osd_rect(&layout);
         let wide = osd_widest_icon_silhouette();
         let tall = osd_reference_icon_silhouette();
-        let icon_x = rect.x + OSD_PAD_X - wide.left;
-        let icon_y = rect.y + OSD_PAD_Y - tall.top;
+        let icon_x = rect.x + osd_content_pad_x() - wide.left;
+        let icon_y = rect.y + osd_content_pad_y() - tall.top;
         let scale = OSD_ICON_SCALE as i32;
 
         for (kind, bitmap) in cases {
@@ -5554,8 +5583,8 @@ mod tests {
         let rect = osd_rect(&layout);
         let wide = osd_widest_icon_silhouette();
         let tall = osd_reference_icon_silhouette();
-        let icon_x = rect.x + OSD_PAD_X - wide.left;
-        let icon_y = rect.y + OSD_PAD_Y - tall.top;
+        let icon_x = rect.x + osd_content_pad_x() - wide.left;
+        let icon_y = rect.y + osd_content_pad_y() - tall.top;
         let bar_silhouette_x = icon_x + wide.right + 1 + OSD_GAP;
         let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
         let bar_y = icon_y + (OSD_ICON_BOX * OSD_ICON_SCALE as i32 - OSD_BAR_HEIGHT) / 2;
