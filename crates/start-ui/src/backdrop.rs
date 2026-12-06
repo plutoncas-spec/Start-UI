@@ -108,7 +108,7 @@ pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
             let repo_bg =
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/images/bg");
             for path in scan_pngs(&repo_bg) {
-                if !pngs.iter().any(|existing| *existing == path) {
+                if !pngs.contains(&path) {
                     pngs.push(path);
                 }
             }
@@ -127,7 +127,7 @@ fn list_general_backgrounds_sdcard(sdcard: &Path) -> Vec<PathBuf> {
     }
     pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     let media = sdcard.join(".media").join("bg.png");
-    if media.is_file() && !pngs.iter().any(|existing| existing == &media) {
+    if media.is_file() && !pngs.contains(&media) {
         pngs.insert(0, media);
     }
     pngs

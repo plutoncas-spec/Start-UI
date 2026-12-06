@@ -12,7 +12,7 @@ path = "src/main.rs"
 [features]
 default = ["desktop"]
 desktop = ["start-platform/desktop", "dep:winit", "dep:gilrs"]
-device = ["start-platform/device", "dep:start-player"]
+device = ["start-platform/device", "dep:start-player", "start-ui/device"]
 
 [dependencies]
 start-core.workspace = true

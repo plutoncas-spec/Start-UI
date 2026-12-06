@@ -13,3 +13,6 @@ log.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+device = []

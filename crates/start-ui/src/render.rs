@@ -58,6 +58,8 @@ const HINT_CONFIRM: Hint = Hint {
 /// 12x12 cells at 3x3 px each: a crisp 36x36 pixel-art medallion.
 const BADGE_SCALE: i32 = 3;
 const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
+/// Gap portada↔medallones inferiores: 10 px.
+pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Sombra interior opaca del círculo: equivalente a
 /// `rgba(0x8C, 0x8C, 0x8C, 0xFF)` en un framebuffer `0x00RRGGBB`.
 const BADGE_INNER_SHADOW: Color = Color::rgb(0x8C, 0x8C, 0x8C);
@@ -2475,6 +2477,13 @@ fn draw_games_counter(fb: &mut Framebuffer, text: &TextRenderer, right: i32, y: 
 }
 
 /// Favorites: misma estructura visual que `Games`, `AllGames` y `RecentGames`.
+/// Baja la portada para dejar `COVER_MEDALLONES_GAP_PX` px entre su borde
+/// inferior y los medallones inferiores.
+fn cover_bottom_y(layout: &Layout, h: i32) -> i32 {
+    let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
+    (badge_top - COVER_MEDALLONES_GAP_PX - h).max(0)
+}
+
 fn draw_favorites_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -2516,7 +2525,7 @@ fn draw_favorites_screen(
         let w = img.width as i32;
         let h = img.height as i32;
         let x = counter_rect.x + counter_rect.w - w;
-        let y = (layout.height - h) / 2;
+        let y = cover_bottom_y(layout, h);
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
@@ -2603,7 +2612,7 @@ fn draw_recent_screen(
         let w = img.width as i32;
         let h = img.height as i32;
         let x = counter_rect.x + counter_rect.w - w;
-        let y = (layout.height - h) / 2;
+        let y = cover_bottom_y(layout, h);
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
@@ -3088,7 +3097,7 @@ fn draw_games_screen(
         let w = img.width as i32;
         let h = img.height as i32;
         let x = counter_rect.x + counter_rect.w - w;
-        let y = (layout.height - h) / 2;
+        let y = cover_bottom_y(layout, h);
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(r)) = (cover, cover_rect) {
@@ -3204,7 +3213,7 @@ fn draw_all_games_screen(
         let w = img.width as i32;
         let h = img.height as i32;
         let x = counter_rect.x + counter_rect.w - w;
-        let y = (layout.height - h) / 2;
+        let y = cover_bottom_y(layout, h);
         Rect::new(x, y, w, h)
     });
     if let (Some(img), Some(r)) = (cover, cover_rect) {
