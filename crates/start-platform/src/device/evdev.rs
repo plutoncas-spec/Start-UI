@@ -36,6 +36,7 @@ struct InputEvent {
 
 struct Device {
     fd: RawFd,
+    path: String,
     name: String,
     anbernic: bool,
     hat_x: i32,
@@ -98,6 +99,8 @@ fn bit_set(bits: &[u8], code: u16) -> bool {
 /// Linux gamepad codes. No SDL and no libudev are involved.
 pub struct EvdevInput {
     devices: Vec<Device>,
+    /// `false` en el modo vacío/headless: `rescan` no abre nada.
+    live: bool,
     caps: HardwareCaps,
     /// Ejes normalizados a `[-0x7fff, 0x7fff]`, agregados de todos los nodos.
     axes: [[i16; 2]; 2],
@@ -108,68 +111,62 @@ impl EvdevInput {
     pub fn empty() -> Self {
         Self {
             devices: Vec::new(),
+            live: false,
             caps: HardwareCaps::default(),
             axes: [[0; 2]; 2],
         }
     }
 
     pub fn open() -> Result<Self, PlatformError> {
-        let mut devices = Vec::new();
-        let mut caps = HardwareCaps::default();
-
-        for index in 0..32 {
-            let path = format!("/dev/input/event{index}");
-            let Ok(c_path) = CString::new(path.clone()) else {
-                continue;
-            };
-            // SAFETY: valid C string; the fd is closed below when unused.
-            let fd = unsafe {
-                libc::open(
-                    c_path.as_ptr(),
-                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                continue;
-            }
-
-            let name = read_name(fd).unwrap_or_default();
-            if !is_interesting(fd, &name) {
-                // SAFETY: fd was opened above and is not stored.
-                unsafe { libc::close(fd) };
-                continue;
-            }
-
-            let anbernic = name.to_ascii_lowercase().contains("anbernic");
-            let abs_ranges = [
-                read_abs_range(fd, ABS_X),
-                read_abs_range(fd, ABS_Y),
-                read_abs_range(fd, ABS_RX),
-                read_abs_range(fd, ABS_RY),
-            ];
-            if let Some(detected) = detect_caps(fd) {
-                let mut usable = detected;
-                usable.left_stick &=
-                    valid_axis_range(abs_ranges[0]) && valid_axis_range(abs_ranges[1]);
-                usable.right_stick &=
-                    valid_axis_range(abs_ranges[2]) && valid_axis_range(abs_ranges[3]);
-                caps.merge(usable);
-            }
-            devices.push(Device {
-                fd,
-                name,
-                anbernic,
-                hat_x: 0,
-                hat_y: 0,
-                abs_ranges,
-            });
-        }
-
-        Ok(Self {
-            devices,
-            caps,
+        let mut input = Self {
+            devices: Vec::new(),
+            live: true,
+            caps: HardwareCaps::default(),
             axes: [[0; 2]; 2],
-        })
+        };
+        input.rescan();
+        Ok(input)
+    }
+
+    /// Re-scan `/dev/input/event*`: abre nodos nuevos (p. ej. el mando BT
+    /// que el kernel acaba de crear al conectar) y cierra los que han
+    /// desaparecido. Devuelve `true` si la lista cambió. En el modo vacío
+    /// (headless/tests) no hace nada.
+    pub fn rescan(&mut self) -> bool {
+        if !self.live {
+            return false;
+        }
+        let present = present_event_paths();
+        let mut changed = false;
+        self.devices.retain(|device| {
+            if present.iter().any(|path| path == &device.path) {
+                true
+            } else {
+                // SAFETY: fd abierto por `open_one` y aún no cerrado.
+                unsafe { libc::close(device.fd) };
+                changed = true;
+                false
+            }
+        });
+        for path in &present {
+            if self.devices.iter().any(|d| &d.path == path) {
+                continue;
+            }
+            if let Some(device) = open_one(path) {
+                self.devices.push(device);
+                changed = true;
+            }
+        }
+        if changed {
+            // Los ejes agregados pueden venir de un mando ya desconectado.
+            self.axes = [[0; 2]; 2];
+            let mut caps = HardwareCaps::default();
+            for device in &self.devices {
+                caps.merge(caps_for(device.fd, &device.abs_ranges));
+            }
+            self.caps = caps;
+        }
+        changed
     }
 
     pub fn is_empty(&self) -> bool {
@@ -453,6 +450,77 @@ fn read_name(fd: RawFd) -> Option<String> {
         .position(|byte| *byte == 0)
         .unwrap_or(buffer.len());
     Some(String::from_utf8_lossy(&buffer[..end]).into_owned())
+}
+
+/// Nodos `event*` presentes ahora mismo, ordenados por número.
+fn present_event_paths() -> Vec<String> {
+    let mut paths: Vec<(u32, String)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/dev/input") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(index) = name
+            .strip_prefix("event")
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if index < 32 {
+            paths.push((index, entry.path().to_string_lossy().into_owned()));
+        }
+    }
+    paths.sort_by_key(|(index, _)| *index);
+    paths.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Abre un nodo y lo conserva solo si es interesante para el UI; en caso
+/// contrario cierra el fd recién abierto.
+fn open_one(path: &str) -> Option<Device> {
+    let c_path = CString::new(path).ok()?;
+    // SAFETY: valid C string; closed below when unused.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let name = read_name(fd).unwrap_or_default();
+    if !is_interesting(fd, &name) {
+        // SAFETY: fd opened above and not stored.
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    let anbernic = name.to_ascii_lowercase().contains("anbernic");
+    let abs_ranges = [
+        read_abs_range(fd, ABS_X),
+        read_abs_range(fd, ABS_Y),
+        read_abs_range(fd, ABS_RX),
+        read_abs_range(fd, ABS_RY),
+    ];
+    Some(Device {
+        fd,
+        path: path.to_string(),
+        name,
+        anbernic,
+        hat_x: 0,
+        hat_y: 0,
+        abs_ranges,
+    })
+}
+
+/// Capacidades de un fd ya abierto, con la validación de rangos de eje que
+/// aplicaba `open` al descubrirlos.
+fn caps_for(fd: RawFd, abs_ranges: &[(i32, i32); 4]) -> HardwareCaps {
+    let Some(mut caps) = detect_caps(fd) else {
+        return HardwareCaps::default();
+    };
+    caps.left_stick &= valid_axis_range(abs_ranges[0]) && valid_axis_range(abs_ranges[1]);
+    caps.right_stick &= valid_axis_range(abs_ranges[2]) && valid_axis_range(abs_ranges[3]);
+    caps
 }
 
 fn is_interesting(fd: RawFd, name: &str) -> bool {

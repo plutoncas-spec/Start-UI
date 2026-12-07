@@ -977,6 +977,11 @@ impl LibretroCore {
         })
     }
 
+    /// Ruta PCM BT (`bluealsa:…`) a intentar antes que la salida de cable.
+    pub fn set_bt_audio_pcm(&mut self, pcm: Option<String>) {
+        self.sink.set_bt_pcm(pcm);
+    }
+
     /// Abre ALSA a 48 kHz fijo y resamplea desde la tasa exacta del core.
     pub fn start_audio(&mut self) -> Result<(), crate::audio::AudioError> {
         let rate = self.effective_audio_rate();

@@ -1,9 +1,11 @@
 use std::sync::{Arc, Mutex};
 
-use start_core::{timezone_by_offset, ClockSettings, PlatformSnapshot, Timezone, WifiRadioState};
+use start_core::{
+    timezone_by_offset, BtDevice, ClockSettings, PlatformSnapshot, Timezone, WifiRadioState,
+};
 
 use super::clock;
-use super::{Hal, HalError, WifiControl};
+use super::{BluetoothControl, Hal, HalError, WifiControl};
 
 /// Deterministic HAL used on the desktop, for screenshots and for tests.
 #[derive(Debug, Clone)]
@@ -13,6 +15,10 @@ pub struct MockHal {
     /// Shared with the UI worker so an async toggle is visible to `snapshot`.
     pub wifi: Arc<Mutex<Option<bool>>>,
     pub bluetooth: Option<bool>,
+    /// Dispositivos BT del mock, compartidos con `BluetoothControl` para
+    /// que los tests siembren y observen la lista tras boxing.
+    pub bt_devices: Arc<Mutex<Vec<BtDevice>>>,
+    pub bt_powered: Arc<Mutex<Option<bool>>>,
     pub brightness: u8,
     pub volume: u8,
     pub clock: Option<ClockSettings>,
@@ -29,6 +35,8 @@ impl Default for MockHal {
             charging: false,
             wifi: Arc::new(Mutex::new(Some(true))),
             bluetooth: Some(false),
+            bt_devices: Arc::new(Mutex::new(Vec::new())),
+            bt_powered: Arc::new(Mutex::new(None)),
             brightness: 7,
             volume: 12,
             clock: None,
@@ -123,7 +131,14 @@ impl Hal for MockHal {
 
     fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError> {
         self.bluetooth = Some(on);
+        if let Ok(mut guard) = self.bt_powered.lock() {
+            *guard = Some(on);
+        }
         Ok(())
+    }
+
+    fn bluetooth_control(&self) -> BluetoothControl {
+        BluetoothControl::mock(self.bt_devices.clone())
     }
 
     fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError> {

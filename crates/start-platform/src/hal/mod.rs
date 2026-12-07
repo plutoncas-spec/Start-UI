@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use start_core::{ClockSettings, PlatformSnapshot, Timezone, WifiRadioState};
+use start_core::{
+    BtDevice, BtDeviceKind, ClockSettings, PlatformSnapshot, Timezone, WifiRadioState,
+};
 
 pub use mock::MockHal;
 
@@ -41,6 +43,47 @@ pub fn publish_network_synced_utc(epoch: i64) {
 
 pub fn network_synced_utc() -> i64 {
     NETWORK_SYNCED_UTC.load(Ordering::Acquire)
+}
+
+/// Estado de radio BT publicado por el worker (`snapshot()` solo lee el
+/// atómico, nunca abre D-Bus): 0 = aún desconocido, 1 = apagado, 2 = encendido.
+static BT_RADIO_STATE: AtomicU8 = AtomicU8::new(0);
+
+pub fn publish_bluetooth_radio(on: bool) {
+    BT_RADIO_STATE.store(if on { 2 } else { 1 }, Ordering::Release);
+}
+
+pub fn bluetooth_radio_state() -> Option<bool> {
+    match BT_RADIO_STATE.load(Ordering::Acquire) {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// Ruta PCM de audio BT (`bluealsa:DEV=…,PROFILE=a2dp`) del dispositivo de
+/// audio conectado ahora mismo, si lo hay. La fija el worker tras cada
+/// operación BT; el player la consume al lanzar.
+static BT_AUDIO_PCM: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn publish_bt_audio_pcm(pcm: Option<String>) {
+    if let Ok(mut guard) = BT_AUDIO_PCM.lock() {
+        *guard = pcm;
+    }
+}
+
+pub fn bt_audio_pcm() -> Option<String> {
+    BT_AUDIO_PCM.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Recalcula la ruta de audio BT desde la lista viva de dispositivos: el
+/// primer mando/audio conectado de tipo Audio manda su PCM bluealsa.
+pub fn refresh_bt_audio_pcm(devices: &[BtDevice]) {
+    let pcm = devices
+        .iter()
+        .find(|d| d.connected && d.kind == BtDeviceKind::Audio)
+        .map(|d| format!("bluealsa:DEV={},PROFILE=a2dp", d.address));
+    publish_bt_audio_pcm(pcm);
 }
 
 pub fn wifi_radio_state() -> WifiRadioState {
@@ -95,6 +138,126 @@ impl WifiControl {
     }
 }
 
+/// Handle asíncrono para operaciones Bluetooth (escaneo, emparejar,
+/// conectar…) en el hilo worker, espejo de `WifiControl`. En device delega
+/// en `linux::bt_*` (attach + D-Bus); en mock muta la lista compartida.
+#[derive(Debug, Clone)]
+pub struct BluetoothControl(BluetoothControlInner);
+
+#[derive(Debug, Clone)]
+enum BluetoothControlInner {
+    #[cfg(feature = "device")]
+    Device,
+    Mock {
+        devices: Arc<Mutex<Vec<BtDevice>>>,
+    },
+}
+
+impl BluetoothControl {
+    #[cfg(feature = "device")]
+    pub(crate) fn device() -> Self {
+        Self(BluetoothControlInner::Device)
+    }
+
+    pub(crate) fn mock(devices: Arc<Mutex<Vec<BtDevice>>>) -> Self {
+        Self(BluetoothControlInner::Mock { devices })
+    }
+
+    fn mock_devices(
+        devices: &Arc<Mutex<Vec<BtDevice>>>,
+    ) -> Result<std::sync::MutexGuard<'_, Vec<BtDevice>>, HalError> {
+        devices
+            .lock()
+            .map_err(|_| HalError::Device("mock BT lock poisoned".into()))
+    }
+
+    /// Escaneo de ~10 s con recolección deduplicada (en mock: la lista tal cual).
+    pub fn scan(&self) -> Result<Vec<BtDevice>, HalError> {
+        match &self.0 {
+            #[cfg(feature = "device")]
+            BluetoothControlInner::Device => linux::bt_scan(),
+            BluetoothControlInner::Mock { devices, .. } => Ok(Self::mock_devices(devices)?.clone()),
+        }
+    }
+
+    /// Lista actual sin escanear (emparejados/conocidos por BlueZ).
+    pub fn list(&self) -> Result<Vec<BtDevice>, HalError> {
+        match &self.0 {
+            #[cfg(feature = "device")]
+            BluetoothControlInner::Device => linux::bt_list(),
+            BluetoothControlInner::Mock { devices, .. } => Ok(Self::mock_devices(devices)?.clone()),
+        }
+    }
+
+    pub fn pair_connect(&self, address: &str) -> Result<Vec<BtDevice>, HalError> {
+        match &self.0 {
+            #[cfg(feature = "device")]
+            BluetoothControlInner::Device => linux::bt_pair_connect(address),
+            BluetoothControlInner::Mock { devices, .. } => {
+                let mut list = Self::mock_devices(devices)?;
+                if let Some(dev) = list.iter_mut().find(|d| d.address == address) {
+                    dev.paired = true;
+                    dev.trusted = true;
+                    dev.connected = true;
+                }
+                let out = list.clone();
+                drop(list);
+                refresh_bt_audio_pcm(&out);
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn connect(&self, address: &str) -> Result<Vec<BtDevice>, HalError> {
+        match &self.0 {
+            #[cfg(feature = "device")]
+            BluetoothControlInner::Device => linux::bt_connect(address),
+            BluetoothControlInner::Mock { devices, .. } => {
+                let mut list = Self::mock_devices(devices)?;
+                if let Some(dev) = list.iter_mut().find(|d| d.address == address) {
+                    dev.connected = true;
+                }
+                let out = list.clone();
+                drop(list);
+                refresh_bt_audio_pcm(&out);
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn disconnect(&self, address: &str) -> Result<Vec<BtDevice>, HalError> {
+        match &self.0 {
+            #[cfg(feature = "device")]
+            BluetoothControlInner::Device => linux::bt_disconnect(address),
+            BluetoothControlInner::Mock { devices, .. } => {
+                let mut list = Self::mock_devices(devices)?;
+                if let Some(dev) = list.iter_mut().find(|d| d.address == address) {
+                    dev.connected = false;
+                }
+                let out = list.clone();
+                drop(list);
+                refresh_bt_audio_pcm(&out);
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn forget(&self, address: &str) -> Result<Vec<BtDevice>, HalError> {
+        match &self.0 {
+            #[cfg(feature = "device")]
+            BluetoothControlInner::Device => linux::bt_forget(address),
+            BluetoothControlInner::Mock { devices, .. } => {
+                let mut list = Self::mock_devices(devices)?;
+                list.retain(|d| d.address != address);
+                let out = list.clone();
+                drop(list);
+                refresh_bt_audio_pcm(&out);
+                Ok(out)
+            }
+        }
+    }
+}
+
 /// Small, synchronous hardware abstraction. Refreshed at most once per second.
 pub trait Hal {
     fn snapshot(&mut self) -> PlatformSnapshot;
@@ -104,6 +267,12 @@ pub trait Hal {
     fn set_volume(&mut self, level: u8) -> Result<(), HalError>;
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError>;
     fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError>;
+    /// Handle para trabajos BT asíncronos (escaneo/pair/conectar) en worker.
+    fn bluetooth_control(&self) -> BluetoothControl;
+    /// Ruta PCM de audio BT conectada ahora mismo (`bluealsa:…`), si la hay.
+    fn bt_audio_pcm(&self) -> Option<String> {
+        bt_audio_pcm()
+    }
     /// Apply an IANA zone without changing the wall clock (used at startup).
     fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError>;
     fn set_clock(&mut self, clock: ClockSettings) -> Result<(), HalError>;

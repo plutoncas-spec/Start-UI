@@ -120,6 +120,7 @@ pub struct Session {
     wifi_retry_at: Option<Instant>,
     wifi_retries: u8,
     wifi_job: Option<WifiJob>,
+    bt_job: Option<BtJob>,
     /// The saved intent is reconciled once on the first tick, in the worker.
     wifi_startup_pending: bool,
 }
@@ -159,6 +160,19 @@ enum WifiJobMsg {
     },
 }
 
+enum BtJob {
+    Scan(mpsc::Receiver<BtJobMsg>),
+    Work(mpsc::Receiver<BtJobMsg>),
+}
+
+enum BtJobMsg {
+    Done {
+        devices: Vec<start_core::BtDevice>,
+        ok: bool,
+        message: String,
+    },
+}
+
 /// Exponential backoff for automatic reconciliation, capped at 30 s.
 fn wifi_backoff(retries: u8) -> Duration {
     Duration::from_secs((1u64 << retries.min(5)).min(30))
@@ -181,6 +195,7 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         | Route::WifiPassword
         | Route::WifiInfo
         | Route::Clock
+        | Route::Bluetooth
         | Route::Help
         | Route::Splash
         | Route::Menu => None,
@@ -269,6 +284,7 @@ impl Session {
         };
         // The switch follows the persisted intent, not the lagging probe.
         state.wifi_intent = settings.wifi;
+        state.bt_intent = settings.bluetooth;
         state.saturation = settings.saturation;
         state.contrast = settings.contrast;
         state.clock_24h = settings.clock_24h;
@@ -389,6 +405,7 @@ impl Session {
             wifi_retry_at: None,
             wifi_retries: 0,
             wifi_job: None,
+            bt_job: None,
             wifi_startup_pending: true,
         }
     }
@@ -1059,6 +1076,7 @@ impl Session {
         if let Some(on) = self.state.status.bluetooth {
             self.settings.bluetooth = on;
         }
+        self.state.bt_intent = self.settings.bluetooth;
         self.settings.tz_offset = self.state.status.tz_offset;
         self.settings.timezone = Some(self.state.status.timezone.to_string());
         self.save_settings();
@@ -1107,6 +1125,7 @@ impl Session {
             self.start_wifi_job(self.settings.wifi, false, true);
         }
         self.poll_wifi_job();
+        self.poll_bt_job();
         self.update_marquee(now);
     }
 
@@ -1574,6 +1593,9 @@ impl Session {
                 if matches!(effect, Effect::Route(Route::Clock)) {
                     self.seed_clock();
                 }
+                if matches!(effect, Effect::Route(Route::Bluetooth)) && self.state.bt_intent {
+                    self.bt_scan();
+                }
                 if matches!(effect, Effect::Route(Route::Wifi)) {
                     if !self.settings.wifi {
                         self.apply_wifi(true);
@@ -1657,6 +1679,18 @@ impl Session {
             }
             Effect::Bluetooth(on) => {
                 self.apply_bluetooth(on);
+                Outcome::None
+            }
+            Effect::BluetoothScan => {
+                self.bt_scan();
+                Outcome::None
+            }
+            Effect::BluetoothActivate => {
+                self.bt_activate();
+                Outcome::None
+            }
+            Effect::BluetoothForget => {
+                self.bt_forget();
                 Outcome::None
             }
             Effect::SetClock(clock) => {
@@ -1824,15 +1858,196 @@ impl Session {
     }
 
     fn apply_bluetooth(&mut self, on: bool) {
+        // La intención es lo persistido y lo que siguen los toggles; el
+        // estado real llega por snapshot (atómico del worker).
+        self.state.bt_intent = on;
         match self.hal.set_bluetooth(on) {
             Ok(()) => {
                 self.state.status.bluetooth = Some(on);
                 self.settings.bluetooth = on;
                 self.save_settings();
+                // Encender desde la propia pantalla Bluetooth escanea.
+                if on && self.state.route == Route::Bluetooth {
+                    self.bt_scan();
+                }
             }
             Err(error) => log::error!("cannot switch Bluetooth: {error}"),
         }
         self.state.dirty = true;
+    }
+
+    /// Escaneo BT (~10 s en worker, patrón `WifiJob::Scan`): la lista se
+    /// deduplica por dirección y se ordena conectados→emparejados→RSSI.
+    fn bt_scan(&mut self) {
+        if self.bt_job.is_some() || !self.state.bt_intent {
+            return;
+        }
+        self.state.bluetooth.job = start_core::BtJobState::Scanning;
+        if self.state.bluetooth.devices.is_empty() {
+            self.state.bluetooth.status = "Scanning...".into();
+        }
+        self.state.dirty = true;
+        let (tx, rx) = mpsc::channel();
+        self.bt_job = Some(BtJob::Scan(rx));
+        let control = self.hal.bluetooth_control();
+        let spawned = std::thread::Builder::new()
+            .name("startui-bt-scan".to_string())
+            .spawn(move || {
+                let (devices, ok, message) = match control.scan() {
+                    Ok(devices) => (devices, true, String::new()),
+                    Err(error) => (Vec::new(), false, error.to_string()),
+                };
+                let _ = tx.send(BtJobMsg::Done {
+                    devices,
+                    ok,
+                    message,
+                });
+            });
+        if let Err(error) = spawned {
+            self.bt_job = None;
+            self.state.bluetooth.job = start_core::BtJobState::Idle;
+            log::warn!("cannot start BT scan worker: {error}");
+        }
+    }
+
+    /// A sobre un dispositivo: desconectar si está conectado, conectar si
+    /// está emparejado, emparejar+conectar si es nuevo.
+    fn bt_activate(&mut self) {
+        if self.bt_job.is_some() {
+            return;
+        }
+        let Some(device) = self
+            .state
+            .bluetooth
+            .device_at(self.state.bluetooth.sel)
+            .cloned()
+        else {
+            return;
+        };
+        self.state.bluetooth.job = start_core::BtJobState::Working;
+        self.state.bluetooth.status = if device.connected {
+            "Disconnecting...".into()
+        } else if device.paired {
+            "Connecting...".into()
+        } else {
+            "Pairing...".into()
+        };
+        self.state.dirty = true;
+        let (tx, rx) = mpsc::channel();
+        self.bt_job = Some(BtJob::Work(rx));
+        let control = self.hal.bluetooth_control();
+        let address = device.address.clone();
+        let spawned = std::thread::Builder::new()
+            .name("startui-bt-activate".to_string())
+            .spawn(move || {
+                let result = if device.connected {
+                    control.disconnect(&address)
+                } else if device.paired {
+                    control.connect(&address)
+                } else {
+                    control.pair_connect(&address)
+                };
+                let (devices, ok, message) = match result {
+                    Ok(devices) => (devices, true, String::new()),
+                    Err(error) => (Vec::new(), false, error.to_string()),
+                };
+                let _ = tx.send(BtJobMsg::Done {
+                    devices,
+                    ok,
+                    message,
+                });
+            });
+        if let Err(error) = spawned {
+            self.bt_job = None;
+            self.state.bluetooth.job = start_core::BtJobState::Idle;
+            log::warn!("cannot start BT activate worker: {error}");
+        }
+    }
+
+    /// X sobre un emparejado: olvidar (`RemoveDevice`, borra el bonding).
+    fn bt_forget(&mut self) {
+        if self.bt_job.is_some() {
+            return;
+        }
+        let Some(device) = self
+            .state
+            .bluetooth
+            .device_at(self.state.bluetooth.sel)
+            .cloned()
+        else {
+            return;
+        };
+        self.state.bluetooth.job = start_core::BtJobState::Working;
+        self.state.bluetooth.status = "Forgetting...".into();
+        self.state.dirty = true;
+        let (tx, rx) = mpsc::channel();
+        self.bt_job = Some(BtJob::Work(rx));
+        let control = self.hal.bluetooth_control();
+        let address = device.address.clone();
+        let spawned = std::thread::Builder::new()
+            .name("startui-bt-forget".to_string())
+            .spawn(move || {
+                let (devices, ok, message) = match control.forget(&address) {
+                    Ok(devices) => (devices, true, String::new()),
+                    Err(error) => (Vec::new(), false, error.to_string()),
+                };
+                let _ = tx.send(BtJobMsg::Done {
+                    devices,
+                    ok,
+                    message,
+                });
+            });
+        if let Err(error) = spawned {
+            self.bt_job = None;
+            self.state.bluetooth.job = start_core::BtJobState::Idle;
+            log::warn!("cannot start BT forget worker: {error}");
+        }
+    }
+
+    fn poll_bt_job(&mut self) {
+        let Some(job) = self.bt_job.take() else {
+            return;
+        };
+        let rx = match &job {
+            BtJob::Scan(rx) | BtJob::Work(rx) => rx,
+        };
+        match rx.try_recv() {
+            Ok(BtJobMsg::Done {
+                devices,
+                ok,
+                message,
+            }) => {
+                self.state.bluetooth.job = start_core::BtJobState::Idle;
+                if ok {
+                    let mut devices = devices;
+                    start_core::sort_bt_devices(&mut devices);
+                    let len = devices.len();
+                    self.state.bluetooth.devices = devices;
+                    if self.state.bluetooth.sel > len {
+                        self.state.bluetooth.sel = len;
+                    }
+                    if self.state.bluetooth.scroll >= len && len > 0 {
+                        self.state.bluetooth.scroll = len - 1;
+                    }
+                    self.state.bluetooth.status = message;
+                } else {
+                    self.state.bluetooth.status = message;
+                }
+                let mut snap = self.hal.snapshot();
+                snap.color_temperature = self.settings.color_temperature;
+                snap.clock_24h = self.settings.clock_24h;
+                self.state.status = snap;
+                self.state.dirty = true;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.bt_job = Some(job);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.state.bluetooth.job = start_core::BtJobState::Idle;
+                self.state.bluetooth.status = "Bluetooth operation failed".into();
+                self.state.dirty = true;
+            }
+        }
     }
 
     fn apply_clock(&mut self, clock: start_core::ClockSettings) {
@@ -2751,7 +2966,8 @@ mod tests {
         session.state.menu_sel = MENU_SETTINGS;
         session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.route, Route::Settings);
-        session.dispatch(Action::Down, now);
+        session.dispatch(Action::Down, now); // Bluetooth (no ajustable)
+        session.dispatch(Action::Down, now); // Brightness
         session.dispatch(Action::Left, now);
         assert_eq!(session.state.status.brightness, 6);
         session.dispatch(Action::Right, now);
@@ -2849,6 +3065,90 @@ mod tests {
         assert_eq!(saved.last_known_utc, Some(manual.utc_secs()));
         assert_eq!(*network_time.lock().unwrap(), Some(false));
         assert_eq!(session.state.status.hour, 15);
+    }
+
+    #[test]
+    fn bluetooth_scan_connect_and_forget_reach_the_mock_hal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let mock = MockHal::new();
+        let bt_devices = mock.bt_devices.clone();
+        bt_devices.lock().unwrap().extend([
+            start_core::BtDevice {
+                address: "AA:BB:CC:DD:EE:09".into(),
+                name: "New Pad".into(),
+                kind: start_core::BtDeviceKind::Gamepad,
+                paired: false,
+                connected: false,
+                trusted: false,
+                rssi: -80,
+            },
+            start_core::BtDevice {
+                address: "AA:BB:CC:DD:EE:02".into(),
+                name: "WH-1000XM5".into(),
+                kind: start_core::BtDeviceKind::Audio,
+                paired: true,
+                connected: false,
+                trusted: true,
+                rssi: -55,
+            },
+        ]);
+        let mut session = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(mock),
+            "test",
+        );
+        session.wifi_startup_pending = false;
+        let settle_bt = |session: &mut Session, now: Instant| {
+            for _ in 0..40 {
+                session.tick(now);
+                if session.bt_job.is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("BT worker did not finish");
+        };
+        let now = Instant::now();
+
+        // Encender desde la propia pantalla escanea solo y ordena.
+        session.state.route = Route::Bluetooth;
+        session.apply_bluetooth(true);
+        assert!(session.state.bt_intent);
+        assert!(
+            UserSettings::load(&session.paths.userdata)
+                .unwrap()
+                .bluetooth
+        );
+        settle_bt(&mut session, now);
+        assert_eq!(session.state.bluetooth.devices.len(), 2);
+        assert_eq!(
+            session.state.bluetooth.devices[0].name, "WH-1000XM5",
+            "paired sorts before discovered"
+        );
+        assert!(session.state.bluetooth.status.is_empty());
+
+        // A sobre el emparejado: conecta y publica la ruta de audio BT.
+        session.state.bluetooth.sel = 1;
+        session.dispatch(Action::Confirm, now);
+        settle_bt(&mut session, now);
+        assert!(session.state.bluetooth.devices[0].connected);
+        assert_eq!(
+            session.hal.bt_audio_pcm().as_deref(),
+            Some("bluealsa:DEV=AA:BB:CC:DD:EE:02,PROFILE=a2dp")
+        );
+
+        // X sobre el emparejado: olvida y la ruta BT se limpia.
+        session.dispatch(Action::X, now);
+        settle_bt(&mut session, now);
+        assert_eq!(session.state.bluetooth.devices.len(), 1);
+        assert_eq!(session.state.bluetooth.devices[0].name, "New Pad");
+        assert_eq!(session.hal.bt_audio_pcm(), None);
     }
 
     #[test]

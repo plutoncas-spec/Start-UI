@@ -1,14 +1,17 @@
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use start_core::{
-    posix_tz, set_process_timezone, timezone_by_name, timezone_by_offset, ClockSettings,
-    PlatformSnapshot, Timezone, WifiRadioState,
+    bt_device_kind, posix_tz, set_process_timezone, sort_bt_devices, timezone_by_name,
+    timezone_by_offset, BtDevice, BtDeviceKind, ClockSettings, PlatformSnapshot, Timezone,
+    WifiRadioState,
 };
 
 use super::audio_ctl::{enable_output_switches, set_system_volume as apply_system_volume};
@@ -18,8 +21,9 @@ use super::netlink;
 use super::rfkill::{self, Radio};
 use super::wpa_ctrl;
 use super::{
-    publish_network_synced_utc, publish_wifi_radio_state, wifi_radio_state, Hal, HalError,
-    WifiControl,
+    bluetooth_radio_state, publish_bluetooth_radio, publish_bt_audio_pcm,
+    publish_network_synced_utc, publish_wifi_radio_state, refresh_bt_audio_pcm, wifi_radio_state,
+    BluetoothControl, Hal, HalError, WifiControl,
 };
 
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/axp2202-battery/capacity";
@@ -134,7 +138,11 @@ impl LinuxHal {
     }
 
     fn bluetooth(&self) -> Option<bool> {
-        Self::bluetooth_probe().or(self.bluetooth)
+        // El atómico lo mantiene el worker BT (attach + BlueZ); el probe
+        // D-Bus solo se usa hasta la primera publicación, nunca por tick.
+        bluetooth_radio_state()
+            .or_else(|| Self::bluetooth_probe())
+            .or(self.bluetooth)
     }
 
     fn set_sysfs_brightness(&self, level: u8) -> Result<(), HalError> {
@@ -320,6 +328,300 @@ pub(crate) fn apply_wifi(on: bool, config: &Path) -> Result<(), HalError> {
     }
 }
 
+/// ---------- Bluetooth (worker; nunca en el hilo de UI) ----------
+///
+/// Secuencia real del H700 verificada en hardware (la misma que
+/// `slotlink.sh bt up` de slot): rfkill unblock sobre `sunxi-bt`, attach
+/// UART Realtek con `/bin/rtk_hciattach -n -s 115200 ttyS1 rtk_h5` si
+/// `hci0` no existe, espera de 5 s, `/bin/hciconfig hci0 up`, demonios del
+/// sistema (dbus/bluetoothd) y `Adapter1.Powered`.
+static BT_ATTACH_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+static BT_BLUEALSA_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+fn bt_attach_slot() -> &'static Mutex<Option<Child>> {
+    BT_ATTACH_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn bt_bluealsa_slot() -> &'static Mutex<Option<Child>> {
+    BT_BLUEALSA_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn bt_io_err(context: &str, error: io::Error) -> HalError {
+    HalError::Device(format!("{context}: {error}"))
+}
+
+fn run_quiet(program: &str, args: &[&str]) {
+    match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => log::debug!("bt: {program} {args:?} salió con {status}"),
+        Err(error) => log::debug!("bt: no se pudo ejecutar {program}: {error}"),
+    }
+}
+
+fn spawn_detached(program: &str, args: &[&str]) -> io::Result<Child> {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+fn ensure_hci0() -> Result<(), HalError> {
+    let hci0 = Path::new("/sys/class/bluetooth/hci0");
+    if hci0.exists() {
+        run_quiet("/bin/hciconfig", &["hci0", "up"]);
+        return Ok(());
+    }
+    {
+        let mut slot = bt_attach_slot()
+            .lock()
+            .map_err(|_| HalError::Device("bt attach lock poisoned".into()))?;
+        let running = matches!(slot.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
+        if !running {
+            let child = spawn_detached(
+                "/bin/rtk_hciattach",
+                &["-n", "-s", "115200", "ttyS1", "rtk_h5"],
+            )
+            .map_err(|e| bt_io_err("rtk_hciattach", e))?;
+            *slot = Some(child);
+        }
+    }
+    for _ in 0..20 {
+        if hci0.exists() {
+            run_quiet("/bin/hciconfig", &["hci0", "up"]);
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(HalError::Device(
+        "hci0 no apareció tras rtk_hciattach".into(),
+    ))
+}
+
+fn stop_hci0_attach() {
+    run_quiet("/bin/hciconfig", &["hci0", "down"]);
+    if let Ok(mut slot) = bt_attach_slot().lock() {
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn pidof(name: &str) -> bool {
+    Command::new("pidof")
+        .arg(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Best-effort: en la imagen verificada dbus/bluetoothd ya corren desde el
+/// init del SO; solo se lanzan si faltan y el binario existe.
+fn ensure_bt_daemons() {
+    if !Path::new(bluez::SYSTEM_BUS).exists() {
+        for program in ["/bin/dbus-daemon", "/usr/bin/dbus-daemon"] {
+            if Path::new(program).exists() {
+                let _ = spawn_detached(program, &["--system"]);
+                break;
+            }
+        }
+    }
+    if bluez::powered().is_err() && !pidof("bluetoothd") {
+        for program in [
+            "/usr/sbin/bluetoothd",
+            "/bin/bluetoothd",
+            "/usr/bin/bluetoothd",
+        ] {
+            if Path::new(program).exists() {
+                let _ = spawn_detached(program, &[]);
+                break;
+            }
+        }
+    }
+}
+
+fn ensure_bluealsa() {
+    if pidof("bluealsa") {
+        return;
+    }
+    if !Path::new("/bin/bluealsa").exists() {
+        log::debug!("bt: /bin/bluealsa no existe; audio BT no disponible");
+        return;
+    }
+    if let Ok(mut slot) = bt_bluealsa_slot().lock() {
+        let running = matches!(slot.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
+        if !running {
+            match spawn_detached("/bin/bluealsa", &["-p", "a2dp-sink"]) {
+                Ok(child) => *slot = Some(child),
+                Err(error) => log::warn!("bt: no se pudo lanzar bluealsa: {error}"),
+            }
+        }
+    }
+}
+
+fn managed_to_core(devices: Vec<bluez::ManagedDevice>) -> Vec<BtDevice> {
+    let mut out: Vec<BtDevice> = devices
+        .into_iter()
+        .map(|d| BtDevice {
+            kind: bt_device_kind(&d.icon, d.class, &d.uuids),
+            address: d.address,
+            name: d.name,
+            paired: d.paired,
+            connected: d.connected,
+            trusted: d.trusted,
+            rssi: d.rssi,
+        })
+        .collect();
+    sort_bt_devices(&mut out);
+    refresh_bt_audio_pcm(&out);
+    out
+}
+
+fn bt_managed() -> Result<Vec<bluez::ManagedDevice>, HalError> {
+    bluez::managed_devices().map_err(|e| bt_io_err("GetManagedObjects", e))
+}
+
+fn device_path_for(address: &str) -> Result<String, HalError> {
+    let wanted = address.to_ascii_uppercase();
+    bt_managed()?
+        .into_iter()
+        .find(|d| d.address.eq_ignore_ascii_case(&wanted))
+        .map(|d| d.path)
+        .ok_or_else(|| HalError::Device(format!("dispositivo BT {address} no encontrado")))
+}
+
+pub(crate) fn bt_list() -> Result<Vec<BtDevice>, HalError> {
+    Ok(managed_to_core(bt_managed()?))
+}
+
+/// Escaneo de descubrimiento ~10 s recolectando deduplicado por dirección.
+pub(crate) fn bt_scan() -> Result<Vec<BtDevice>, HalError> {
+    let adapter = bluez::adapter_path().map_err(|e| bt_io_err("adaptador BT", e))?;
+    bluez::start_discovery(&adapter).map_err(|e| bt_io_err("StartDiscovery", e))?;
+    let mut by_address: HashMap<String, bluez::ManagedDevice> = HashMap::new();
+    for device in bt_managed().unwrap_or_default() {
+        by_address.insert(device.address.clone(), device);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Ok(list) = bluez::managed_devices() {
+            for device in list {
+                by_address.insert(device.address.clone(), device);
+            }
+        }
+    }
+    let _ = bluez::stop_discovery(&adapter);
+    let snapshot: Vec<bluez::ManagedDevice> = by_address.into_values().collect();
+    Ok(managed_to_core(snapshot))
+}
+
+fn ensure_audio_endpoint(path: &str) -> Result<(), HalError> {
+    if let Some(device) = bt_managed()?.into_iter().find(|d| d.path == path) {
+        if bt_device_kind(&device.icon, device.class, &device.uuids) == BtDeviceKind::Audio {
+            ensure_bluealsa();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn bt_pair_connect(address: &str) -> Result<Vec<BtDevice>, HalError> {
+    bluez::spawn_agent();
+    let path = device_path_for(address)?;
+    ensure_audio_endpoint(&path)?;
+    let already_paired = bt_managed()?.iter().any(|d| d.path == path && d.paired);
+    if !already_paired {
+        bluez::device_call(&path, "Pair").map_err(|e| bt_io_err("Pair", e))?;
+    }
+    if let Err(error) = bluez::set_trusted(&path, true) {
+        log::debug!("bt: no se pudo marcar Trusted {address}: {error}");
+    }
+    bluez::device_call(&path, "Connect").map_err(|e| bt_io_err("Connect", e))?;
+    std::thread::sleep(Duration::from_millis(400));
+    bt_list()
+}
+
+pub(crate) fn bt_connect(address: &str) -> Result<Vec<BtDevice>, HalError> {
+    let path = device_path_for(address)?;
+    ensure_audio_endpoint(&path)?;
+    bluez::device_call(&path, "Connect").map_err(|e| bt_io_err("Connect", e))?;
+    std::thread::sleep(Duration::from_millis(300));
+    bt_list()
+}
+
+pub(crate) fn bt_disconnect(address: &str) -> Result<Vec<BtDevice>, HalError> {
+    let path = device_path_for(address)?;
+    bluez::device_call(&path, "Disconnect").map_err(|e| bt_io_err("Disconnect", e))?;
+    std::thread::sleep(Duration::from_millis(300));
+    bt_list()
+}
+
+pub(crate) fn bt_forget(address: &str) -> Result<Vec<BtDevice>, HalError> {
+    let path = device_path_for(address)?;
+    let adapter = bluez::adapter_path().map_err(|e| bt_io_err("adaptador BT", e))?;
+    bluez::remove_device(&adapter, &path).map_err(|e| bt_io_err("RemoveDevice", e))?;
+    bt_list()
+}
+
+/// Secuencia completa de encendido/apagado (worker). Al encender reconecta
+/// los dispositivos Trusted conocidos, como pide el arranque sin tocar la UI.
+pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
+    if on {
+        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, false) {
+            log::debug!("bt: rfkill unblock: {error}");
+        }
+        ensure_hci0()?;
+        ensure_bt_daemons();
+        bluez::spawn_agent();
+        let mut powered = false;
+        for _ in 0..10 {
+            let _ = bluez::set_powered(true);
+            if bluez::powered().unwrap_or(false) {
+                powered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if !powered {
+            log::warn!("bt: Powered no confirmado por BlueZ; radio rfkill+UART activa");
+        }
+        publish_bluetooth_radio(true);
+        // Reconexión automática de Trusted (audífonos y mandos conocidos).
+        if let Ok(list) = bt_managed() {
+            for device in list.iter().filter(|d| d.trusted && !d.connected) {
+                if bt_device_kind(&device.icon, device.class, &device.uuids) == BtDeviceKind::Audio
+                {
+                    ensure_bluealsa();
+                }
+                let _ = bluez::device_call(&device.path, "Connect");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        let _ = bt_list();
+        Ok(())
+    } else {
+        let _ = bluez::set_powered(false);
+        stop_hci0_attach();
+        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, true) {
+            log::debug!("bt: rfkill block: {error}");
+        }
+        publish_bt_audio_pcm(None);
+        publish_bluetooth_radio(false);
+        Ok(())
+    }
+}
+
 impl Hal for LinuxHal {
     fn snapshot(&mut self) -> PlatformSnapshot {
         let time = clock::local_now();
@@ -369,21 +671,20 @@ impl Hal for LinuxHal {
     }
 
     fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError> {
-        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, !on) {
-            log::debug!("no rfkill Bluetooth event to change: {error}");
-        }
-        if let Err(error) = bluez::set_powered(on) {
-            log::debug!("BlueZ Powered could not be set directly: {error}");
-        }
-        let confirmed = Self::wait_for_state(on, Self::bluetooth_probe);
-        self.bluetooth = confirmed;
-        if confirmed == Some(on) {
-            Ok(())
-        } else {
-            Err(HalError::Device(format!(
-                "Bluetooth toggle to {on} not confirmed by BlueZ/rfkill"
-            )))
-        }
+        // Attach Realtek + D-Bus pueden tardar segundos: hilo propio, como
+        // el SNTP. El estado real llega por el atómico BT en el snapshot.
+        self.bluetooth = Some(on);
+        std::thread::spawn(move || {
+            if let Err(error) = bt_set_power(on) {
+                publish_bluetooth_radio(false);
+                log::warn!("bluetooth power {on}: {error}");
+            }
+        });
+        Ok(())
+    }
+
+    fn bluetooth_control(&self) -> BluetoothControl {
+        BluetoothControl::device()
     }
 
     fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError> {

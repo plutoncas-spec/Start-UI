@@ -113,6 +113,9 @@ struct ParsedMessage {
     serial: u32,
     reply_serial: Option<u32>,
     error_name: Option<String>,
+    path: Option<String>,
+    interface: Option<String>,
+    member: Option<String>,
     signature: String,
     body: Vec<u8>,
 }
@@ -207,6 +210,9 @@ fn parse_message(bytes: &[u8]) -> io::Result<ParsedMessage> {
         serial,
         reply_serial,
         error_name: text(4),
+        path: text(1),
+        interface: text(2),
+        member: text(3),
         signature: text(7).unwrap_or_default(),
         body: bytes[body_start..body_start + body_len].to_vec(),
     })
@@ -355,8 +361,17 @@ impl DbusClient {
     }
 
     fn property_bool(&mut self, path: &str, property: &str) -> io::Result<bool> {
+        self.property_bool_iface(path, ADAPTER, property)
+    }
+
+    fn property_bool_iface(
+        &mut self,
+        path: &str,
+        interface: &str,
+        property: &str,
+    ) -> io::Result<bool> {
         let mut body = Vec::new();
-        append_string(&mut body, ADAPTER);
+        append_string(&mut body, interface);
         append_string(&mut body, property);
         let reply = self.call(path, PROPERTIES, "Get", BLUEZ_SERVICE, "ss", &body)?;
         if reply.kind != METHOD_RETURN {
@@ -372,8 +387,18 @@ impl DbusClient {
     }
 
     fn set_property_bool(&mut self, path: &str, property: &str, value: bool) -> io::Result<()> {
+        self.set_property_bool_iface(path, ADAPTER, property, value)
+    }
+
+    fn set_property_bool_iface(
+        &mut self,
+        path: &str,
+        interface: &str,
+        property: &str,
+        value: bool,
+    ) -> io::Result<()> {
         let mut body = Vec::new();
-        append_string(&mut body, ADAPTER);
+        append_string(&mut body, interface);
         append_string(&mut body, property);
         append_variant(&mut body, "b", |b| append_u32(b, u32::from(value)));
         let reply = self.call(path, PROPERTIES, "Set", BLUEZ_SERVICE, "ssv", &body)?;
@@ -406,7 +431,7 @@ pub fn set_powered(on: bool) -> io::Result<()> {
     client.set_property_bool(&path, POWERED, on)
 }
 
-fn adapter_path() -> io::Result<String> {
+pub fn adapter_path() -> io::Result<String> {
     let mut last_error = None;
     for path in ADAPTER_PATHS {
         match powered_at(path) {
@@ -415,6 +440,559 @@ fn adapter_path() -> io::Result<String> {
         }
     }
     Err(last_error.unwrap_or_else(|| io::Error::other("no BlueZ adapter")))
+}
+
+/// Valor D-Bus genérico para caminar respuestas como `a{oa{sa{sv}}}` sin
+/// depender de la firma exacta de cada propiedad de BlueZ.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Str(String),
+    Array(Vec<Value>),
+    /// Pares clave/valor (una entrada de dict por elemento del array padre).
+    Dict(Vec<(Value, Value)>),
+    Variant(Box<Value>),
+}
+
+impl Value {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            Value::Variant(inner) => inner.as_str(),
+            _ => None,
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            Value::Variant(inner) => inner.as_bool(),
+            _ => None,
+        }
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(v) => Some(*v),
+            Value::Uint(v) => i64::try_from(*v).ok(),
+            Value::Variant(inner) => inner.as_i64(),
+            _ => None,
+        }
+    }
+    pub fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(items) => Some(items),
+            Value::Variant(inner) => inner.as_array(),
+            _ => None,
+        }
+    }
+    /// Pares `(clave, valor)` si esto es un array de entradas de dict.
+    pub fn as_dict_entries(&self) -> Option<Vec<(&Value, &Value)>> {
+        let items = self.as_array()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Value::Dict(pairs) if pairs.len() == 1 => out.push((&pairs[0].0, &pairs[0].1)),
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl Cursor<'_> {
+    fn align(&mut self, alignment: usize) -> io::Result<()> {
+        while self.pos % alignment != 0 {
+            if self.pos >= self.bytes.len() {
+                return Err(io::Error::other("truncated D-Bus value"));
+            }
+            self.pos += 1;
+        }
+        Ok(())
+    }
+    fn take(&mut self, n: usize) -> io::Result<Vec<u8>> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| io::Error::other("D-Bus size overflow"))?;
+        if end > self.bytes.len() {
+            return Err(io::Error::other("truncated D-Bus value"));
+        }
+        let slice = self.bytes[self.pos..end].to_vec();
+        self.pos = end;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn le16(&mut self) -> io::Result<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn le32(&mut self) -> io::Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn string(&mut self) -> io::Result<String> {
+        self.align(4)?;
+        let len = self.le32()? as usize;
+        let raw = self.take(len)?;
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        self.take(1)?; // NUL
+        Ok(text)
+    }
+    fn signature(&mut self) -> io::Result<String> {
+        let len = self.u8()? as usize;
+        let raw = self.take(len)?;
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let _ = self.take(1)?; // NUL
+        Ok(text)
+    }
+}
+
+/// Extrae la firma de UN tipo completo desde `start` (maneja `a`, `{`, `(`).
+fn next_type_sig(sig: &str, start: usize) -> io::Result<(String, usize)> {
+    let bytes = sig.as_bytes();
+    if start >= bytes.len() {
+        return Err(io::Error::other("missing D-Bus type"));
+    }
+    match bytes[start] {
+        b'a' => {
+            let (inner, end) = next_type_sig(sig, start + 1)?;
+            Ok((format!("a{inner}"), end))
+        }
+        b'{' | b'(' => {
+            let open = bytes[start];
+            let close = if open == b'{' { b'}' } else { b')' };
+            let mut depth = 0usize;
+            for i in start..bytes.len() {
+                match bytes[i] {
+                    b'{' | b'(' => depth += 1,
+                    b'}' | b')' => {
+                        depth -= 1;
+                        if depth == 0 && bytes[i] == close {
+                            return Ok((sig[start..=i].to_string(), i + 1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Err(io::Error::other("unbalanced D-Bus type"))
+        }
+        _ => Ok((sig[start..start + 1].to_string(), start + 1)),
+    }
+}
+
+fn parse_type(cur: &mut Cursor<'_>, sig: &str, at: &mut usize) -> io::Result<Value> {
+    let (one, next) = next_type_sig(sig, *at)?;
+    *at = next;
+    let b = one.as_bytes()[0];
+    match b {
+        b'y' => Ok(Value::Uint(u64::from(cur.u8()?))),
+        b'b' => {
+            cur.align(4)?;
+            Ok(Value::Bool(cur.le32()? != 0))
+        }
+        b'n' => {
+            cur.align(2)?;
+            Ok(Value::Int(i64::from(cur.le16()? as i16)))
+        }
+        b'q' => {
+            cur.align(2)?;
+            Ok(Value::Uint(u64::from(cur.le16()?)))
+        }
+        b'i' => {
+            cur.align(4)?;
+            Ok(Value::Int(i64::from(cur.le32()? as i32)))
+        }
+        b'u' | b'h' => {
+            cur.align(4)?;
+            Ok(Value::Uint(u64::from(cur.le32()?)))
+        }
+        b'x' => {
+            cur.align(8)?;
+            let raw = cur.take(8)?;
+            Ok(Value::Int(i64::from_le_bytes(raw.try_into().unwrap())))
+        }
+        b't' => {
+            cur.align(8)?;
+            let raw = cur.take(8)?;
+            Ok(Value::Uint(u64::from_le_bytes(raw.try_into().unwrap())))
+        }
+        b'd' => {
+            cur.align(8)?;
+            cur.take(8)?;
+            Ok(Value::Int(0))
+        }
+        b's' | b'o' => Ok(Value::Str(cur.string()?)),
+        b'g' => Ok(Value::Str(cur.signature()?)),
+        b'v' => {
+            let inner_sig = cur.signature()?;
+            let mut inner_at = 0usize;
+            let value = parse_type(cur, &inner_sig, &mut inner_at)?;
+            Ok(Value::Variant(Box::new(value)))
+        }
+        b'a' => {
+            cur.align(4)?;
+            let len = cur.le32()? as usize;
+            let end = cur
+                .pos
+                .checked_add(len)
+                .ok_or_else(|| io::Error::other("D-Bus array overflow"))?;
+            if end > cur.bytes.len() {
+                return Err(io::Error::other("truncated D-Bus array"));
+            }
+            let elem_sig = &one[1..];
+            let mut items = Vec::new();
+            while cur.pos < end {
+                let mut elem_at = 0usize;
+                items.push(parse_type(cur, elem_sig, &mut elem_at)?);
+            }
+            if cur.pos != end {
+                return Err(io::Error::other("D-Bus array length mismatch"));
+            }
+            Ok(Value::Array(items))
+        }
+        b'{' => {
+            cur.align(8)?;
+            let inner = &one[1..one.len() - 1];
+            let (key_sig, key_end) = next_type_sig(inner, 0)?;
+            let value_sig = &inner[key_end..];
+            let mut key_at = 0usize;
+            let key = parse_type(cur, &key_sig, &mut key_at)?;
+            let mut val_at = 0usize;
+            let value = parse_type(cur, value_sig, &mut val_at)?;
+            Ok(Value::Dict(vec![(key, value)]))
+        }
+        b'(' => {
+            cur.align(8)?;
+            let inner = &one[1..one.len() - 1];
+            let mut items = Vec::new();
+            let mut at = 0usize;
+            while at < inner.len() {
+                items.push(parse_type(cur, inner, &mut at)?);
+            }
+            Ok(Value::Array(items))
+        }
+        _ => Err(io::Error::other(format!("unsupported D-Bus type {b}"))),
+    }
+}
+
+/// Dispositivo tal como lo reporta `org.bluez.Device1` en `GetManagedObjects`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ManagedDevice {
+    pub path: String,
+    pub address: String,
+    pub name: String,
+    pub icon: String,
+    pub class: u32,
+    pub paired: bool,
+    pub connected: bool,
+    pub trusted: bool,
+    pub rssi: i16,
+    pub uuids: Vec<String>,
+}
+
+/// Parsea la respuesta `a{oa{sa{sv}}}` de `GetManagedObjects` filtrando los
+/// objetos con interfaz `org.bluez.Device1`.
+pub fn parse_managed_objects(body: &[u8]) -> io::Result<Vec<ManagedDevice>> {
+    let mut cur = Cursor {
+        bytes: body,
+        pos: 0,
+    };
+    let mut at = 0usize;
+    let top = parse_type(&mut cur, "a{oa{sa{sv}}}", &mut at)?;
+    let Some(objects) = top.as_dict_entries() else {
+        return Err(io::Error::other("managed objects: not a dict array"));
+    };
+    let mut devices = Vec::new();
+    for (path_value, ifaces) in objects {
+        let Some(path) = path_value.as_str() else {
+            continue;
+        };
+        let Some(ifaces) = ifaces.as_dict_entries() else {
+            continue;
+        };
+        for (iface, props) in ifaces {
+            if iface.as_str() != Some("org.bluez.Device1") {
+                continue;
+            }
+            let Some(props) = props.as_dict_entries() else {
+                continue;
+            };
+            let get = |key: &str| {
+                props
+                    .iter()
+                    .find(|(k, _)| k.as_str() == Some(key))
+                    .map(|(_, v)| v)
+            };
+            let text = |key: &str| {
+                get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let flag = |key: &str| get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut device = ManagedDevice {
+                path: path.to_string(),
+                address: text("Address"),
+                name: {
+                    let alias = text("Alias");
+                    if alias.is_empty() {
+                        text("Name")
+                    } else {
+                        alias
+                    }
+                },
+                icon: text("Icon"),
+                class: get("Class").and_then(|v| v.as_i64()).unwrap_or(0) as u32,
+                paired: flag("Paired"),
+                connected: flag("Connected"),
+                trusted: flag("Trusted"),
+                rssi: get("RSSI").and_then(|v| v.as_i64()).unwrap_or(0) as i16,
+                uuids: get("UUIDs")
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            if device.name.is_empty() {
+                device.name = device.address.clone();
+            }
+            devices.push(device);
+        }
+    }
+    Ok(devices)
+}
+
+impl DbusClient {
+    fn call_no_body(&mut self, path: &str, interface: &str, member: &str) -> io::Result<()> {
+        let reply = self.call(path, interface, member, BLUEZ_SERVICE, "", &[])?;
+        if reply.kind != METHOD_RETURN {
+            return Err(io::Error::other(format!(
+                "BlueZ {member} failed: {}",
+                reply.error_name.unwrap_or_else(|| "unknown reply".into())
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn managed_objects(&mut self) -> io::Result<Vec<ManagedDevice>> {
+        let reply = self.call(
+            "/org/bluez",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+            BLUEZ_SERVICE,
+            "",
+            &[],
+        )?;
+        if reply.kind != METHOD_RETURN {
+            return Err(io::Error::other(format!(
+                "GetManagedObjects failed: {}",
+                reply.error_name.unwrap_or_else(|| "unknown reply".into())
+            )));
+        }
+        parse_managed_objects(&reply.body)
+    }
+
+    pub fn start_discovery(&mut self, adapter: &str) -> io::Result<()> {
+        self.call_no_body(adapter, ADAPTER, "StartDiscovery")
+    }
+
+    pub fn stop_discovery(&mut self, adapter: &str) -> io::Result<()> {
+        self.call_no_body(adapter, ADAPTER, "StopDiscovery")
+    }
+
+    pub fn device_call(&mut self, path: &str, member: &str) -> io::Result<()> {
+        self.call_no_body(path, "org.bluez.Device1", member)
+    }
+
+    pub fn remove_device(&mut self, adapter: &str, device_path: &str) -> io::Result<()> {
+        let mut body = Vec::new();
+        append_string(&mut body, device_path);
+        let reply = self.call(adapter, ADAPTER, "RemoveDevice", BLUEZ_SERVICE, "o", &body)?;
+        if reply.kind != METHOD_RETURN {
+            return Err(io::Error::other(format!(
+                "RemoveDevice failed: {}",
+                reply.error_name.unwrap_or_else(|| "unknown reply".into())
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn set_trusted(&mut self, path: &str, trusted: bool) -> io::Result<()> {
+        self.set_property_bool_iface(path, "org.bluez.Device1", "Trusted", trusted)
+    }
+}
+
+/// Todos los dispositivos que BlueZ conoce ahora mismo (emparejados y
+/// descubiertos en la última sesión de escaneo).
+pub fn managed_devices() -> io::Result<Vec<ManagedDevice>> {
+    DbusClient::connect()?.managed_objects()
+}
+
+pub fn start_discovery(adapter: &str) -> io::Result<()> {
+    DbusClient::connect()?.start_discovery(adapter)
+}
+
+pub fn stop_discovery(adapter: &str) -> io::Result<()> {
+    DbusClient::connect()?.stop_discovery(adapter)
+}
+
+pub fn device_call(path: &str, member: &str) -> io::Result<()> {
+    DbusClient::connect()?.device_call(path, member)
+}
+
+pub fn remove_device(adapter: &str, device_path: &str) -> io::Result<()> {
+    DbusClient::connect()?.remove_device(adapter, device_path)
+}
+
+pub fn set_trusted(path: &str, trusted: bool) -> io::Result<()> {
+    DbusClient::connect()?.set_trusted(path, trusted)
+}
+
+/// Respuesta D-Bus (`METHOD_RETURN`) a una llamada entrante del agente.
+fn agent_reply_message(serial: u32, signature: &str, body: &[u8]) -> Vec<u8> {
+    let mut message = vec![0_u8; 16];
+    append_field(&mut message, 5, "u", |b| append_u32(b, serial));
+    if !signature.is_empty() {
+        append_field(&mut message, 7, "g", |b| append_signature(b, signature));
+    }
+    let fields_len = (message.len() - 16) as u32;
+    message[12..16].copy_from_slice(&fields_len.to_le_bytes());
+    align(&mut message, 8);
+    message.extend_from_slice(body);
+    message[0] = b'l';
+    message[1] = METHOD_RETURN;
+    message[3] = 1;
+    message[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    message[8..12].copy_from_slice(&serial.to_le_bytes());
+    message
+}
+
+/// Error D-Bus (`ERROR`) para una llamada del agente que no aceptamos.
+fn agent_error_message(serial: u32, reply_serial: u32, error_name: &str) -> Vec<u8> {
+    let mut message = vec![0_u8; 16];
+    append_field(&mut message, 4, "s", |b| append_string(b, error_name));
+    append_field(&mut message, 5, "u", |b| append_u32(b, reply_serial));
+    let fields_len = (message.len() - 16) as u32;
+    message[12..16].copy_from_slice(&fields_len.to_le_bytes());
+    align(&mut message, 8);
+    message[0] = b'l';
+    message[1] = ERROR;
+    message[3] = 1;
+    message[4..8].copy_from_slice(&0u32.to_le_bytes());
+    message[8..12].copy_from_slice(&serial.to_le_bytes());
+    message
+}
+
+const AGENT_PATH: &str = "/org/startui/Agent";
+const AGENT_INTERFACE: &str = "org.bluez.Agent1";
+const AGENT_MANAGER: &str = "org.bluez.AgentManager1";
+
+static AGENT_ONCE: std::sync::Once = std::sync::Once::new();
+
+/// Lanza (una sola vez por proceso) el hilo del agente `Just Works`:
+/// registra un agente `NoInputNoOutput` que auto-acepta confirmaciones,
+/// necesario para que `Device1.Pair` funcione con mandos y audífonos.
+pub fn spawn_agent() {
+    AGENT_ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("startui-bt-agent".to_string())
+            .spawn(agent_loop);
+    });
+}
+
+fn agent_loop() {
+    loop {
+        match agent_session() {
+            Ok(()) => return, // Release: BlueZ nos desregistró, nada que hacer.
+            Err(error) => {
+                log::debug!("bt agent: {error}, reintentando en 2 s");
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+fn agent_session() -> io::Result<()> {
+    use std::io::Write;
+    let mut client = DbusClient::connect()?;
+    let mut body = Vec::new();
+    append_string(&mut body, AGENT_PATH);
+    client.call(
+        "/org/bluez",
+        AGENT_MANAGER,
+        "RegisterAgent",
+        BLUEZ_SERVICE,
+        "o",
+        &body,
+    )?;
+    let mut body = Vec::new();
+    append_string(&mut body, AGENT_PATH);
+    let _ = client.call(
+        "/org/bluez",
+        AGENT_MANAGER,
+        "RequestDefaultAgent",
+        BLUEZ_SERVICE,
+        "o",
+        &body,
+    );
+    let mut next_serial: u32 = 10_000;
+    loop {
+        let raw = read_message(&mut client.stream)?;
+        let parsed = parse_message(&raw)?;
+        if parsed.kind != METHOD_CALL
+            || parsed.path.as_deref() != Some(AGENT_PATH)
+            || parsed.interface.as_deref() != Some(AGENT_INTERFACE)
+        {
+            continue;
+        }
+        let member = parsed.member.clone().unwrap_or_default();
+        log::debug!("bt agent: {member} (Just Works: aceptando)");
+        let (signature, reply_body): (&str, Vec<u8>) = match member.as_str() {
+            "RequestPinCode" => {
+                let mut b = Vec::new();
+                append_string(&mut b, "0000");
+                ("s", b)
+            }
+            "RequestPasskey" => {
+                let mut b = Vec::new();
+                append_u32(&mut b, 0);
+                ("u", b)
+            }
+            "RequestConfirmation"
+            | "AuthorizeService"
+            | "RequestAuthorization"
+            | "DisplayPinCode"
+            | "DisplayPasskey"
+            | "Cancel" => ("", Vec::new()),
+            "Release" => {
+                let reply = agent_reply_message(next_serial, "", &[]);
+                client.stream.write_all(&reply)?;
+                return Ok(());
+            }
+            _ => {
+                let reply =
+                    agent_error_message(next_serial, parsed.serial, "org.bluez.Error.Rejected");
+                client.stream.write_all(&reply)?;
+                next_serial = next_serial.wrapping_add(1);
+                continue;
+            }
+        };
+        let reply = agent_reply_message(next_serial, signature, &reply_body);
+        client.stream.write_all(&reply)?;
+        next_serial = next_serial.wrapping_add(1);
+    }
 }
 
 #[cfg(test)]
@@ -487,6 +1065,98 @@ mod tests {
             parsed.error_name.as_deref(),
             Some("org.freedesktop.DBus.Error.UnknownMethod")
         );
+    }
+
+    #[test]
+    fn managed_objects_fixture_parses_the_device_properties() {
+        fn variant_sig(buf: &mut Vec<u8>, sig: &str) {
+            buf.push(sig.len() as u8);
+            buf.extend_from_slice(sig.as_bytes());
+            buf.push(0);
+        }
+        fn dict_array_start(buf: &mut Vec<u8>) -> usize {
+            align(buf, 4);
+            let len_pos = buf.len();
+            append_u32(buf, 0);
+            len_pos
+        }
+        fn dict_array_end(buf: &mut Vec<u8>, len_pos: usize) {
+            let len = (buf.len() - (len_pos + 4)) as u32;
+            buf[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
+        }
+        fn prop(buf: &mut Vec<u8>, name: &str, sig: &str, fill: impl FnOnce(&mut Vec<u8>)) {
+            align(buf, 8);
+            append_string(buf, name);
+            variant_sig(buf, sig);
+            match sig {
+                "n" | "q" => align(buf, 2),
+                "b" | "i" | "u" | "h" | "s" | "o" | "as" => align(buf, 4),
+                _ => {}
+            }
+            fill(buf);
+        }
+        fn str_array(buf: &mut Vec<u8>, items: &[&str]) {
+            let len_pos = buf.len();
+            append_u32(buf, 0);
+            let start = buf.len();
+            for item in items {
+                append_string(buf, item);
+            }
+            let len = (buf.len() - start) as u32;
+            buf[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
+        }
+
+        let mut body = Vec::new();
+        // a{oa{sa{sv}}}
+        let outer = dict_array_start(&mut body);
+        // Objeto adaptador (sin Device1: debe filtrarse).
+        align(&mut body, 8);
+        append_string(&mut body, "/org/bluez/hci0");
+        let ifaces = dict_array_start(&mut body);
+        align(&mut body, 8);
+        append_string(&mut body, "org.bluez.Adapter1");
+        let props = dict_array_start(&mut body);
+        prop(&mut body, "Powered", "b", |b| append_u32(b, 1));
+        dict_array_end(&mut body, props);
+        dict_array_end(&mut body, ifaces);
+        // Objeto dispositivo.
+        align(&mut body, 8);
+        append_string(&mut body, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+        let ifaces = dict_array_start(&mut body);
+        align(&mut body, 8);
+        append_string(&mut body, "org.bluez.Device1");
+        let props = dict_array_start(&mut body);
+        prop(&mut body, "Address", "s", |b| {
+            append_string(b, "AA:BB:CC:DD:EE:FF")
+        });
+        prop(&mut body, "Name", "s", |b| append_string(b, "DualSense"));
+        prop(&mut body, "Icon", "s", |b| append_string(b, "input-gaming"));
+        prop(&mut body, "Class", "u", |b| append_u32(b, 0x0005_2508));
+        prop(&mut body, "Paired", "b", |b| append_u32(b, 1));
+        prop(&mut body, "Connected", "b", |b| append_u32(b, 0));
+        prop(&mut body, "Trusted", "b", |b| append_u32(b, 1));
+        prop(&mut body, "RSSI", "n", |b| {
+            b.extend_from_slice(&(-63i16).to_le_bytes())
+        });
+        prop(&mut body, "UUIDs", "as", |b| {
+            str_array(b, &["00001812-0000-1000-8000-00805f9b34fb"])
+        });
+        dict_array_end(&mut body, props);
+        dict_array_end(&mut body, ifaces);
+        dict_array_end(&mut body, outer);
+
+        let devices = parse_managed_objects(&body).expect("fixture parses");
+        assert_eq!(devices.len(), 1, "adapter object filtered out: {devices:?}");
+        let dev = &devices[0];
+        assert_eq!(dev.address, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(dev.name, "DualSense");
+        assert_eq!(dev.icon, "input-gaming");
+        assert_eq!(dev.class, 0x0005_2508);
+        assert!(dev.paired);
+        assert!(!dev.connected);
+        assert!(dev.trusted);
+        assert_eq!(dev.rssi, -63);
+        assert_eq!(dev.uuids, vec!["00001812-0000-1000-8000-00805f9b34fb"]);
     }
 
     #[test]

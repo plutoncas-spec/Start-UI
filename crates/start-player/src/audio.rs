@@ -21,6 +21,17 @@ const LATENCY_US: c_uint = 40_000;
 const RELEASE_AFTER: Duration = Duration::from_secs(3);
 const DEVICES: [&str; 4] = ["plug:default", "default", "plughw:0,0", "hw:0,0"];
 
+/// Candidatos PCM en orden: la ruta BT (`bluealsa:…`) primero si el juego
+/// se lanzó con audífonos conectados, luego la cadena de cable de siempre.
+pub fn pcm_candidates(bt_pcm: Option<&str>) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::with_capacity(DEVICES.len() + 1);
+    if let Some(bt) = bt_pcm.filter(|s| !s.is_empty()) {
+        names.push(bt);
+    }
+    names.extend(DEVICES);
+    names
+}
+
 const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_FORMAT_S16_LE: c_int = 2;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
@@ -416,9 +427,9 @@ impl Alsa {
         }
     }
 
-    fn open_pcm(&self, rate: u32) -> Result<*mut c_void, AudioError> {
+    fn open_pcm(&self, rate: u32, bt_pcm: Option<&str>) -> Result<*mut c_void, AudioError> {
         let mut last = AudioError::NoDevice;
-        for name in DEVICES {
+        for name in pcm_candidates(bt_pcm) {
             let Ok(c_name) = CString::new(name) else {
                 continue;
             };
@@ -479,9 +490,10 @@ struct Playback {
     pcm: Option<*mut c_void>,
     rate: u32,
     failing: bool,
+    bt_pcm: Option<String>,
 }
 
-fn play(ring: &Ring, rate: u32) -> Result<Playback, AudioError> {
+fn play(ring: &Ring, rate: u32, bt_pcm: Option<String>) -> Result<Playback, AudioError> {
     let alsa = Alsa::load()?;
     ring.clear();
     Ok(Playback {
@@ -489,6 +501,7 @@ fn play(ring: &Ring, rate: u32) -> Result<Playback, AudioError> {
         pcm: None,
         rate,
         failing: false,
+        bt_pcm,
     })
 }
 
@@ -502,7 +515,7 @@ impl Playback {
             ring.fill(&mut buf);
             let hold = silence.hear(&buf, span);
             match (self.pcm, hold) {
-                (None, true) => match self.alsa.open_pcm(self.rate) {
+                (None, true) => match self.alsa.open_pcm(self.rate, self.bt_pcm.as_deref()) {
                     Ok(pcm) => {
                         self.pcm = Some(pcm);
                         self.failing = false;
@@ -591,6 +604,7 @@ pub struct Sink {
     ring: Arc<Ring>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    bt_pcm: Option<String>,
 }
 
 impl Sink {
@@ -599,18 +613,25 @@ impl Sink {
             ring: Arc::new(Ring::new(OUTPUT_HZ as usize * 8 / 60)),
             stop: Arc::new(AtomicBool::new(false)),
             join: None,
+            bt_pcm: None,
         }
+    }
+
+    /// Ruta PCM BT a intentar primero (`bluealsa:…`) si hay audífonos.
+    pub fn set_bt_pcm(&mut self, bt_pcm: Option<String>) {
+        self.bt_pcm = bt_pcm;
     }
 
     pub fn open(&mut self, rate: u32) -> Result<(), AudioError> {
         self.close();
+        let bt_pcm = self.bt_pcm.clone();
         let ring = self.ring.clone();
         let flag = Arc::new(AtomicBool::new(false));
         let stop = flag.clone();
         let (tx, rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("start-audio".into())
-            .spawn(move || match play(&ring, rate) {
+            .spawn(move || match play(&ring, rate, bt_pcm) {
                 Ok(mut playback) => {
                     let _ = tx.send(Ok(()));
                     playback.run(&ring, &flag);
@@ -672,6 +693,16 @@ mod tests {
         assert!((drc_ratio(200, 100) - 0.995).abs() < 1e-9);
         assert_eq!(drc_ratio(0, 0), 1.0);
         assert_eq!(drc_target(1000), 500);
+    }
+
+    #[test]
+    fn pcm_candidates_put_the_bt_route_first() {
+        let bt = "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp";
+        let with_bt = pcm_candidates(Some(bt));
+        assert_eq!(with_bt[0], bt);
+        assert_eq!(with_bt[1..], DEVICES);
+        assert_eq!(pcm_candidates(None), DEVICES.to_vec());
+        assert_eq!(pcm_candidates(Some("")), DEVICES.to_vec());
     }
 
     #[test]

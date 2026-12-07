@@ -58,6 +58,7 @@ pub enum Route {
     Wifi,
     WifiPassword,
     WifiInfo,
+    Bluetooth,
     Menu,
 }
 
@@ -106,6 +107,13 @@ pub enum Effect {
     Contrast(u8),
     Wifi(bool),
     Bluetooth(bool),
+    /// Escanear dispositivos BT (fila 0 con X, o al entrar/encender).
+    BluetoothScan,
+    /// A sobre un dispositivo: emparejar+conectar, conectar o desconectar
+    /// según su estado (decide el Session con la lista viva).
+    BluetoothActivate,
+    /// X sobre un emparejado: olvidar (`RemoveDevice`).
+    BluetoothForget,
     SetClock(ClockSettings),
     /// Confirmación de Date & Time (B): reloj por delta + formato + NTP.
     /// La aplica el Session y de paso sale de la pantalla (pop en core).
@@ -535,6 +543,122 @@ impl WifiUiState {
     }
 }
 
+/// Tipo de dispositivo Bluetooth para su icono en la lista.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BtDeviceKind {
+    Gamepad,
+    Audio,
+    Keyboard,
+    #[default]
+    Unknown,
+}
+
+/// Clasifica un dispositivo por el `Icon` de BlueZ, sus UUIDs de servicio
+/// y, en último término, la clase mayor del CoD. Los UUIDs llegan con o
+/// sin el prefijo `0000…-0000-1000-8000-00805f9b34fb` (forma corta típica).
+pub fn bt_device_kind(icon: &str, class: u32, uuids: &[String]) -> BtDeviceKind {
+    let has = |short: &str| {
+        let short_digits = short.trim_start_matches("0x");
+        uuids.iter().any(|u| {
+            let u = u.trim().trim_start_matches("0x").to_ascii_lowercase();
+            u == short_digits
+                || u.strip_prefix("0000")
+                    .and_then(|rest| rest.strip_suffix("-0000-1000-8000-00805f9b34fb"))
+                    .map(|mid| mid == short_digits)
+                    .unwrap_or(false)
+        })
+    };
+    if icon.contains("keyboard") {
+        return BtDeviceKind::Keyboard;
+    }
+    if icon.contains("gaming") || icon.contains("gamepad") || icon.contains("joystick") {
+        return BtDeviceKind::Gamepad;
+    }
+    if icon.contains("audio") || icon.contains("headphone") || icon.contains("headset") {
+        return BtDeviceKind::Audio;
+    }
+    // Audio: A2DP sink/source (110b/110a), AVRCP (110e), HFP (111e/111f).
+    if has("0x110b") || has("0x110a") || has("0x110e") || has("0x111e") || has("0x111f") {
+        return BtDeviceKind::Audio;
+    }
+    // HID: HOGP 1812 (BLE) / perfil HID 1124; el icono/teclado ya salió.
+    if has("0x1812") || has("0x1124") {
+        return BtDeviceKind::Gamepad;
+    }
+    // CoD: clase mayor 4 = Audio/Video, 5 = Peripheral (mando/teclado).
+    match (class >> 8) & 0x1f {
+        4 => BtDeviceKind::Audio,
+        5 => BtDeviceKind::Gamepad,
+        _ => BtDeviceKind::Unknown,
+    }
+}
+
+/// Un dispositivo Bluetooth tal como lo reporta BlueZ (`Device1`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BtDevice {
+    pub address: String,
+    pub name: String,
+    pub kind: BtDeviceKind,
+    pub paired: bool,
+    pub connected: bool,
+    pub trusted: bool,
+    /// RSSI en dBm (negativo); 0 si BlueZ no lo reporta aún.
+    pub rssi: i16,
+}
+
+/// Orden de la lista BT: conectados, luego emparejados, luego descubiertos
+/// por RSSI descendente; empates por nombre. Misma regla que la pantalla.
+pub fn sort_bt_devices(devices: &mut [BtDevice]) {
+    fn rank(d: &BtDevice) -> u8 {
+        if d.connected {
+            0
+        } else if d.paired {
+            1
+        } else {
+            2
+        }
+    }
+    devices.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| b.rssi.cmp(&a.rssi))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BtJobState {
+    #[default]
+    Idle,
+    Scanning,
+    Working,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BluetoothUiState {
+    pub devices: Vec<BtDevice>,
+    /// Fila seleccionada: 0 = interruptor On/Off; `n > 0` = dispositivo `n - 1`.
+    pub sel: usize,
+    pub scroll: usize,
+    pub job: BtJobState,
+    pub status: String,
+}
+
+impl BluetoothUiState {
+    pub fn scanning(&self) -> bool {
+        self.job == BtJobState::Scanning
+    }
+    pub fn working(&self) -> bool {
+        self.job == BtJobState::Working
+    }
+    pub fn busy(&self) -> bool {
+        self.job != BtJobState::Idle
+    }
+    pub fn device_at(&self, row: usize) -> Option<&BtDevice> {
+        row.checked_sub(1).and_then(|i| self.devices.get(i))
+    }
+}
+
 /// Última pantalla del usuario y su contexto básico, persistida para
 /// restaurarla siempre al arrancar (haya o no pantalla fijada). Los
 /// archivos antiguos solo traen `route`/`system_sel`/`game_sel`: el resto
@@ -651,6 +775,10 @@ pub struct AppState {
     /// Última fase de parpadeo ya repintada, para marcar `dirty` sólo al
     /// cruzar el borde de 500 ms.
     pub splash_blink_on: bool,
+    pub bluetooth: BluetoothUiState,
+    /// Intención BT persistida (espejo de `settings.bluetooth`), como
+    /// `wifi_intent`: los toggles la siguen, no el probe con retardo.
+    pub bt_intent: bool,
     pub wifi: WifiUiState,
     /// Persisted user intent, mirrored from `settings.wifi`. The toggle key
     /// follows this, never the lagging hardware probe, so a failed attempt is
@@ -714,6 +842,8 @@ impl AppState {
             splash_started_at: None,
             splash_fade_started_at: None,
             splash_blink_on: true,
+            bluetooth: BluetoothUiState::default(),
+            bt_intent: false,
             wifi: WifiUiState::default(),
             wifi_intent: false,
             status,
@@ -1456,6 +1586,7 @@ impl AppState {
             Route::RecentGames => self.handle_recent(action),
             Route::Customize => self.handle_customize(action),
             Route::Wifi => self.handle_wifi(action),
+            Route::Bluetooth => self.handle_bluetooth(action),
             Route::WifiPassword => self.handle_wifi_password(action),
             Route::WifiInfo => self.handle_wifi_info(action),
             Route::About | Route::Help => match action {
@@ -1508,7 +1639,11 @@ impl AppState {
                 self.overlay = Overlay::None;
                 self.settings_return = if matches!(
                     route,
-                    Route::Settings | Route::About | Route::Clock | Route::Customize
+                    Route::Settings
+                        | Route::About
+                        | Route::Clock
+                        | Route::Customize
+                        | Route::Bluetooth
                 ) {
                     match self.nav_stack.last().map(|f| f.route) {
                         Some(Route::Settings) => self.settings_return,
@@ -1629,7 +1764,7 @@ impl AppState {
                 // persisted value still says what the user asked for, so A
                 // asks for the opposite instead of retrying the same state.
                 MENU_WIFI => Effect::Wifi(!self.wifi_intent),
-                MENU_BLUETOOTH => Effect::Bluetooth(self.status.bluetooth != Some(true)),
+                MENU_BLUETOOTH => Effect::Bluetooth(!self.bt_intent),
                 MENU_HELP => Effect::Route(Route::Help),
                 MENU_ABOUT => Effect::Route(Route::About),
                 // Reset/Power actúan directo, sin pantalla intermedia de
@@ -1934,6 +2069,73 @@ impl AppState {
             }
             Action::Quit => Effect::Quit,
             _ => Effect::None,
+        }
+    }
+
+    /// `Route::Bluetooth`: fila 0 interruptor (A/←/→ alternan, X escanea);
+    /// filas de dispositivo: A actúa (emparejar/conectar/desconectar según
+    /// estado, lo resuelve el Session), X olvida si está emparejado.
+    fn handle_bluetooth(&mut self, action: Action) -> Effect {
+        let rows = if self.bt_intent {
+            self.bluetooth.devices.len() + 1
+        } else {
+            1
+        };
+        match action {
+            Action::Up => {
+                self.move_bluetooth(-1, rows);
+                Effect::None
+            }
+            Action::Down => {
+                self.move_bluetooth(1, rows);
+                Effect::None
+            }
+            Action::Back => Effect::Back,
+            Action::Menu | Action::Start => Effect::None,
+            Action::X => {
+                if self.bluetooth.sel == 0 {
+                    Effect::BluetoothScan
+                } else if self
+                    .bluetooth
+                    .device_at(self.bluetooth.sel)
+                    .is_some_and(|d| d.paired)
+                {
+                    Effect::BluetoothForget
+                } else {
+                    Effect::None
+                }
+            }
+            Action::Confirm | Action::Left | Action::Right => {
+                if self.bluetooth.sel == 0 {
+                    Effect::Bluetooth(!self.bt_intent)
+                } else if action == Action::Confirm {
+                    Effect::BluetoothActivate
+                } else {
+                    Effect::None
+                }
+            }
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
+    fn move_bluetooth(&mut self, delta: i32, count: usize) {
+        if count == 0 {
+            self.bluetooth.sel = 0;
+            self.bluetooth.scroll = 0;
+            return;
+        }
+        self.bluetooth.sel = wrap(self.bluetooth.sel, delta, count);
+        // `scroll` indexa solo dispositivos; la fila 0 es el interruptor.
+        let visible_rows = self.game_page.max(1).saturating_sub(1).max(1);
+        if self.bluetooth.sel == 0 {
+            self.bluetooth.scroll = self
+                .bluetooth
+                .scroll
+                .min(self.bluetooth.devices.len().saturating_sub(visible_rows));
+        } else {
+            self.bluetooth.scroll =
+                scroll_to(self.bluetooth.sel - 1, self.bluetooth.scroll, visible_rows);
         }
     }
 
@@ -3479,6 +3681,143 @@ name = "Pokemon"
         assert_eq!(state.wifi.sel, 2);
         assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
         assert_eq!(state.wifi.sel, 0);
+    }
+
+    #[test]
+    fn bluetooth_screen_toggle_and_device_rows_follow_wifi_semantics() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::Bluetooth;
+        state.bt_intent = false;
+        state.bluetooth.devices = vec![
+            BtDevice {
+                address: "AA:BB:CC:DD:EE:01".into(),
+                name: "DualSense".into(),
+                kind: BtDeviceKind::Gamepad,
+                paired: true,
+                connected: true,
+                trusted: true,
+                rssi: -40,
+            },
+            BtDevice {
+                address: "AA:BB:CC:DD:EE:02".into(),
+                name: "WH-1000XM5".into(),
+                kind: BtDeviceKind::Audio,
+                paired: true,
+                connected: false,
+                trusted: true,
+                rssi: -55,
+            },
+            BtDevice {
+                address: "AA:BB:CC:DD:EE:03".into(),
+                name: "K380".into(),
+                kind: BtDeviceKind::Keyboard,
+                paired: false,
+                connected: false,
+                trusted: false,
+                rssi: -70,
+            },
+        ];
+        assert_eq!(
+            state.bluetooth.sel, 0,
+            "la selección arranca en el interruptor"
+        );
+
+        // Fila 0: A/←/→ alternan por intención; X escanea.
+        for action in [Action::Confirm, Action::Left, Action::Right] {
+            assert_eq!(
+                state.handle(action, &catalog, now),
+                Effect::Bluetooth(true),
+                "{action:?} must toggle BT on"
+            );
+        }
+        assert_eq!(
+            state.handle(Action::X, &catalog, now),
+            Effect::BluetoothScan
+        );
+
+        // Con BT encendido, Abajo baja a los dispositivos.
+        state.bt_intent = true;
+        assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
+        assert_eq!(state.bluetooth.sel, 1);
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::BluetoothActivate,
+            "A en conectado = desconectar (lo resuelve el Session)"
+        );
+        assert_eq!(state.handle(Action::Left, &catalog, now), Effect::None);
+        assert_eq!(
+            state.handle(Action::X, &catalog, now),
+            Effect::BluetoothForget,
+            "X en emparejado/conectado olvida"
+        );
+
+        // Descubierto sin emparejar: X no hace nada; el wrap vuelve al 0.
+        assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
+        assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
+        assert_eq!(state.bluetooth.sel, 3);
+        assert_eq!(state.handle(Action::X, &catalog, now), Effect::None);
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::BluetoothActivate,
+            "A en descubierto = emparejar+conectar"
+        );
+        assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
+        assert_eq!(state.bluetooth.sel, 0);
+    }
+
+    #[test]
+    fn bt_device_kind_classifies_by_icon_uuids_and_class() {
+        assert_eq!(
+            bt_device_kind("input-gaming", 0, &[]),
+            BtDeviceKind::Gamepad
+        );
+        assert_eq!(
+            bt_device_kind("input-keyboard", 0, &[]),
+            BtDeviceKind::Keyboard
+        );
+        assert_eq!(
+            bt_device_kind("audio-headphones", 0, &[]),
+            BtDeviceKind::Audio
+        );
+        assert_eq!(
+            bt_device_kind("", 0, &["00001812-0000-1000-8000-00805f9b34fb".into()]),
+            BtDeviceKind::Gamepad,
+            "HOGP 1812 completo"
+        );
+        assert_eq!(
+            bt_device_kind("", 0, &["0x110b".into()]),
+            BtDeviceKind::Audio,
+            "A2DP sink corto"
+        );
+        assert_eq!(
+            bt_device_kind("", 4 << 8, &[]),
+            BtDeviceKind::Audio,
+            "CoD major 4 = Audio/Video"
+        );
+        assert_eq!(bt_device_kind("", 0, &[]), BtDeviceKind::Unknown);
+    }
+
+    #[test]
+    fn bt_devices_sort_connected_then_paired_then_rssi() {
+        let dev = |name: &str, paired: bool, connected: bool, rssi: i16| BtDevice {
+            address: name.into(),
+            name: name.into(),
+            paired,
+            connected,
+            rssi,
+            ..Default::default()
+        };
+        let mut devices = vec![
+            dev("weak-new", false, false, -90),
+            dev("paired", true, false, -50),
+            dev("strong-new", false, false, -60),
+            dev("connected", true, true, -80),
+        ];
+        sort_bt_devices(&mut devices);
+        let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["connected", "paired", "strong-new", "weak-new"]);
     }
 
     #[test]

@@ -10,7 +10,8 @@ use start_core::{
 };
 use start_gfx::{
     draw_icon_24_styled, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk, Rect,
-    TextRenderer, TextStyle, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
+    TextRenderer, TextStyle, ICON_BLUETOOTH_24, ICON_GAMEPAD_24, ICON_HEADPHONES_24,
+    ICON_KEYBOARD_24, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
@@ -326,6 +327,21 @@ fn footer_hints<'a>(
             push("B", back);
             push("A", "SELECT");
         }
+        Route::Bluetooth => {
+            let bt = &state.bluetooth;
+            if bt.sel == 0 {
+                push("X", "SCAN");
+                push("B", back);
+                push("A", "TOGGLE");
+            } else {
+                let paired = bt.device_at(bt.sel).is_some_and(|d| d.paired);
+                if paired {
+                    push("X", "FORGET");
+                }
+                push("B", back);
+                push("A", "SELECT");
+            }
+        }
         Route::WifiPassword => {
             push("Y", "SHIFT");
             push("X", "DEL");
@@ -531,6 +547,7 @@ pub fn render(
         Route::RecentGames => draw_recent_screen(fb, text, state, catalog, layout, cover, now),
         Route::Favorites => draw_favorites_screen(fb, text, state, catalog, layout, cover, now),
         Route::Clock => draw_clock_screen(fb, text, state, layout),
+        Route::Bluetooth => draw_bluetooth_screen(fb, text, state, layout, now),
         Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
         Route::WifiPassword => draw_wifi_password_screen(fb, text, state, layout),
         Route::WifiInfo => draw_wifi_info_screen(fb, text, state, layout),
@@ -880,6 +897,7 @@ fn is_menu_subscreen_route(route: Route) -> bool {
             | Route::Customize
             | Route::Help
             | Route::Wifi
+            | Route::Bluetooth
             | Route::WifiPassword
             | Route::WifiInfo
     )
@@ -1581,6 +1599,7 @@ fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
         Route::Help => "HELP",
         Route::Clock => "DATE & TIME",
         Route::Wifi => "WI-FI",
+        Route::Bluetooth => "BLUETOOTH",
         Route::WifiPassword => "WIFI PASSWORD",
         Route::WifiInfo => "WI-FI STATUS",
     }
@@ -4623,6 +4642,173 @@ pub fn draw_selection_strip(fb: &mut Framebuffer, row: Rect) {
     );
     if highlight.w > 0 {
         fb.fill_rect_alpha(highlight, Color::WHITE, 30);
+    }
+}
+
+/// Pantalla Bluetooth: interruptor en la fila 0 y lista unificada de
+/// dispositivos debajo (conectados en blanco puro; emparejados y
+/// descubiertos en gris `#9CA3AF`), con icono de tipo por dispositivo y
+/// la franja translúcida tras la fila seleccionada. Sin morado.
+fn draw_bluetooth_screen(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    layout: &Layout,
+    now: Instant,
+) {
+    let bt = &state.bluetooth;
+    let list = layout.list;
+    let on = state.bt_intent;
+    let row_h = theme::GAME_ROW_HEIGHT;
+    let row_inset = theme::ROW_INSET;
+    let left_x = list.x + theme::ROW_TEXT_PAD;
+    let right_x = list.right() - theme::ROW_TEXT_PAD;
+
+    // Fila 0: interruptor On/Off, siempre visible.
+    let toggle_row = Rect::new(list.x, list.y, list.w, row_h - 2 * row_inset);
+    let toggle_selected = bt.sel == 0;
+    if toggle_selected {
+        draw_selection_strip(fb, toggle_row);
+    }
+    let toggle_fg = if toggle_selected || on {
+        Color::WHITE
+    } else {
+        WIFI_NETWORK_IDLE_COLOR
+    };
+    let toggle_text_y = toggle_row.y + (toggle_row.h - text.line_height(TextStyle::List)) / 2;
+    draw_list_text(
+        fb,
+        text,
+        TextStyle::List,
+        left_x,
+        toggle_text_y,
+        (right_x - left_x - 80).max(40),
+        "Bluetooth",
+        toggle_fg,
+        toggle_selected,
+        now,
+        state.marquee_started,
+        left_x,
+    );
+    let toggle_value = if on { "On" } else { "Off" };
+    let toggle_value_w = text.measure(TextStyle::Body, toggle_value);
+    text.draw(
+        fb,
+        TextStyle::Body,
+        right_x - toggle_value_w,
+        toggle_text_y,
+        toggle_value,
+        toggle_fg,
+    );
+
+    // Sin Bluetooth encendido no hay lista debajo del interruptor.
+    if !on {
+        return;
+    }
+
+    if bt.devices.is_empty() {
+        let msg = if bt.scanning() {
+            "Scanning..."
+        } else if bt.status.is_empty() {
+            "No devices found"
+        } else {
+            bt.status.as_str()
+        };
+        let below_top = list.y + row_h;
+        text.draw_centered(
+            fb,
+            TextStyle::Body,
+            layout.width / 2,
+            below_top + (list.bottom() - below_top - text.line_height(TextStyle::List)) / 2,
+            msg,
+            theme::MUTED,
+        );
+        return;
+    }
+
+    let visible_rows = (layout.game_rows - 1).max(1);
+    let end = (bt.scroll + visible_rows).min(bt.devices.len());
+    let icon_w = icon_box();
+    for (vis, i) in (bt.scroll..end).enumerate() {
+        let dev = &bt.devices[i];
+        let y = list.y + row_h + vis as i32 * row_h;
+        let row = Rect::new(list.x, y, list.w, row_h - 2 * row_inset);
+        let selected = bt.sel == i + 1;
+        if selected {
+            draw_selection_strip(fb, row);
+        }
+        let fg = if dev.connected {
+            Color::WHITE
+        } else {
+            WIFI_NETWORK_IDLE_COLOR
+        };
+        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
+
+        let mut right = StackBuf::<32>::new();
+        if dev.connected {
+            let _ = write!(right, "CONNECTED");
+        } else if dev.paired {
+            let _ = write!(right, "PAIRED");
+        } else if dev.rssi != 0 {
+            let _ = write!(right, "{} dBm", dev.rssi);
+        } else {
+            let _ = write!(right, "-- dBm");
+        }
+        let right_w = text.measure(TextStyle::Body, right.as_str());
+        let right_draw_x = (right_x - right_w).max(left_x);
+        text.draw(
+            fb,
+            TextStyle::Body,
+            right_draw_x,
+            text_y,
+            right.as_str(),
+            fg,
+        );
+
+        // Icono de tipo (mando/auriculares/teclado/BT) tintado con el color
+        // de la fila, a la izquierda del nombre como el candado Wi-Fi.
+        let icon = match dev.kind {
+            start_core::BtDeviceKind::Gamepad => &ICON_GAMEPAD_24,
+            start_core::BtDeviceKind::Audio => &ICON_HEADPHONES_24,
+            start_core::BtDeviceKind::Keyboard => &ICON_KEYBOARD_24,
+            start_core::BtDeviceKind::Unknown => &ICON_BLUETOOTH_24,
+        };
+        let icon_x = left_x;
+        let icon_y = text_y + (text.line_height(TextStyle::List) - icon_w) / 2;
+        draw_icon_24_styled(fb, icon_x, icon_y, icon, fg, icon_scale(), selected);
+        let name_x = icon_x + icon_w + icon_outline() + 8;
+        let name_w = (right_draw_x - name_x - 12).max(40);
+        let name = if dev.name.is_empty() {
+            dev.address.as_str()
+        } else {
+            dev.name.as_str()
+        };
+        draw_list_text(
+            fb,
+            text,
+            TextStyle::List,
+            name_x,
+            text_y,
+            name_w,
+            name,
+            fg,
+            selected,
+            now,
+            state.marquee_started,
+            left_x,
+        );
+    }
+
+    if !bt.status.is_empty() && !bt.scanning() {
+        text.draw_truncated(
+            fb,
+            TextStyle::Small,
+            layout.list.x + theme::ROW_TEXT_PAD,
+            layout.list.bottom() - 20,
+            layout.list.w - theme::ROW_TEXT_PAD * 2,
+            &bt.status,
+            theme::DIM,
+        );
     }
 }
 
@@ -8888,6 +9074,109 @@ mod tests {
         assert!(
             cell_differs(&off, &bt_on, bt_x, wifi_y),
             "Bluetooth off must use a different icon asset"
+        );
+    }
+
+    #[test]
+    fn bluetooth_screen_connected_white_rest_grey_strip_and_no_purple() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = Catalog::default();
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Bluetooth;
+        state.bt_intent = true;
+        state.bluetooth.devices = vec![
+            start_core::BtDevice {
+                address: "AA:BB:CC:DD:EE:01".into(),
+                name: "DualSense".into(),
+                kind: start_core::BtDeviceKind::Gamepad,
+                paired: true,
+                connected: true,
+                trusted: true,
+                rssi: -40,
+            },
+            start_core::BtDevice {
+                address: "AA:BB:CC:DD:EE:02".into(),
+                name: "WH-1000XM5".into(),
+                kind: start_core::BtDeviceKind::Audio,
+                paired: true,
+                connected: false,
+                trusted: true,
+                rssi: -55,
+            },
+            start_core::BtDevice {
+                address: "AA:BB:CC:DD:EE:03".into(),
+                name: "K380".into(),
+                kind: start_core::BtDeviceKind::Keyboard,
+                paired: false,
+                connected: false,
+                trusted: false,
+                rssi: -70,
+            },
+        ];
+        state.bluetooth.sel = 1;
+        let grey = Color::rgb(0x9C, 0xA3, 0xAF);
+        let row_h = theme::GAME_ROW_HEIGHT;
+        let row_rect_h = row_h - 2 * theme::ROW_INSET;
+        let text_y = |device_index: i32| {
+            layout.list.y
+                + row_h
+                + device_index * row_h
+                + (row_rect_h - text.line_height(TextStyle::List)) / 2
+        };
+        let name_x = layout.list.x + theme::ROW_TEXT_PAD + icon_box() + icon_outline() + 8;
+        let has_color = |fb: &Framebuffer, device_index: i32, label: &str, color: Color| {
+            let name_w = text.measure(TextStyle::List, label);
+            (name_x..name_x + name_w).any(|x| {
+                (text_y(device_index)..text_y(device_index) + text.line_height(TextStyle::List))
+                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0)
+            })
+        };
+
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+        assert!(
+            has_color(&fb, 0, "DualSense", Color::WHITE),
+            "connected device name is pure white"
+        );
+        assert!(
+            has_color(&fb, 1, "WH-1000XM5", grey),
+            "paired device name is grey #9CA3AF"
+        );
+        assert!(
+            has_color(&fb, 2, "K380", grey),
+            "discovered device name is grey #9CA3AF"
+        );
+        for (i, label) in [(0, "DualSense"), (1, "WH-1000XM5"), (2, "K380")] {
+            assert!(
+                !has_color(&fb, i, label, theme::ACTIVE),
+                "no purple anywhere in the BT list ({label})"
+            );
+        }
+        // Franja tras la fila seleccionada (dispositivo 0, sel=1).
+        let strip_y = layout.list.y + row_h + row_rect_h / 2;
+        assert_eq!(
+            fb.pixels()[(strip_y * 720 + layout.list.x + 3) as usize],
+            Color::rgb(69, 71, 74).0,
+            "selection strip fills behind the selected device row"
+        );
+
+        // Con el interruptor seleccionado la franja va tras la fila 0 y el
+        // conectado sigue blanco debajo.
+        state.bluetooth.sel = 0;
+        let mut toggle_fb = Framebuffer::new(720, 480);
+        toggle_fb.clear(Color::BLACK);
+        draw(&mut toggle_fb, &text, &state, &catalog, &layout);
+        let toggle_y = layout.list.y + row_rect_h / 2;
+        assert_eq!(
+            toggle_fb.pixels()[(toggle_y * 720 + layout.list.x + 3) as usize],
+            Color::rgb(69, 71, 74).0,
+            "selection strip also covers the On/Off row"
+        );
+        assert!(
+            has_color(&toggle_fb, 0, "DualSense", Color::WHITE),
+            "connected device stays white below the toggle"
         );
     }
 

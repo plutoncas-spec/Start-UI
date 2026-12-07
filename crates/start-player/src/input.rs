@@ -225,6 +225,7 @@ pub struct Pad {
     modifier_held: bool,
     turbo_on: bool,
     turbo_next: Instant,
+    last_rescan: Instant,
 }
 
 impl Pad {
@@ -256,6 +257,7 @@ impl Pad {
             modifier_held: false,
             turbo_on: true,
             turbo_next: Instant::now() + TURBO_PERIOD,
+            last_rescan: Instant::now(),
         };
         pad.set_caps(caps);
         for button in pad.devices.pressed_keys() {
@@ -438,6 +440,16 @@ impl Pad {
     /// Drena los eventos pendientes y devuelve los cambios de sistema.
     pub fn poll(&mut self) -> Hotkeys {
         self.hotkeys.menu_toggle = false;
+        // Mandos BT en caliente: el kernel crea su nodo evdev al conectar;
+        // reescaneo ligero a 1 Hz (sin cambios = coste de un read_dir).
+        let now = Instant::now();
+        if now.duration_since(self.last_rescan) >= Duration::from_secs(1) {
+            self.last_rescan = now;
+            if self.devices.rescan() {
+                let caps = self.devices.caps();
+                self.set_caps(caps);
+            }
+        }
         self.devices.poll(&mut self.samples);
         for index in 0..self.samples.len() {
             let (button, down) = self.samples[index];

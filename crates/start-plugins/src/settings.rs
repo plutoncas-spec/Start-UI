@@ -7,9 +7,10 @@ use start_ui::theme;
 use crate::registry::{Module, ModuleCtx};
 use crate::rows::{block_y, draw_adjustable_value, draw_label, draw_value, StackBuf, ROW_HEIGHT};
 
-pub const SETTINGS_ITEMS: usize = 7;
+pub const SETTINGS_ITEMS: usize = 8;
 const LABELS: [&str; SETTINGS_ITEMS] = [
     "Wi-Fi",
+    "Bluetooth",
     "Brightness",
     "Color Temperature",
     "Saturation",
@@ -19,12 +20,13 @@ const LABELS: [&str; SETTINGS_ITEMS] = [
 ];
 
 const WIFI: usize = 0;
-const BRIGHTNESS: usize = 1;
-const COLOR_TEMPERATURE: usize = 2;
-const SATURATION: usize = 3;
-const CONTRAST: usize = 4;
-const VOLUME: usize = 5;
-const DATE_TIME: usize = 6;
+const BLUETOOTH: usize = 1;
+const BRIGHTNESS: usize = 2;
+const COLOR_TEMPERATURE: usize = 3;
+const SATURATION: usize = 4;
+const CONTRAST: usize = 5;
+const VOLUME: usize = 6;
+const DATE_TIME: usize = 7;
 
 /// Interactive settings only. Diagnostics moved to the full-screen ABOUT view.
 #[derive(Debug, Default)]
@@ -60,9 +62,9 @@ impl Module for SettingsModule {
                 Effect::None
             }
             Action::Left => match self.sel {
-                // La fila Wi-Fi no alterna el radio: Izquierda no hace nada
-                // y Derecha/A entran en su pantalla (hay interruptor allí).
-                WIFI => Effect::None,
+                // Las filas Wi-Fi/Bluetooth no alternan el radio:
+                // Izquierda no hace nada y Derecha/A entran en su pantalla.
+                WIFI | BLUETOOTH => Effect::None,
                 BRIGHTNESS => Effect::Brightness(ctx.state.status.brightness.saturating_sub(1)),
                 COLOR_TEMPERATURE => {
                     Effect::ColorTemperature(ctx.state.status.color_temperature.saturating_sub(5))
@@ -74,6 +76,7 @@ impl Module for SettingsModule {
             },
             Action::Right => match self.sel {
                 WIFI => Effect::Route(Route::Wifi),
+                BLUETOOTH => Effect::Route(Route::Bluetooth),
                 BRIGHTNESS => Effect::Brightness((ctx.state.status.brightness + 1).min(10)),
                 COLOR_TEMPERATURE => {
                     Effect::ColorTemperature((ctx.state.status.color_temperature + 5).min(100))
@@ -85,6 +88,7 @@ impl Module for SettingsModule {
             },
             Action::Confirm => match self.sel {
                 WIFI => Effect::Route(Route::Wifi),
+                BLUETOOTH => Effect::Route(Route::Bluetooth),
                 DATE_TIME => Effect::Route(Route::Clock),
                 _ => Effect::None,
             },
@@ -102,6 +106,13 @@ impl Module for SettingsModule {
                     Some(true) => "Online >",
                     _ => "Offline >",
                 },
+                BLUETOOTH => {
+                    if ctx.state.bt_intent {
+                        "Online >"
+                    } else {
+                        "Offline >"
+                    }
+                }
                 BRIGHTNESS => {
                     let _ = write!(value, "{}/10", ctx.state.status.brightness);
                     value.as_str()
@@ -154,9 +165,9 @@ impl Module for SettingsModule {
             draw_label(fb, text, area, y, label, selected, active);
             let color = theme::focus_color(selected, active);
             // Brightness, Color Temperature, Saturation, Contrast y Volume
-            // se ajustan con Izquierda/Derecha; Wi-Fi se muestra como valor
-            // plano `Online >`/`Offline >` que entra a su pantalla con
-            // A/Derecha, y Clock es un salto de pantalla.
+            // se ajustan con Izquierda/Derecha; Wi-Fi/Bluetooth se muestran
+            // como valor plano `Online >`/`Offline >` que entra a su
+            // pantalla con A/Derecha, y Date & Time es un salto de pantalla.
             if matches!(
                 index,
                 BRIGHTNESS | COLOR_TEMPERATURE | SATURATION | CONTRAST | VOLUME
@@ -199,6 +210,7 @@ mod tests {
             LABELS,
             [
                 "Wi-Fi",
+                "Bluetooth",
                 "Brightness",
                 "Color Temperature",
                 "Saturation",
@@ -279,9 +291,9 @@ mod tests {
         let mut fb = Framebuffer::new(720, 480);
         let text = TextRenderer::embedded().unwrap();
         SettingsModule::new().draw(&ctx(&state, &catalog, &paths), &mut fb, &text, area);
-        // Fila 6 (Date & Time): el valor es "1:05 PM" en blanco (sin foco,
+        // Fila DATE_TIME: el valor es "1:05 PM" en gris (sin foco,
         // la fila no está seleccionada: gris MUTED).
-        let y0 = block_y(area, SETTINGS_ITEMS) + 6 * ROW_HEIGHT + 4;
+        let y0 = block_y(area, SETTINGS_ITEMS) + DATE_TIME as i32 * ROW_HEIGHT + 4;
         let value_w = text.measure(TextStyle::Body, "1:05 PM");
         let right = area.right() - 8;
         let has_white = (right - value_w..right).any(|x| {
@@ -300,7 +312,7 @@ mod tests {
         let area = Rect::new(16, 60, 688, 360);
         let text = TextRenderer::embedded().unwrap();
         let mut module = SettingsModule::new();
-        module.sel = 1; // Brightness con foco, Volume sin foco.
+        module.sel = BRIGHTNESS; // Brightness con foco, Volume sin foco.
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         module.draw(&ctx(&state, &catalog, &paths), &mut fb, &text, area);
@@ -335,8 +347,9 @@ mod tests {
             "the idle Volume row has a muted ◀"
         );
 
-        // Date & Time no cambia su valor con Izquierda/Derecha (es una pantalla).
-        for (row, value) in [(DATE_TIME, "12:00")] {
+        // Bluetooth y Date & Time no cambian su valor con Izquierda/Derecha
+        // (son pantallas): nunca dibujan el selector ◀ ▶.
+        for (row, value) in [(BLUETOOTH, "Offline >"), (DATE_TIME, "12:00")] {
             let x = selector_left(row, value);
             assert!(
                 !has_color(x, x + width, row_y(row), Color::WHITE)
@@ -370,6 +383,23 @@ mod tests {
         assert_eq!(
             module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
             Effect::Route(Route::Wifi)
+        );
+
+        // La fila Bluetooth sigue la misma regla que Wi-Fi: Izquierda no
+        // hace nada y Derecha/A entran en su pantalla.
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(module.sel, BLUETOOTH);
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::None
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Bluetooth)
+        );
+        assert_eq!(
+            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Bluetooth)
         );
 
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
@@ -431,7 +461,7 @@ mod tests {
             Effect::Route(Route::Clock)
         );
 
-        // Con siete filas, bajar desde Date & Time vuelve a Wi-Fi al reciclar.
+        // Con ocho filas, bajar desde Date & Time vuelve a Wi-Fi al reciclar.
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
         assert_eq!(
             module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),

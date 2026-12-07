@@ -363,6 +363,8 @@ pub struct Launch {
     pub contrast: u8,
     /// Userdata directory used to persist M+D-pad colour-temperature changes.
     pub userdata: PathBuf,
+    /// Ruta PCM de audífonos BT (`bluealsa:…`) si hay uno conectado al lanzar.
+    pub bt_audio_pcm: Option<String>,
 }
 
 struct Repeat {
@@ -741,6 +743,7 @@ pub fn run(
             caps.has_analog(),
         )?
     };
+    core.set_bt_audio_pcm(launch.bt_audio_pcm.clone());
     // `retro_init` ya ocurrió dentro de `open`. NO se llama
     // `apply_controller_devices` antes de `retro_load_game`: cores como
     // FCEUmm dejan los puertos de mando NULL hasta inicializar la máquina.

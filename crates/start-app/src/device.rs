@@ -188,6 +188,7 @@ pub fn run(
 
     let mut samples = Vec::with_capacity(32);
     let mut next_status = first + Duration::from_secs(1);
+    let mut next_input_rescan = first + Duration::from_secs(1);
 
     loop {
         if let Some(input) = input.as_mut() {
@@ -217,6 +218,14 @@ pub fn run(
         if now >= next_status {
             session.refresh_status(now);
             next_status = now + Duration::from_secs(1);
+        }
+        if now >= next_input_rescan {
+            // Mandos BT en caliente: el kernel crea su nodo evdev al
+            // conectar; reescaneo ligero a 1 Hz (sin cambios, coste nulo).
+            if let Some(input) = input.as_mut() {
+                input.rescan();
+            }
+            next_input_rescan = now + Duration::from_secs(1);
         }
 
         match outcome {
@@ -276,6 +285,7 @@ pub fn run(
                     saturation: session.settings.saturation,
                     contrast: session.settings.contrast,
                     userdata: session.paths.userdata.clone(),
+                    bt_audio_pcm: session.hal.bt_audio_pcm(),
                 };
                 let ui_frame = session.fb.clone();
                 // `gpu` prestado; NO se llama a `p.clear_all_black()`.
