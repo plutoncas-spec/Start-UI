@@ -110,20 +110,54 @@ impl CoreOption {
     }
 
     /// Fila visible de esta opción con su valor actual resuelto a etiqueta.
+    /// La etiqueta NUNCA lleva el prefijo de su categoría (`Video · `,
+    /// `Video - `…): el directorio actual ya lo dice en la cabecera y el
+    /// prefijo solo ocupa ancho útil hasta montar sobre el valor.
     pub fn row(&self) -> OptionRow {
         OptionRow {
             kind: OptionRowKind::Value,
             key: self.key.clone(),
-            label: if self.category_key.is_empty() {
-                self.label.clone()
-            } else if self.label.is_empty() {
-                self.desc.clone()
+            label: clean_option_label(if self.label.is_empty() {
+                &self.desc
             } else {
-                format!("{} · {}", self.category_desc, self.label)
-            },
+                &self.label
+            }),
             value: self.label_for(&self.current_value).to_owned(),
         }
     }
+}
+
+/// Categorías cuyo nombre como prefijo de etiqueta es redundante.
+const CATEGORY_PREFIXES: [&str; 10] = [
+    "Video",
+    "Audio",
+    "System",
+    "Input",
+    "Emulation Hacks",
+    "Core",
+    "Frontend",
+    "Performance",
+    "Advanced",
+    "Hacks",
+];
+
+/// Quita el prefijo de categoría inicial de una etiqueta (`"Video ·
+/// Aspect Ratio"` -> `"Aspect Ratio"`, `"Video - Crop …"` -> `"Crop …"`).
+/// Solo actúa si el segmento antes del separador es una categoría
+/// conocida (sin distinguir mayúsculas); el resto queda intacto.
+pub fn clean_option_label(label: &str) -> String {
+    for sep in [" \u{00b7} ", " - "] {
+        if let Some((prefix, rest)) = label.split_once(sep) {
+            let prefix = prefix.trim();
+            if CATEGORY_PREFIXES
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(prefix))
+            {
+                return rest.trim().to_owned();
+            }
+        }
+    }
+    label.to_owned()
 }
 
 /// Siembra el valor por defecto de cada opción y aplica encima los valores
@@ -319,6 +353,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clean_option_label_strips_known_category_prefixes() {
+        assert_eq!(
+            clean_option_label("Video \u{00b7} Aspect Ratio"),
+            "Aspect Ratio"
+        );
+        assert_eq!(
+            clean_option_label("Video - Crop Horizontal Left Overscan"),
+            "Crop Horizontal Left Overscan"
+        );
+        assert_eq!(
+            clean_option_label("Emulation Hacks \u{00b7} Quick Mode"),
+            "Quick Mode"
+        );
+        assert_eq!(clean_option_label("Audio \u{00b7} Volume"), "Volume");
+        assert_eq!(clean_option_label("Screen Scaling"), "Screen Scaling");
+        assert_eq!(clean_option_label("Core \u{00b7} CPU Cores"), "CPU Cores");
+    }
+
+    #[test]
     fn legacy_options_are_normalized_with_first_value_as_default() {
         let option = CoreOption::from_legacy("foo_mode", "Mode; fast|balanced|slow");
         assert_eq!(option.label, "Mode");
@@ -398,7 +451,7 @@ mod tests {
 
         let rows = visible_rows(&options, &categories, Some("core"));
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].label, "Core tweaks · CPU");
+        assert_eq!(rows[0].label, "CPU", "sin prefijo redundante de categoría");
     }
 
     #[test]

@@ -59,8 +59,8 @@ impl SaveChangesAction {
 
     pub fn confirmation(self) -> &'static str {
         match self {
-            Self::SaveForConsole => "Saved for console.",
-            Self::SaveForGame => "Saved for game.",
+            Self::SaveForConsole => "Saved console config",
+            Self::SaveForGame => "Saved game config",
             Self::RestoreDefaults => "Restored defaults.",
         }
     }
@@ -105,12 +105,35 @@ pub struct InGameOptionsState {
     /// `true` cuando alguna opción cambió y aún no se guardó.
     pub dirty: bool,
     pub loaded_from: super::ConfigSource,
-    /// Confirmación pendiente de mostrar en el cuerpo de la subpantalla.
+    /// Confirmación pendiente de mostrar (aviso temporal, ver TTL abajo).
     pub confirmation: Option<String>,
+    /// Instante en que se fijó `confirmation`; caduca a los 3 s.
+    pub confirmation_at: Option<Instant>,
     /// Categoría V2 abierta dentro de `Emulator` (`None` = vista raíz).
     pub category: Option<String>,
     /// Origen del marquee de la fila seleccionada.
     pub marquee_started: Option<Instant>,
+}
+
+/// Ventana de visibilidad del aviso de guardado en `Save Changes`.
+pub const SAVE_CONFIRMATION_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl InGameOptionsState {
+    /// Fija la confirmación con su instante (para la caducidad de 3 s).
+    pub fn confirm(&mut self, message: String, now: Instant) {
+        self.confirmation = Some(message);
+        self.confirmation_at = Some(now);
+    }
+
+    /// Confirmación vigente en `now` (ninguna si caducó o no hay).
+    pub fn confirmation_visible(&self, now: Instant) -> Option<&str> {
+        let at = self.confirmation_at?;
+        if now.saturating_duration_since(at) < SAVE_CONFIRMATION_TTL {
+            self.confirmation.as_deref()
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for InGameOptionsState {
@@ -121,6 +144,7 @@ impl Default for InGameOptionsState {
             dirty: false,
             loaded_from: super::ConfigSource::Defaults,
             confirmation: None,
+            confirmation_at: None,
             category: None,
             marquee_started: None,
         }
@@ -132,6 +156,7 @@ impl InGameOptionsState {
         self.screen = screen;
         self.selected = 0;
         self.confirmation = None;
+        self.confirmation_at = None;
         self.category = None;
         self.marquee_started = None;
     }
@@ -140,6 +165,7 @@ impl InGameOptionsState {
         self.screen = OptionsScreen::Settings;
         self.selected = 0;
         self.confirmation = None;
+        self.confirmation_at = None;
         self.category = None;
         self.marquee_started = None;
     }
@@ -443,5 +469,33 @@ cpu_speed=1
         values.set(2, next);
         assert_eq!(values.label(2), "None");
         assert!(state.dirty);
+    }
+
+    #[test]
+    fn saved_confirmation_is_exact_and_expires_after_three_seconds() {
+        assert_eq!(
+            SaveChangesAction::SaveForConsole.confirmation(),
+            "Saved console config"
+        );
+        assert_eq!(
+            SaveChangesAction::SaveForGame.confirmation(),
+            "Saved game config"
+        );
+
+        let mut state = InGameOptionsState::default();
+        let now = Instant::now();
+        state.confirm("Saved console config".to_owned(), now);
+        assert_eq!(
+            state.confirmation_visible(now),
+            Some("Saved console config")
+        );
+        assert_eq!(
+            state.confirmation_visible(now + std::time::Duration::from_millis(2999)),
+            Some("Saved console config")
+        );
+        assert_eq!(
+            state.confirmation_visible(now + SAVE_CONFIRMATION_TTL),
+            None
+        );
     }
 }

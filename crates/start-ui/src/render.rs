@@ -883,6 +883,9 @@ pub fn draw_splash_screen(
 /// aplica sobre el frame del juego al abrir su menú in-game
 /// (`render_in_game`) y el de la pantalla de apagado.
 pub(crate) const MENU_CURTAIN_ALPHA: u8 = 176;
+/// Cortina reforzada para subdirectorios del menú in-game (Settings y
+/// subpantallas): oscurece aún más el frame del juego para leer opciones.
+pub(crate) const MENU_SUBSCREEN_CURTAIN_ALPHA: u8 = 216;
 
 /// ¿Ruta de una subpantalla/submenú del menú principal (no el propio menú
 /// de tarjetitas)? Solo a esas vistas se les aplica la cortina oscura:
@@ -1298,6 +1301,7 @@ fn render_settings(
             theme::MUTED
         };
         if selected {
+            draw_selection_strip(fb, Rect::new(x, y, text.measure(style, item), line_h));
             text.draw_selected(fb, style, x, y, item, color);
         } else {
             text.draw(fb, style, x, y, item, color);
@@ -1317,6 +1321,45 @@ fn render_options(
     let rows = view.labels.len().max(view.values.len()).max(1);
     let line_h = text.line_height(TextStyle::Body);
     let style = TextStyle::Body;
+
+    // Cheats sin archivo: mensaje en 3 líneas centradas, con la ruta
+    // esperada completa en una sola línea (16 px, o 8 px si no cupiera).
+    if view.screen == "Cheats" {
+        if let Some(path) = view.detail.strip_prefix("Expected: ") {
+            let cy = layout.height / 2;
+            text.draw_centered(
+                fb,
+                style,
+                layout.width / 2,
+                cy - line_h,
+                CHEATS_EMPTY_LABEL,
+                theme::HEADER,
+            );
+            text.draw_centered(
+                fb,
+                style,
+                layout.width / 2,
+                cy,
+                "Expected path:",
+                theme::HEADER,
+            );
+            let path_style = if text.measure(style, path) <= layout.width - 48 {
+                style
+            } else {
+                TextStyle::Small
+            };
+            text.draw_centered(
+                fb,
+                path_style,
+                layout.width / 2,
+                cy + line_h,
+                path,
+                theme::HEADER,
+            );
+            return;
+        }
+    }
+
     // Misma ventana de scroll que las listas largas: la selección siempre
     // queda visible y el bloque se centra verticalmente.
     let max_rows = (layout.height - BADGE_DIAMETER - 40) / row_h;
@@ -1327,9 +1370,42 @@ fn render_options(
         .min(rows - max_rows);
     let end = (start + max_rows).min(rows);
     let top = (layout.height - (end - start) as i32 * row_h) / 2;
-    let left = layout.list.x + 40;
-    let right = layout.list.right() - 40;
-    let label_w = (right - 24 - left).max(0);
+    let rect_h = row_h - 2 * theme::ROW_INSET;
+
+    // Columna centrada uniforme para todas las filas visibles: 528 px por
+    // defecto y más ancha solo si la fila más larga lo necesita.
+    let arrow_icon = arrow_right_rgba();
+    let arrow_ink = rgba_alpha_ink(arrow_icon);
+    let arrow_w = arrow_ink.width() + 2 * TEXT_OUTLINE_PX;
+    let left_arrow_w = rgba_alpha_ink(arrow_left_rgba()).width() + 2 * TEXT_OUTLINE_PX;
+    let arrow_gap = 4 * selector_scale(text, style);
+    let row_value_width = |kind: InGameOptionRowKind, value: &str| -> i32 {
+        match kind {
+            InGameOptionRowKind::Category => arrow_w,
+            _ => text.measure(style, value) + left_arrow_w + arrow_w + 2 * arrow_gap,
+        }
+    };
+    let mut needed = 0;
+    for index in start..end {
+        let label = view.labels.get(index).copied().unwrap_or("");
+        let value = view.values.get(index).copied().unwrap_or("");
+        let kind = view
+            .kinds
+            .get(index)
+            .copied()
+            .unwrap_or(if value.is_empty() {
+                InGameOptionRowKind::Text
+            } else {
+                InGameOptionRowKind::Value
+            });
+        if matches!(
+            kind,
+            InGameOptionRowKind::Category | InGameOptionRowKind::Value
+        ) {
+            needed = needed.max(text.measure(style, label) + 20 + row_value_width(kind, value));
+        }
+    }
+    let (column_left, column_right) = Layout::centered_column_edges(layout.width, needed);
 
     for (visible, index) in (start..end).enumerate() {
         let label = view.labels.get(index).copied().unwrap_or("");
@@ -1343,7 +1419,8 @@ fn render_options(
             } else {
                 InGameOptionRowKind::Value
             });
-        let y = top + visible as i32 * row_h + (row_h - line_h) / 2;
+        let row_top = top + visible as i32 * row_h;
+        let y = row_top + (rect_h - line_h) / 2;
         let selected = index == view.selected.min(rows - 1);
         let color = if selected {
             theme::SELECTED
@@ -1352,77 +1429,66 @@ fn render_options(
         };
         match kind {
             InGameOptionRowKind::Text => {
-                let x = layout.width / 2 - text.measure(style, label) / 2;
+                let w = text.measure(style, label);
+                let x = layout.width / 2 - w / 2;
                 if selected {
+                    draw_selection_strip(fb, Rect::new(x, y, w, line_h));
                     text.draw_selected(fb, style, x, y, label, color);
                 } else {
                     text.draw(fb, style, x, y, label, color);
                 }
             }
-            InGameOptionRowKind::Category => {
-                draw_list_text(
-                    fb,
-                    text,
-                    style,
-                    left,
-                    y,
-                    label_w,
-                    label,
-                    color,
-                    selected,
-                    view.now,
-                    view.marquee_started,
-                    left,
-                );
-                let arrow_icon = arrow_right_rgba();
-                let arrow_ink = rgba_alpha_ink(arrow_icon);
-                let arrow_w = arrow_ink.width() + 2 * TEXT_OUTLINE_PX;
-                draw_arrow_icon(
-                    fb,
-                    right - arrow_w + TEXT_OUTLINE_PX - arrow_ink.left,
-                    y + line_h / 2 - (arrow_ink.top + arrow_ink.bottom) / 2,
-                    arrow_icon,
-                    color,
-                );
-            }
-            InGameOptionRowKind::Value => {
-                draw_list_text(
-                    fb,
-                    text,
-                    style,
-                    left,
-                    y,
-                    label_w,
-                    label,
-                    color,
-                    selected,
-                    view.now,
-                    view.marquee_started,
-                    left,
-                );
-                draw_adjustable_value(
-                    fb,
-                    text,
-                    style,
-                    right,
-                    y,
-                    layout.width / 2,
-                    value,
-                    selected,
-                    color,
-                );
+            InGameOptionRowKind::Category | InGameOptionRowKind::Value => {
+                // Bordes de la columna uniforme calculada arriba; el ancho
+                // del valor es el mismo total que dibuja
+                // `draw_adjustable_value` (flecha + hueco + texto + …).
+                let value_total_w = row_value_width(kind, value);
+                let (left, right) = (column_left, column_right);
+                if selected {
+                    draw_selection_strip(
+                        fb,
+                        Rect::new(left, row_top + (row_h - rect_h) / 2, right - left, rect_h),
+                    );
+                }
+                // Etiqueta recortada con ... dejando siempre 16 px de aire
+                // frente al valor (nunca se monta sobre él).
+                let label_max = (right - left - value_total_w - 16).max(0);
+                let mut trunc_buf = StackBuf::<96>::new();
+                let label_fit = ellipsis_truncate(text, label, label_max, &mut trunc_buf);
+                if selected {
+                    text.draw_selected(fb, style, left, y, label_fit, color);
+                } else {
+                    text.draw(fb, style, left, y, label_fit, color);
+                }
+                match kind {
+                    InGameOptionRowKind::Category => {
+                        draw_arrow_icon(
+                            fb,
+                            right - arrow_w + TEXT_OUTLINE_PX - arrow_ink.left,
+                            y + line_h / 2 - (arrow_ink.top + arrow_ink.bottom) / 2,
+                            arrow_icon,
+                            color,
+                        );
+                    }
+                    _ => {
+                        draw_adjustable_value(
+                            fb,
+                            text,
+                            style,
+                            right,
+                            y,
+                            (right - left) / 2,
+                            value,
+                            selected,
+                            color,
+                        );
+                    }
+                }
             }
         }
     }
-
-    // Detalle/procedencia y confirmación: cuerpo de la subpantalla, no toast.
-    let footer_y = top + (end - start) as i32 * row_h + 4;
-    if footer_y + line_h * 2 < layout.height - BADGE_DIAMETER - 24 {
-        let detail = view.confirmation.unwrap_or(view.detail);
-        if !detail.is_empty() {
-            text.draw_centered(fb, style, layout.width / 2, footer_y, detail, theme::HEADER);
-        }
-    }
+    // Sin texto permanente al pie: la confirmación de guardado se dibuja
+    // como aviso temporal sobre los medallones en `render_in_game`.
 }
 
 /// Compone el menú sobre una copia del último frame del core: velo Negro al
@@ -1434,12 +1500,17 @@ pub fn render_in_game(
     menu: &InGameMenu<'_>,
     layout: &Layout,
 ) {
+    let curtain_alpha = if menu.settings_mode || menu.controls_mode {
+        MENU_SUBSCREEN_CURTAIN_ALPHA
+    } else {
+        MENU_CURTAIN_ALPHA
+    };
     for pixel in fb.pixels_mut() {
-        *pixel = Color::BLACK.blend(Color(*pixel), MENU_CURTAIN_ALPHA).0;
+        *pixel = Color::BLACK.blend(Color(*pixel), curtain_alpha).0;
     }
 
-    let x = 16;
-    let y = 8;
+    let x = HEADER_SIDE_MARGIN;
+    let y = HEADER_LINE_Y;
     let available = (status_left_x(
         text,
         layout.width,
@@ -1451,17 +1522,19 @@ pub fn render_in_game(
     .max(0);
     let header = if menu.settings_mode {
         menu.options.map(|view| view.screen).unwrap_or("SETTINGS")
+    } else if menu.controls_mode {
+        "Controls"
     } else {
         menu.title
     };
-    text.draw_truncated(fb, TextStyle::Body, x, y, available, header, Color::WHITE);
+    text.draw_truncated(fb, TextStyle::Title, x, y, available, header, Color::WHITE);
     draw_status(
         fb,
         text,
         &menu.status,
         menu.battery_percentage,
         menu.clock,
-        header_title_center_y(text, TextStyle::Body, header, y),
+        header_title_center_y(text, TextStyle::Title, header, y),
     );
 
     if menu.settings_mode {
@@ -1515,11 +1588,21 @@ pub fn render_in_game(
         }
     }
 
-    // Barra inferior oscura exclusiva del Menú In-Game: pegada al borde inferior,
-    // altura = alto_medallón + 16px (8px aire arriba/abajo alrededor del medallón).
-    let bar_h = BADGE_DIAMETER + 16;
-    let bar_y = (layout.height - bar_h).max(0);
-    draw_bottom_bar(fb, layout, bar_y, bar_h);
+    // Confirmación de guardado: aviso temporal centrado justo encima de
+    // los medallones (10 px sobre ellos), sin barra oscura detrás: los
+    // medallones flotan limpios sobre la cortina, como en Start-UI.
+    if let Some(message) = menu.options.and_then(|view| view.confirmation) {
+        let line_h = text.line_height(TextStyle::Body);
+        let y = layout.height - BADGE_DIAMETER - 8 - 10 - line_h;
+        text.draw_centered(
+            fb,
+            TextStyle::Body,
+            layout.width / 2,
+            y,
+            message,
+            theme::HEADER,
+        );
+    }
     // La casilla 1 sólo se ocupa con X cuando hay un estado que borrar.
     let mut slot_hints = [
         HINTS_IN_GAME[0],
@@ -1559,38 +1642,63 @@ fn render_controls(
         .saturating_sub(visible.saturating_sub(1));
     let block_h = visible as i32 * row_h;
     let top = (layout.height - block_h) / 2;
+    // Columna centrada uniforme para las filas visibles (528 px, o más
+    // ancha solo si alguna etiqueta + valor no cupiera).
+    let needed = menu
+        .controls
+        .iter()
+        .skip(start)
+        .take(visible)
+        .map(|(label, mapped)| {
+            let value = if menu.capturing && *label != "Reset Defaults" {
+                "Press button..."
+            } else {
+                *mapped
+            };
+            text.measure(TextStyle::Body, label) + 20 + text.measure(TextStyle::Body, value)
+        })
+        .max()
+        .unwrap_or(0);
+    let (left, right) = Layout::centered_column_edges(layout.width, needed);
     for (i, (label, mapped)) in menu.controls.iter().enumerate().skip(start).take(visible) {
         let y = top + (i - start) as i32 * row_h;
         let selected = i == menu.controls_selected;
-        let color = if selected {
-            theme::SELECTED
-        } else {
-            theme::MUTED
-        };
-        let left = layout.list.x + 40;
-        let right = layout.list.right() - 40;
-        let text_y = y + (row_h - text.line_height(TextStyle::Body)) / 2;
-        if selected {
-            text.draw_selected(fb, TextStyle::Body, left, text_y, label, color);
-        } else {
-            text.draw(fb, TextStyle::Body, left, text_y, label, color);
-        }
         let value = if menu.capturing && selected && *label != "Reset Defaults" {
             "Press button..."
         } else {
             *mapped
         };
         let vw = text.measure(TextStyle::Body, value);
+        let rect_h = row_h - 2 * theme::ROW_INSET;
+        let text_y = y + (rect_h - text.line_height(TextStyle::Body)) / 2;
+        if selected {
+            draw_selection_strip(
+                fb,
+                Rect::new(left, y + (row_h - rect_h) / 2, right - left, rect_h),
+            );
+        }
+        let mut trunc_buf = StackBuf::<96>::new();
+        let label_fit =
+            ellipsis_truncate(text, label, (right - left - vw - 16).max(0), &mut trunc_buf);
+        let color = if selected {
+            theme::SELECTED
+        } else {
+            theme::MUTED
+        };
+        if selected {
+            text.draw_selected(fb, TextStyle::Body, left, text_y, label_fit, color);
+        } else {
+            text.draw(fb, TextStyle::Body, left, text_y, label_fit, color);
+        }
         let value_color = if selected {
             theme::SELECTED
         } else {
             theme::DIM
         };
-        let value_y = y + (row_h - text.line_height(TextStyle::Body)) / 2;
         if selected {
-            text.draw_selected(fb, TextStyle::Body, right - vw, value_y, value, value_color);
+            text.draw_selected(fb, TextStyle::Body, right - vw, text_y, value, value_color);
         } else {
-            text.draw(fb, TextStyle::Body, right - vw, value_y, value, value_color);
+            text.draw(fb, TextStyle::Body, right - vw, text_y, value, value_color);
         }
     }
 }
@@ -8783,6 +8891,77 @@ mod tests {
     }
 
     #[test]
+    fn cheats_without_file_shows_expected_path_on_one_complete_centred_line() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let path = "/mnt/sdcard/Cheats/NES/Mega Man 5.cht";
+        assert!(
+            text.measure(TextStyle::Body, path) <= layout.width - 48,
+            "la ruta del ejemplo debe caber a 16 px en una línea"
+        );
+        let detail = format!("Expected: {path}");
+        let labels: [&str; 1] = [CHEATS_EMPTY_LABEL];
+        let values: [&str; 0] = [];
+        let kinds: [InGameOptionRowKind; 1] = [InGameOptionRowKind::Text];
+        let view = InGameOptionsView {
+            screen: "Cheats",
+            labels: &labels,
+            values: &values,
+            selected: 0,
+            detail: &detail,
+            confirmation: None,
+            kinds: &kinds,
+            now: Instant::now(),
+            marquee_started: None,
+        };
+        let mut menu = in_game_menu("Game", "GBA", 2);
+        menu.settings_mode = true;
+        menu.options = Some(&view);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        render_in_game(&mut fb, &text, &menu, &layout);
+
+        let style = TextStyle::Body;
+        let line_h = text.line_height(style);
+        let cy = layout.height / 2;
+        let mut expected = Framebuffer::new(720, 480);
+        expected.clear(Color::BLACK);
+        text.draw_centered(
+            &mut expected,
+            style,
+            layout.width / 2,
+            cy - line_h,
+            CHEATS_EMPTY_LABEL,
+            theme::HEADER,
+        );
+        text.draw_centered(
+            &mut expected,
+            style,
+            layout.width / 2,
+            cy,
+            "Expected path:",
+            theme::HEADER,
+        );
+        text.draw_centered(
+            &mut expected,
+            style,
+            layout.width / 2,
+            cy + line_h,
+            path,
+            theme::HEADER,
+        );
+        for y in (cy - line_h)..(cy + 2 * line_h) {
+            for x in 0..layout.width {
+                assert_eq!(
+                    fb.pixels()[(y * 720 + x) as usize],
+                    expected.pixels()[(y * 720 + x) as usize],
+                    "cheats empty state at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn in_game_header_is_16px_white_and_list_starts_at_the_games_margin() {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
@@ -9092,16 +9271,26 @@ mod tests {
         let style = TextStyle::Body;
         let row_h = theme::GAME_ROW_HEIGHT;
         let top = (layout.height - row_h) / 2;
-        let y = top + (row_h - text.line_height(style)) / 2;
+        let y = top + 8;
         let mut expected = Framebuffer::new(720, 480);
         expected.clear(Color::BLACK);
+        let rect_h = row_h - 2 * theme::ROW_INSET;
+        draw_selection_strip(
+            &mut expected,
+            Rect::new(
+                layout.menu_list.x,
+                top + (row_h - rect_h) / 2,
+                layout.menu_list.right() - layout.menu_list.x,
+                rect_h,
+            ),
+        );
         let left_x = draw_adjustable_value(
             &mut expected,
             &text,
             style,
-            layout.list.right() - 40,
+            layout.menu_list.right(),
             y,
-            layout.width / 2,
+            (layout.menu_list.right() - layout.menu_list.x) / 2,
             "Aspect",
             true,
             theme::SELECTED,
@@ -10312,25 +10501,35 @@ mod tests {
         let row_h = theme::GAME_ROW_HEIGHT;
         let top = (layout.height - 2 * row_h) / 2;
         let line_h = text.line_height(style);
-        let right = layout.list.right() - 40;
+        let right = layout.menu_list.right();
 
         // La categoríano tiene valor pero conserva su indicador `>`.
-        let category_y = top + (row_h - line_h) / 2;
+        let category_y = top + 8;
         assert!((right - 24..right).any(|x| {
             (category_y..category_y + line_h).any(|y| px(&fb, x, y) != Color::BLACK.0)
         }));
 
         // La fila de valor usa exactamente el selector compartido.
-        let value_y = top + row_h + (row_h - line_h) / 2;
+        let value_y = top + row_h + 8;
         let mut expected = Framebuffer::new(720, 480);
         expected.clear(Color::BLACK);
+        let rect_h = row_h - 2 * theme::ROW_INSET;
+        draw_selection_strip(
+            &mut expected,
+            Rect::new(
+                layout.menu_list.x,
+                top + row_h + (row_h - rect_h) / 2,
+                right - layout.menu_list.x,
+                rect_h,
+            ),
+        );
         let left_x = draw_adjustable_value(
             &mut expected,
             &text,
             style,
             right,
             value_y,
-            layout.width / 2,
+            (right - layout.menu_list.x) / 2,
             "Fast",
             true,
             theme::SELECTED,
@@ -10372,10 +10571,15 @@ mod tests {
         let style = TextStyle::Body;
         let row_h = theme::GAME_ROW_HEIGHT;
         let top = (layout.height - row_h) / 2;
-        let y = top + (row_h - text.line_height(style)) / 2;
+        let rect_h = row_h - 2 * theme::ROW_INSET;
+        let y = top + (rect_h - text.line_height(style)) / 2;
         let x = layout.width / 2 - text.measure(style, message) / 2;
         let mut expected = Framebuffer::new(720, 480);
         expected.clear(Color::BLACK);
+        draw_selection_strip(
+            &mut expected,
+            Rect::new(x, y, text.measure(style, message), text.line_height(style)),
+        );
         text.draw_selected(&mut expected, style, x, y, message, theme::SELECTED);
         let region = x..x + text.measure(style, message);
         let rows = y..y + text.line_height(style);

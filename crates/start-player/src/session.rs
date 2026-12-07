@@ -1719,14 +1719,30 @@ pub fn run(
                     .collect(),
                 _ => Vec::new(),
             };
+            // Sin texto permanente de procedencia al pie: solo la ruta de
+            // Cheats (para el bloque de 3 líneas) y nada en el resto.
             let detail = if ui.options.screen == OptionsScreen::Cheats {
                 cheat_detail.as_str()
-            } else if ui.options.screen == OptionsScreen::ShaderParameters {
-                "Left / Right to adjust · B to go back"
             } else {
-                ui.options.loaded_from.description()
+                ""
             };
-            let confirmation = ui.options.confirmation.as_deref();
+            let confirmation = ui.options.confirmation_visible(now);
+            // Título dinámico: dentro de Emulator manda la categoría
+            // abierta (System/Video/Audio/…); fuera, la subpantalla.
+            let screen_title: &str = if ui.options.screen == OptionsScreen::Emulator {
+                ui.options
+                    .category
+                    .as_deref()
+                    .and_then(|key| {
+                        core.core_categories()
+                            .iter()
+                            .find(|cat| cat.key == key)
+                            .map(|cat| cat.desc.as_str())
+                    })
+                    .unwrap_or_else(|| ui.options.screen.as_str())
+            } else {
+                ui.options.screen.as_str()
+            };
             let options_view = if ui.settings_mode
                 && matches!(
                     ui.options.screen,
@@ -1739,7 +1755,7 @@ pub fn run(
                         | OptionsScreen::SaveChanges
                 ) {
                 Some(start_ui::InGameOptionsView {
-                    screen: ui.options.screen.as_str(),
+                    screen: screen_title,
                     labels: &labels,
                     values: &values,
                     selected: ui.options.selected,
@@ -2667,9 +2683,9 @@ fn handle_settings_action(
                                 ConfigSource::Game
                             };
                         }
-                        ui.options.confirmation = Some(action.confirmation().to_owned());
+                        ui.options.confirm(action.confirmation().to_owned(), now);
                     }
-                    Err(error) => ui.options.confirmation = Some(format!("Error: {error}")),
+                    Err(error) => ui.options.confirm(format!("Error: {error}"), now),
                 }
             }
             Button::Left | Button::Right if ui.options.screen == OptionsScreen::Frontend => {
