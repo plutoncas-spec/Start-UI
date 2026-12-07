@@ -331,11 +331,17 @@ pub(crate) fn apply_wifi(on: bool, config: &Path) -> Result<(), HalError> {
 /// ---------- Bluetooth (worker; nunca en el hilo de UI) ----------
 ///
 /// Secuencia real del H700 verificada en hardware (la misma que
-/// `slotlink.sh bt up` de slot): rfkill unblock sobre `sunxi-bt`, attach
-/// UART Realtek con `/bin/rtk_hciattach -n -s 115200 ttyS1 rtk_h5` si
-/// `hci0` no existe, espera de 5 s, `/bin/hciconfig hci0 up`, demonios del
-/// sistema (dbus/bluetoothd) y `Adapter1.Powered`.
+/// `slotlink.sh bt up` de slot): reset rfkill de `sunxi-bt` y attach UART
+/// Realtek con `/bin/rtk_hciattach -n -s 115200 ttyS1 rtk_h5` **una sola
+/// vez** si `hci0` no existe ni hay attach en curso (matarlo o relanzarlo
+/// tras adjuntar `rtk_h5` puede colgar el driver UART del kernel),
+/// `/bin/hciconfig hci0 up`, demonios del sistema (dbus/bluetoothd) y
+/// `Adapter1.Powered`. Los toggles On/Off posteriores solo usan
+/// `Powered` + `hciconfig up/down`.
 static BT_ATTACH_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+/// Serializa los toggles de potencia: dos `bt_set_power` jamás corren a
+/// la vez aunque el usuario pulse `A` varias veces seguidas.
+static BT_POWER_LOCK: Mutex<()> = Mutex::new(());
 static BT_BLUEALSA_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 
 fn bt_attach_slot() -> &'static Mutex<Option<Child>> {
@@ -373,18 +379,66 @@ fn spawn_detached(program: &str, args: &[&str]) -> io::Result<Child> {
         .spawn()
 }
 
+/// ¿Hay un `rtk_hciattach` vivo (hijo nuestro o proceso en /proc)?
+/// En el driver `sunxi-uart`/`hci_h5` del H700 lanzar el attach dos
+/// veces sobre `ttyS1` —o matarlo tras adjuntar— puede colgar el
+/// driver UART del kernel y congelar la consola: el attach se hace
+/// como mucho una vez y jamás se mata.
+fn attach_process_running() -> bool {
+    if let Ok(mut slot) = bt_attach_slot().lock() {
+        if matches!(slot.as_mut().map(|c| c.try_wait()), Some(Ok(None))) {
+            return true;
+        }
+    }
+    process_running("rtk_hciattach")
+}
+
+fn wait_for_hci0() -> bool {
+    let hci0 = Path::new("/sys/class/bluetooth/hci0");
+    for _ in 0..20 {
+        if hci0.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    hci0.exists()
+}
+
 fn ensure_hci0() -> Result<(), HalError> {
     let hci0 = Path::new("/sys/class/bluetooth/hci0");
     if hci0.exists() {
+        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, false) {
+            log::debug!("bt: rfkill unblock: {error}");
+        }
         run_quiet("/bin/hciconfig", &["hci0", "up"]);
         return Ok(());
     }
+    if attach_process_running() {
+        // Attach ya en curso (otra sesión/arranque): jamás lanzar otro.
+        if wait_for_hci0() {
+            run_quiet("/bin/hciconfig", &["hci0", "up"]);
+            return Ok(());
+        }
+        return Err(HalError::Device(
+            "hci0 no apareció tras rtk_hciattach (ya en curso)".into(),
+        ));
+    }
+    // Único attach: reset limpio del GPIO del chip Realtek antes de
+    // adjuntar la línea UART (block 200 ms -> unblock 300 ms).
+    if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, true) {
+        log::debug!("bt: rfkill block (reset): {error}");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, false) {
+        log::debug!("bt: rfkill unblock (reset): {error}");
+    }
+    std::thread::sleep(Duration::from_millis(300));
     {
         let mut slot = bt_attach_slot()
             .lock()
             .map_err(|_| HalError::Device("bt attach lock poisoned".into()))?;
         let running = matches!(slot.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
-        if !running {
+        if !running && !process_running("rtk_hciattach") {
             let child = spawn_detached(
                 "/bin/rtk_hciattach",
                 &["-n", "-s", "115200", "ttyS1", "rtk_h5"],
@@ -393,26 +447,21 @@ fn ensure_hci0() -> Result<(), HalError> {
             *slot = Some(child);
         }
     }
-    for _ in 0..20 {
-        if hci0.exists() {
-            run_quiet("/bin/hciconfig", &["hci0", "up"]);
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(250));
+    if wait_for_hci0() {
+        run_quiet("/bin/hciconfig", &["hci0", "up"]);
+        Ok(())
+    } else {
+        Err(HalError::Device(
+            "hci0 no apareció tras rtk_hciattach".into(),
+        ))
     }
-    Err(HalError::Device(
-        "hci0 no apareció tras rtk_hciattach".into(),
-    ))
 }
 
-fn stop_hci0_attach() {
+/// Apagado desde UI: solo `hciconfig hci0 down`. El proceso
+/// `rtk_hciattach` queda vivo a propósito (matarlo tras adjuntar la
+/// línea `rtk_h5` puede colgar el driver UART del kernel).
+fn hci_down() {
     run_quiet("/bin/hciconfig", &["hci0", "down"]);
-    if let Ok(mut slot) = bt_attach_slot().lock() {
-        if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
 }
 
 fn pidof(name: &str) -> bool {
@@ -525,14 +574,17 @@ fn ensure_bt_daemons() {
         log::warn!("bt: bluetoothd no encontrado en las rutas estándar");
         return;
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // El binario (5,7 MB) tarda en cargarse desde flash: poda inicial
+    // tranquila y luego sondeo cada 300 ms hasta 6 s.
+    std::thread::sleep(Duration::from_millis(1500));
+    let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         if bluez::bluez_responds() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(300));
     }
-    log::warn!("bt: bluetoothd arrancado pero org.bluez no respondió en 3 s");
+    log::warn!("bt: bluetoothd arrancado pero org.bluez no respondió en 6 s");
 }
 
 fn ensure_bluealsa() {
@@ -652,9 +704,6 @@ pub(crate) fn bt_forget(address: &str) -> Result<Vec<BtDevice>, HalError> {
 /// los dispositivos Trusted conocidos, como pide el arranque sin tocar la UI.
 pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
     if on {
-        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, false) {
-            log::debug!("bt: rfkill unblock: {error}");
-        }
         ensure_hci0()?;
         ensure_bt_daemons();
         bluez::spawn_agent();
@@ -684,11 +733,10 @@ pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
         let _ = bt_list();
         Ok(())
     } else {
+        // Solo Powered=false + hciconfig down: ni rfkill block ni tocar
+        // rtk_hciattach (matarlo tras adjuntar puede colgar el UART).
         let _ = bluez::set_powered(false);
-        stop_hci0_attach();
-        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, true) {
-            log::debug!("bt: rfkill block: {error}");
-        }
+        hci_down();
         publish_bt_audio_pcm(None);
         publish_bluetooth_radio(false);
         Ok(())
@@ -748,6 +796,9 @@ impl Hal for LinuxHal {
         // el SNTP. El estado real llega por el atómico BT en el snapshot.
         self.bluetooth = Some(on);
         std::thread::spawn(move || {
+            let _power_guard = BT_POWER_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Err(error) = bt_set_power(on) {
                 publish_bluetooth_radio(false);
                 log::warn!("bluetooth power {on}: {error}");
