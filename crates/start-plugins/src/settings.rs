@@ -172,7 +172,7 @@ impl Module for SettingsModule {
             if selected {
                 start_ui::render::draw_selection_strip(
                     fb,
-                    Rect::new(area.x, y + 2, area.w, ROW_HEIGHT - 4),
+                    Rect::new(area.x, y + 2, area.w - 8, ROW_HEIGHT - 4),
                 );
             }
             // Sin morado en ninguna fila: foco blanco, resto gris neutro.

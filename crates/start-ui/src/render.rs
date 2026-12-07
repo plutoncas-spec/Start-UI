@@ -4426,7 +4426,10 @@ fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState
             let row_rect = Rect::new(list.x, y, list.w, row_h - 2 * theme::ROW_INSET);
             let selected = i == sel;
             if selected {
-                draw_selection_strip(fb, row_rect);
+                draw_selection_strip(
+                    fb,
+                    Rect::new(left_x, row_rect.y, value_right - left_x, row_rect.h),
+                );
             }
             let fg = if selected {
                 Color::WHITE
@@ -4477,7 +4480,10 @@ fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState
         let row_rect = Rect::new(list.x, y, list.w, row_h - 2 * theme::ROW_INSET);
         let selected = row_enum == picker.row();
         if selected {
-            draw_selection_strip(fb, row_rect);
+            draw_selection_strip(
+                fb,
+                Rect::new(left_x, row_rect.y, right_x - left_x, row_rect.h),
+            );
         }
         let fg = if selected {
             Color::WHITE
@@ -4642,12 +4648,24 @@ fn radio_column(layout: &Layout, needed: i32) -> Rect {
     Rect::new(x, layout.list.y, right - x, layout.list.h)
 }
 
-/// Franja de selección translúcida reutilizable (Wi-Fi, Bluetooth,
-/// Date & Time): rectángulo redondeado radio 6 expandido 2 px sobre la
-/// fila, gris claro `#C9CDD6` alfa 88 con cobertura SDF, sin brillo ni
-/// bordes internos. Una sola pasada sobre la fila seleccionada.
+/// Padding horizontal simétrico entre el texto de la fila (etiqueta a la
+/// izquierda, valor a la derecha) y ambos bordes de la franja.
+pub const SELECTION_STRIP_TEXT_PAD_PX: i32 = 14;
+
+/// Franja de selección translúcida reutilizable (Settings, Customize,
+/// Wi-Fi, Bluetooth, Date & Time): `row` es el rect del TEXTO de la fila
+/// (borde izquierdo de la etiqueta … borde derecho del valor) y la franja
+/// se expande `SELECTION_STRIP_TEXT_PAD_PX` a ambos lados, con el mismo
+/// aire interior a izquierda y derecha. Rectángulo redondeado radio 6,
+/// gris claro `#C9CDD6` alfa 88 con cobertura SDF, sin brillo ni bordes
+/// internos. Una sola pasada sobre la fila seleccionada.
 pub fn draw_selection_strip(fb: &mut Framebuffer, row: Rect) {
-    let strip = Rect::new(row.x + 2, row.y - 2, row.w - 4, row.h + 4);
+    let strip = Rect::new(
+        row.x - SELECTION_STRIP_TEXT_PAD_PX,
+        row.y - 2,
+        row.w + 2 * SELECTION_STRIP_TEXT_PAD_PX,
+        row.h + 4,
+    );
     let x0 = (strip.x - 1).max(0);
     let y0 = (strip.y - 1).max(0);
     let x1 = (strip.right() + 1).min(fb.width() as i32);
@@ -4786,7 +4804,10 @@ fn draw_bluetooth_screen(
     let toggle_row = Rect::new(col.x, radio_toggle_y(layout), col.w, row_h - 2 * row_inset);
     let toggle_selected = bt.sel == 0;
     if toggle_selected {
-        draw_selection_strip(fb, toggle_row);
+        draw_selection_strip(
+            fb,
+            Rect::new(left_x, toggle_row.y, right_x - left_x, toggle_row.h),
+        );
     }
     let toggle_fg = if toggle_selected || on {
         Color::WHITE
@@ -4853,7 +4874,7 @@ fn draw_bluetooth_screen(
         let row = Rect::new(col.x, y, col.w, row_h - 2 * row_inset);
         let selected = bt.sel == i + 1;
         if selected {
-            draw_selection_strip(fb, row);
+            draw_selection_strip(fb, Rect::new(left_x, row.y, right_x - left_x, row.h));
         }
         let fg = if dev.connected {
             Color::WHITE
@@ -4958,7 +4979,10 @@ fn draw_wifi_screen(
     let toggle_row = Rect::new(col.x, radio_toggle_y(layout), col.w, row_h - 2 * row_inset);
     let toggle_selected = wifi.sel == 0;
     if toggle_selected {
-        draw_selection_strip(fb, toggle_row);
+        draw_selection_strip(
+            fb,
+            Rect::new(left_x, toggle_row.y, right_x - left_x, toggle_row.h),
+        );
     }
     let toggle_fg = if toggle_selected || on {
         Color::WHITE
@@ -5027,7 +5051,7 @@ fn draw_wifi_screen(
         let row = Rect::new(col.x, y, col.w, row_h - 2 * row_inset);
         let selected = wifi.sel == i + 1;
         if selected {
-            draw_selection_strip(fb, row);
+            draw_selection_strip(fb, Rect::new(left_x, row.y, right_x - left_x, row.h));
         }
         let fg = if net.connected {
             Color::WHITE
@@ -8922,6 +8946,13 @@ mod tests {
         state.customize_sel = 2;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
+        // Franja con padding simétrico: se extiende 14 px a la izquierda
+        // del texto (fuera de la columna de 528 px) en la fila enfocada.
+        assert_eq!(
+            fb.pixels()[((row_y(2) + 8) * 720 + layout.menu_list.x - 7) as usize],
+            Color::rgb(69, 71, 74).0,
+            "selection strip extends 14px past the text on the left"
+        );
         let clock_label_x = layout.menu_list.x;
         assert!(
             (clock_label_x..clock_label_x + text.measure(style, "Clock")).any(|x| {
