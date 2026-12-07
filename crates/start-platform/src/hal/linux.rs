@@ -492,22 +492,13 @@ fn bt_managed() -> Result<Vec<bluez::ManagedDevice>, HalError> {
     bluez::managed_devices().map_err(|e| bt_io_err("GetManagedObjects", e))
 }
 
-fn device_path_for(address: &str) -> Result<String, HalError> {
-    let wanted = address.to_ascii_uppercase();
-    bt_managed()?
-        .into_iter()
-        .find(|d| d.address.eq_ignore_ascii_case(&wanted))
-        .map(|d| d.path)
-        .ok_or_else(|| HalError::Device(format!("dispositivo BT {address} no encontrado")))
-}
-
 pub(crate) fn bt_list() -> Result<Vec<BtDevice>, HalError> {
     Ok(managed_to_core(bt_managed()?))
 }
 
 /// Escaneo de descubrimiento ~10 s recolectando deduplicado por dirección.
 pub(crate) fn bt_scan() -> Result<Vec<BtDevice>, HalError> {
-    let adapter = bluez::adapter_path().map_err(|e| bt_io_err("adaptador BT", e))?;
+    let adapter = bluez::adapter_path().unwrap_or_else(|_| "/org/bluez/hci0".to_string());
     bluez::start_discovery(&adapter).map_err(|e| bt_io_err("StartDiscovery", e))?;
     let mut by_address: HashMap<String, bluez::ManagedDevice> = HashMap::new();
     for device in bt_managed().unwrap_or_default() {
@@ -527,50 +518,49 @@ pub(crate) fn bt_scan() -> Result<Vec<BtDevice>, HalError> {
     Ok(managed_to_core(snapshot))
 }
 
-fn ensure_audio_endpoint(path: &str) -> Result<(), HalError> {
-    if let Some(device) = bt_managed()?.into_iter().find(|d| d.path == path) {
-        if bt_device_kind(&device.icon, device.class, &device.uuids) == BtDeviceKind::Audio {
+fn ensure_audio_for(address: &str) {
+    if let Ok(list) = bt_list() {
+        if list
+            .iter()
+            .any(|d| d.address.eq_ignore_ascii_case(address) && d.kind == BtDeviceKind::Audio)
+        {
             ensure_bluealsa();
         }
     }
-    Ok(())
 }
 
 pub(crate) fn bt_pair_connect(address: &str) -> Result<Vec<BtDevice>, HalError> {
     bluez::spawn_agent();
-    let path = device_path_for(address)?;
-    ensure_audio_endpoint(&path)?;
-    let already_paired = bt_managed()?.iter().any(|d| d.path == path && d.paired);
+    ensure_audio_for(address);
+    let already_paired = bt_list()?
+        .iter()
+        .any(|d| d.address.eq_ignore_ascii_case(address) && d.paired);
     if !already_paired {
-        bluez::device_call(&path, "Pair").map_err(|e| bt_io_err("Pair", e))?;
+        bluez::pair_device(address).map_err(|e| bt_io_err("Pair", e))?;
     }
-    if let Err(error) = bluez::set_trusted(&path, true) {
+    if let Err(error) = bluez::set_trusted_addr(address, true) {
         log::debug!("bt: no se pudo marcar Trusted {address}: {error}");
     }
-    bluez::device_call(&path, "Connect").map_err(|e| bt_io_err("Connect", e))?;
+    bluez::connect_device(address).map_err(|e| bt_io_err("Connect", e))?;
     std::thread::sleep(Duration::from_millis(400));
     bt_list()
 }
 
 pub(crate) fn bt_connect(address: &str) -> Result<Vec<BtDevice>, HalError> {
-    let path = device_path_for(address)?;
-    ensure_audio_endpoint(&path)?;
-    bluez::device_call(&path, "Connect").map_err(|e| bt_io_err("Connect", e))?;
+    ensure_audio_for(address);
+    bluez::connect_device(address).map_err(|e| bt_io_err("Connect", e))?;
     std::thread::sleep(Duration::from_millis(300));
     bt_list()
 }
 
 pub(crate) fn bt_disconnect(address: &str) -> Result<Vec<BtDevice>, HalError> {
-    let path = device_path_for(address)?;
-    bluez::device_call(&path, "Disconnect").map_err(|e| bt_io_err("Disconnect", e))?;
+    bluez::disconnect_device(address).map_err(|e| bt_io_err("Disconnect", e))?;
     std::thread::sleep(Duration::from_millis(300));
     bt_list()
 }
 
 pub(crate) fn bt_forget(address: &str) -> Result<Vec<BtDevice>, HalError> {
-    let path = device_path_for(address)?;
-    let adapter = bluez::adapter_path().map_err(|e| bt_io_err("adaptador BT", e))?;
-    bluez::remove_device(&adapter, &path).map_err(|e| bt_io_err("RemoveDevice", e))?;
+    bluez::remove_by_address(address).map_err(|e| bt_io_err("RemoveDevice", e))?;
     bt_list()
 }
 
@@ -598,13 +588,12 @@ pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
         }
         publish_bluetooth_radio(true);
         // Reconexión automática de Trusted (audífonos y mandos conocidos).
-        if let Ok(list) = bt_managed() {
+        if let Ok(list) = bt_list() {
             for device in list.iter().filter(|d| d.trusted && !d.connected) {
-                if bt_device_kind(&device.icon, device.class, &device.uuids) == BtDeviceKind::Audio
-                {
+                if device.kind == BtDeviceKind::Audio {
                     ensure_bluealsa();
                 }
-                let _ = bluez::device_call(&device.path, "Connect");
+                let _ = bluez::connect_device(&device.address);
                 std::thread::sleep(Duration::from_millis(200));
             }
         }

@@ -9,8 +9,8 @@ use start_core::{
     STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
 use start_gfx::{
-    draw_icon_24_styled, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk, Rect,
-    TextRenderer, TextStyle, ICON_BLUETOOTH_24, ICON_GAMEPAD_24, ICON_HEADPHONES_24,
+    draw_icon_24, draw_icon_24_styled, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk,
+    Rect, TextRenderer, TextStyle, ICON_BLUETOOTH_24, ICON_GAMEPAD_24, ICON_HEADPHONES_24,
     ICON_KEYBOARD_24, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
 };
 
@@ -1582,6 +1582,13 @@ fn render_controls(
 
 /// Large title for the current view. The full-screen menu takes precedence.
 fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
+    // Subdirectorios abiertos desde Settings conservan el título SETTINGS
+    // (la cabecera no cambia al navegar Wi-Fi/Bluetooth/Date & Time).
+    if matches!(state.route, Route::Wifi | Route::Bluetooth | Route::Clock)
+        && state.settings_return == Route::Settings
+    {
+        return "SETTINGS";
+    }
     match state.route {
         Route::Splash => "START-UI",
         Route::Menu => "START-UI",
@@ -4599,20 +4606,15 @@ fn draw_clock_segments(
 
 /// Gris apagado de las redes no conectadas en la pantalla Wi-Fi.
 const WIFI_NETWORK_IDLE_COLOR: Color = Color::rgb(0x9C, 0xA3, 0xAF);
-/// Relleno gris claro semitransparente de la franja de selección Wi-Fi y
-/// su alfa máxima; el borde superior lleva un velo blanco aún más tenue.
+/// Relleno gris claro translúcido uniforme de la franja de selección.
 const WIFI_STRIP_COLOR: Color = Color::rgb(0xC9, 0xCD, 0xD6);
 const WIFI_STRIP_ALPHA: u8 = 88;
-const WIFI_STRIP_RADIUS_PX: f32 = 12.0;
+const WIFI_STRIP_RADIUS_PX: f32 = 6.0;
 
-/// Franja de selección translúcida tras la fila Wi-Fi seleccionada:
-/// rectángulo redondeado (radio 12) expandido 2 px sobre la fila, con
-/// cobertura anti-aliased SDF y un brillo superior suave. Solo se pinta
-/// tras una fila (~27k píxeles), coste despreciable a 60 FPS.
-/// Franja de selección translúcida reutilizable (Wi-Fi, Date & Time, …):
-/// rectángulo redondeado radio 12 expandido 2 px sobre la fila, gris claro
-/// `#C9CDD6` alfa 88 con cobertura SDF y brillo superior suave. Una sola
-/// pasada sobre la fila seleccionada: coste despreciable a 60 FPS.
+/// Franja de selección translúcida reutilizable (Wi-Fi, Bluetooth,
+/// Date & Time): rectángulo redondeado radio 6 expandido 2 px sobre la
+/// fila, gris claro `#C9CDD6` alfa 88 con cobertura SDF, sin brillo ni
+/// bordes internos. Una sola pasada sobre la fila seleccionada.
 pub fn draw_selection_strip(fb: &mut Framebuffer, row: Rect) {
     let strip = Rect::new(row.x + 2, row.y - 2, row.w - 4, row.h + 4);
     let x0 = (strip.x - 1).max(0);
@@ -4633,15 +4635,77 @@ pub fn draw_selection_strip(fb: &mut Framebuffer, row: Rect) {
             fb.pixels_mut()[idx] = WIFI_STRIP_COLOR.blend(Color(fb.pixels()[idx]), alpha).0;
         }
     }
-    // Brillo vítreo superior, recortado por el radio de las esquinas.
-    let highlight = Rect::new(
-        strip.x + WIFI_STRIP_RADIUS_PX as i32,
-        strip.y + 2,
-        strip.w - 2 * WIFI_STRIP_RADIUS_PX as i32,
-        2,
-    );
-    if highlight.w > 0 {
-        fb.fill_rect_alpha(highlight, Color::WHITE, 30);
+}
+
+/// Envuelve un mensaje de estado en como máximo 2 líneas (en 16 px) que
+/// caben en `max_w`, cortando por palabras (y a media palabra si hace
+/// falta); si aún sobra texto, la segunda línea termina en `...`.
+fn wrap_status_lines(msg: &str, text: &TextRenderer, max_w: i32) -> Vec<String> {
+    let msg = msg.trim();
+    if msg.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut last_break: Option<usize> = None;
+    for (i, ch) in msg.char_indices() {
+        let end = i + ch.len_utf8();
+        if ch == ' ' {
+            last_break = Some(i);
+        }
+        if text.measure(TextStyle::Body, &msg[start..end]) > max_w {
+            let break_at = last_break.filter(|&b| b > start).unwrap_or(i);
+            let line = msg[start..break_at].trim_end();
+            if !line.is_empty() {
+                lines.push(line.to_string());
+            }
+            start = break_at;
+            while start < msg.len() && msg.as_bytes()[start] == b' ' {
+                start += 1;
+            }
+            last_break = None;
+            if text.measure(TextStyle::Body, &msg[start..end]) > max_w {
+                // Palabra más larga que la línea: corte duro ya aplicado
+                // arriba dejando la línea anterior; el resto sigue entero.
+            }
+        }
+    }
+    if start < msg.len() {
+        let rest = msg[start..].trim_end();
+        if !rest.is_empty() {
+            lines.push(rest.to_string());
+        }
+    }
+    if lines.len() > 2 {
+        let mut second = lines[1].clone();
+        while !second.is_empty() && text.measure(TextStyle::Body, &format!("{second}...")) > max_w {
+            second.pop();
+        }
+        lines = vec![lines[0].clone(), format!("{second}...")];
+    }
+    lines
+}
+
+/// Mensaje inferior de estado/error: hasta 2 líneas centradas en 16 px
+/// dentro de 672 px (`720 - 48`), para que nunca se corten por los lados.
+fn draw_status_message(fb: &mut Framebuffer, text: &TextRenderer, list: Rect, msg: &str) {
+    let lines = wrap_status_lines(msg, text, 672);
+    let line_h = text.line_height(TextStyle::Body);
+    let bottom_y = list.bottom() - 34;
+    for (i, line) in lines.iter().enumerate() {
+        let y = if lines.len() == 1 {
+            bottom_y
+        } else {
+            bottom_y - (line_h + 2) + i as i32 * (line_h + 2)
+        };
+        text.draw_centered(
+            fb,
+            TextStyle::Body,
+            list.x + list.w / 2,
+            y,
+            line,
+            theme::DIM,
+        );
     }
 }
 
@@ -4719,7 +4783,7 @@ fn draw_bluetooth_screen(
             fb,
             TextStyle::Body,
             layout.width / 2,
-            below_top + (list.bottom() - below_top - text.line_height(TextStyle::List)) / 2,
+            below_top + (list.bottom() - below_top - text.line_height(TextStyle::Body)) / 2,
             msg,
             theme::MUTED,
         );
@@ -4742,7 +4806,7 @@ fn draw_bluetooth_screen(
         } else {
             WIFI_NETWORK_IDLE_COLOR
         };
-        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
+        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
 
         let mut right = StackBuf::<32>::new();
         if dev.connected {
@@ -4774,7 +4838,7 @@ fn draw_bluetooth_screen(
             start_core::BtDeviceKind::Unknown => &ICON_BLUETOOTH_24,
         };
         let icon_x = left_x;
-        let icon_y = text_y + (text.line_height(TextStyle::List) - icon_w) / 2;
+        let icon_y = text_y + (text.line_height(TextStyle::Body) - icon_w) / 2;
         draw_icon_24_styled(fb, icon_x, icon_y, icon, fg, icon_scale(), selected);
         let name_x = icon_x + icon_w + icon_outline() + 8;
         let name_w = (right_draw_x - name_x - 12).max(40);
@@ -4786,7 +4850,7 @@ fn draw_bluetooth_screen(
         draw_list_text(
             fb,
             text,
-            TextStyle::List,
+            TextStyle::Body,
             name_x,
             text_y,
             name_w,
@@ -4800,15 +4864,7 @@ fn draw_bluetooth_screen(
     }
 
     if !bt.status.is_empty() && !bt.scanning() {
-        text.draw_truncated(
-            fb,
-            TextStyle::Small,
-            layout.list.x + theme::ROW_TEXT_PAD,
-            layout.list.bottom() - 20,
-            layout.list.w - theme::ROW_TEXT_PAD * 2,
-            &bt.status,
-            theme::DIM,
-        );
+        draw_status_message(fb, text, list, &bt.status);
     }
 }
 
@@ -4882,7 +4938,7 @@ fn draw_wifi_screen(
             fb,
             TextStyle::Body,
             layout.width / 2,
-            below_top + (list.bottom() - below_top - text.line_height(TextStyle::List)) / 2,
+            below_top + (list.bottom() - below_top - text.line_height(TextStyle::Body)) / 2,
             msg,
             theme::MUTED,
         );
@@ -4907,7 +4963,7 @@ fn draw_wifi_screen(
         } else {
             WIFI_NETWORK_IDLE_COLOR
         };
-        let text_y = row.y + (row.h - text.line_height(TextStyle::List)) / 2;
+        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
 
         let mut right = StackBuf::<32>::new();
         if net.connected {
@@ -4930,14 +4986,14 @@ fn draw_wifi_screen(
         let content_x = if net.secured && !net.connected {
             let lock_w = icon_box();
             let lock_x = (right_draw_x - 8 - lock_w - icon_outline()).max(left_x + 40);
-            draw_icon_24_styled(
+            // Candado limpio: dibujo plano, sin sombra ni contorno extra.
+            draw_icon_24(
                 fb,
                 lock_x,
-                text_y + (text.line_height(TextStyle::List) - lock_w) / 2,
+                text_y + (text.line_height(TextStyle::Body) - lock_w) / 2,
                 &ICON_LOCK_24,
                 fg,
                 icon_scale(),
-                selected,
             );
             lock_x
         } else {
@@ -4948,7 +5004,7 @@ fn draw_wifi_screen(
         draw_list_text(
             fb,
             text,
-            TextStyle::List,
+            TextStyle::Body,
             left_x,
             text_y,
             name_w,
@@ -4962,15 +5018,7 @@ fn draw_wifi_screen(
     }
 
     if !wifi.status.is_empty() && !wifi.scanning() {
-        text.draw_truncated(
-            fb,
-            TextStyle::Small,
-            layout.list.x + theme::ROW_TEXT_PAD,
-            layout.list.bottom() - 20,
-            layout.list.w - theme::ROW_TEXT_PAD * 2,
-            &wifi.status,
-            theme::DIM,
-        );
+        draw_status_message(fb, text, list, &wifi.status);
     }
 }
 
@@ -5797,6 +5845,40 @@ mod tests {
         assert_eq!(header_title(&state, &catalog), "ABOUT");
         state.route = Route::Clock;
         assert_eq!(header_title(&state, &catalog), "DATE & TIME");
+        // Desde Settings, Wi-Fi/Bluetooth/Date & Time son subdirectorios:
+        // la cabecera sigue diciendo SETTINGS.
+        state.settings_return = Route::Settings;
+        for route in [Route::Wifi, Route::Bluetooth, Route::Clock] {
+            state.route = route;
+            assert_eq!(header_title(&state, &catalog), "SETTINGS", "{route:?}");
+        }
+    }
+
+    #[test]
+    fn status_messages_wrap_to_two_lines_within_672px() {
+        let text = TextRenderer::embedded().unwrap();
+        let short = wrap_status_lines("Scanning...", &text, 672);
+        assert_eq!(short, ["Scanning..."]);
+        let long = "adaptador BT: D-Bus authentication rejected mientras                     bluetoothd no respondia en el bus del sistema de la consola";
+        let lines = wrap_status_lines(long, &text, 672);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert!(
+                text.measure(TextStyle::Body, line) <= 672,
+                "line fits 672px: {line:?}"
+            );
+        }
+        assert!(
+            lines[1].ends_with("..."),
+            "overflow is ellipsized: {lines:?}"
+        );
+        // Una sola palabra más larga que la línea: corte duro a 2 líneas.
+        let word = "x".repeat(300);
+        let lines = wrap_status_lines(&word, &text, 672);
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            assert!(text.measure(TextStyle::Body, line) <= 672);
+        }
     }
 
     #[test]
@@ -9122,13 +9204,13 @@ mod tests {
             layout.list.y
                 + row_h
                 + device_index * row_h
-                + (row_rect_h - text.line_height(TextStyle::List)) / 2
+                + (row_rect_h - text.line_height(TextStyle::Body)) / 2
         };
         let name_x = layout.list.x + theme::ROW_TEXT_PAD + icon_box() + icon_outline() + 8;
         let has_color = |fb: &Framebuffer, device_index: i32, label: &str, color: Color| {
-            let name_w = text.measure(TextStyle::List, label);
+            let name_w = text.measure(TextStyle::Body, label);
             (name_x..name_x + name_w).any(|x| {
-                (text_y(device_index)..text_y(device_index) + text.line_height(TextStyle::List))
+                (text_y(device_index)..text_y(device_index) + text.line_height(TextStyle::Body))
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0)
             })
         };
@@ -9207,13 +9289,13 @@ mod tests {
         let text_y = |row_index: i32| {
             layout.list.y
                 + row_index * theme::GAME_ROW_HEIGHT
-                + (row_h - text.line_height(TextStyle::List)) / 2
+                + (row_h - text.line_height(TextStyle::Body)) / 2
         };
         let has_color = |fb: &Framebuffer, row_index: i32, label: &str, color: Color| {
-            let name_w = text.measure(TextStyle::List, label);
+            let name_w = text.measure(TextStyle::Body, label);
             let left = layout.list.x + theme::ROW_TEXT_PAD;
             (left..left + name_w).any(|x| {
-                (text_y(row_index)..text_y(row_index) + text.line_height(TextStyle::List))
+                (text_y(row_index)..text_y(row_index) + text.line_height(TextStyle::Body))
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0)
             })
         };
@@ -9239,7 +9321,7 @@ mod tests {
         );
         // Franja translúcida tras la fila seleccionada: a la izquierda del
         // texto se compone el gris claro (alfa 88) sobre el fondo negro.
-        let strip_y = text_y(2) + text.line_height(TextStyle::List) / 2;
+        let strip_y = text_y(2) + text.line_height(TextStyle::Body) / 2;
         assert_eq!(
             fb.pixels()[(strip_y * 720 + layout.list.x + 3) as usize],
             Color::rgb(69, 71, 74).0,
@@ -9287,14 +9369,14 @@ mod tests {
         let row_h = theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET;
         let text_y = layout.list.y
             + theme::GAME_ROW_HEIGHT
-            + (row_h - text.line_height(TextStyle::List)) / 2;
+            + (row_h - text.line_height(TextStyle::Body)) / 2;
         let left_x = layout.list.x + theme::ROW_TEXT_PAD;
         let right_x = layout.list.x + layout.list.w - theme::ROW_TEXT_PAD;
         let pct = " 80%";
         let right_draw_x = right_x - text.measure(TextStyle::Body, pct);
         let lock_w = icon_box();
         let lock_x = right_draw_x - 8 - lock_w - icon_outline();
-        let icon_y = text_y + (text.line_height(TextStyle::List) - lock_w) / 2;
+        let icon_y = text_y + (text.line_height(TextStyle::Body) - lock_w) / 2;
         let px = |x: i32, y: i32| Color(fb.pixels()[(y * 720 + x) as usize]);
 
         // Interior ink of ICON_LOCK_24 at (4,10), with the idle grey fill
@@ -9303,9 +9385,9 @@ mod tests {
         assert_eq!(px(lock_x + 4, icon_y + 10), WIFI_NETWORK_IDLE_COLOR);
         // The old "LOCK" label is gone: between the SSID and the glyph only
         // the translucent selection strip shows, with no text ink.
-        let name_end = left_x + text.measure(TextStyle::List, "Home");
+        let name_end = left_x + text.measure(TextStyle::Body, "Home");
         assert!((name_end + 8..lock_x - 4).all(|x| {
-            (text_y..text_y + text.line_height(TextStyle::List))
+            (text_y..text_y + text.line_height(TextStyle::Body))
                 .all(|y| px(x, y) == Color::rgb(69, 71, 74))
         }));
         // The signal percentage is still drawn at the right edge, in grey.

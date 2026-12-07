@@ -273,6 +273,17 @@ fn read_auth_line(stream: &mut UnixStream) -> io::Result<String> {
         .to_string())
 }
 
+/// Línea `AUTH EXTERNAL` con el UID decimal codificado en hex byte a byte
+/// (p. ej. uid 0 -> `30`, uid 1000 -> `31303030`), como exige dbus-daemon.
+fn auth_external_line(uid: u32) -> String {
+    let hex: String = uid
+        .to_string()
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("\0AUTH EXTERNAL {hex}\r\n")
+}
+
 struct DbusClient {
     stream: UnixStream,
     serial: u32,
@@ -284,13 +295,11 @@ impl DbusClient {
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
 
-        // The system bus accepts EXTERNAL for root; ANONYMOUS is a harmless
-        // fallback on minimal embedded policies.
+        // EXTERNAL lleva el UID decimal codificado byte a byte en hex
+        // (uid 0 -> "30"): con `{uid:x}` dbus-daemon lo rechazaba en la
+        // RG34XX ("D-Bus authentication rejected" al encender BT).
         let uid = unsafe { libc::getuid() };
-        let attempts = [
-            format!("\0AUTH EXTERNAL {uid:x}\r\n"),
-            "\0AUTH ANONYMOUS\r\n".to_string(),
-        ];
+        let attempts = [auth_external_line(uid), "\0AUTH ANONYMOUS\r\n".to_string()];
         let mut authenticated = false;
         for attempt in attempts {
             stream.write_all(attempt.as_bytes())?;
@@ -303,6 +312,10 @@ impl DbusClient {
         if !authenticated {
             return Err(io::Error::other("D-Bus authentication rejected"));
         }
+        // FD passing es opcional pero el daemon lo espera tras el OK en
+        // las builds de dbus para H700; si lo rechaza se sigue a BEGIN.
+        let _ = stream.write_all(b"NEGOTIATE_UNIX_FD\r\n");
+        let _ = read_auth_line(&mut stream);
         stream.write_all(b"BEGIN\r\n")?;
         let mut client = Self { stream, serial: 1 };
         client.hello()?;
@@ -413,7 +426,16 @@ impl DbusClient {
 }
 
 /// Real `Powered` value reported by BlueZ for the first available adapter.
+/// Si el bus D-Bus directo falla (p. ej. auth rechazada), se lee con
+/// `/bin/bluetoothctl show`.
 pub fn powered() -> io::Result<bool> {
+    match powered_dbus() {
+        Ok(value) => Ok(value),
+        Err(error) => ctl_powered().map_err(|_| error),
+    }
+}
+
+fn powered_dbus() -> io::Result<bool> {
     let path = adapter_path()?;
     let mut client = DbusClient::connect()?;
     client.property_bool(&path, POWERED)
@@ -424,8 +446,16 @@ pub fn powered_at(path: &str) -> io::Result<bool> {
     client.property_bool(path, POWERED)
 }
 
-/// Native equivalent of `bluetoothctl power on/off`.
+/// Native equivalent of `bluetoothctl power on/off`, con fallback a esa
+/// misma herramienta si el bus D-Bus directo rechazara la llamada.
 pub fn set_powered(on: bool) -> io::Result<()> {
+    match set_powered_dbus(on) {
+        Ok(()) => Ok(()),
+        Err(error) => ctl_set_powered(on).map_err(|_| error),
+    }
+}
+
+fn set_powered_dbus(on: bool) -> io::Result<()> {
     let path = adapter_path()?;
     let mut client = DbusClient::connect()?;
     client.set_property_bool(&path, POWERED, on)
@@ -835,17 +865,26 @@ impl DbusClient {
 }
 
 /// Todos los dispositivos que BlueZ conoce ahora mismo (emparejados y
-/// descubiertos en la última sesión de escaneo).
+/// descubiertos en la última sesión de escaneo). Con fallback a
+/// `bluetoothctl devices` + `info` si el bus D-Bus directo falla.
 pub fn managed_devices() -> io::Result<Vec<ManagedDevice>> {
-    DbusClient::connect()?.managed_objects()
+    with_ctl_fallback(|| DbusClient::connect()?.managed_objects(), ctl_devices)
 }
 
 pub fn start_discovery(adapter: &str) -> io::Result<()> {
-    DbusClient::connect()?.start_discovery(adapter)
+    let adapter = adapter.to_string();
+    with_ctl_fallback(
+        || DbusClient::connect()?.start_discovery(&adapter),
+        ctl_scan_on,
+    )
 }
 
 pub fn stop_discovery(adapter: &str) -> io::Result<()> {
-    DbusClient::connect()?.stop_discovery(adapter)
+    let adapter = adapter.to_string();
+    with_ctl_fallback(
+        || DbusClient::connect()?.stop_discovery(&adapter),
+        || ctl_ok(&["scan", "off"], None),
+    )
 }
 
 pub fn device_call(path: &str, member: &str) -> io::Result<()> {
@@ -858,6 +897,262 @@ pub fn remove_device(adapter: &str, device_path: &str) -> io::Result<()> {
 
 pub fn set_trusted(path: &str, trusted: bool) -> io::Result<()> {
     DbusClient::connect()?.set_trusted(path, trusted)
+}
+
+fn with_ctl_fallback<T>(
+    dbus: impl FnOnce() -> io::Result<T>,
+    ctl: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    match dbus() {
+        Ok(value) => Ok(value),
+        Err(error) => ctl().map_err(|_| error),
+    }
+}
+
+fn dbus_device_path(address: &str) -> io::Result<String> {
+    DbusClient::connect()?
+        .managed_objects()?
+        .into_iter()
+        .find(|d| d.address.eq_ignore_ascii_case(address))
+        .map(|d| d.path)
+        .ok_or_else(|| io::Error::other(format!("dispositivo BT {address} no encontrado")))
+}
+
+/// Empareja por dirección: D-Bus `Device1.Pair` y, si el bus lo rechaza,
+/// `bluetoothctl pair <addr>` aceptando solo salidas sin `Failed`.
+pub fn pair_device(address: &str) -> io::Result<()> {
+    let address = address.to_string();
+    with_ctl_fallback(
+        || {
+            let path = dbus_device_path(&address)?;
+            DbusClient::connect()?.device_call(&path, "Pair")
+        },
+        || ctl_ok(&["pair", &address], Some("Pairing successful")),
+    )
+}
+
+pub fn connect_device(address: &str) -> io::Result<()> {
+    let address = address.to_string();
+    with_ctl_fallback(
+        || {
+            let path = dbus_device_path(&address)?;
+            DbusClient::connect()?.device_call(&path, "Connect")
+        },
+        || ctl_ok(&["connect", &address], Some("Connected: yes")),
+    )
+}
+
+pub fn disconnect_device(address: &str) -> io::Result<()> {
+    let address = address.to_string();
+    with_ctl_fallback(
+        || {
+            let path = dbus_device_path(&address)?;
+            DbusClient::connect()?.device_call(&path, "Disconnect")
+        },
+        || ctl_ok(&["disconnect", &address], None),
+    )
+}
+
+pub fn set_trusted_addr(address: &str, trusted: bool) -> io::Result<()> {
+    let address = address.to_string();
+    with_ctl_fallback(
+        || {
+            let path = dbus_device_path(&address)?;
+            DbusClient::connect()?.set_trusted(&path, trusted)
+        },
+        || {
+            let verb = if trusted { "trust" } else { "untrust" };
+            ctl_ok(&[verb, &address], None)
+        },
+    )
+}
+
+pub fn remove_by_address(address: &str) -> io::Result<()> {
+    let address = address.to_string();
+    with_ctl_fallback(
+        || {
+            let path = dbus_device_path(&address)?;
+            let adapter = adapter_path()?;
+            DbusClient::connect()?.remove_device(&adapter, &path)
+        },
+        || ctl_ok(&["remove", &address], None),
+    )
+}
+
+/// `/bin/bluetoothctl` confirmado en la RG34XX: red de seguridad cuando el
+/// bus D-Bus directo rechaza la autenticación o una llamada.
+const BLUETOOTHCTL: &str = "/bin/bluetoothctl";
+
+fn run_bluetoothctl(args: &[&str]) -> io::Result<(bool, String)> {
+    if !std::path::Path::new(BLUETOOTHCTL).exists() {
+        return Err(io::Error::other("bluetoothctl no disponible"));
+    }
+    let output = std::process::Command::new(BLUETOOTHCTL)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok((output.status.success(), text))
+}
+
+/// Ejecuta bluetoothctl y exige salida limpia: status ok y, si se pide,
+/// la marca de éxito en la salida (bluetoothctl devuelve 0 incluso al
+/// fallar `pair`/`connect` con un `Failed to …`).
+fn ctl_ok(args: &[&str], marker: Option<&str>) -> io::Result<()> {
+    let (success, out) = run_bluetoothctl(args)?;
+    let marker_ok = marker.is_none_or(|m| out.contains(m));
+    if success && marker_ok && !out.contains("Failed to") {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "bluetoothctl {args:?}: {}",
+            out.trim().lines().last().unwrap_or("sin salida")
+        )))
+    }
+}
+
+fn ctl_scan_on() -> io::Result<()> {
+    if !std::path::Path::new(BLUETOOTHCTL).exists() {
+        return Err(io::Error::other("bluetoothctl no disponible"));
+    }
+    // `scan on` imprime sin parar hasta que otro proceso lo apaga; se
+    // lanza desacoplado y `scan off` (otra invocación) lo detiene.
+    let child = std::process::Command::new(BLUETOOTHCTL)
+        .args(["scan", "on"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::mem::forget(child);
+    Ok(())
+}
+
+fn ctl_powered() -> io::Result<bool> {
+    let (success, out) = run_bluetoothctl(&["show"])?;
+    if !success {
+        return Err(io::Error::other("bluetoothctl show falló"));
+    }
+    for line in out.lines() {
+        if let Some(value) = line.trim().strip_prefix("Powered:") {
+            return Ok(value.trim() == "yes");
+        }
+    }
+    Err(io::Error::other("bluetoothctl show sin Powered"))
+}
+
+fn ctl_set_powered(on: bool) -> io::Result<()> {
+    ctl_ok(&["power", if on { "on" } else { "off" }], None)
+}
+
+/// Lista `bluetoothctl devices`: `(dirección, nombre)`.
+pub fn parse_ctl_devices(out: &str) -> Vec<(String, String)> {
+    let mut devices = Vec::new();
+    for line in out.lines() {
+        let Some(rest) = line.trim().strip_prefix("Device ") else {
+            continue;
+        };
+        let mut parts = rest.splitn(2, ' ');
+        let Some(address) = parts.next() else {
+            continue;
+        };
+        let name = parts.next().unwrap_or_default().trim();
+        devices.push((address.to_string(), name.to_string()));
+    }
+    devices
+}
+
+/// Parsea `bluetoothctl info <addr>` a un `ManagedDevice` sintético (path
+/// reconstruido al estilo BlueZ, usado solo si D-Bus no responde).
+pub fn parse_ctl_info(address: &str, out: &str) -> ManagedDevice {
+    let mut device = ManagedDevice {
+        path: format!(
+            "/org/bluez/hci0/dev_{}",
+            address.to_ascii_uppercase().replace(':', "_")
+        ),
+        address: address.to_string(),
+        ..Default::default()
+    };
+    let yes = |v: &str| v.trim() == "yes";
+    for line in out.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "Name" => device.name = value.to_string(),
+            // Alias manda sobre Name si viene (nombre amistoso del usuario).
+            "Alias" => {
+                if !value.is_empty() {
+                    device.name = value.to_string();
+                }
+            }
+            "Icon" => device.icon = value.to_string(),
+            "Class" => {
+                device.class = u32::from_str_radix(value.trim_start_matches("0x"), 16).unwrap_or(0);
+            }
+            "Paired" => device.paired = yes(value),
+            "Connected" => device.connected = yes(value),
+            "Trusted" => device.trusted = yes(value),
+            "RSSI" => {
+                device.rssi = value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+            }
+            "UUID" => {
+                // `UUID: Human Interface Device Profile    (00001124-…)`
+                // o bien `UUID: 00001124-…` según la versión.
+                let uuid = value
+                    .split('(')
+                    .nth(1)
+                    .and_then(|rest| rest.split(')').next())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| value.split_whitespace().next().unwrap_or_default());
+                if !uuid.is_empty() {
+                    device.uuids.push(uuid.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if device.name.is_empty() {
+        device.name = device.address.clone();
+    }
+    device
+}
+
+fn ctl_devices() -> io::Result<Vec<ManagedDevice>> {
+    let (success, out) = run_bluetoothctl(&["devices"])?;
+    if !success {
+        return Err(io::Error::other("bluetoothctl devices falló"));
+    }
+    let mut devices = Vec::new();
+    for (address, name) in parse_ctl_devices(&out) {
+        let mut device = match run_bluetoothctl(&["info", &address]) {
+            Ok((true, info)) => parse_ctl_info(&address, &info),
+            _ => ManagedDevice {
+                path: format!(
+                    "/org/bluez/hci0/dev_{}",
+                    address.to_ascii_uppercase().replace(':', "_")
+                ),
+                address: address.clone(),
+                name: if name.is_empty() {
+                    address.clone()
+                } else {
+                    name.clone()
+                },
+                ..Default::default()
+            },
+        };
+        if device.name == device.address && !name.is_empty() {
+            device.name = name;
+        }
+        devices.push(device);
+    }
+    Ok(devices)
 }
 
 /// Respuesta D-Bus (`METHOD_RETURN`) a una llamada entrante del agente.
@@ -1157,6 +1452,50 @@ mod tests {
         assert!(dev.trusted);
         assert_eq!(dev.rssi, -63);
         assert_eq!(dev.uuids, vec!["00001812-0000-1000-8000-00805f9b34fb"]);
+    }
+
+    #[test]
+    fn auth_external_line_hex_encodes_the_decimal_uid() {
+        assert_eq!(auth_external_line(0), "\0AUTH EXTERNAL 30\r\n");
+        assert_eq!(auth_external_line(1000), "\0AUTH EXTERNAL 31303030\r\n");
+        assert_eq!(auth_external_line(42), "\0AUTH EXTERNAL 3432\r\n");
+    }
+
+    #[test]
+    fn bluetoothctl_devices_and_info_fixtures_parse() {
+        let out =
+            "Device AA:BB:CC:DD:EE:FF DualSense Wireless Controller\nDevice 11:22:33:44:55:66\n";
+        assert_eq!(
+            parse_ctl_devices(out),
+            vec![
+                (
+                    "AA:BB:CC:DD:EE:FF".to_string(),
+                    "DualSense Wireless Controller".to_string()
+                ),
+                ("11:22:33:44:55:66".to_string(), String::new()),
+            ]
+        );
+        let info = "\
+Device AA:BB:CC:DD:EE:FF (public)
+\tName: DualSense Wireless Controller
+\tAlias: DualSense
+\tIcon: input-gaming
+\tClass: 0x00052508
+\tPaired: yes
+\tTrusted: yes
+\tConnected: no
+\tRSSI: -63
+\tUUID: Human Interface Device Profile    (00001124-0000-1000-8000-00805f9b34fb)
+";
+        let dev = parse_ctl_info("AA:BB:CC:DD:EE:FF", info);
+        assert_eq!(dev.address, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(dev.name, "DualSense", "Alias manda sobre Name");
+        assert_eq!(dev.icon, "input-gaming");
+        assert_eq!(dev.class, 0x0005_2508);
+        assert!(dev.paired && dev.trusted && !dev.connected);
+        assert_eq!(dev.rssi, -63);
+        assert_eq!(dev.uuids, vec!["00001124-0000-1000-8000-00805f9b34fb"]);
+        assert_eq!(dev.path, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
     }
 
     #[test]
