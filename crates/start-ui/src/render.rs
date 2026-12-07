@@ -87,9 +87,9 @@ const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
 /// Estilo único de las etiquetas de los medallones inferiores
 /// (16 px, contorno de 1 px).
 const HINT_LABEL_STYLE: TextStyle = TextStyle::Body;
-/// Estilo de las 4 etiquetas de la tarjeta superior de juegos: 16 px
-/// (`Body`, 2× nativo de la rejilla de 8 px), dibujado sin contorno.
-const GAME_META_LABEL_STYLE: TextStyle = TextStyle::Body;
+/// Estilo de las 4 etiquetas de la tarjeta superior de juegos: 20 px
+/// (`Metadata`), con el contorno estándar de 1 px y su sombra difuminada.
+const GAME_META_LABEL_STYLE: TextStyle = TextStyle::Metadata;
 /// Clean gap between the badge and its 16 px label.
 const HINT_KEY_ACTION_GAP: i32 = 8;
 /// Standard left/right margin of the interface on a 720 px screen.
@@ -4539,41 +4539,63 @@ fn draw_meta_label_plain(
         } else {
             ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle
         };
-        // Marquee limpio sin contorno: la etiqueta+separador se rasteriza una
-        // vez en una scratch `draw_plain` y se vuelca recortada por frame.
-        let scratch_w = (full_w + sep_w).max(1);
-        let scratch_h = text.line_height(GAME_META_LABEL_STYLE).max(1);
-        let mut scratch = Framebuffer::new(scratch_w as u32, scratch_h as u32);
-        scratch.clear(Color::BLACK);
-        text.draw_plain(&mut scratch, GAME_META_LABEL_STYLE, 0, 0, label, color);
-        let mut rgba = vec![0u8; scratch_w as usize * scratch_h as usize * 4];
-        for (dst, &pixel) in rgba.chunks_exact_mut(4).zip(scratch.pixels().iter()) {
-            if pixel != 0 {
-                dst[0] = ((pixel >> 16) & 0xFF) as u8;
-                dst[1] = ((pixel >> 8) & 0xFF) as u8;
-                dst[2] = (pixel & 0xFF) as u8;
-                dst[3] = 255;
-            }
-        }
-        let clip = Rect::new(text_x, 0, max_w.max(0), fb.height() as i32);
+        // Marquee con contorno de 1 px y sombra difuminada, recortado igual
+        // que el texto para respetar el área visible de la etiqueta.
+        let clip_x = text_x - TEXT_OUTLINE_PX;
+        let clip_w = max_w + TEXT_OUTLINE_PX;
         let mut draw_x = text_x - offset;
         for _ in 0..2 {
-            blit_rgba_clipped(
+            draw_text_shadow(
                 fb,
+                text,
                 draw_x,
                 text_y,
-                scratch_w as u32,
-                scratch_h as u32,
-                &rgba,
-                Some(clip),
+                GAME_META_LABEL_STYLE,
+                label,
+                Some(Rect::new(
+                    clip_x,
+                    text_y - 1,
+                    clip_w,
+                    text.line_height(GAME_META_LABEL_STYLE) + 2,
+                )),
             );
-            draw_x += cycle;
+            text.draw_clipped(
+                fb,
+                GAME_META_LABEL_STYLE,
+                draw_x,
+                text_y,
+                clip_x,
+                clip_w,
+                label,
+                color,
+            );
+            draw_x += full_w;
+            text.draw_clipped(
+                fb,
+                GAME_META_LABEL_STYLE,
+                draw_x,
+                text_y,
+                clip_x,
+                clip_w,
+                sep,
+                color,
+            );
+            draw_x += sep_w;
             if draw_x >= text_x + max_w {
                 break;
             }
         }
     } else {
-        text.draw_plain(fb, GAME_META_LABEL_STYLE, text_x, text_y, label, color);
+        draw_text_with_drop_shadow_truncated(
+            fb,
+            text,
+            text_x,
+            text_y,
+            GAME_META_LABEL_STYLE,
+            label,
+            color,
+            max_w,
+        );
     }
 }
 
@@ -4596,14 +4618,18 @@ fn draw_game_meta_row(
     let text_max_w = (available_w - icon_w - GAME_META_ICON_GAP).max(0);
     // Todos los iconos comparten la misma x (columna vertical); justificación izquierda.
     let row_x = x;
-    // Icono nativo 24 px; etiqueta de 16 px centrada respecto al icono:
-    // `text_y = icon_y + (24 - 16) / 2`.
+    // Icono nativo 24 px; la tinta de la etiqueta de 20 px se centra en el
+    // centro vertical del icono (`centered_text_y` sobre su caja de 24 px).
     let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
     draw_rgba_icon(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
-    let text_h = text.line_height(GAME_META_LABEL_STYLE);
-    let text_y = icon_y + (GAME_META_ICON_SIZE_PX - text_h).max(0) / 2;
-    // Etiqueta blanco puro como el icono, limpia y sin contorno de 1 px.
+    let icon_rect = Rect::new(
+        row_x,
+        icon_y,
+        GAME_META_ICON_SIZE_PX,
+        GAME_META_ICON_SIZE_PX,
+    );
+    let text_y = centered_text_y(text, GAME_META_LABEL_STYLE, label, icon_rect);
     draw_meta_label_plain(
         fb,
         text,
@@ -7779,24 +7805,27 @@ mod tests {
     }
 
     #[test]
-    fn metadata_labels_use_the_16px_style() {
+    fn metadata_labels_use_the_20px_style() {
         let text = TextRenderer::embedded().unwrap();
-        // Las etiquetas de la tarjeta de metadatos vuelven a 16 px (`Body`,
-        // 2× nativo de la rejilla de 8 px), dibujadas sin contorno con
-        // `draw_plain`, igual que las de los medallones inferiores.
-        assert_eq!(GAME_META_LABEL_STYLE, TextStyle::Body);
-        assert_eq!(text.line_height(GAME_META_LABEL_STYLE), 16);
+        // Las etiquetas de la tarjeta de metadatos usan 20 px (`Metadata`),
+        // con contorno y sombra; las de los medallones inferiores siguen en
+        // 16 px (`Body` vía `HINT_LABEL_STYLE`) sin cambios.
+        assert_eq!(GAME_META_LABEL_STYLE, TextStyle::Metadata);
+        assert_eq!(text.line_height(GAME_META_LABEL_STYLE), 20);
         assert_eq!(HINT_LABEL_STYLE, TextStyle::Body);
         assert_eq!(text.line_height(HINT_LABEL_STYLE), 16);
-        // Centradas respecto al icono de 24 px: `(24 - 16) / 2 = 4`.
-        assert_eq!(
-            (GAME_META_ICON_SIZE_PX - text.line_height(GAME_META_LABEL_STYLE)) / 2,
-            4
+        // La tinta de la etiqueta queda centrada en el icono de 24 px.
+        let icon_rect = Rect::new(0, 0, GAME_META_ICON_SIZE_PX, GAME_META_ICON_SIZE_PX);
+        let (ink_top, ink_h) = ink_bounds(&text, GAME_META_LABEL_STYLE, "Favorite");
+        let y = centered_text_y(&text, GAME_META_LABEL_STYLE, "Favorite", icon_rect);
+        assert!(
+            (y + ink_top + ink_h / 2 - GAME_META_ICON_SIZE_PX / 2).abs() <= 1,
+            "label ink must centre on the 24 px icon"
         );
     }
 
     #[test]
-    fn metadata_card_long_labels_stay_inside_the_card_at_16px() {
+    fn metadata_card_long_labels_stay_inside_the_card_at_20px() {
         let text = TextRenderer::embedded().unwrap();
         let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
         // Ancho útil de texto tras icono, gap y paddings de la tarjeta.
@@ -7949,6 +7978,14 @@ mod tests {
             heart_x - rect.x,
             "save right margin must mirror the heart left margin"
         );
+        // A 20 px, la primera etiqueta termina antes del disquete.
+        let label_x = heart_x + GAME_META_ICON_SIZE_PX + GAME_META_ICON_GAP;
+        for label in ["Favorite", "Add"] {
+            assert!(
+                label_x + text.measure(GAME_META_LABEL_STYLE, label) < expected_x,
+                "{label} at 20 px must not overlap the save icon"
+            );
+        }
         // El arte de save.png empieza en la columna 2 de su caja 24×24.
         let ink_dx = 2;
         for platform in ["PS", "NEOGEO"] {

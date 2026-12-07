@@ -47,7 +47,7 @@ pub const TEXT_OUTLINE_OFFSETS: [(i32, i32); 8] = [
 /// Badge: estilo dedicado para letras de medallones.
 /// List: listas generales; Body intacto para OSK/Wi-Fi.
 /// MenuList: menús; Title intacto para cabeceras.
-const SIZES: [(f32, f32); 9] = [
+const SIZES: [(f32, f32); 10] = [
     (8.0, 1.0),
     (16.0, 1.0),
     (24.0, 1.0),
@@ -57,6 +57,7 @@ const SIZES: [(f32, f32); 9] = [
     (24.0, 1.0),
     (32.0, 1.0),
     (32.0, 1.0),
+    (20.0, 1.0),
 ];
 
 /// Text size buckets. Glyphs are rasterized once at startup.
@@ -76,6 +77,8 @@ pub enum TextStyle {
     MenuList,
     /// Uso exclusivo: Power Screen a 4x (32 px, `(32.0, 1.0)`). No afecta a otras pantallas.
     Power,
+    /// Uso exclusivo: etiquetas de la tarjeta de metadatos de juegos (20 px).
+    Metadata,
 }
 
 impl TextStyle {
@@ -90,6 +93,7 @@ impl TextStyle {
             TextStyle::List => 6,
             TextStyle::MenuList => 7,
             TextStyle::Power => 8,
+            TextStyle::Metadata => 9,
         }
     }
 }
@@ -303,7 +307,7 @@ struct BadgeMask {
 
 /// Rasterizer plus prebaked glyph atlas for every style.
 pub struct TextRenderer {
-    atlases: [Atlas; 9],
+    atlases: [Atlas; 10],
     badge_masks: Vec<BadgeMask>, // 5 keys * 5 q, index = key_idx*5 + q_idx
 }
 
@@ -320,6 +324,7 @@ impl TextRenderer {
             Atlas::build(&font, SIZES[6].0, SIZES[6].1, false), // List
             Atlas::build(&font, SIZES[7].0, SIZES[7].1, false), // MenuList
             Atlas::build(&font, SIZES[8].0, SIZES[8].1, false), // Power: 32 px (4x)
+            Atlas::build(&font, SIZES[9].0, SIZES[9].1, false), // Metadata: 20 px
         ];
         let mut r = Self {
             atlases,
