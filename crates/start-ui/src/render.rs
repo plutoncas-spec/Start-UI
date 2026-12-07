@@ -1440,7 +1440,15 @@ pub fn render_in_game(
 
     let x = 16;
     let y = 8;
-    let available = (status_left_x(text, layout.width, &menu.status, menu.clock) - x - 8).max(0);
+    let available = (status_left_x(
+        text,
+        layout.width,
+        &menu.status,
+        menu.clock,
+        menu.battery_percentage,
+    ) - x
+        - 8)
+    .max(0);
     let header = if menu.settings_mode {
         menu.options.map(|view| view.screen).unwrap_or("SETTINGS")
     } else {
@@ -1699,6 +1707,22 @@ pub(crate) const HEADER_LINE_Y: i32 = 8;
 /// Uniform gap between visible elements of the status cluster, measured
 /// between their real visual bounds (fill plus 1 px outline on each side).
 const STATUS_GAP: i32 = 20;
+/// Hueco entre la tinta del icono de batería y el texto del porcentaje.
+const BATTERY_PCT_GAP_PX: i32 = 6;
+/// Margen derecho del texto de porcentaje (su tinta termina en 720-24=696).
+const BATTERY_PCT_RIGHT_MARGIN_PX: i32 = 24;
+
+/// Texto `100%` de la cabecera cuando `battery_percentage` está en Shown
+/// y hay nivel conocido (MockHal/desktop incluido). Vacío en caso contrario.
+fn battery_pct_text(status: &PlatformSnapshot, out: &mut StackBuf<8>) {
+    if let Some(percent) = status.battery_percent {
+        let _ = write!(out, "{percent}%");
+    }
+}
+
+fn battery_pct_shown(status: &PlatformSnapshot, battery_percentage: BatteryPercentage) -> bool {
+    battery_percentage == BatteryPercentage::Shown && status.battery_percent.is_some()
+}
 /// Right margin reserved for the cluster inside the 240 px status cell.
 const STATUS_RIGHT_MARGIN: i32 = 20;
 /// Icono nativo de batería de la cabecera: PNG `24x24`, dibujado `1:1`.
@@ -1804,6 +1828,7 @@ fn clock_ink_bounds(text: &TextRenderer, time: &str) -> (i32, i32) {
 #[derive(Debug, Clone, Copy)]
 struct StatusGeometry {
     battery_x: i32,
+    pct_x: Option<i32>,
     clock_x: Option<i32>,
     wifi_x: Option<i32>,
     bluetooth_x: Option<i32>,
@@ -1815,6 +1840,7 @@ fn status_geometry(
     width: i32,
     status: &PlatformSnapshot,
     clock: ClockVisibility,
+    battery_percentage: BatteryPercentage,
 ) -> StatusGeometry {
     let slots = StatusSlots::new(status, clock);
     // La batería queda anclada al borde derecho de la casilla de 240 px con
@@ -1825,7 +1851,19 @@ fn status_geometry(
     // iconos inclusivo, de ahí los ajustes de `TEXT_OUTLINE_PX`.
     let white_right = width - STATUS_RIGHT_MARGIN - 1;
     let battery_fill = BatteryIconKind::from_status(status).fill_ink();
-    let battery_x = white_right - battery_fill.right;
+    // Con porcentaje visible, el texto manda en el borde derecho (margen
+    // de 24 px) y el icono se aparta 6 px a su izquierda; sin él, la
+    // batería sigue anclada a `white_right` como hasta ahora.
+    let mut pct_buf = StackBuf::<8>::new();
+    let (pct_x, battery_x) = if battery_pct_shown(status, battery_percentage) {
+        battery_pct_text(status, &mut pct_buf);
+        let (pct_left, pct_right) = clock_ink_bounds(text, pct_buf.as_str());
+        let x = (width - BATTERY_PCT_RIGHT_MARGIN_PX).min(white_right) - pct_right;
+        let bx = x + pct_left - battery_fill.right - 2 * TEXT_OUTLINE_PX - BATTERY_PCT_GAP_PX;
+        (Some(x), bx)
+    } else {
+        (None, white_right - battery_fill.right)
+    };
     let mut cursor = battery_x + battery_fill.left - TEXT_OUTLINE_PX;
 
     let mut time = StackBuf::<16>::new();
@@ -1862,6 +1900,7 @@ fn status_geometry(
 
     StatusGeometry {
         battery_x,
+        pct_x,
         clock_x,
         wifi_x,
         bluetooth_x,
@@ -1877,8 +1916,9 @@ fn status_left_x(
     width: i32,
     status: &PlatformSnapshot,
     clock: ClockVisibility,
+    battery_percentage: BatteryPercentage,
 ) -> i32 {
-    status_geometry(text, width, status, clock).left
+    status_geometry(text, width, status, clock, battery_percentage).left
 }
 
 /// Centra la caja del icono sobre la tinta visible del reloj, para que el
@@ -1910,7 +1950,16 @@ fn draw_header(
     // 240 px aunque el cluster visible sea más estrecho de lo previsto.
     let cell_w = (HEADER_TITLE_CELL - x)
         .min(layout.width - HEADER_STATUS_CELL - x)
-        .min((status_left_x(text, layout.width, &state.status, state.clock) - x).max(0));
+        .min(
+            (status_left_x(
+                text,
+                layout.width,
+                &state.status,
+                state.clock,
+                state.battery_percentage,
+            ) - x)
+                .max(0),
+        );
     if AppState::is_carousel_route(state.route) {
         draw_carousel_indicator(fb, text, state, x, y, cell_w);
     } else {
@@ -2385,11 +2434,11 @@ fn draw_status(
     fb: &mut Framebuffer,
     text: &TextRenderer,
     status: &PlatformSnapshot,
-    _battery_percentage: BatteryPercentage,
+    battery_percentage: BatteryPercentage,
     clock: ClockVisibility,
 ) {
     let line_y = HEADER_LINE_Y;
-    let geom = status_geometry(text, fb.width() as i32, status, clock);
+    let geom = status_geometry(text, fb.width() as i32, status, clock, battery_percentage);
 
     // Right-to-left stack: [batería] GAP [reloj] GAP [Wi-Fi] GAP [BT]. Sólo los
     // elementos visibles consumen el GAP, medido entre píxeles blancos reales.
@@ -2430,6 +2479,22 @@ fn draw_status(
         BatteryIconKind::from_status(status).icon(),
         theme::SELECTED,
     );
+
+    // Porcentaje a la derecha del icono (16 px, blanco, contorno + sombra
+    // difuminada como el reloj) cuando Battery Percentage está en Shown.
+    if let Some(pct_x) = geom.pct_x {
+        let mut pct = StackBuf::<8>::new();
+        battery_pct_text(status, &mut pct);
+        draw_text_with_drop_shadow(
+            fb,
+            text,
+            pct_x,
+            line_y,
+            TextStyle::Body,
+            pct.as_str(),
+            theme::SELECTED,
+        );
+    }
 }
 
 /// Sombra paralela difuminada con los mismos parámetros que la portada:
@@ -3145,6 +3210,10 @@ fn draw_systems_screen(
 /// `Customize`: cinco filas, cada una con su valor justificado al margen derecho.
 /// La fila activa lleva el foco (blanco puro y sombra interior de 1 px); las
 /// demás quedan en gris. Arriba/Abajo cambian de fila e Izquierda/Derecha/A el valor.
+/// Paso vertical de Customize: exactamente el mismo que la lista de
+/// Settings (28 px), para que ambos menús respiren igual.
+const CUSTOMIZE_ROW_H_PX: i32 = 28;
+
 fn draw_customize_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -3154,7 +3223,7 @@ fn draw_customize_screen(
     // Misma tipografía 16 px y franja selectora que el resto de listas.
     let style = TextStyle::Body;
     let line_h = text.line_height(style);
-    let row_h = theme::GAME_ROW_HEIGHT;
+    let row_h = CUSTOMIZE_ROW_H_PX;
     let rect_h = row_h - 2 * theme::ROW_INSET;
     let rows_count = CUSTOMIZE_ROWS as i32;
     let block_h = rows_count * row_h;
@@ -6266,7 +6335,13 @@ mod tests {
         assert_eq!(battery_x + battery_fill.right, right - 1);
 
         let time = format!("{:02}:{:02}", state.status.hour, state.status.minute);
-        let geom = status_geometry(&text, layout.width, &state.status, state.clock);
+        let geom = status_geometry(
+            &text,
+            layout.width,
+            &state.status,
+            state.clock,
+            BatteryPercentage::Hidden,
+        );
         let (ink_left, ink_right) = clock_ink_bounds(&text, &time);
         let time_x = geom.clock_x.unwrap() + ink_left;
         let time_w = ink_right - ink_left;
@@ -6294,6 +6369,62 @@ mod tests {
                 assert_eq!(px(xx, yy), Color::BLACK.0, "no percentage outside");
             }
         }
+    }
+
+    #[test]
+    fn header_draws_battery_percentage_right_of_the_icon_when_shown() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.battery_percentage = BatteryPercentage::Shown;
+        state.status.battery_percent = Some(100);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+
+        let shown = status_geometry(
+            &text,
+            layout.width,
+            &state.status,
+            state.clock,
+            BatteryPercentage::Shown,
+        );
+        let hidden = status_geometry(
+            &text,
+            layout.width,
+            &state.status,
+            state.clock,
+            BatteryPercentage::Hidden,
+        );
+        let pct_x = shown.pct_x.expect("percentage text is laid out when Shown");
+        assert_eq!(hidden.pct_x, None);
+        assert!(
+            shown.battery_x < hidden.battery_x,
+            "battery icon shifts left to make room for the percentage"
+        );
+        let (ink_left, ink_right) = clock_ink_bounds(&text, "100%");
+        assert_eq!(
+            pct_x + ink_right,
+            layout.width - BATTERY_PCT_RIGHT_MARGIN_PX,
+            "percentage ink ends at the 696px right margin"
+        );
+        let has_white_pct = ((pct_x + ink_left)..(pct_x + ink_right)).any(|xx| {
+            (8..8 + text.line_height(TextStyle::Body)).any(|yy| px(xx, yy) == theme::SELECTED.0)
+        });
+        assert!(
+            has_white_pct,
+            "the 100% text must render white right of the battery icon"
+        );
+        let has_white_past_margin = ((layout.width - BATTERY_PCT_RIGHT_MARGIN_PX)..layout.width)
+            .any(|xx| {
+                (8..8 + text.line_height(TextStyle::Body)).any(|yy| px(xx, yy) == theme::SELECTED.0)
+            });
+        assert!(
+            !has_white_past_margin,
+            "nothing white past the 696px margin"
+        );
     }
 
     #[test]
@@ -6361,7 +6492,13 @@ mod tests {
                 );
             }
         }
-        let title_clip = status_left_x(&text, width, &status, ClockVisibility::Shown);
+        let title_clip = status_left_x(
+            &text,
+            width,
+            &status,
+            ClockVisibility::Shown,
+            BatteryPercentage::Hidden,
+        );
         let _ = title_clip;
         // `lucide-wifi` alfa; no asertos de píxel exacto.
         // El Bluetooth conserva blanco y sombra interior dentro de su tinta.
@@ -6944,7 +7081,13 @@ mod tests {
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-        let status = status_left_x(&text, layout.width, &state.status, state.clock);
+        let status = status_left_x(
+            &text,
+            layout.width,
+            &state.status,
+            state.clock,
+            BatteryPercentage::Hidden,
+        );
         assert!(
             status > 16,
             "the status cluster must leave room for a title"
@@ -8840,11 +8983,11 @@ mod tests {
         );
 
         let line_h = text.line_height(style);
-        let row_h = theme::GAME_ROW_HEIGHT;
+        let row_h = CUSTOMIZE_ROW_H_PX;
         let block_h = CUSTOMIZE_ROWS as i32 * row_h;
         let block_y = layout.list.y + (layout.list.h - block_h) / 2;
         // Texto centrado en el rect de 32 px de cada fila de 40 px.
-        let row_y = |row: usize| block_y + row as i32 * row_h + 8;
+        let row_y = |row: usize| block_y + row as i32 * row_h + 2;
         let label_w = text.measure(style, "Background");
         assert!(
             (layout.menu_list.x..layout.menu_list.x + label_w).any(|x| {
@@ -9718,7 +9861,7 @@ mod tests {
         let line_h = text.line_height(style);
         let row_h = theme::GAME_ROW_HEIGHT;
         let block_h = CUSTOMIZE_ROWS as i32 * row_h;
-        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_h + 8;
+        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_h + 2;
 
         for value in start_core::ScreenTimeout::ALL {
             state.screen_timeout = value;
@@ -9758,7 +9901,7 @@ mod tests {
         let line_h = text.line_height(style);
         let row_h = theme::GAME_ROW_HEIGHT;
         let block_h = CUSTOMIZE_ROWS as i32 * row_h;
-        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_h + 8;
+        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_h + 2;
         let label_w = text.measure(style, "Sleep Timeout");
         assert!(
             (layout.menu_list.x..layout.menu_list.x + label_w).any(|x| {
