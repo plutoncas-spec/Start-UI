@@ -4,6 +4,8 @@
 //! `AUTH EXTERNAL`, `Hello`-less property calls and native wire-format parsing.
 //! `/bin/bluetoothctl` is spawned only as a bounded fallback (3 s timeout).
 
+use start_core::BtDeviceKind;
+
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -769,7 +771,45 @@ fn resolve_display_name(alias: &str, name: &str, address: &str) -> String {
 /// nombre real reconocible, o si ya está emparejado/conectado. Las MACs
 /// BLE anónimas sin nombre no aportan nada al usuario y se ocultan.
 pub fn is_visible_device(device: &ManagedDevice) -> bool {
-    device.paired || device.connected || has_real_name(&device.name)
+    if device.paired || device.connected || has_real_name(&device.name) {
+        return true;
+    }
+    // Mandos/teclados/audio aún sin nombre remoto resuelto: su clase,
+    // icono o UUIDs ya los delatan; jamás ocultarlos (un 8BitDo en
+    // Classic HID llega primero con Class/UUIDs y el nombre después).
+    matches!(
+        start_core::bt_device_kind(&device.icon, device.class, &device.uuids),
+        BtDeviceKind::Gamepad | BtDeviceKind::Keyboard | BtDeviceKind::Audio
+    )
+}
+
+/// Etiqueta legible para un dispositivo visible sin nombre real: tipo
+/// más los dos últimos bytes de su MAC (p. ej. `Bluetooth Gamepad (A1:B2)`).
+fn fallback_device_label(kind: BtDeviceKind, address: &str) -> String {
+    let mut parts = address.rsplit(':');
+    let last_two: Vec<&str> = parts.by_ref().take(2).collect();
+    let suffix = if last_two.len() == 2 {
+        format!("{}:{}", last_two[1], last_two[0]).to_ascii_uppercase()
+    } else {
+        address.to_string()
+    };
+    match kind {
+        BtDeviceKind::Gamepad => format!("Bluetooth Gamepad ({suffix})"),
+        BtDeviceKind::Keyboard => format!("Bluetooth Keyboard ({suffix})"),
+        BtDeviceKind::Audio => format!("Bluetooth Audio ({suffix})"),
+        BtDeviceKind::Unknown => address.to_string(),
+    }
+}
+
+/// Si el dispositivo no tiene nombre real pero es visible por tipo, le
+/// pone la etiqueta descriptiva; al llegar el `Name` por
+/// `PropertiesChanged`, el parseo siguiente ya trae el nombre real.
+fn apply_fallback_label(device: &mut ManagedDevice) {
+    if has_real_name(&device.name) {
+        return;
+    }
+    let kind = start_core::bt_device_kind(&device.icon, device.class, &device.uuids);
+    device.name = fallback_device_label(kind, &device.address);
 }
 
 /// Parsea la respuesta `a{oa{sa{sv}}}` de `GetManagedObjects` filtrando los
@@ -834,6 +874,8 @@ pub fn parse_managed_objects(body: &[u8]) -> io::Result<Vec<ManagedDevice>> {
                     })
                     .unwrap_or_default(),
             };
+            let mut device = device;
+            apply_fallback_label(&mut device);
             if is_visible_device(&device) {
                 devices.push(device);
             }
@@ -872,7 +914,36 @@ impl DbusClient {
         parse_managed_objects(&reply.body)
     }
 
+    /// Filtro de descubrimiento dual (BR/EDR + LE): sin él, algunos
+    /// firmwares escanean solo BLE y los mandos Classic HID no aparecen.
+    fn set_discovery_filter_auto(&mut self, adapter: &str) -> io::Result<()> {
+        let mut body = Vec::new();
+        append_u32(&mut body, 0); // longitud del dict (se parchea al final)
+        append_string(&mut body, "Transport");
+        append_variant(&mut body, "s", |b| append_string(b, "auto"));
+        let len = (body.len() - 4) as u32;
+        body[..4].copy_from_slice(&len.to_le_bytes());
+        let reply = self.call(
+            adapter,
+            ADAPTER,
+            "SetDiscoveryFilter",
+            BLUEZ_SERVICE,
+            "a{sv}",
+            &body,
+        )?;
+        if reply.kind != METHOD_RETURN {
+            return Err(io::Error::other(format!(
+                "BlueZ SetDiscoveryFilter failed: {}",
+                reply.error_name.unwrap_or_else(|| "unknown reply".into())
+            )));
+        }
+        Ok(())
+    }
+
     pub fn start_discovery(&mut self, adapter: &str) -> io::Result<()> {
+        // Best-effort: si el adaptador rechaza el filtro, el escaneo
+        // igualmente arranca con su modo dual por defecto.
+        let _ = self.set_discovery_filter_auto(adapter);
         self.call_no_body(adapter, ADAPTER, "StartDiscovery")
     }
 
@@ -1188,6 +1259,7 @@ pub fn parse_ctl_info(address: &str, out: &str) -> ManagedDevice {
         }
     }
     device.name = resolve_display_name(&reported_alias, &reported_name, address);
+    apply_fallback_label(&mut device);
     device
 }
 
@@ -1531,7 +1603,7 @@ mod tests {
         });
         dict_array_end(&mut body, props);
         dict_array_end(&mut body, ifaces);
-        // Dispositivo BLE anónimo sin emparejar: Name = su MAC. Debe filtrarse.
+        // Dispositivo de audio sin nombre (Name = su MAC): visible con etiqueta.
         align(&mut body, 8);
         append_string(&mut body, "/org/bluez/hci0/dev_11_22_33_44_55_66");
         let ifaces = dict_array_start(&mut body);
@@ -1567,18 +1639,59 @@ mod tests {
         prop(&mut body, "Paired", "b", |b| append_u32(b, 1));
         dict_array_end(&mut body, props);
         dict_array_end(&mut body, ifaces);
+        // Gamepad Classic HID aún sin nombre resuelto (solo Class): visible
+        // con etiqueta descriptiva, nunca filtrado como beacon BLE.
+        align(&mut body, 8);
+        append_string(&mut body, "/org/bluez/hci0/dev_33_44_55_66_77_88");
+        let ifaces = dict_array_start(&mut body);
+        align(&mut body, 8);
+        append_string(&mut body, "org.bluez.Device1");
+        let props = dict_array_start(&mut body);
+        prop(&mut body, "Address", "s", |b| {
+            append_string(b, "33:44:55:66:77:88")
+        });
+        prop(&mut body, "Name", "s", |b| {
+            append_string(b, "33:44:55:66:77:88")
+        });
+        prop(&mut body, "Class", "u", |b| append_u32(b, 0x0005_2508));
+        prop(&mut body, "Paired", "b", |b| append_u32(b, 0));
+        dict_array_end(&mut body, props);
+        dict_array_end(&mut body, ifaces);
+        // Beacon BLE anónimo sin clase/icono/UUIDs: sigue filtrado.
+        align(&mut body, 8);
+        append_string(&mut body, "/org/bluez/hci0/dev_44_55_66_77_88_99");
+        let ifaces = dict_array_start(&mut body);
+        align(&mut body, 8);
+        append_string(&mut body, "org.bluez.Device1");
+        let props = dict_array_start(&mut body);
+        prop(&mut body, "Address", "s", |b| {
+            append_string(b, "44:55:66:77:88:99")
+        });
+        prop(&mut body, "Name", "s", |b| {
+            append_string(b, "44:55:66:77:88:99")
+        });
+        dict_array_end(&mut body, props);
+        dict_array_end(&mut body, ifaces);
         dict_array_end(&mut body, outer);
 
         let devices = parse_managed_objects(&body).expect("fixture parses");
         assert_eq!(
             devices.len(),
-            2,
-            "adapter and unnamed unpaired device filtered out: {devices:?}"
+            4,
+            "adapter and unnamed beacon filtered out: {devices:?}"
         );
-        let paired_anon = &devices[1];
+        assert_eq!(
+            devices[1].name, "Bluetooth Audio (55:66)",
+            "unnamed audio device gets a descriptive label"
+        );
+        let paired_anon = &devices[2];
         assert_eq!(paired_anon.address, "22:33:44:55:66:77");
         assert_eq!(paired_anon.name, "22:33:44:55:66:77");
         assert!(paired_anon.paired);
+        assert_eq!(
+            devices[3].name, "Bluetooth Gamepad (77:88)",
+            "unnamed gamepad HID stays visible with a descriptive label"
+        );
         let dev = &devices[0];
         assert_eq!(dev.address, "AA:BB:CC:DD:EE:FF");
         assert_eq!(dev.name, "DualSense");
@@ -1648,6 +1761,21 @@ Device AA:BB:CC:DD:EE:FF (public)
         assert!(!is_visible_device(&named("aa-bb-cc-dd-ee-ff")));
         assert!(!is_visible_device(&named("")));
 
+        // Por tipo (aunque sin nombre): gamepad/teclado/audio siempre visibles.
+        let mut by_kind = named("33:44:55:66:77:88");
+        by_kind.address = "33:44:55:66:77:88".to_string();
+        by_kind.class = 0x0005_2508;
+        assert!(is_visible_device(&by_kind), "gamepad por Class sin nombre");
+        let mut by_kind = named("33:44:55:66:77:88");
+        by_kind.icon = "input-keyboard".to_string();
+        assert!(is_visible_device(&by_kind), "teclado por Icon sin nombre");
+        let mut by_kind = named("33:44:55:66:77:88");
+        by_kind.uuids = vec!["0000110b-0000-1000-8000-00805f9b34fb".to_string()];
+        assert!(
+            is_visible_device(&by_kind),
+            "audio por UUID A2DP sin nombre"
+        );
+
         let mut anon = named("11:22:33:44:55:66");
         anon.address = "11:22:33:44:55:66".to_string();
         assert!(!is_visible_device(&anon));
@@ -1676,6 +1804,13 @@ Device AA:BB:CC:DD:EE:FF (public)
             "Name: 8BitDo Pro 2\nAlias: AA:BB:CC:DD:EE:FF\nPaired: no\n",
         );
         assert_eq!(dev.name, "8BitDo Pro 2");
+        assert!(is_visible_device(&dev));
+        // Gamepad HID sin nombre resuelto: etiqueta descriptiva y visible.
+        let dev = parse_ctl_info(
+            "33:44:55:66:77:88",
+            "Name: 33:44:55:66:77:88\nClass: 0x00052508\nPaired: no\n",
+        );
+        assert_eq!(dev.name, "Bluetooth Gamepad (77:88)");
         assert!(is_visible_device(&dev));
         // …y un Name que es la propia MAC queda filtrado sin emparejar.
         let dev = parse_ctl_info("11:22:33:44:55:66", "Name: 11:22:33:44:55:66\nPaired: no\n");
