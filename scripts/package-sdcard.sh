@@ -236,6 +236,12 @@ export SYSTEM_PATH=$SYS
 export USERDATA_PATH=$SYS/userdata
 export LD_LIBRARY_PATH=$SYS/lib:/usr/lib:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH:-}
 
+# Instalación/actualización: si hay un paquete en la raíz, instálalo y
+# vuelve a ejecutar este mismo launch.sh ya sin zip (Start-UI --device).
+if [ -f "$SD/StartUI.zip" ]; then
+    exec "$SYSTEM_PATH/bin/start-ui" --install "$SD/StartUI.zip"
+fi
+
 exec "$SYSTEM_PATH/bin/start-ui" --device >>"$SD/logs/start-ui.log" 2>&1
 EOF
 chmod 0755 "$DIST/.system/h700/paks/MinUI.pak/launch.sh"

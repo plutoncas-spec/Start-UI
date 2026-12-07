@@ -478,7 +478,7 @@ fn ease(t: f32) -> f32 {
 }
 
 /// `start-ui --splash-text`: dibuja el mensaje temprano y espera (el
-/// bootstrap `dmenu.bin` lo mata cuando toca seguir).
+/// el llamador lo mata cuando toca seguir).
 pub fn run_splash_text_device(message: &str) -> Result<(), Box<dyn Error>> {
     let mut presenter = FbdevPresenter::open()?;
     let text = TextRenderer::embedded()?;
@@ -498,8 +498,9 @@ fn exec_or_err(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), Box<dyn E
 }
 
 /// `start-ui --install <zip>`: pantalla de instalación sobre fbdev,
-/// instalación completa y `exec` del sistema recién instalado (o del
-/// frontend stock si algo falla, tras mostrar el error 3 s).
+/// instalación completa y `exec` al `launch.sh` recién instalado (BaseOS
+/// lo vuelve a ejecutar al terminar este proceso; ante error se muestra
+/// 3 s y se intenta arrancar el sistema ya instalado).
 pub fn run_install_device(zip: &Path) -> Result<(), Box<dyn Error>> {
     let sdcard = zip
         .parent()
@@ -522,22 +523,16 @@ pub fn run_install_device(zip: &Path) -> Result<(), Box<dyn Error>> {
                 let shell = std::ffi::OsStr::new("/bin/sh");
                 return exec_or_err("/bin/sh", &[&shell, launch.as_os_str()]);
             }
-            let stock = crate::installer::stock_frontend();
-            if stock.is_file() {
-                return exec_or_err(stock.to_str().unwrap_or(""), &[]);
-            }
             Ok(())
         }
         Err(error) => {
             crate::installer::install_log(sdcard, &format!("install: ERROR {error}"));
             draw(&format!("Installation failed: {error}"), 0);
             std::thread::sleep(Duration::from_secs(3));
-            let stock = crate::installer::stock_frontend();
-            if stock.is_file() {
-                if let Some(program) = stock.to_str() {
-                    // No debería volver: si vuelve, propagamos el error.
-                    let _ = exec_or_err(program, &[]);
-                }
+            let launch = crate::installer::installed_launch_script(sdcard);
+            if launch.is_file() {
+                let shell = std::ffi::OsStr::new("/bin/sh");
+                let _ = exec_or_err("/bin/sh", &[&shell, launch.as_os_str()]);
             }
             Err(error.into())
         }

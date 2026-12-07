@@ -5,7 +5,6 @@
 //! porcentaje real por bytes, aplicación atómica sobre `.system/`
 //! preservando los datos del usuario, instalación del `bootlogo.bmp`
 //! en la partición `boot-resource` (con respaldo del stock), actualiza
-//! ción de `/mnt/mmc/dmenu.bin` si difiere, borrado del zip, `sync` y
 //! cesión del control al `launch.sh` recién instalado.
 
 use std::fs::{self, File, OpenOptions};
@@ -19,8 +18,6 @@ use std::os::unix::fs::PermissionsExt;
 const LOCK_DIR: &str = "/tmp/startui-install.lock";
 const STAGING_DIR: &str = ".system.new";
 const MANIFEST_FILE: &str = ".manifest";
-#[allow(dead_code)]
-const VENDOR_DMENU: &str = "/mnt/vendor/bin/dmenu.bin";
 const BOOT_MOUNT: &str = "/tmp/startui-boot-resource";
 /// Directorios de `.system/` que se reemplazan por completo según el
 /// manifiesto (el resto, p. ej. `userdata/`, jamás se toca).
@@ -193,7 +190,7 @@ fn sanitize_entry_name(name: &str) -> InstallResult<String> {
 
 /// Extrae el ZIP a `staging`, devolviendo el manifiesto de rutas dentro
 /// de `.system/` (sin el prefijo). Las entradas fuera de `.system/`
-/// (bootlogo.bmp, dmenu.bin, version.txt) van a la raíz del staging.
+/// (bootlogo.bmp, version.txt) van a la raíz del staging.
 /// `on_progress(done_bytes, total_bytes)` se invoca por trozos.
 fn extract_zip(
     zip_path: &Path,
@@ -598,27 +595,6 @@ fn install_bootlogo(sdcard: &Path, packaged: Option<&Path>) {
     );
 }
 
-// ---------------------------------------------------------------- dmenu.bin
-
-fn update_dmenu_binary(tf1: &Path, src: &Path) -> InstallResult<bool> {
-    if !src.is_file() || !tf1.is_dir() {
-        return Ok(false);
-    }
-    let new_bytes = fs::read(src).map_err(|e| e.to_string())?;
-    let dst = tf1.join("dmenu.bin");
-    if let Ok(current) = fs::read(&dst) {
-        if current == new_bytes {
-            return Ok(false);
-        }
-    }
-    atomic_write(&dst, &new_bytes)?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
-    }
-    Ok(true)
-}
-
 // -------------------------------------------------------------- orchestrator
 
 /// Ejecuta la instalación completa. `progress(fase, porcentaje)` se
@@ -628,24 +604,17 @@ pub fn run_install(
     sdcard: &Path,
     progress: &mut dyn FnMut(&str, u8),
 ) -> InstallResult<()> {
-    run_install_inner(
-        zip_path,
-        sdcard,
-        Path::new("/mnt/mmc"),
-        Path::new(LOCK_DIR),
-        progress,
-    )
+    run_install_inner(zip_path, sdcard, Path::new(LOCK_DIR), progress)
 }
 
 fn run_install_inner(
     zip_path: &Path,
     sdcard: &Path,
-    tf1: &Path,
     lock_dir: &Path,
     progress: &mut dyn FnMut(&str, u8),
 ) -> InstallResult<()> {
     let _lock = acquire_lock_at(lock_dir)?;
-    let result = run_install_locked(zip_path, sdcard, tf1, progress);
+    let result = run_install_locked(zip_path, sdcard, progress);
     if let Err(error) = &result {
         install_log(sdcard, &format!("install: ERROR {error}"));
     }
@@ -655,7 +624,6 @@ fn run_install_inner(
 fn run_install_locked(
     zip_path: &Path,
     sdcard: &Path,
-    tf1: &Path,
     progress: &mut dyn FnMut(&str, u8),
 ) -> InstallResult<()> {
     install_log(sdcard, &format!("install: start {}", zip_path.display()));
@@ -698,14 +666,6 @@ fn run_install_locked(
         packaged_logo.is_file().then_some(packaged_logo.as_path()),
     );
 
-    progress("Updating bootloader entry...", 99);
-    let packaged_dmenu = staging.join("dmenu.bin");
-    match update_dmenu_binary(tf1, &packaged_dmenu) {
-        Ok(true) => install_log(sdcard, "dmenu.bin: actualizado en TF1"),
-        Ok(false) => {}
-        Err(error) => install_log(sdcard, &format!("dmenu.bin: no actualizado: {error}")),
-    }
-
     let _ = fs::remove_dir_all(&staging);
     let _ = fs::remove_file(zip_path);
     let _ = Command::new("sync").status();
@@ -723,12 +683,6 @@ pub fn installed_launch_script(sdcard: &Path) -> PathBuf {
         .join("paks")
         .join("MinUI.pak")
         .join("launch.sh")
-}
-
-/// Ruta del frontend stock de respaldo (TF1 del firmware Anbernic).
-#[allow(dead_code)]
-pub fn stock_frontend() -> PathBuf {
-    PathBuf::from(VENDOR_DMENU)
 }
 
 #[cfg(test)]
@@ -811,10 +765,6 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, b"USER").unwrap();
         }
-        let tf1 = tmp.path().join("tf1");
-        fs::create_dir_all(&tf1).unwrap();
-        fs::write(tf1.join("dmenu.bin"), b"OLDMENU").unwrap();
-
         // Paquete de instalación (formato release).
         let zip_path = sdcard.join("StartUI.zip");
         write_stored_zip(
@@ -823,7 +773,6 @@ mod tests {
                 (".system/h700/bin/start-ui", b"NEWBIN"),
                 (".system/h700/cores/new.so", b"CORE"),
                 ("bootlogo.bmp", b"BMfake"),
-                ("dmenu.bin", b"NEWMENU"),
                 ("version.txt", b"9.9.9\n"),
             ],
         );
@@ -832,7 +781,6 @@ mod tests {
         run_install_inner(
             &zip_path,
             &sdcard,
-            &tf1,
             &tmp.path().join("install.lock.dir"),
             &mut |phase, pct| {
                 seen.push((phase.to_string(), pct));
@@ -865,11 +813,6 @@ mod tests {
                 "{rel} intacto"
             );
         }
-        assert_eq!(
-            fs::read(tf1.join("dmenu.bin")).unwrap(),
-            b"NEWMENU",
-            "dmenu.bin de TF1 actualizado"
-        );
         assert!(!zip_path.exists(), "zip borrado tras instalar");
         assert!(!sdcard.join(".system.new").exists(), "staging limpio");
         assert_eq!(seen.last().unwrap(), &("Complete".to_string(), 100));
@@ -939,7 +882,6 @@ mod tests {
         run_install_inner(
             &zip_path,
             &sdcard,
-            &tmp.path().join("tf1"),
             &tmp.path().join("install.lock.dir"),
             &mut |_, _| {},
         )

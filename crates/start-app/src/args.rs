@@ -40,7 +40,7 @@ pub enum Command {
     Version,
     /// Instalación/actualización en dispositivo desde un paquete ZIP.
     Install(PathBuf),
-    /// Pantalla estática de mensaje temprano (bootstrap dmenu.bin).
+    /// Pantalla estática de mensaje temprano.
     SplashText(String),
 }
 
