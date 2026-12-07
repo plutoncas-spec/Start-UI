@@ -6,6 +6,104 @@ use crate::theme;
 /// Lado de cada celda de la cuadrícula invisible del menú principal.
 pub const MENU_CELL_SIZE: i32 = 100;
 
+/// Fuente única de verdad de la geometría de las listas con franja
+/// selectora de todo el sistema (`Settings`, `Customize`, `Wi-Fi`,
+/// `Bluetooth`, `Date & Time` y su lista de ciudades, `About`, `Help` y
+/// los menús/subdirectorios in-game de `start-player`).
+///
+/// - Paso entre filas `ROW_STEP = 34` px; franja real `STRIP_HEIGHT = 28`
+///   px (separación limpia de 6 px entre franjas).
+/// - El rectángulo que recibe [`crate::render::draw_selection_strip`] es
+///   la base de la fila (`STRIP_BASE_HEIGHT = 24` px): la franja dibujada
+///   se expande 2 px arriba/abajo y 14 px a izquierda/derecha.
+/// - Columna centrada uniforme de 528 px (96..624 en 720×480), ensanchada
+///   simétricamente solo si el contenido no cabe, con 24 px mínimos de
+///   margen lateral.
+/// - El bloque de filas se centra en el área útil 56..424 px (centro 240).
+pub struct ListLayout;
+
+impl ListLayout {
+    /// Paso vertical entre filas de lista en todo el sistema.
+    pub const ROW_STEP: i32 = 34;
+    /// Altura real de la franja selectora dibujada.
+    pub const STRIP_HEIGHT: i32 = 28;
+    /// Separación limpia entre franjas consecutivas (34 − 28).
+    pub const STRIP_GAP: i32 = Self::ROW_STEP - Self::STRIP_HEIGHT;
+    /// Altura del rectángulo base que se pasa a `draw_selection_strip`
+    /// (la franja real se expande ±2 px hasta `STRIP_HEIGHT`).
+    pub const STRIP_BASE_HEIGHT: i32 = Self::STRIP_HEIGHT - 4;
+    /// Ancho base de la columna centrada de las listas de menú.
+    pub const COLUMN_WIDTH: i32 = 528;
+    /// Margen lateral mínimo al ensanchar la columna.
+    pub const COLUMN_MIN_MARGIN: i32 = 24;
+    /// Padding horizontal simétrico de la franja alrededor del texto.
+    pub const STRIP_TEXT_PAD_PX: i32 = 14;
+    /// Área útil vertical para centrar los bloques de filas.
+    pub const AREA_TOP_Y: i32 = 56;
+    pub const AREA_BOTTOM_Y: i32 = 424;
+    pub const AREA_HEIGHT: i32 = Self::AREA_BOTTOM_Y - Self::AREA_TOP_Y;
+
+    /// Bordes (izq, der) de la columna centrada para un contenido de
+    /// `needed` px: mínimo `COLUMN_WIDTH`, ensanchando hasta dejar solo
+    /// `COLUMN_MIN_MARGIN` px de margen por lado si el texto lo exige.
+    pub fn column_edges(screen_w: i32, needed: i32) -> (i32, i32) {
+        let max_w = (screen_w - 2 * Self::COLUMN_MIN_MARGIN).max(1);
+        let w = needed.max(Self::COLUMN_WIDTH).min(max_w);
+        ((screen_w - w) / 2, (screen_w + w) / 2)
+    }
+
+    /// Altura real ocupada por un bloque de `count` filas (franjas +
+    /// separaciones entre ellas).
+    pub fn block_height(count: usize) -> i32 {
+        if count == 0 {
+            0
+        } else {
+            (count as i32 - 1) * Self::ROW_STEP + Self::STRIP_HEIGHT
+        }
+    }
+
+    /// `y` (rectángulo base) de la primera fila de un bloque de `count`
+    /// filas centrado en el área útil 56..424.
+    pub fn block_base_top(count: usize) -> i32 {
+        Self::AREA_TOP_Y + ((Self::AREA_HEIGHT - Self::block_height(count)) / 2).max(0) + 2
+    }
+
+    /// Igual que [`Self::block_base_top`] centrando en `area` (el área de
+    /// contenido que reciben los módulos de `start-plugins`).
+    pub fn block_base_top_in(area: Rect, count: usize) -> i32 {
+        area.y + ((area.h - Self::block_height(count)) / 2).max(0) + 2
+    }
+
+    /// Rectángulo real de la franja para una fila cuyo rectángulo base
+    /// empieza en `base_top` (expande ±2 px en vertical, como
+    /// `draw_selection_strip`).
+    pub fn strip_rect(base_top: i32, left: i32, right: i32) -> Rect {
+        Rect::new(
+            left - Self::STRIP_TEXT_PAD_PX,
+            base_top - 2,
+            (right - left) + 2 * Self::STRIP_TEXT_PAD_PX,
+            Self::STRIP_HEIGHT,
+        )
+    }
+
+    /// Rectángulo base (el que recibe `draw_selection_strip`) de la fila
+    /// `index` de un bloque cuyo primer rectángulo base empieza en
+    /// `block_base`.
+    pub fn row_base_rect(block_base: i32, index: usize, left: i32, right: i32) -> Rect {
+        Rect::new(
+            left,
+            block_base + index as i32 * Self::ROW_STEP,
+            right - left,
+            Self::STRIP_BASE_HEIGHT,
+        )
+    }
+
+    /// Máximo de filas que caben en el área útil.
+    pub fn max_rows() -> usize {
+        (((Self::AREA_HEIGHT - Self::STRIP_HEIGHT) / Self::ROW_STEP) + 1).max(1) as usize
+    }
+}
+
 /// Static geometry for the current screen size.
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
@@ -87,9 +185,7 @@ impl Layout {
     /// `needed` px: mínimo 528 px, ensanchando hasta dejar solo 24 px de
     /// margen por lado si el texto largo lo exige.
     pub fn centered_column_edges(width: i32, needed: i32) -> (i32, i32) {
-        let max_w = (width - 48).max(1);
-        let w = needed.max(528).min(max_w);
-        ((width - w) / 2, (width + w) / 2)
+        ListLayout::column_edges(width, needed)
     }
 
     /// Y of the Systems list block, centred on the whole screen so the top
@@ -186,6 +282,44 @@ mod tests {
             label_y - layout.header.bottom(),
             grid_y - (label_y + 32),
             "the label must be centred in the gap above the grid"
+        );
+    }
+
+    #[test]
+    fn list_layout_is_the_single_shared_strip_geometry() {
+        assert_eq!(ListLayout::ROW_STEP, 34);
+        assert_eq!(ListLayout::STRIP_HEIGHT, 28);
+        assert_eq!(ListLayout::STRIP_GAP, 6);
+        assert_eq!(ListLayout::STRIP_BASE_HEIGHT, 24);
+        assert_eq!(ListLayout::COLUMN_WIDTH, 528);
+        assert_eq!(ListLayout::STRIP_TEXT_PAD_PX, 14);
+        assert_eq!(ListLayout::AREA_TOP_Y, 56);
+        assert_eq!(ListLayout::AREA_BOTTOM_Y, 424);
+        assert_eq!(ListLayout::AREA_HEIGHT, 368);
+        assert_eq!(ListLayout::column_edges(720, 200), (96, 624));
+        assert_eq!(ListLayout::column_edges(720, 660), (30, 690));
+        assert_eq!(ListLayout::column_edges(720, 5000), (24, 696));
+        assert_eq!(ListLayout::block_height(0), 0);
+        assert_eq!(ListLayout::block_height(1), 28);
+        assert_eq!(ListLayout::block_height(2), 62);
+        assert_eq!(ListLayout::block_height(11), 368);
+        assert_eq!(ListLayout::block_base_top(1), 228);
+        assert_eq!(ListLayout::block_base_top(11), 58);
+        assert_eq!(ListLayout::max_rows(), 11);
+        let first = ListLayout::strip_rect(ListLayout::block_base_top(2), 96, 624);
+        let second = ListLayout::strip_rect(
+            ListLayout::block_base_top(2) + ListLayout::ROW_STEP,
+            96,
+            624,
+        );
+        assert_eq!(first.h, ListLayout::STRIP_HEIGHT);
+        assert_eq!(second.y - first.bottom(), ListLayout::STRIP_GAP);
+        assert_eq!(
+            (first.x, first.right()),
+            (
+                96 - ListLayout::STRIP_TEXT_PAD_PX,
+                624 + ListLayout::STRIP_TEXT_PAD_PX
+            )
         );
     }
 

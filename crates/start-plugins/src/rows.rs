@@ -3,12 +3,14 @@
 use std::fmt::{self, Write};
 
 use start_gfx::{Color, Framebuffer, Rect, TextRenderer, TextStyle};
+use start_ui::layout::ListLayout;
 use start_ui::render::centered_text_y;
 use start_ui::render::draw_adjustable_value as render_adjustable_value;
 use start_ui::theme;
 
-/// One 16 px line plus comfortable breathing room.
-pub const ROW_HEIGHT: i32 = 28;
+/// Paso vertical de fila compartido por todo el sistema
+/// (`ListLayout::ROW_STEP`, 34 px); la franja real mide 28 px.
+pub const ROW_HEIGHT: i32 = ListLayout::ROW_STEP;
 
 pub struct StackBuf<const N: usize> {
     buf: [u8; N],
@@ -45,9 +47,11 @@ impl<const N: usize> Write for StackBuf<N> {
     }
 }
 
-/// Vertical origin of a centred block of `count` rows.
+/// Vertical origin (top del rectángulo base de la franja de la primera
+/// fila) de un bloque de `count` filas centrado en `area`, con la
+/// geometría única `ListLayout`.
 pub fn block_y(area: Rect, count: usize) -> i32 {
-    area.y + (area.h - count as i32 * ROW_HEIGHT).max(0) / 2
+    ListLayout::block_base_top_in(area, count)
 }
 
 /// A crisp 16 px label on the left, using the global focus/active colour rule.
@@ -62,9 +66,9 @@ pub fn draw_label(
 ) {
     let max_label = (area.w / 2 - 16).max(0);
     let color = theme::focus_color(selected, active);
-    // Etiqueta centrada por su tinta real en la fila (misma geometría que
-    // la franja selectora de Settings: centro en `y + ROW_HEIGHT / 2`).
-    let row_rect = Rect::new(area.x, y, area.w, ROW_HEIGHT);
+    // Etiqueta centrada por su tinta real en la franja real (28 px sobre
+    // el paso compartido de 34 px), igual que en el resto de listas.
+    let row_rect = ListLayout::strip_rect(y, area.x, area.right());
     let label_y = centered_text_y(text, TextStyle::Body, label, row_rect);
     if selected {
         text.draw_truncated_selected(
@@ -101,8 +105,8 @@ pub fn draw_value(
 ) {
     let right = area.right() - 8;
     let max_value = (area.w / 2).max(80);
-    // Valor centrado por su tinta real en la fila.
-    let row_rect = Rect::new(area.x, y, area.w, ROW_HEIGHT);
+    // Valor centrado por su tinta real en la franja real.
+    let row_rect = ListLayout::strip_rect(y, area.x, area.right());
     let value_y = centered_text_y(text, TextStyle::Body, value, row_rect);
     if text.measure(TextStyle::Body, value) <= max_value {
         let x = right - text.measure(TextStyle::Body, value);
@@ -145,8 +149,8 @@ pub fn draw_adjustable_value(
     color: Color,
     selected: bool,
 ) {
-    // Valor centrado por su tinta real en la fila.
-    let row_rect = Rect::new(area.x, y, area.w, ROW_HEIGHT);
+    // Valor centrado por su tinta real en la franja real.
+    let row_rect = ListLayout::strip_rect(y, area.x, area.right());
     let value_y = centered_text_y(text, TextStyle::Body, value, row_rect);
     render_adjustable_value(
         fb,

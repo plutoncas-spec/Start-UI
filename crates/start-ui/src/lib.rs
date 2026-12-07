@@ -13,7 +13,7 @@ pub use backdrop::{
     decode_scaled_png, find_cover, log_cover_present, log_cover_telemetry, Backdrops, CoverCache,
     CoverImage, CoverTelemetry,
 };
-pub use layout::Layout;
+pub use layout::{Layout, ListLayout};
 pub use render::{
     draw_adjustable_value, draw_list_cursor, draw_osd, draw_splash_screen, render, render_in_game,
     render_overlays, render_power_screen, render_shell, render_splash_base, splash_text_renderer,

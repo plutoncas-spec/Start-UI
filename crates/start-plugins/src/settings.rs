@@ -2,6 +2,7 @@ use std::fmt::Write;
 
 use start_core::{Action, Effect, Route};
 use start_gfx::{Framebuffer, Rect, TextRenderer};
+use start_ui::layout::ListLayout;
 use start_ui::theme;
 
 use crate::registry::{Module, ModuleCtx};
@@ -33,8 +34,7 @@ const DATE_TIME: usize = 7;
 /// Y del bloque completo centrado en `area` (paso vertical uniforme entre
 /// las ocho filas, sin huecos entre grupos).
 fn settings_top(area: Rect) -> i32 {
-    let total = SETTINGS_ITEMS as i32 * ROW_HEIGHT;
-    area.y + (area.h - total).max(0) / 2
+    ListLayout::block_base_top_in(area, SETTINGS_ITEMS)
 }
 
 /// Interactive settings only. Diagnostics moved to the full-screen ABOUT view.
@@ -172,7 +172,7 @@ impl Module for SettingsModule {
             if selected {
                 start_ui::render::draw_selection_strip(
                     fb,
-                    Rect::new(area.x, y + 2, area.w - 8, ROW_HEIGHT - 4),
+                    Rect::new(area.x, y, area.w, ListLayout::STRIP_BASE_HEIGHT),
                 );
             }
             // Sin morado en ninguna fila: foco blanco, resto gris neutro.
@@ -537,5 +537,65 @@ mod tests {
             module.handle(Action::Start, &ctx(&state, &catalog, &paths)),
             Effect::None
         );
+    }
+
+    #[test]
+    fn settings_strip_uses_the_shared_list_layout_geometry() {
+        let cfg = Config::default();
+        let paths = cfg.resolved();
+        let catalog = Catalog::default();
+        let state = AppState::new(PlatformSnapshot::mock());
+        // Misma área que entrega `content_area` en producción.
+        let area = Rect::new(
+            96,
+            ListLayout::AREA_TOP_Y,
+            ListLayout::COLUMN_WIDTH,
+            ListLayout::AREA_HEIGHT,
+        );
+        let text = TextRenderer::embedded().unwrap();
+        let strip_color = Color::rgb(69, 71, 74).0;
+        let bounds = |fb: &Framebuffer| -> (i32, i32, i32, i32) {
+            let (mut xmin, mut xmax, mut ymin, mut ymax) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+            for y in 0..fb.height() as i32 {
+                for x in 0..fb.width() as i32 {
+                    if fb.pixels()[(y * 720 + x) as usize] == strip_color {
+                        xmin = xmin.min(x);
+                        xmax = xmax.max(x);
+                        ymin = ymin.min(y);
+                        ymax = ymax.max(y);
+                    }
+                }
+            }
+            (xmin, xmax, ymin, ymax)
+        };
+        let render_sel = |sel: usize| {
+            let mut module = SettingsModule::new();
+            module.sel = sel;
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            module.draw(&ctx(&state, &catalog, &paths), &mut fb, &text, area);
+            fb
+        };
+        let b0 = bounds(&render_sel(0));
+        let b1 = bounds(&render_sel(1));
+        assert_eq!(
+            (b0.2 + b0.3) / 2 + ListLayout::ROW_STEP,
+            (b1.2 + b1.3) / 2,
+            "Settings rows must pitch by the shared ROW_STEP"
+        );
+        assert_eq!(
+            b0.3 - b0.2,
+            b1.3 - b1.2,
+            "strip height must not change per row"
+        );
+        assert_eq!(
+            (b0.0, b0.1),
+            (
+                area.x - ListLayout::STRIP_TEXT_PAD_PX,
+                area.right() + ListLayout::STRIP_TEXT_PAD_PX - 1
+            ),
+            "Settings strip must span the shared column plus 14 px pads"
+        );
+        assert_eq!(ROW_HEIGHT, ListLayout::ROW_STEP);
     }
 }

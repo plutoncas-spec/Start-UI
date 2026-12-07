@@ -19,7 +19,7 @@ use start_launcher::{resolve, LaunchPlan};
 use start_platform::Hal;
 use start_plugins::{AboutModule, ModuleCtx, Registry, SettingsModule};
 use start_ui::backdrop::list_general_backgrounds;
-use start_ui::{theme, Backdrops, CoverCache, Layout, POWER_ITEMS};
+use start_ui::{Backdrops, CoverCache, Layout, ListLayout, POWER_ITEMS};
 
 /// A launch ready to be dispatched by the backend.
 /// The desktop backend spawns external plans itself; the device backend runs
@@ -450,13 +450,14 @@ impl Session {
 
     pub fn content_area(&self) -> Rect {
         // Columna centrada uniforme de las listas de menú (528 px en
-        // 720×480: x=96..624), igual que `Layout.menu_list` del render.
+        // 720×480: x=96..624) y área vertical útil compartida 56..424 de
+        // `ListLayout`, igual que el resto de listas del sistema.
         let column = self.layout.menu_list;
         Rect::new(
             column.x,
-            self.layout.header.h + theme::PAD,
+            ListLayout::AREA_TOP_Y,
             column.w,
-            (self.layout.footer.y - self.layout.header.h - theme::PAD * 2).max(1),
+            ListLayout::AREA_HEIGHT,
         )
     }
 
