@@ -3849,9 +3849,9 @@ pub(crate) fn draw_chamfered_panel(
 
 const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
 const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
-/// Tinte oscuro sobre el fondo desenfocado: alfa 128 (16 puntos menos que
-/// el anterior 144, más cristalino) + velo claro blanco 38.
-const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 128];
+/// Tinte oscuro sobre el fondo desenfocado: alfa 98 (30 puntos menos que
+/// el anterior 128: el fondo atraviesa claramente el cristal) + velo claro 38.
+const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 98];
 const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
 const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
@@ -6448,8 +6448,8 @@ fn draw_all_games_screen(
 /// (radio 14) deja 22 px de aire por lado alrededor del icono a 2× (48 px).
 const MENU_CARD_SIZE_PX: i32 = 92;
 /// Tinte más oscuro para las tarjetas no seleccionadas del menú (misma
-/// reducción de alfa que el tinte base: 189 → 173).
-const MENU_CARD_DIM_TINT_RGBA: [u8; 4] = [0, 0, 0, 173];
+/// reducción de alfa que el tinte base: 173 → 143).
+const MENU_CARD_DIM_TINT_RGBA: [u8; 4] = [0, 0, 0, 143];
 
 /// Full-screen main menu: a 4x2 grid of 100 px cells, each holding a 92 px
 /// frosted-glass card (same style as the game cards, with its cached drop
@@ -7834,8 +7834,8 @@ mod tests {
 
         // El interior conserva exactamente el frosted glass, sin el anillo:
         // la fila superior interior no se aclara con el contorno exterior.
-        assert_eq!(px(180, 20), Color::rgb(55, 55, 55).0);
-        assert_eq!(px(180, 42), Color::rgb(55, 55, 55).0);
+        assert_eq!(px(180, 20), Color::rgb(59, 59, 59).0);
+        assert_eq!(px(180, 42), Color::rgb(59, 59, 59).0);
     }
 
     #[test]
@@ -8959,7 +8959,7 @@ mod tests {
         let panel_pixel = osd.pixels()[(panel_y * 720 + panel_x) as usize];
         assert_eq!(
             panel_pixel,
-            Color::rgb(146, 146, 146).0,
+            Color::rgb(172, 172, 172).0,
             "the floating OSD rectangle must use the exact card frosted tint"
         );
 

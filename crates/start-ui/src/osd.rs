@@ -238,10 +238,10 @@ fn osd_icon(kind: OsdKind) -> &'static RgbaIcon {
     match kind {
         OsdKind::Volume => VOLUME
             .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/volume.png"))),
-        // Brillo y temperatura comparten el icono de pantalla disponible en
-        // la ruta unificada (`moon.png`); no hay un `sun`/`temp` separado.
+        // Brillo usa su icono real (`brillo.png`); temperatura comparte el
+        // icono de pantalla disponible en la ruta unificada (`moon.png`).
         OsdKind::Brightness => BRIGHTNESS
-            .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/moon.png"))),
+            .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/brillo.png"))),
         OsdKind::ColorTemperature => {
             TEMP.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/moon.png")))
         }
