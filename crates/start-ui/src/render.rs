@@ -3448,7 +3448,7 @@ fn draw_customize_screen(
 ///  3. bilinear smooth upscale; compone `tint_rgba`; dibuja detrás la sombra
 ///     difuminada SDF cacheada, recorta con la cobertura SDF suavizada
 ///     `CARD_CORNER_RADIUS_PX` y remata con el anillo cristalino blanco
-///     translúcido exterior (2 px, alfa como el de las portadas).
+///     translúcido exterior (2 px, alfa máxima 72).
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
@@ -3584,7 +3584,9 @@ pub(crate) fn draw_chamfered_panel(
 
 const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
 const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
-const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 160];
+/// Tinte oscuro sobre el fondo desenfocado: alfa 144 (un poco más
+/// cristalino/transparente que el anterior 160) + velo claro blanco 38.
+const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 144];
 const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
 const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
@@ -3697,8 +3699,10 @@ fn draw_card_drop_shadow(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
 
 /// Ancho del anillo cristalino exterior de las tarjetas frosted, en px:
 /// se extiende 2 px fuera del borde redondeado, como el anillo de las
-/// portadas (`cover_ring`), con su misma alfa máxima translúcida.
+/// portadas (`cover_ring`), con alfa máxima translúcida ligeramente
+/// superior (+10) para un vidrio un poco más cristalino y luminoso.
 const CARD_RING_WIDTH_PX: f32 = 2.0;
+const CARD_RING_MAX_ALPHA: u16 = crate::backdrop::COVER_RING_MAX_ALPHA + 10;
 const CARD_RING_CACHE_CAPACITY: usize = 8;
 
 thread_local! {
@@ -3743,8 +3747,7 @@ fn draw_card_crystalline_ring(canvas: &mut Framebuffer, rect: Rect, radius: f32)
                     rgba[idx] = 255;
                     rgba[idx + 1] = 255;
                     rgba[idx + 2] = 255;
-                    rgba[idx + 3] =
-                        (ring * crate::backdrop::COVER_RING_MAX_ALPHA as f32).round() as u8;
+                    rgba[idx + 3] = (ring * CARD_RING_MAX_ALPHA as f32).round() as u8;
                 }
             }
             let texture = crate::backdrop::CoverImage {
@@ -6033,8 +6036,9 @@ fn draw_all_games_screen(
 /// de `MENU_CELL_SIZE` px con separación simétrica. Con 92 px la tarjeta
 /// (radio 14) deja 22 px de aire por lado alrededor del icono a 2× (48 px).
 const MENU_CARD_SIZE_PX: i32 = 92;
-/// Tinte más oscuro para las tarjetas no seleccionadas del menú.
-const MENU_CARD_DIM_TINT_RGBA: [u8; 4] = [0, 0, 0, 205];
+/// Tinte más oscuro para las tarjetas no seleccionadas del menú (misma
+/// reducción de alfa que el tinte base: 205 → 189).
+const MENU_CARD_DIM_TINT_RGBA: [u8; 4] = [0, 0, 0, 189];
 
 /// Full-screen main menu: a 4x2 grid of 100 px cells, each holding a 92 px
 /// frosted-glass card (same style as the game cards, with its cached drop
@@ -7216,9 +7220,10 @@ mod tests {
         let layout = Layout::new(720, 480);
         let backdrops = Backdrops::none();
 
-        // Interior frosted sobre fondo negro: tinte [0,0,0,160] + velo claro
-        // blanco 38 sobre negros -> gris 38 exacto, como en el test de
-        // tarjeta con fondo 40 (allí 51). Sirve para localizar las tarjetas.
+        // Interior frosted sobre fondo negro: tinte [0,0,0,144] + velo claro
+        // blanco 38 sobre negros -> gris 38 exacto (el tinte oscuro no resta
+        // sobre negro), como en el test de tarjeta con fondo 40 (52). Sirve
+        // para localizar las tarjetas.
         let interior = Color::rgb(38, 38, 38).0;
         let card = game_meta_card_rect(&layout);
         let render_with = |cover: Option<&CoverImage>| {
@@ -7385,7 +7390,7 @@ mod tests {
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
         // Anillo cristalino: las dos filas justo fuera del borde superior
-        // quedan aclaradas por el blanco translúcido (alfa ≤ 62) por
+        // quedan aclaradas por el blanco translúcido (alfa ≤ 72) por
         // encima de la sombra, y la tercera fila ya solo tiene la sombra
         // difuminada oscureciendo el fondo.
         assert!(
@@ -7409,8 +7414,8 @@ mod tests {
 
         // El interior conserva exactamente el frosted glass, sin el anillo:
         // la fila superior interior no se aclara con el contorno exterior.
-        assert_eq!(px(180, 20), Color::rgb(51, 51, 51).0);
-        assert_eq!(px(180, 42), Color::rgb(51, 51, 51).0);
+        assert_eq!(px(180, 20), Color::rgb(52, 52, 52).0);
+        assert_eq!(px(180, 42), Color::rgb(52, 52, 52).0);
     }
 
     #[test]
@@ -8331,19 +8336,19 @@ mod tests {
         let panel_pixel = osd.pixels()[(panel_y * 720 + panel_x) as usize];
         assert_eq!(
             panel_pixel,
-            Color::rgb(119, 119, 119).0,
+            Color::rgb(132, 132, 132).0,
             "the floating OSD rectangle must use the exact card frosted tint"
         );
 
         // Anillo cristalino: justo sobre el borde superior el blanco
-        // translúcido (alfa 62) se compone sobre la sombra (34 -> 88).
+        // translúcido (alfa 72) se compone sobre la sombra (34 -> 96).
         let mut ring_fb = Framebuffer::new(720, 480);
         ring_fb.clear(Color::rgb(40, 40, 40));
         draw_osd(&mut ring_fb, &layout, OsdKind::Volume, 100);
         let center_x = rect.x + rect.w / 2;
         assert_eq!(
             ring_fb.pixels()[((rect.y - 1) * 720 + center_x) as usize],
-            Color::rgb(88, 88, 88).0,
+            Color::rgb(96, 96, 96).0,
             "the crystalline ring sits just above the panel edge"
         );
         assert!(
