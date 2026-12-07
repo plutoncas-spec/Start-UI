@@ -797,6 +797,12 @@ pub struct AppState {
     /// Marquee genérico de listas: (ruta, selección, subselección) + inicio.
     pub marquee_key: Option<(Route, usize, usize)>,
     pub marquee_started: Option<Instant>,
+    /// ¿El juego seleccionado tiene partidas guardadas? Se calcula al
+    /// cambiar de selección (nunca en el bucle de dibujo) y se invalida al
+    /// volver de una partida.
+    pub selected_has_saves: bool,
+    /// Clave (tag, ROM) contra la que se calculó `selected_has_saves`.
+    pub saves_cache_key: Option<(String, PathBuf)>,
     /// Pantalla de apagado: `Some(selected)` while the modal is visible.
     /// Navigation is deliberately untouched so Back returns exactly where it was.
     pub power_modal: Option<usize>,
@@ -860,6 +866,8 @@ impl AppState {
             marquee_key: None,
             marquee_started: None,
             power_modal: None,
+            selected_has_saves: false,
+            saves_cache_key: None,
         }
     }
 

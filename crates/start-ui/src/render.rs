@@ -2178,6 +2178,11 @@ fn unfavorite_rgba() -> &'static start_gfx::RgbaIcon {
         .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/unfavorite.png")))
 }
 #[allow(dead_code)]
+fn floppy_rgba() -> &'static start_gfx::RgbaIcon {
+    static FLOPPY_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+    FLOPPY_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/disk.png")))
+}
+
 fn platform_rgba() -> &'static start_gfx::RgbaIcon {
     PLATFORM_RGBA
         .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/joystick.png")))
@@ -4225,18 +4230,6 @@ fn draw_game_meta_row(
     );
 }
 
-/// Nombre largo del sistema para la tarjeta de metadatos: el `name` de la
-/// colección limpio de su código entre paréntesis, o el tag si la colección
-/// no lo conoce.
-fn system_display_name<'a>(catalog: &'a Catalog, tag: &'a str) -> &'a str {
-    catalog
-        .systems
-        .iter()
-        .find(|system| system.tag == tag)
-        .map(|system| start_core::clean_system_name(&system.name))
-        .unwrap_or(tag)
-}
-
 /// Recorte con `...` para caber en `max_w` sin desbordar la nota: si cabe
 /// entero se devuelve tal cual (vía `buf`); si no, el prefijo más largo
 /// (por caracteres) que + `...` sigue dentro del ancho.
@@ -4270,6 +4263,12 @@ fn ellipsis_truncate<'a>(
     buf.as_str()
 }
 
+/// X fija del disquete de guardado: borde derecho interior de la tarjeta
+/// menos 20 px de margen y el propio icono de 24 px. Invariable.
+fn metadata_floppy_x(card: &Rect) -> i32 {
+    card.x + card.w - 20 - GAME_META_ICON_SIZE_PX
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_game_metadata_card(
     fb: &mut Framebuffer,
@@ -4279,6 +4278,7 @@ fn draw_game_metadata_card(
     platform: &str,
     play_seconds: u64,
     core_label: &str,
+    has_saves: bool,
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
@@ -4294,7 +4294,7 @@ fn draw_game_metadata_card(
     let (fav_icon, fav_label) = if favorite {
         (favorite_rgba(), "Favorite")
     } else {
-        (unfavorite_rgba(), "SELECT + Y")
+        (unfavorite_rgba(), "Add")
     };
     draw_game_meta_row(
         fb,
@@ -4311,8 +4311,7 @@ fn draw_game_metadata_card(
     y += row_h + GAME_META_ROW_GAP;
 
     let mut platform_buf = [0u8; 64];
-    let clean_platform = start_core::clean_system_name(platform);
-    let platform_upper = uppercase_ascii(clean_platform, &mut platform_buf);
+    let platform_upper = uppercase_ascii(platform, &mut platform_buf);
     let platform_text_max_w = (max_w - GAME_META_ICON_SIZE_PX - GAME_META_ICON_GAP).max(0);
     let mut platform_trimmed = StackBuf::<96>::new();
     let platform_label = ellipsis_truncate(
@@ -4321,6 +4320,7 @@ fn draw_game_metadata_card(
         platform_text_max_w,
         &mut platform_trimmed,
     );
+    let platform_row_y = y;
     draw_game_meta_row(
         fb,
         text,
@@ -4333,6 +4333,18 @@ fn draw_game_metadata_card(
         now,
         marquee_started,
     );
+    if has_saves {
+        // Disquete fijo a la derecha (sin número ni contorno): su x no
+        // depende de la longitud del tag (`PS`/`GBA`/`NEOGEO` da igual).
+        let fy = platform_row_y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
+        draw_rgba_icon(
+            fb,
+            metadata_floppy_x(&rect),
+            fy,
+            floppy_rgba(),
+            theme::SELECTED,
+        );
+    }
     y += row_h + GAME_META_ROW_GAP;
 
     let played = start_core::format_play_seconds(play_seconds);
@@ -4475,9 +4487,10 @@ fn draw_favorites_screen(
             text,
             card,
             true,
-            system_display_name(catalog, &game.system_tag),
+            &game.system_tag,
             play_seconds,
             core_label,
+            state.selected_has_saves,
             now,
             state.marquee_started,
         );
@@ -4534,9 +4547,10 @@ fn draw_recent_screen(
             text,
             card,
             favorite,
-            system_display_name(catalog, &game.system_tag),
+            &game.system_tag,
             play_seconds,
             core_label,
+            state.selected_has_saves,
             now,
             state.marquee_started,
         );
@@ -5730,9 +5744,10 @@ fn draw_games_screen(
             text,
             card,
             favorite,
-            start_core::clean_system_name(&system.name),
+            &system.tag,
             play_seconds,
             core_label,
+            state.selected_has_saves,
             now,
             state.marquee_started,
         );
@@ -5798,9 +5813,10 @@ fn draw_all_games_screen(
             text,
             card,
             favorite,
-            start_core::clean_system_name(&system.name),
+            &system.tag,
             play_seconds,
             core_label,
+            state.selected_has_saves,
             now,
             state.marquee_started,
         );
@@ -7234,6 +7250,7 @@ mod tests {
             "Una Plataforma Extremadamente Larga Para Probar",
             3661,
             "UnCorePersonalizadoExtremadamenteLargo",
+            false,
             Instant::now(),
             None,
         );
@@ -7261,7 +7278,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_card_shows_the_clean_long_system_name_with_ellipsis() {
+    fn metadata_card_shows_the_short_tag_and_ellipsizes_long_names() {
         let text = TextRenderer::embedded().unwrap();
         let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
         let now = Instant::now();
@@ -7269,17 +7286,17 @@ mod tests {
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
             draw_game_metadata_card(
-                &mut fb, &text, rect, false, platform, 3661, "Auto", now, None,
+                &mut fb, &text, rect, false, platform, 3661, "Auto", false, now, None,
             );
             fb
         };
-        // El nombre con código entre paréntesis se limpia a "Game Boy Advance".
-        let with_code = render_platform("Game Boy Advance (GBA)");
-        let clean = render_platform("Game Boy Advance");
+        // La fila del joystick muestra el tag corto, normalizado a mayúsculas.
+        let upper = render_platform("GBA");
+        let lower = render_platform("gBa");
         assert_eq!(
-            with_code.pixels(),
-            clean.pixels(),
-            "platform row must show the clean long name, without the (GBA) code"
+            upper.pixels(),
+            lower.pixels(),
+            "platform row shows the short tag uppercased"
         );
 
         // Un nombre excepcionalmente largo se recorta con ... y nunca
@@ -7317,9 +7334,56 @@ mod tests {
         );
         let mut small_buf = StackBuf::<96>::new();
         assert_eq!(
-            ellipsis_truncate(&text, "GAME BOY ADVANCE", text_max_w, &mut small_buf),
-            "GAME BOY ADVANCE",
+            ellipsis_truncate(&text, "GBA", text_max_w, &mut small_buf),
+            "GBA",
             "short names are kept whole"
+        );
+    }
+
+    #[test]
+    fn metadata_card_floppy_icon_sits_at_a_fixed_x_with_saves() {
+        let text = TextRenderer::embedded().unwrap();
+        let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
+        let now = Instant::now();
+        let render = |platform: &str, has_saves: bool| {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            draw_game_metadata_card(
+                &mut fb, &text, rect, false, platform, 60, "Auto", has_saves, now, None,
+            );
+            fb
+        };
+        // Fila de plataforma: segunda fila del bloque centrado.
+        let row_h = 32;
+        let total_rows_h = 4 * row_h + 3 * GAME_META_ROW_GAP;
+        let platform_y = rect.y + (rect.h - total_rows_h).max(0) / 2 + row_h + GAME_META_ROW_GAP;
+        let first_white_x = |fb: &Framebuffer, x_from: i32| -> Option<i32> {
+            (platform_y..platform_y + row_h).find_map(|y| {
+                (x_from..rect.right()).find_map(|x| {
+                    (fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0).then_some(x)
+                })
+            })
+        };
+        let expected_x = metadata_floppy_x(&rect);
+        assert_eq!(expected_x, rect.x + rect.w - 20 - GAME_META_ICON_SIZE_PX);
+        // El arte de disk.png empieza en la columna 3 de su caja 24×24.
+        let ink_dx = 3;
+        for platform in ["PS", "NEOGEO"] {
+            let fb = render(platform, true);
+            let found = first_white_x(&fb, rect.x + 250)
+                .unwrap_or_else(|| panic!("floppy must be drawn for {platform}"));
+            assert_eq!(
+                found,
+                expected_x + ink_dx,
+                "floppy ink starts at the fixed x for tag {platform}"
+            );
+        }
+        // Sin guardados no hay disquete en esa columna.
+        let fb = render("PS", false);
+        assert_eq!(
+            first_white_x(&fb, rect.x + 250),
+            None,
+            "no floppy icon without saves"
         );
     }
 

@@ -11,6 +11,7 @@ pub mod osd;
 pub mod persist;
 pub mod power;
 pub mod resume;
+pub mod saves;
 pub mod settings;
 pub mod state;
 pub mod status;
@@ -27,6 +28,7 @@ pub use power::{
     move_selection, PowerChoice, POWER_HOLD, POWER_OFF_COUNTDOWN_SECS, POWER_RELEASE_GUARD,
 };
 pub use resume::{clear_resume, has_resume, resume_state_path};
+pub use saves::game_has_saves;
 pub use settings::{
     auto_power_off_label, auto_power_off_step, clock_with_timezone, days_in_month, leap_year,
     local_parts, posix_tz, utc_minutes, BatteryPercentage, ClockAdjustment, ClockSettings,

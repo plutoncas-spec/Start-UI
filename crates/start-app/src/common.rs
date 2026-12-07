@@ -1139,8 +1139,45 @@ impl Session {
         self.state.dirty = true;
     }
 
+    /// Clave del juego seleccionado ahora mismo (tag, ROM) en las rutas
+    /// con tarjeta de metadatos; `None` fuera de ellas.
+    fn current_selection_key(&self) -> Option<(String, PathBuf)> {
+        let state = &self.state;
+        match state.route {
+            Route::Games => {
+                let system = self.catalog.system(state.system_sel)?;
+                let game = self.catalog.games(state.system_sel).get(state.game_sel)?;
+                Some((system.tag.clone(), game.path.clone()))
+            }
+            Route::AllGames => {
+                let (system, game) = self.catalog.all_game(state.allgame_sel)?;
+                Some((system.tag.clone(), game.path.clone()))
+            }
+            Route::Favorites => state
+                .favorite_games
+                .get(state.favorite_sel)
+                .map(|game| (game.system_tag.clone(), game.rom_path.clone())),
+            Route::RecentGames => state
+                .recent_games
+                .get(state.recent_sel)
+                .map(|game| (game.system_tag.clone(), game.rom_path.clone())),
+            _ => None,
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) {
         self.state.tick(now);
+        // Partidas guardadas: detección ligera SOLO al cambiar de juego
+        // seleccionado (una lectura de directorio cacheada, jamás por frame).
+        {
+            let key = self.current_selection_key();
+            if key != self.state.saves_cache_key {
+                self.state.selected_has_saves = key.as_ref().is_some_and(|(tag, path)| {
+                    start_core::game_has_saves(&self.paths.sdcard, tag, path)
+                });
+                self.state.saves_cache_key = key;
+            }
+        }
         // Despertar al llegar una portada: sin esto, si el trabajador termina
         // entre pulsaciones, la imagen no se repintaba hasta la siguiente
         // entrada (o el siguiente cambio de estado) y se percibía retraso.
@@ -1548,6 +1585,8 @@ impl Session {
     pub fn finish_launch_session(&mut self, now: Instant) {
         self.repeat.clear();
         self.finish_active_launch(now);
+        // Al volver de la partida puede haber guardados nuevos: recalcular.
+        self.state.saves_cache_key = None;
         self.state.dirty = true;
     }
 
