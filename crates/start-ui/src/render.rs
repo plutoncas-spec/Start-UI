@@ -1719,14 +1719,11 @@ const KEY_BADGE: [&str; 12] = [
     "....####....",
 ];
 
-/// Todas las cabeceras usan el mismo tamaño/estilo que Games, salvo
-/// `Customize`, que usa el 2×/16 px pedido para esta sección.
-fn header_styles(state: &AppState) -> (TextStyle, TextStyle) {
-    if state.route == Route::Customize {
-        (TextStyle::Body, TextStyle::Body)
-    } else {
-        (TextStyle::Title, TextStyle::Body)
-    }
+/// Todas las cabeceras usan el mismo tamaño/estilo (Title 24 px con el
+/// contorno y la sombra difuminada del título estándar), incluida
+/// `Customize`.
+fn header_styles(_state: &AppState) -> (TextStyle, TextStyle) {
+    (TextStyle::Title, TextStyle::Body)
 }
 
 /// Elementos visibles de la casilla derecha. Wi-Fi y Bluetooth se omiten por
@@ -3154,11 +3151,13 @@ fn draw_customize_screen(
     state: &AppState,
     layout: &Layout,
 ) {
-    let style = TextStyle::List;
+    // Misma tipografía 16 px y franja selectora que el resto de listas.
+    let style = TextStyle::Body;
     let line_h = text.line_height(style);
-    let row_gap = line_h + 12;
+    let row_h = theme::GAME_ROW_HEIGHT;
+    let rect_h = row_h - 2 * theme::ROW_INSET;
     let rows_count = CUSTOMIZE_ROWS as i32;
-    let block_h = rows_count * line_h + (rows_count - 1) * row_gap;
+    let block_h = rows_count * row_h;
     let top = layout.list.y + (layout.list.h - block_h) / 2;
     let wallpaper_label = if state.available_wallpapers.is_empty() {
         "Default".to_string()
@@ -3174,6 +3173,10 @@ fn draw_customize_screen(
         ("Clock", state.clock.label()),
         ("Sleep Timeout", state.screen_timeout.label()),
         (
+            "Auto Power Off",
+            start_core::auto_power_off_label(state.auto_power_off_mins),
+        ),
+        (
             "Boot Splash",
             if state.boot_splash {
                 VALUE_ON
@@ -3184,7 +3187,7 @@ fn draw_customize_screen(
     ];
     let selected = state.customize_sel.min(rows.len() - 1);
     for (index, (label, value)) in rows.iter().enumerate() {
-        let y = top + index as i32 * row_gap;
+        let y = top + index as i32 * row_h;
         let focused = index == selected;
         // Columna centrada de 528 px (`menu_list`), ensanchada por fila
         // solo si etiqueta + valor + selector no caben con 20 px extra.
@@ -3195,16 +3198,20 @@ fn draw_customize_screen(
         let (left_x, right_x) = Layout::centered_column_edges(layout.width, needed);
         let color = if focused { Color::WHITE } else { theme::MUTED };
         if focused {
-            text.draw_selected(fb, style, left_x, y, label, color);
+            draw_selection_strip(fb, Rect::new(left_x, y, right_x - left_x, rect_h));
+        }
+        let text_y = y + (rect_h - line_h) / 2;
+        if focused {
+            text.draw_selected(fb, style, left_x, text_y, label, color);
         } else {
-            text.draw(fb, style, left_x, y, label, color);
+            text.draw(fb, style, left_x, text_y, label, color);
         }
         draw_adjustable_value(
             fb,
             text,
             style,
             right_x,
-            y,
+            text_y,
             (right_x - left_x) / 2,
             value,
             focused,
@@ -6111,7 +6118,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_headers_use_games_title_style_but_customize_uses_body() {
+    fn standard_headers_use_games_title_style_including_customize() {
         let state = AppState::new(start_core::PlatformSnapshot::mock());
         assert_eq!(header_styles(&state), (TextStyle::Title, TextStyle::Body));
 
@@ -6124,7 +6131,11 @@ mod tests {
         assert_eq!(header_styles(&other), (TextStyle::Title, TextStyle::Body));
 
         other.route = Route::Customize;
-        assert_eq!(header_styles(&other), (TextStyle::Body, TextStyle::Body));
+        assert_eq!(
+            header_styles(&other),
+            (TextStyle::Title, TextStyle::Body),
+            "Customize comparte la cabecera estándar (24 px)"
+        );
     }
 
     #[test]
@@ -8786,12 +8797,16 @@ mod tests {
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
 
-        let style = TextStyle::List;
-        assert_eq!(text.measure(style, "M"), 24, "Customize must use list type");
+        let style = TextStyle::Body;
+        assert_eq!(
+            text.measure(style, "M"),
+            16,
+            "Customize rows use 16 px Body type"
+        );
         assert_eq!(theme::ACTIVE.0, Color::rgb(0x87, 0x4B, 0xFF).0);
 
-        // Header: CUSTOMIZE in pure white at 16 px.
-        let header_w = text.measure(style, "CUSTOMIZE");
+        // Header: CUSTOMIZE en blanco a 24 px (Title), como SETTINGS.
+        let header_w = text.measure(TextStyle::Title, "CUSTOMIZE");
         assert!(
             (16..16 + header_w).any(|x| {
                 (8..8 + text.line_height(style))
@@ -8801,10 +8816,11 @@ mod tests {
         );
 
         let line_h = text.line_height(style);
-        let row_gap = line_h + 12;
-        let block_h = CUSTOMIZE_ROWS as i32 * line_h + (CUSTOMIZE_ROWS as i32 - 1) * row_gap;
+        let row_h = theme::GAME_ROW_HEIGHT;
+        let block_h = CUSTOMIZE_ROWS as i32 * row_h;
         let block_y = layout.list.y + (layout.list.h - block_h) / 2;
-        let row_y = |row: usize| block_y + row as i32 * row_gap;
+        // Texto centrado en el rect de 32 px de cada fila de 40 px.
+        let row_y = |row: usize| block_y + row as i32 * row_h + 8;
         let label_w = text.measure(style, "Background");
         assert!(
             (layout.menu_list.x..layout.menu_list.x + label_w).any(|x| {
@@ -8906,7 +8922,7 @@ mod tests {
         state.customize_sel = 2;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-        let clock_label_x = HINT_SIDE_MARGIN;
+        let clock_label_x = layout.menu_list.x;
         assert!(
             (clock_label_x..clock_label_x + text.measure(style, "Clock")).any(|x| {
                 (row_y(2)..row_y(2) + line_h)
@@ -9667,18 +9683,18 @@ mod tests {
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Customize;
         state.customize_sel = 3;
-        let style = TextStyle::List;
+        let style = TextStyle::Body;
         let line_h = text.line_height(style);
-        let row_gap = line_h + 12;
-        let block_h = CUSTOMIZE_ROWS as i32 * line_h + (CUSTOMIZE_ROWS as i32 - 1) * row_gap;
-        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_gap;
+        let row_h = theme::GAME_ROW_HEIGHT;
+        let block_h = CUSTOMIZE_ROWS as i32 * row_h;
+        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_h + 8;
 
         for value in start_core::ScreenTimeout::ALL {
             state.screen_timeout = value;
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
             draw(&mut fb, &text, &state, &catalog, &layout);
-            let right = layout.width - HINT_SIDE_MARGIN;
+            let right = layout.menu_list.right();
             let value_w = text.measure(style, value.label());
             let value_x = right
                 - (rgba_alpha_ink(arrow_right_rgba()).width() + 2 * TEXT_OUTLINE_PX)
@@ -9709,12 +9725,12 @@ mod tests {
 
         let style = TextStyle::Body;
         let line_h = text.line_height(style);
-        let row_gap = line_h + 12;
-        let block_h = CUSTOMIZE_ROWS as i32 * line_h + (CUSTOMIZE_ROWS as i32 - 1) * row_gap;
-        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_gap;
+        let row_h = theme::GAME_ROW_HEIGHT;
+        let block_h = CUSTOMIZE_ROWS as i32 * row_h;
+        let row_y = layout.list.y + (layout.list.h - block_h) / 2 + 3 * row_h + 8;
         let label_w = text.measure(style, "Sleep Timeout");
         assert!(
-            (HINT_SIDE_MARGIN..HINT_SIDE_MARGIN + label_w).any(|x| {
+            (layout.menu_list.x..layout.menu_list.x + label_w).any(|x| {
                 (row_y..row_y + line_h)
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
             }),

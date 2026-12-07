@@ -41,6 +41,75 @@ impl PowerAction {
     }
 }
 
+/// Alarma RTC del kernel para despertar de Sleep (`/sys/class/rtc/rtc0/wakealarm`).
+pub const WAKEALARM_PATH: &str = "/sys/class/rtc/rtc0/wakealarm";
+pub const RTC_SINCE_EPOCH_PATH: &str = "/sys/class/rtc/rtc0/since_epoch";
+/// Margen al comparar el despertar contra la alarma programada: despertar
+/// dentro de los 3 s previos al plazo cuenta como vencimiento.
+pub const AUTO_POWER_OFF_MARGIN_SECS: i64 = 3;
+
+/// Epoch al que debe sonar la alarma de Auto Power Off.
+pub fn auto_power_deadline(now_secs: i64, mins: u16) -> i64 {
+    now_secs + i64::from(mins) * 60
+}
+
+/// ¿El despertar fue por vencimiento del Auto Power Off (con margen ±3 s)
+/// y no una pulsación manual anterior al plazo?
+pub fn auto_power_off_expired(alarm_secs: i64, now_secs: i64) -> bool {
+    now_secs >= alarm_secs.saturating_sub(AUTO_POWER_OFF_MARGIN_SECS)
+}
+
+pub fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Segundos desde epoch según el RTC del kernel, si está expuesto.
+pub fn rtc_since_epoch() -> Option<i64> {
+    std::fs::read_to_string(RTC_SINCE_EPOCH_PATH)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
+/// Programa el despertar por Auto Power Off: devuelve el epoch de la
+/// alarma (para comparar al reanudar) o `None` si está en Off. En device
+/// escribe el RTC (`"0"` primero para limpiar alarmas previas); en
+/// escritorio solo calcula, sin tocar hardware.
+#[cfg(feature = "device")]
+pub fn program_auto_power_off(mins: u16) -> Option<i64> {
+    if mins == 0 {
+        cancel_wakealarm();
+        return None;
+    }
+    let now = rtc_since_epoch().unwrap_or_else(now_epoch);
+    let alarm = auto_power_deadline(now, mins);
+    let _ = fs::write(WAKEALARM_PATH, "0");
+    if let Err(error) = fs::write(WAKEALARM_PATH, alarm.to_string()) {
+        log::warn!("cannot program RTC wakealarm: {error}");
+    }
+    Some(alarm)
+}
+
+#[cfg(not(feature = "device"))]
+pub fn program_auto_power_off(mins: u16) -> Option<i64> {
+    if mins == 0 {
+        None
+    } else {
+        Some(auto_power_deadline(now_epoch(), mins))
+    }
+}
+
+/// Cancela cualquier alarma RTC pendiente (despertar manual antes de tiempo).
+#[cfg(feature = "device")]
+pub fn cancel_wakealarm() {
+    let _ = fs::write(WAKEALARM_PATH, "0");
+}
+
+#[cfg(not(feature = "device"))]
+pub fn cancel_wakealarm() {}
+
 /// Kernel entry point used for suspend (`echo mem > /sys/power/state`).
 pub const SUSPEND_STATE_PATH: &str = "/sys/power/state";
 pub const SUSPEND_STATE: &str = "mem";
@@ -337,6 +406,27 @@ mod tests {
             assert!(program.starts_with("/sbin/"));
             assert!(!program.contains(' '));
         }
+    }
+
+    #[test]
+    fn auto_power_off_deadline_and_expiry_margin() {
+        assert_eq!(auto_power_deadline(1_700_000_000, 5), 1_700_000_300);
+        assert_eq!(auto_power_deadline(1_700_000_000, 0), 1_700_000_000);
+        let alarm = 1_700_000_300;
+        assert!(
+            !auto_power_off_expired(alarm, alarm - 10),
+            "manual antes de tiempo"
+        );
+        assert!(!auto_power_off_expired(alarm, alarm - 4));
+        assert!(
+            auto_power_off_expired(alarm, alarm - 3),
+            "dentro del margen: vencido"
+        );
+        assert!(auto_power_off_expired(alarm, alarm));
+        assert!(auto_power_off_expired(alarm, alarm + 600));
+        assert_eq!(program_auto_power_off(0), None);
+        let programmed = program_auto_power_off(2).expect("deadline calculado");
+        assert!(programmed >= now_epoch() + 119 && programmed <= now_epoch() + 120);
     }
 
     #[test]

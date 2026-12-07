@@ -28,8 +28,8 @@ pub const MENU_ABOUT: usize = 5;
 pub const MENU_RESET: usize = 6;
 pub const MENU_POWER_OFF: usize = 7;
 /// Filas de `Customize`: Background, Battery Percentage, Clock, Screen Timeout,
-/// Boot Splash.
-pub const CUSTOMIZE_ROWS: usize = 5;
+/// Auto Power Off, Boot Splash.
+pub const CUSTOMIZE_ROWS: usize = 6;
 /// Duración del fundido a negro al salir de `Route::Splash` con A/START.
 pub const SPLASH_FADE_DURATION: Duration = Duration::from_millis(150);
 /// Semiperíodo del parpadeo de `PRESS START TO PLAY` en `Route::Splash`:
@@ -124,6 +124,8 @@ pub enum Effect {
     Clock(ClockVisibility),
     /// Persistir los minutos de inactividad elegidos en `Customize`.
     ScreenTimeout(ScreenTimeout),
+    /// Persistir el Auto Power Off (minutos en Sleep, 0 = Off).
+    AutoPowerOff(u16),
     /// Persistir el fondo elegido en `Customize`; `None` = fondo por defecto.
     Wallpaper(Option<String>),
     /// Persistir el interruptor `Boot Splash` elegido en `Customize`.
@@ -750,6 +752,8 @@ pub struct AppState {
     pub battery_percentage: BatteryPercentage,
     pub clock: ClockVisibility,
     pub screen_timeout: ScreenTimeout,
+    /// Minutos en Sleep antes de apagar solo (0 = Off), espejo de settings.
+    pub auto_power_off_mins: u16,
     /// Interruptor `Boot Splash` de `Customize` / `settings.toml`
     /// (por defecto `true`).
     pub boot_splash: bool,
@@ -832,6 +836,7 @@ impl AppState {
             battery_percentage: BatteryPercentage::Hidden,
             clock: ClockVisibility::Shown,
             screen_timeout: ScreenTimeout::OneMin,
+            auto_power_off_mins: 0,
             boot_splash: true,
             saturation: 0,
             contrast: 0,
@@ -956,11 +961,13 @@ impl AppState {
         battery_percentage: BatteryPercentage,
         clock: ClockVisibility,
         screen_timeout: ScreenTimeout,
+        auto_power_off_mins: u16,
         boot_splash: bool,
     ) {
         self.battery_percentage = battery_percentage;
         self.clock = clock;
         self.screen_timeout = screen_timeout;
+        self.auto_power_off_mins = auto_power_off_mins;
         self.boot_splash = boot_splash;
         // Sin reset de navegación: al arrancar debe sobrevivir la última
         // pantalla restaurada (ver `restore`), no volver siempre a Systems.
@@ -2005,6 +2012,12 @@ impl AppState {
                     self.screen_timeout = self.screen_timeout.step(direction);
                     Effect::ScreenTimeout(self.screen_timeout)
                 }
+                4 => {
+                    let direction = if action == Action::Left { -1 } else { 1 };
+                    self.auto_power_off_mins =
+                        crate::settings::auto_power_off_step(self.auto_power_off_mins, direction);
+                    Effect::AutoPowerOff(self.auto_power_off_mins)
+                }
                 _ => {
                     self.boot_splash = !self.boot_splash;
                     Effect::BootSplash(self.boot_splash)
@@ -2869,7 +2882,7 @@ mod tests {
         );
         assert_eq!(state.route, Route::Customize);
         assert_eq!(state.customize_sel, 0);
-        assert_eq!(CUSTOMIZE_ROWS, 5);
+        assert_eq!(CUSTOMIZE_ROWS, 6);
 
         // Fila 0: Background. Sin fondos disponibles, cicla a `None`
         // y emite `Effect::Wallpaper(None)`.
@@ -2929,9 +2942,23 @@ mod tests {
         state.handle(Action::Left, &catalog, now);
         assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
 
-        // Fila 4: Boot Splash, On -> Off -> On con Izquierda/Derecha/A.
+        // Fila 4: Auto Power Off, Off -> 1 min -> Off ciclando pasos.
         state.handle(Action::Down, &catalog, now);
         assert_eq!(state.customize_sel, 4);
+        assert_eq!(state.auto_power_off_mins, 0);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::AutoPowerOff(1)
+        );
+        assert_eq!(state.auto_power_off_mins, 1);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::AutoPowerOff(0)
+        );
+
+        // Fila 5: Boot Splash, On -> Off -> On con Izquierda/Derecha/A.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 5);
         assert!(state.boot_splash);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
@@ -2947,6 +2974,8 @@ mod tests {
             Effect::BootSplash(false)
         );
 
+        state.handle(Action::Up, &catalog, now);
+        assert_eq!(state.customize_sel, 4);
         state.handle(Action::Up, &catalog, now);
         assert_eq!(state.customize_sel, 3);
         state.handle(Action::Up, &catalog, now);
@@ -3234,6 +3263,7 @@ mod tests {
             BatteryPercentage::Shown,
             ClockVisibility::Hidden,
             ScreenTimeout::FiveMin,
+            5,
             false,
         );
         // Sin reset: la última pantalla restaurada sobrevive a las prefs,
@@ -3244,6 +3274,7 @@ mod tests {
         assert_eq!(state.battery_percentage, BatteryPercentage::Shown);
         assert_eq!(state.clock, ClockVisibility::Hidden);
         assert_eq!(state.screen_timeout, ScreenTimeout::FiveMin);
+        assert_eq!(state.auto_power_off_mins, 5);
         assert!(!state.boot_splash);
     }
 

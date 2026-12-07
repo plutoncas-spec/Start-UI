@@ -145,6 +145,29 @@ impl<'de> Deserialize<'de> for ScreenTimeout {
     }
 }
 
+/// Pasos de Auto Power Off (minutos en Sleep; 0 = Off).
+pub const AUTO_POWER_OFF_STEPS: [u16; 5] = [0, 1, 2, 5, 10];
+
+/// Siguiente paso de Auto Power Off ciclando en `AUTO_POWER_OFF_STEPS`.
+pub fn auto_power_off_step(mins: u16, direction: i32) -> u16 {
+    let index = AUTO_POWER_OFF_STEPS
+        .iter()
+        .position(|step| *step == mins)
+        .unwrap_or(0) as i32;
+    let count = AUTO_POWER_OFF_STEPS.len() as i32;
+    AUTO_POWER_OFF_STEPS[(index + direction).rem_euclid(count) as usize]
+}
+
+pub fn auto_power_off_label(mins: u16) -> &'static str {
+    match mins {
+        1 => "1 min",
+        2 => "2 min",
+        5 => "5 min",
+        10 => "10 min",
+        _ => "Off",
+    }
+}
+
 /// Values that must survive a reboot. Time itself is stored in the system RTC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -183,6 +206,10 @@ pub struct UserSettings {
     /// fijar/desfijar para que nunca se pierda al apagar o reiniciar.
     #[serde(default)]
     pub pinned_screen: Option<Route>,
+    /// Apagado automático tras dormir (minutos en Sleep): 0 = Off; solo
+    /// corre tras entrar en Sleep, nunca despierto. Ver `AUTO_POWER_OFF_STEPS`.
+    #[serde(default)]
+    pub auto_power_off_mins: u16,
     /// Saturation step: 0 = Off (neutral), 9 = maximum boost.
     #[serde(default)]
     pub saturation: u8,
@@ -232,6 +259,7 @@ impl Default for UserSettings {
             wallpaper: None,
             boot_splash: true,
             pinned_screen: None,
+            auto_power_off_mins: 0,
             saturation: 0,
             contrast: 0,
             clock_24h: true,
@@ -309,6 +337,7 @@ impl UserSettings {
                 wallpaper: None,
                 boot_splash: true,
                 pinned_screen: None,
+                auto_power_off_mins: 0,
                 saturation: 0,
                 contrast: 0,
                 clock_24h: true,
@@ -341,6 +370,9 @@ impl UserSettings {
         self.contrast = self.contrast.min(CONTRAST_MAX);
         self.tz_offset = self.tz_offset.clamp(TZ_MIN, TZ_MAX);
         self.screen_timeout = ScreenTimeout::from_minutes(self.screen_timeout.minutes());
+        if !AUTO_POWER_OFF_STEPS.contains(&self.auto_power_off_mins) {
+            self.auto_power_off_mins = 0;
+        }
         // Solo las pantallas del carrusel pueden fijarse con `Pin`.
         self.pinned_screen = self.pinned_screen.filter(|route| {
             matches!(
@@ -586,6 +618,7 @@ mod tests {
             wallpaper: None,
             boot_splash: false,
             pinned_screen: Some(Route::RecentGames),
+            auto_power_off_mins: 5,
             saturation: 4,
             contrast: 7,
             clock_24h: false,
@@ -605,6 +638,12 @@ mod tests {
         assert!(raw.contains("pinned_screen = \"recentgames\""), "{raw}");
         assert!(raw.contains("saturation = 4"), "{raw}");
         assert!(raw.contains("contrast = 7"), "{raw}");
+        assert!(raw.contains("auto_power_off_mins = 5"), "{raw}");
+        assert_eq!(
+            UserSettings::load(dir.path()).unwrap().auto_power_off_mins,
+            5,
+            "auto_power_off_mins must survive a save/load cycle"
+        );
         assert_eq!(
             UserSettings::load(dir.path()).unwrap().saturation,
             4,
@@ -642,6 +681,7 @@ mod tests {
             saturation: 250,
             contrast: 250,
             tz_offset: 9999,
+            auto_power_off_mins: 7,
             ..settings
         }
         .clamped();
@@ -651,6 +691,10 @@ mod tests {
         assert_eq!(corrupt.saturation, SATURATION_MAX);
         assert_eq!(corrupt.contrast, CONTRAST_MAX);
         assert_eq!(corrupt.tz_offset, TZ_MAX);
+        assert_eq!(
+            corrupt.auto_power_off_mins, 0,
+            "7 no es un paso válido: Off"
+        );
         assert_eq!(UserSettings::load(&dir.path().join("missing")), None);
     }
 
@@ -672,6 +716,10 @@ mod tests {
             "archivos antiguos: formato 24 h por defecto"
         );
         assert!(!loaded.network_time && !loaded.clock_set && loaded.last_known_utc.is_none());
+        assert_eq!(
+            loaded.auto_power_off_mins, 0,
+            "archivos antiguos: Auto Power Off en Off"
+        );
     }
 
     #[test]

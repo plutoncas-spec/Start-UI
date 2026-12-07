@@ -298,11 +298,21 @@ impl ApplicationHandler for App {
             input
         };
 
+        if self.session.auto_power_off_due {
+            self.session.auto_power_off_due = false;
+            self.session.save_before_power();
+            self.save_sim_state();
+            log::info!("auto power off: deadline reached during sleep (desktop preview exits)");
+            event_loop.exit();
+            return;
+        }
+
         match outcome {
             Outcome::Suspend => {
                 // La ventana sigue abierta y conserva el último frame: no hay
                 // cortina de texto. Sólo vuelve con un toque de Power.
                 self.session.mark_suspended();
+                self.session.program_auto_power_off();
                 log::info!("desktop preview: suspended (press Power to wake)");
             }
             Outcome::Quit => {

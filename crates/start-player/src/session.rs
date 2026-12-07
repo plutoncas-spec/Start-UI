@@ -365,6 +365,8 @@ pub struct Launch {
     pub userdata: PathBuf,
     /// Ruta PCM de audífonos BT (`bluealsa:…`) si hay uno conectado al lanzar.
     pub bt_audio_pcm: Option<String>,
+    /// Minutos en Sleep antes del apagado automático (0 = Off).
+    pub auto_power_off_mins: u16,
 }
 
 struct Repeat {
@@ -1279,8 +1281,27 @@ pub fn run(
             unsafe {
                 libc::sync();
             }
+            let auto_power_alarm = system::program_auto_power_off(launch.auto_power_off_mins);
             match system::suspend(ui.status.brightness) {
                 Ok(()) => {
+                    // Si el despertar fue por vencimiento del Auto Power
+                    // Off: no reanudar ni mostrar el juego; sync + apagado.
+                    if auto_power_alarm.is_some_and(|alarm| {
+                        system::auto_power_off_expired(alarm, system::now_epoch())
+                    }) {
+                        eprintln!("start-player: auto power off tras Sleep; apagando");
+                        unsafe {
+                            libc::sync();
+                        }
+                        match system::perform(start_platform::system::PowerAction::PowerOff) {
+                            Ok(()) => std::process::exit(0),
+                            Err(error) => {
+                                eprintln!("start-player: auto power off falló: {error}");
+                            }
+                        }
+                    } else {
+                        system::cancel_wakealarm();
+                    }
                     // `system::suspend` returns only after the H700 hardware
                     // is restored. Drop the wake release before reading input.
                     if let Some(device) = input.as_mut() {

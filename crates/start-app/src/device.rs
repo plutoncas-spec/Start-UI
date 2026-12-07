@@ -235,6 +235,7 @@ pub fn run(
                 // On return the hardware is restored, so we drop the pending
                 // Power release and resume immediately with a ~1 s guard.
                 session.mark_suspended();
+                session.program_auto_power_off();
                 let brightness = session.settings.brightness;
                 if let Err(error) = system::suspend(brightness) {
                     log::error!("suspend failed: {error}; keeping the UI awake");
@@ -245,7 +246,18 @@ pub fn run(
                     }
                     let wake_now = Instant::now();
                     session.resume(wake_now);
-                    log::info!("resumed from hardware sleep; Power release ignored for 1s");
+                    if session.auto_power_off_due {
+                        session.auto_power_off_due = false;
+                        log::info!("auto power off: deadline reached during sleep");
+                        run_power_action(
+                            &mut session,
+                            &mut gpu,
+                            &mut presenter,
+                            PowerAction::PowerOff,
+                        )?;
+                    } else {
+                        log::info!("resumed from hardware sleep; Power release ignored for 1s");
+                    }
                 }
             }
             Outcome::Reset => {
@@ -286,6 +298,7 @@ pub fn run(
                     contrast: session.settings.contrast,
                     userdata: session.paths.userdata.clone(),
                     bt_audio_pcm: session.hal.bt_audio_pcm(),
+                    auto_power_off_mins: session.settings.auto_power_off_mins,
                 };
                 let ui_frame = session.fb.clone();
                 // `gpu` prestado; NO se llama a `p.clear_all_black()`.

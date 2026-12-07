@@ -103,6 +103,10 @@ pub struct Session {
     /// los eventos de `Power` pendientes para que el soltar que despertó la
     /// consola no abra el modal ni vuelva a suspender.
     pub resume_tick: Option<Instant>,
+    /// Alarma RTC programada al entrar en Sleep (epoch), si Auto Power Off > 0.
+    pub suspend_alarm: Option<i64>,
+    /// El despertar actual fue por vencimiento del Auto Power Off.
+    pub auto_power_off_due: bool,
     /// True while suspended (kernel suspend on device, visual simulation on
     /// desktop). Only a fresh Power press wakes the UI.
     pub suspended: bool,
@@ -279,6 +283,7 @@ impl Session {
                 wallpaper: None,
                 boot_splash: true,
                 pinned_screen: None,
+                auto_power_off_mins: 0,
                 saturation: 0,
                 contrast: 0,
                 clock_24h: true,
@@ -322,6 +327,7 @@ impl Session {
             settings.battery_percentage,
             settings.clock,
             settings.screen_timeout,
+            settings.auto_power_off_mins,
             settings.boot_splash,
         );
         // Fondos PNG disponibles: `<sdcard>/Wallpapers` o, en escritorio si no
@@ -400,6 +406,8 @@ impl Session {
             power_modal_triggered: false,
             power_countdown: None,
             resume_tick: None,
+            suspend_alarm: None,
+            auto_power_off_due: false,
             suspended: false,
             power_down_at_suspend: false,
             last_input_at: Instant::now(),
@@ -859,6 +867,31 @@ impl Session {
         Outcome::Suspend
     }
 
+    /// Programa la alarma RTC de Auto Power Off antes de dormir (solo
+    /// corre en Sleep; con el ajuste en Off no se programa nada).
+    pub fn program_auto_power_off(&mut self) {
+        self.suspend_alarm =
+            start_platform::system::program_auto_power_off(self.settings.auto_power_off_mins);
+    }
+
+    /// Al despertar: `true` si el plazo en Sleep venció (la alarma suena
+    /// dentro del margen o ya pasó); si fue manual antes de tiempo cancela
+    /// la alarma y devuelve `false`. Consume la alarma guardada.
+    pub fn take_auto_power_off_expired(&mut self) -> bool {
+        let Some(alarm) = self.suspend_alarm.take() else {
+            return false;
+        };
+        if start_platform::system::auto_power_off_expired(
+            alarm,
+            start_platform::system::now_epoch(),
+        ) {
+            true
+        } else {
+            start_platform::system::cancel_wakealarm();
+            false
+        }
+    }
+
     /// El backend marca el estado suspendido tras aceptar la solicitud.
     pub fn mark_suspended(&mut self) {
         self.suspended = true;
@@ -867,6 +900,7 @@ impl Session {
 
     /// Despierta por un toque fresco de Power y descarta el soltar pendiente.
     pub fn resume(&mut self, now: Instant) {
+        self.auto_power_off_due = self.take_auto_power_off_expired();
         self.suspended = false;
         self.power_down_at_suspend = true;
         self.resume_tick = Some(now);
@@ -1078,6 +1112,7 @@ impl Session {
             self.settings = saved;
         }
         self.state.screen_timeout = self.settings.screen_timeout;
+        self.state.auto_power_off_mins = self.settings.auto_power_off_mins;
         self.state.boot_splash = self.settings.boot_splash;
         self.state.saturation = self.settings.saturation;
         self.state.contrast = self.settings.contrast;
@@ -1528,6 +1563,7 @@ impl Session {
             self.settings.battery_percentage,
             self.settings.clock,
             self.settings.screen_timeout,
+            self.settings.auto_power_off_mins,
             self.settings.boot_splash,
         );
         // Primera configuración (o RTC muerto < 2020): abrir Date & Time
@@ -1678,6 +1714,13 @@ impl Session {
                 self.state.screen_timeout = value;
                 self.settings.screen_timeout = value;
                 self.last_input_at = now;
+                self.save_settings();
+                self.state.dirty = true;
+                Outcome::None
+            }
+            Effect::AutoPowerOff(mins) => {
+                self.state.auto_power_off_mins = mins;
+                self.settings.auto_power_off_mins = mins;
                 self.save_settings();
                 self.state.dirty = true;
                 Outcome::None
@@ -2874,10 +2917,18 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert!(session.state.boot_splash);
 
-        // Fila 4: Boot Splash.
+        // Fila 4: Auto Power Off (Off -> 1 min) persiste en settings.toml.
         for _ in 0..4 {
             session.dispatch(Action::Down, now);
         }
+        assert_eq!(session.state.customize_sel, 4);
+        session.dispatch(Action::Right, now);
+        assert_eq!(session.state.auto_power_off_mins, 1);
+        let saved_apo = UserSettings::load(&session.paths.userdata).unwrap();
+        assert_eq!(saved_apo.auto_power_off_mins, 1);
+
+        // Fila 5: Boot Splash.
+        session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
         assert!(!session.state.boot_splash);
         assert!(!session.settings.boot_splash);
