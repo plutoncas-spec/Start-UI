@@ -1300,11 +1300,13 @@ fn render_settings(
         } else {
             theme::MUTED
         };
+        let base_rect = Rect::new(x, y, text.measure(style, item), line_h);
+        let text_y = centered_text_y(text, style, item, selection_strip_rect(base_rect));
         if selected {
-            draw_selection_strip(fb, Rect::new(x, y, text.measure(style, item), line_h));
-            text.draw_selected(fb, style, x, y, item, color);
+            draw_selection_strip(fb, base_rect);
+            text.draw_selected(fb, style, x, text_y, item, color);
         } else {
-            text.draw(fb, style, x, y, item, color);
+            text.draw(fb, style, x, text_y, item, color);
         }
     }
 }
@@ -1431,11 +1433,13 @@ fn render_options(
             InGameOptionRowKind::Text => {
                 let w = text.measure(style, label);
                 let x = layout.width / 2 - w / 2;
+                let base_rect = Rect::new(x, y, w, line_h);
+                let text_y = centered_text_y(text, style, label, selection_strip_rect(base_rect));
                 if selected {
-                    draw_selection_strip(fb, Rect::new(x, y, w, line_h));
-                    text.draw_selected(fb, style, x, y, label, color);
+                    draw_selection_strip(fb, base_rect);
+                    text.draw_selected(fb, style, x, text_y, label, color);
                 } else {
-                    text.draw(fb, style, x, y, label, color);
+                    text.draw(fb, style, x, text_y, label, color);
                 }
             }
             InGameOptionRowKind::Category | InGameOptionRowKind::Value => {
@@ -1444,39 +1448,43 @@ fn render_options(
                 // `draw_adjustable_value` (flecha + hueco + texto + …).
                 let value_total_w = row_value_width(kind, value);
                 let (left, right) = (column_left, column_right);
+                let base_rect =
+                    Rect::new(left, row_top + (row_h - rect_h) / 2, right - left, rect_h);
+                let strip_rect = selection_strip_rect(base_rect);
                 if selected {
-                    draw_selection_strip(
-                        fb,
-                        Rect::new(left, row_top + (row_h - rect_h) / 2, right - left, rect_h),
-                    );
+                    draw_selection_strip(fb, base_rect);
                 }
                 // Etiqueta recortada con ... dejando siempre 16 px de aire
                 // frente al valor (nunca se monta sobre él).
                 let label_max = (right - left - value_total_w - 16).max(0);
                 let mut trunc_buf = StackBuf::<96>::new();
                 let label_fit = ellipsis_truncate(text, label, label_max, &mut trunc_buf);
+                // Etiqueta y valor centrados por su tinta real en la franja.
+                let label_y = centered_text_y(text, style, label_fit, strip_rect);
                 if selected {
-                    text.draw_selected(fb, style, left, y, label_fit, color);
+                    text.draw_selected(fb, style, left, label_y, label_fit, color);
                 } else {
-                    text.draw(fb, style, left, y, label_fit, color);
+                    text.draw(fb, style, left, label_y, label_fit, color);
                 }
                 match kind {
                     InGameOptionRowKind::Category => {
                         draw_arrow_icon(
                             fb,
                             right - arrow_w + TEXT_OUTLINE_PX - arrow_ink.left,
-                            y + line_h / 2 - (arrow_ink.top + arrow_ink.bottom) / 2,
+                            strip_rect.y + strip_rect.h / 2
+                                - (arrow_ink.top + arrow_ink.bottom) / 2,
                             arrow_icon,
                             color,
                         );
                     }
                     _ => {
+                        let value_y = centered_text_y(text, style, value, strip_rect);
                         draw_adjustable_value(
                             fb,
                             text,
                             style,
                             right,
-                            y,
+                            value_y,
                             (right - left) / 2,
                             value,
                             selected,
@@ -1670,25 +1678,26 @@ fn render_controls(
         };
         let vw = text.measure(TextStyle::Body, value);
         let rect_h = row_h - 2 * theme::ROW_INSET;
-        let text_y = y + (rect_h - text.line_height(TextStyle::Body)) / 2;
+        let base_rect = Rect::new(left, y + (row_h - rect_h) / 2, right - left, rect_h);
+        let strip_rect = selection_strip_rect(base_rect);
         if selected {
-            draw_selection_strip(
-                fb,
-                Rect::new(left, y + (row_h - rect_h) / 2, right - left, rect_h),
-            );
+            draw_selection_strip(fb, base_rect);
         }
         let mut trunc_buf = StackBuf::<96>::new();
         let label_fit =
             ellipsis_truncate(text, label, (right - left - vw - 16).max(0), &mut trunc_buf);
+        // Etiqueta y valor centrados por su tinta real en la franja.
+        let label_y = centered_text_y(text, TextStyle::Body, label_fit, strip_rect);
+        let value_y = centered_text_y(text, TextStyle::Body, value, strip_rect);
         let color = if selected {
             theme::SELECTED
         } else {
             theme::MUTED
         };
         if selected {
-            text.draw_selected(fb, TextStyle::Body, left, text_y, label_fit, color);
+            text.draw_selected(fb, TextStyle::Body, left, label_y, label_fit, color);
         } else {
-            text.draw(fb, TextStyle::Body, left, text_y, label_fit, color);
+            text.draw(fb, TextStyle::Body, left, label_y, label_fit, color);
         }
         let value_color = if selected {
             theme::SELECTED
@@ -1696,9 +1705,9 @@ fn render_controls(
             theme::DIM
         };
         if selected {
-            text.draw_selected(fb, TextStyle::Body, right - vw, text_y, value, value_color);
+            text.draw_selected(fb, TextStyle::Body, right - vw, value_y, value, value_color);
         } else {
-            text.draw(fb, TextStyle::Body, right - vw, text_y, value, value_color);
+            text.draw(fb, TextStyle::Body, right - vw, value_y, value, value_color);
         }
     }
 }
@@ -3361,7 +3370,6 @@ fn draw_customize_screen(
 ) {
     // Misma tipografía 16 px y franja selectora que el resto de listas.
     let style = TextStyle::Body;
-    let line_h = text.line_height(style);
     let row_h = CUSTOMIZE_ROW_H_PX;
     let rect_h = row_h - 2 * theme::ROW_INSET;
     let rows_count = CUSTOMIZE_ROWS as i32;
@@ -3405,21 +3413,25 @@ fn draw_customize_screen(
             + text.measure(style, "\u{25c0}\u{25b6}");
         let (left_x, right_x) = Layout::centered_column_edges(layout.width, needed);
         let color = if focused { Color::WHITE } else { theme::MUTED };
+        let base_rect = Rect::new(left_x, y, right_x - left_x, rect_h);
+        let strip_rect = selection_strip_rect(base_rect);
         if focused {
-            draw_selection_strip(fb, Rect::new(left_x, y, right_x - left_x, rect_h));
+            draw_selection_strip(fb, base_rect);
         }
-        let text_y = y + (rect_h - line_h) / 2;
+        // Etiqueta y valor centrados por su tinta real en la franja.
+        let label_y = centered_text_y(text, style, label, strip_rect);
+        let value_y = centered_text_y(text, style, value, strip_rect);
         if focused {
-            text.draw_selected(fb, style, left_x, text_y, label, color);
+            text.draw_selected(fb, style, left_x, label_y, label, color);
         } else {
-            text.draw(fb, style, left_x, text_y, label, color);
+            text.draw(fb, style, left_x, label_y, label, color);
         }
         draw_adjustable_value(
             fb,
             text,
             style,
             right_x,
-            text_y,
+            value_y,
             (right_x - left_x) / 2,
             value,
             focused,
@@ -4371,10 +4383,12 @@ fn ellipsis_truncate<'a>(
     buf.as_str()
 }
 
-/// X fija del disquete de guardado: borde derecho interior de la tarjeta
-/// menos 20 px de margen y el propio icono de 24 px. Invariable.
+/// X fija del disquete de guardado, en la esquina superior derecha de la
+/// tarjeta: mismo margen interior hacia el borde derecho que el icono del
+/// corazón hacia el borde izquierdo (`GAME_META_LIST_LEFT_PAD`), de modo
+/// que ambos iconos quedan simétricos en las esquinas superiores.
 fn metadata_floppy_x(card: &Rect) -> i32 {
-    card.x + card.w - 20 - GAME_META_ICON_SIZE_PX
+    card.x + card.w - GAME_META_LIST_LEFT_PAD - GAME_META_ICON_SIZE_PX
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4404,6 +4418,7 @@ fn draw_game_metadata_card(
     } else {
         (unfavorite_rgba(), "Add")
     };
+    let first_row_y = y;
     draw_game_meta_row(
         fb,
         text,
@@ -4416,6 +4431,20 @@ fn draw_game_metadata_card(
         now,
         marquee_started,
     );
+    if has_saves {
+        // Disquete en la esquina superior derecha (sin número ni contorno):
+        // misma `y` que el corazón de la primera fila y margen interior
+        // derecho simétrico al izquierdo del corazón. Su posición no
+        // depende de la longitud del tag (`PS`/`GBA`/`NEOGEO` da igual).
+        let fy = first_row_y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
+        draw_rgba_icon(
+            fb,
+            metadata_floppy_x(&rect),
+            fy,
+            floppy_rgba(),
+            theme::SELECTED,
+        );
+    }
     y += row_h + GAME_META_ROW_GAP;
 
     let mut platform_buf = [0u8; 64];
@@ -4428,7 +4457,6 @@ fn draw_game_metadata_card(
         platform_text_max_w,
         &mut platform_trimmed,
     );
-    let platform_row_y = y;
     draw_game_meta_row(
         fb,
         text,
@@ -4441,18 +4469,6 @@ fn draw_game_metadata_card(
         now,
         marquee_started,
     );
-    if has_saves {
-        // Disquete fijo a la derecha (sin número ni contorno): su x no
-        // depende de la longitud del tag (`PS`/`GBA`/`NEOGEO` da igual).
-        let fy = platform_row_y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
-        draw_rgba_icon(
-            fb,
-            metadata_floppy_x(&rect),
-            fy,
-            floppy_rgba(),
-            theme::SELECTED,
-        );
-    }
     y += row_h + GAME_META_ROW_GAP;
 
     let played = start_core::format_play_seconds(play_seconds);
@@ -4696,22 +4712,21 @@ fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState
             let y = top + i as i32 * row_h;
             let row_rect = Rect::new(list.x, y, list.w, row_h - 2 * theme::ROW_INSET);
             let selected = i == sel;
+            let base_rect = Rect::new(left_x, row_rect.y, value_right - left_x, row_rect.h);
+            let strip_rect = selection_strip_rect(base_rect);
             if selected {
-                draw_selection_strip(
-                    fb,
-                    Rect::new(left_x, row_rect.y, value_right - left_x, row_rect.h),
-                );
+                draw_selection_strip(fb, base_rect);
             }
             let fg = if selected {
                 Color::WHITE
             } else {
                 WIFI_NETWORK_IDLE_COLOR
             };
-            let text_y = row_rect.y + (row_rect.h - text.line_height(TextStyle::List)) / 2;
+            let label_y = centered_text_y(text, TextStyle::List, zone.city, strip_rect);
             if selected {
-                text.draw_selected(fb, TextStyle::List, left_x, text_y, zone.city, fg);
+                text.draw_selected(fb, TextStyle::List, left_x, label_y, zone.city, fg);
             } else {
-                text.draw(fb, TextStyle::List, left_x, text_y, zone.city, fg);
+                text.draw(fb, TextStyle::List, left_x, label_y, zone.city, fg);
             }
             let offset = i64::from(picker.offset_at(zone));
             let mut value = StackBuf::<16>::new();
@@ -4724,10 +4739,11 @@ fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState
             );
             let value_w = text.measure(TextStyle::List, value.as_str());
             let vx = value_right - value_w;
+            let value_y = centered_text_y(text, TextStyle::List, value.as_str(), strip_rect);
             if selected {
-                text.draw_selected(fb, TextStyle::List, vx, text_y, value.as_str(), fg);
+                text.draw_selected(fb, TextStyle::List, vx, value_y, value.as_str(), fg);
             } else {
-                text.draw(fb, TextStyle::List, vx, text_y, value.as_str(), fg);
+                text.draw(fb, TextStyle::List, vx, value_y, value.as_str(), fg);
             }
         }
         // Barra de scroll fina: pista tenue + pulgar a la posición actual.
@@ -4750,26 +4766,25 @@ fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState
         let y = top + idx as i32 * row_h;
         let row_rect = Rect::new(list.x, y, list.w, row_h - 2 * theme::ROW_INSET);
         let selected = row_enum == picker.row();
+        let base_rect = Rect::new(left_x, row_rect.y, right_x - left_x, row_rect.h);
+        let strip_rect = selection_strip_rect(base_rect);
         if selected {
-            draw_selection_strip(
-                fb,
-                Rect::new(left_x, row_rect.y, right_x - left_x, row_rect.h),
-            );
+            draw_selection_strip(fb, base_rect);
         }
         let fg = if selected {
             Color::WHITE
         } else {
             WIFI_NETWORK_IDLE_COLOR
         };
-        let text_y = row_rect.y + (row_rect.h - text.line_height(TextStyle::List)) / 2;
+        let label_y = centered_text_y(text, TextStyle::List, row_enum.label(), strip_rect);
         if selected {
-            text.draw_selected(fb, TextStyle::List, left_x, text_y, row_enum.label(), fg);
+            text.draw_selected(fb, TextStyle::List, left_x, label_y, row_enum.label(), fg);
         } else {
-            text.draw(fb, TextStyle::List, left_x, text_y, row_enum.label(), fg);
+            text.draw(fb, TextStyle::List, left_x, label_y, row_enum.label(), fg);
         }
         match row_enum {
             start_core::ClockRow::Date | start_core::ClockRow::Time => {
-                draw_clock_segments(fb, text, picker, row_enum, right_x, text_y, fg);
+                draw_clock_segments(fb, text, picker, row_enum, right_x, strip_rect, fg);
             }
             _ => {
                 let value_str: &str = match row_enum {
@@ -4792,10 +4807,11 @@ fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState
                 };
                 let value_w = text.measure(TextStyle::List, value_str);
                 let vx = right_x - value_w;
+                let value_y = centered_text_y(text, TextStyle::List, value_str, strip_rect);
                 if selected {
-                    text.draw_selected(fb, TextStyle::List, vx, text_y, value_str, fg);
+                    text.draw_selected(fb, TextStyle::List, vx, value_y, value_str, fg);
                 } else {
-                    text.draw(fb, TextStyle::List, vx, text_y, value_str, fg);
+                    text.draw(fb, TextStyle::List, vx, value_y, value_str, fg);
                 }
             }
         }
@@ -4810,7 +4826,7 @@ fn draw_clock_segments(
     picker: &start_core::ClockPicker,
     row: start_core::ClockRow,
     right_x: i32,
-    text_y: i32,
+    strip_rect: Rect,
     fg: Color,
 ) {
     use start_core::ClockPart as Part;
@@ -4823,6 +4839,24 @@ fn draw_clock_segments(
                 .sum();
             let mut x = right_x - total;
             let line_h = text.line_height(TextStyle::List);
+            // Valor completo (todos los segmentos) centrado por su tinta
+            // real en la franja; el caret va bajo esa misma tinta.
+            let mut top = i32::MAX;
+            let mut bottom = i32::MIN;
+            for (_, t) in segs {
+                for ch in t.chars() {
+                    let ink = text.glyph_ink(TextStyle::List, ch);
+                    if ink.width > 0 && ink.height > 0 {
+                        top = top.min(ink.offset_y);
+                        bottom = bottom.max(ink.offset_y + ink.height);
+                    }
+                }
+            }
+            let text_y = if top == i32::MAX {
+                strip_rect.y + (strip_rect.h - line_h) / 2
+            } else {
+                strip_rect.y + (strip_rect.h - (bottom - top)) / 2 - top
+            };
             for (part, txt) in segs {
                 let w = text.measure(TextStyle::List, txt);
                 if active.is_some() && *part == active {
@@ -4930,13 +4964,68 @@ pub const SELECTION_STRIP_TEXT_PAD_PX: i32 = 14;
 /// aire interior a izquierda y derecha. Rectángulo redondeado radio 6,
 /// gris claro `#C9CDD6` alfa 88 con cobertura SDF, sin brillo ni bordes
 /// internos. Una sola pasada sobre la fila seleccionada.
-pub fn draw_selection_strip(fb: &mut Framebuffer, row: Rect) {
-    let strip = Rect::new(
+/// Rectángulo real que dibuja [`draw_selection_strip`] para una fila base:
+/// se expande [`SELECTION_STRIP_TEXT_PAD_PX`] a izquierda/derecha y 2 px
+/// arriba/abajo. Su centro vertical coincide con el de la fila base.
+pub fn selection_strip_rect(row: Rect) -> Rect {
+    Rect::new(
         row.x - SELECTION_STRIP_TEXT_PAD_PX,
         row.y - 2,
         row.w + 2 * SELECTION_STRIP_TEXT_PAD_PX,
         row.h + 4,
-    );
+    )
+}
+
+/// Bounds verticales `(offset_y, altura)` de la tinta visible de `s` en
+/// `style`, relativos al origen `y` con el que se dibuja el texto: unión de
+/// la tinta de todos sus glifos (sin contar el contorno de 1 px, que se
+/// expande simétrico y no desplaza el centro). Sin tinta visible (cadena
+/// vacía o solo espacios) devuelve la caja de línea completa.
+pub fn ink_bounds(text: &TextRenderer, style: TextStyle, s: &str) -> (i32, i32) {
+    ink_bounds_parts(text, style, &[s])
+}
+
+/// Igual que [`ink_bounds`] pero para un valor dibujado por segmentos
+/// (p. ej. Fecha/Hora): une la tinta de todos los segmentos, ignorando los
+/// que no tienen tinta visible (espacios entre segmentos).
+pub fn ink_bounds_parts(text: &TextRenderer, style: TextStyle, parts: &[&str]) -> (i32, i32) {
+    let mut top = i32::MAX;
+    let mut bottom = i32::MIN;
+    for ch in parts.iter().flat_map(|part| part.chars()) {
+        let ink = text.glyph_ink(style, ch);
+        if ink.width == 0 || ink.height == 0 {
+            continue;
+        }
+        top = top.min(ink.offset_y);
+        bottom = bottom.max(ink.offset_y + ink.height);
+    }
+    if top == i32::MAX {
+        (0, text.line_height(style))
+    } else {
+        (top, bottom - top)
+    }
+}
+
+/// `y` de dibujo que centra la tinta real de `s` (ver [`ink_bounds`]) en el
+/// centro vertical de `row`, con idéntico margen superior e inferior.
+pub fn centered_text_y(text: &TextRenderer, style: TextStyle, s: &str, row: Rect) -> i32 {
+    centered_text_y_parts(text, style, &[s], row)
+}
+
+/// Igual que [`centered_text_y`] para un valor dibujado por segmentos:
+/// centra la unión de la tinta de todos los segmentos en `row`.
+pub fn centered_text_y_parts(
+    text: &TextRenderer,
+    style: TextStyle,
+    parts: &[&str],
+    row: Rect,
+) -> i32 {
+    let (offset_y, ink_h) = ink_bounds_parts(text, style, parts);
+    row.y + (row.h - ink_h) / 2 - offset_y
+}
+
+pub fn draw_selection_strip(fb: &mut Framebuffer, row: Rect) {
+    let strip = selection_strip_rect(row);
     let x0 = (strip.x - 1).max(0);
     let y0 = (strip.y - 1).max(0);
     let x1 = (strip.right() + 1).min(fb.width() as i32);
@@ -5073,25 +5162,25 @@ fn draw_bluetooth_screen(
 
     // Fila 0: interruptor On/Off, siempre visible.
     let toggle_row = Rect::new(col.x, radio_toggle_y(layout), col.w, row_h - 2 * row_inset);
+    let toggle_base = Rect::new(left_x, toggle_row.y, right_x - left_x, toggle_row.h);
+    let toggle_strip = selection_strip_rect(toggle_base);
     let toggle_selected = bt.sel == 0;
     if toggle_selected {
-        draw_selection_strip(
-            fb,
-            Rect::new(left_x, toggle_row.y, right_x - left_x, toggle_row.h),
-        );
+        draw_selection_strip(fb, toggle_base);
     }
     let toggle_fg = if toggle_selected || on {
         Color::WHITE
     } else {
         WIFI_NETWORK_IDLE_COLOR
     };
-    let toggle_text_y = toggle_row.y + (toggle_row.h - text.line_height(TextStyle::List)) / 2;
+    // Etiqueta y valor centrados por su tinta real en la franja.
+    let toggle_label_y = centered_text_y(text, TextStyle::List, "Bluetooth", toggle_strip);
     draw_list_text(
         fb,
         text,
         TextStyle::List,
         left_x,
-        toggle_text_y,
+        toggle_label_y,
         (right_x - left_x - 80).max(40),
         "Bluetooth",
         toggle_fg,
@@ -5102,11 +5191,12 @@ fn draw_bluetooth_screen(
     );
     let toggle_value = if on { "On" } else { "Off" };
     let toggle_value_w = text.measure(TextStyle::Body, toggle_value);
+    let toggle_value_y = centered_text_y(text, TextStyle::Body, toggle_value, toggle_strip);
     text.draw(
         fb,
         TextStyle::Body,
         right_x - toggle_value_w,
-        toggle_text_y,
+        toggle_value_y,
         toggle_value,
         toggle_fg,
     );
@@ -5144,15 +5234,16 @@ fn draw_bluetooth_screen(
         let y = radio_list_top(layout) + vis as i32 * row_h;
         let row = Rect::new(col.x, y, col.w, row_h - 2 * row_inset);
         let selected = bt.sel == i + 1;
+        let base_rect = Rect::new(left_x, row.y, right_x - left_x, row.h);
+        let strip_rect = selection_strip_rect(base_rect);
         if selected {
-            draw_selection_strip(fb, Rect::new(left_x, row.y, right_x - left_x, row.h));
+            draw_selection_strip(fb, base_rect);
         }
         let fg = if dev.connected {
             Color::WHITE
         } else {
             WIFI_NETWORK_IDLE_COLOR
         };
-        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
 
         let mut right = StackBuf::<32>::new();
         if dev.connected {
@@ -5166,11 +5257,12 @@ fn draw_bluetooth_screen(
         }
         let right_w = text.measure(TextStyle::Body, right.as_str());
         let right_draw_x = (right_x - right_w).max(left_x);
+        let status_y = centered_text_y(text, TextStyle::Body, right.as_str(), strip_rect);
         text.draw(
             fb,
             TextStyle::Body,
             right_draw_x,
-            text_y,
+            status_y,
             right.as_str(),
             fg,
         );
@@ -5184,7 +5276,7 @@ fn draw_bluetooth_screen(
             start_core::BtDeviceKind::Unknown => &ICON_BLUETOOTH_24,
         };
         let icon_x = left_x;
-        let icon_y = text_y + (text.line_height(TextStyle::Body) - icon_w) / 2;
+        let icon_y = strip_rect.y + (strip_rect.h - icon_w) / 2;
         draw_icon_24_styled(fb, icon_x, icon_y, icon, fg, icon_scale(), selected);
         let name_x = icon_x + icon_w + icon_outline() + 8;
         let name_w = (right_draw_x - name_x - 12).max(40);
@@ -5193,12 +5285,13 @@ fn draw_bluetooth_screen(
         } else {
             dev.name.as_str()
         };
+        let name_y = centered_text_y(text, TextStyle::Body, name, strip_rect);
         draw_list_text(
             fb,
             text,
             TextStyle::Body,
             name_x,
-            text_y,
+            name_y,
             name_w,
             name,
             fg,
@@ -5248,25 +5341,25 @@ fn draw_wifi_screen(
 
     // Fila 0: interruptor On/Off, siempre visible.
     let toggle_row = Rect::new(col.x, radio_toggle_y(layout), col.w, row_h - 2 * row_inset);
+    let toggle_base = Rect::new(left_x, toggle_row.y, right_x - left_x, toggle_row.h);
+    let toggle_strip = selection_strip_rect(toggle_base);
     let toggle_selected = wifi.sel == 0;
     if toggle_selected {
-        draw_selection_strip(
-            fb,
-            Rect::new(left_x, toggle_row.y, right_x - left_x, toggle_row.h),
-        );
+        draw_selection_strip(fb, toggle_base);
     }
     let toggle_fg = if toggle_selected || on {
         Color::WHITE
     } else {
         WIFI_NETWORK_IDLE_COLOR
     };
-    let toggle_text_y = toggle_row.y + (toggle_row.h - text.line_height(TextStyle::List)) / 2;
+    // Etiqueta y valor centrados por su tinta real en la franja.
+    let toggle_label_y = centered_text_y(text, TextStyle::List, "Wi-Fi", toggle_strip);
     draw_list_text(
         fb,
         text,
         TextStyle::List,
         left_x,
-        toggle_text_y,
+        toggle_label_y,
         (right_x - left_x - 80).max(40),
         "Wi-Fi",
         toggle_fg,
@@ -5277,11 +5370,12 @@ fn draw_wifi_screen(
     );
     let toggle_value = if on { "On" } else { "Off" };
     let toggle_value_w = text.measure(TextStyle::Body, toggle_value);
+    let toggle_value_y = centered_text_y(text, TextStyle::Body, toggle_value, toggle_strip);
     text.draw(
         fb,
         TextStyle::Body,
         right_x - toggle_value_w,
-        toggle_text_y,
+        toggle_value_y,
         toggle_value,
         toggle_fg,
     );
@@ -5321,15 +5415,16 @@ fn draw_wifi_screen(
         let y = radio_list_top(layout) + vis as i32 * row_h;
         let row = Rect::new(col.x, y, col.w, row_h - 2 * row_inset);
         let selected = wifi.sel == i + 1;
+        let base_rect = Rect::new(left_x, row.y, right_x - left_x, row.h);
+        let strip_rect = selection_strip_rect(base_rect);
         if selected {
-            draw_selection_strip(fb, Rect::new(left_x, row.y, right_x - left_x, row.h));
+            draw_selection_strip(fb, base_rect);
         }
         let fg = if net.connected {
             Color::WHITE
         } else {
             WIFI_NETWORK_IDLE_COLOR
         };
-        let text_y = row.y + (row.h - text.line_height(TextStyle::Body)) / 2;
 
         let mut right = StackBuf::<32>::new();
         if net.connected {
@@ -5340,11 +5435,12 @@ fn draw_wifi_screen(
         }
         let right_w = text.measure(TextStyle::Body, right.as_str());
         let right_draw_x = (right_x - right_w).max(left_x);
+        let status_y = centered_text_y(text, TextStyle::Body, right.as_str(), strip_rect);
         text.draw(
             fb,
             TextStyle::Body,
             right_draw_x,
-            text_y,
+            status_y,
             right.as_str(),
             fg,
         );
@@ -5356,7 +5452,7 @@ fn draw_wifi_screen(
             draw_icon_24(
                 fb,
                 lock_x,
-                text_y + (text.line_height(TextStyle::Body) - lock_w) / 2,
+                strip_rect.y + (strip_rect.h - lock_w) / 2,
                 &ICON_LOCK_24,
                 fg,
                 icon_scale(),
@@ -5367,12 +5463,13 @@ fn draw_wifi_screen(
         };
 
         let name_w = (content_x - left_x - 12).max(40);
+        let name_y = centered_text_y(text, TextStyle::Body, &net.ssid, strip_rect);
         draw_list_text(
             fb,
             text,
             TextStyle::Body,
             left_x,
-            text_y,
+            name_y,
             name_w,
             &net.ssid,
             fg,
@@ -7449,7 +7546,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_card_floppy_icon_sits_at_a_fixed_x_with_saves() {
+    fn metadata_card_floppy_sits_top_right_symmetric_to_the_heart_with_saves() {
         let text = TextRenderer::embedded().unwrap();
         let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
         let now = Instant::now();
@@ -7461,38 +7558,80 @@ mod tests {
             );
             fb
         };
-        // Fila de plataforma: segunda fila del bloque centrado.
+        // Primera fila del bloque centrado: misma banda que el corazón, y
+        // segunda fila (plataforma), donde ya NO debe aparecer el disquete.
         let row_h = 32;
         let total_rows_h = 4 * row_h + 3 * GAME_META_ROW_GAP;
-        let platform_y = rect.y + (rect.h - total_rows_h).max(0) / 2 + row_h + GAME_META_ROW_GAP;
-        let first_white_x = |fb: &Framebuffer, x_from: i32| -> Option<i32> {
-            (platform_y..platform_y + row_h).find_map(|y| {
+        let first_y = rect.y + (rect.h - total_rows_h).max(0) / 2;
+        let platform_y = first_y + row_h + GAME_META_ROW_GAP;
+        let white_x_in_band = |fb: &Framebuffer, band_y: i32, x_from: i32| -> Option<i32> {
+            (band_y..band_y + row_h).find_map(|y| {
                 (x_from..rect.right()).find_map(|x| {
                     (fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0).then_some(x)
                 })
             })
         };
+        // Simetría de márgenes: el corazón va a `GAME_META_LIST_LEFT_PAD`
+        // del borde izquierdo; el disquete, al mismo margen del derecho.
+        let heart_x = rect.x + GAME_META_LIST_LEFT_PAD;
         let expected_x = metadata_floppy_x(&rect);
-        assert_eq!(expected_x, rect.x + rect.w - 20 - GAME_META_ICON_SIZE_PX);
+        assert_eq!(
+            expected_x,
+            rect.x + rect.w - GAME_META_LIST_LEFT_PAD - GAME_META_ICON_SIZE_PX
+        );
+        assert_eq!(
+            rect.right() - (expected_x + GAME_META_ICON_SIZE_PX),
+            heart_x - rect.x,
+            "floppy right margin must mirror the heart left margin"
+        );
         // El arte de disk.png empieza en la columna 3 de su caja 24×24.
         let ink_dx = 3;
         for platform in ["PS", "NEOGEO"] {
             let fb = render(platform, true);
-            let found = first_white_x(&fb, rect.x + 250)
+            let found = white_x_in_band(&fb, first_y, rect.x + 250)
                 .unwrap_or_else(|| panic!("floppy must be drawn for {platform}"));
             assert_eq!(
                 found,
                 expected_x + ink_dx,
-                "floppy ink starts at the fixed x for tag {platform}"
+                "floppy ink starts at the top-right x for tag {platform} (same row as the heart)"
+            );
+            assert_eq!(
+                white_x_in_band(&fb, platform_y, rect.x + 250),
+                None,
+                "floppy must leave the platform row for tag {platform}"
             );
         }
-        // Sin guardados no hay disquete en esa columna.
+        // Sin guardados no hay disquete en la esquina superior derecha.
         let fb = render("PS", false);
         assert_eq!(
-            first_white_x(&fb, rect.x + 250),
+            white_x_in_band(&fb, first_y, rect.x + 250),
             None,
             "no floppy icon without saves"
         );
+    }
+
+    #[test]
+    fn selection_text_is_centered_by_real_ink_in_the_strip() {
+        let text = TextRenderer::embedded().unwrap();
+        // Misma fila base que reciben las listas con franja (32 px): la
+        // franja real mide 36 px y comparte centro vertical con la base.
+        let base = Rect::new(0, 100, 200, 32);
+        let strip = selection_strip_rect(base);
+        for style in [TextStyle::Body, TextStyle::List] {
+            for s in ["Brightness", "Off", "Wi-Fi", "New York", "Sleep Timeout"] {
+                let (offset_y, ink_h) = ink_bounds(&text, style, s);
+                assert!(ink_h > 0, "{s:?} must have visible ink");
+                let y = centered_text_y(&text, style, s, strip);
+                let ink_top = y + offset_y;
+                let ink_bottom = ink_top + ink_h;
+                let top_margin = ink_top - strip.y;
+                let bottom_margin = strip.bottom() - ink_bottom;
+                assert!(
+                    (top_margin - bottom_margin).abs() <= 1,
+                    "{style:?} {s:?}: ink margins {top_margin} vs {bottom_margin} in strip {strip:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -9271,19 +9410,17 @@ mod tests {
         let style = TextStyle::Body;
         let row_h = theme::GAME_ROW_HEIGHT;
         let top = (layout.height - row_h) / 2;
-        let y = top + 8;
         let mut expected = Framebuffer::new(720, 480);
         expected.clear(Color::BLACK);
         let rect_h = row_h - 2 * theme::ROW_INSET;
-        draw_selection_strip(
-            &mut expected,
-            Rect::new(
-                layout.menu_list.x,
-                top + (row_h - rect_h) / 2,
-                layout.menu_list.right() - layout.menu_list.x,
-                rect_h,
-            ),
+        let base_rect = Rect::new(
+            layout.menu_list.x,
+            top + (row_h - rect_h) / 2,
+            layout.menu_list.right() - layout.menu_list.x,
+            rect_h,
         );
+        draw_selection_strip(&mut expected, base_rect);
+        let y = centered_text_y(&text, style, "Aspect", selection_strip_rect(base_rect));
         let left_x = draw_adjustable_value(
             &mut expected,
             &text,
@@ -10510,19 +10647,17 @@ mod tests {
         }));
 
         // La fila de valor usa exactamente el selector compartido.
-        let value_y = top + row_h + 8;
         let mut expected = Framebuffer::new(720, 480);
         expected.clear(Color::BLACK);
         let rect_h = row_h - 2 * theme::ROW_INSET;
-        draw_selection_strip(
-            &mut expected,
-            Rect::new(
-                layout.menu_list.x,
-                top + row_h + (row_h - rect_h) / 2,
-                right - layout.menu_list.x,
-                rect_h,
-            ),
+        let base_rect = Rect::new(
+            layout.menu_list.x,
+            top + row_h + (row_h - rect_h) / 2,
+            right - layout.menu_list.x,
+            rect_h,
         );
+        draw_selection_strip(&mut expected, base_rect);
+        let value_y = centered_text_y(&text, style, "Fast", selection_strip_rect(base_rect));
         let left_x = draw_adjustable_value(
             &mut expected,
             &text,
