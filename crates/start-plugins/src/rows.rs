@@ -10,7 +10,7 @@ use start_ui::theme;
 
 /// Paso vertical de fila compartido por todo el sistema
 /// (`ListLayout::ROW_STEP`, 34 px); la franja real mide 28 px.
-pub const ROW_HEIGHT: i32 = ListLayout::ROW_STEP;
+pub const ROW_HEIGHT: i32 = ListLayout::for_font_size(16).row_step;
 
 pub struct StackBuf<const N: usize> {
     buf: [u8; N],
@@ -51,7 +51,7 @@ impl<const N: usize> Write for StackBuf<N> {
 /// fila) de un bloque de `count` filas centrado en `area`, con la
 /// geometría única `ListLayout`.
 pub fn block_y(area: Rect, count: usize) -> i32 {
-    ListLayout::block_base_top_in(area, count)
+    ListLayout::for_font_size(16).block_base_top_in(area, count)
 }
 
 /// A crisp 16 px label on the left, using the global focus/active colour rule.
@@ -68,7 +68,7 @@ pub fn draw_label(
     let color = theme::focus_color(selected, active);
     // Etiqueta centrada por su tinta real en la franja real (28 px sobre
     // el paso compartido de 34 px), igual que en el resto de listas.
-    let row_rect = ListLayout::strip_rect(y, area.x, area.right());
+    let row_rect = ListLayout::for_font_size(16).strip_rect(y, area.x, area.right());
     let label_y = centered_text_y(text, TextStyle::Body, label, row_rect);
     if selected {
         text.draw_truncated_selected(
@@ -106,7 +106,7 @@ pub fn draw_value(
     let right = area.right() - 8;
     let max_value = (area.w / 2).max(80);
     // Valor centrado por su tinta real en la franja real.
-    let row_rect = ListLayout::strip_rect(y, area.x, area.right());
+    let row_rect = ListLayout::for_font_size(16).strip_rect(y, area.x, area.right());
     let value_y = centered_text_y(text, TextStyle::Body, value, row_rect);
     if text.measure(TextStyle::Body, value) <= max_value {
         let x = right - text.measure(TextStyle::Body, value);
@@ -150,7 +150,7 @@ pub fn draw_adjustable_value(
     selected: bool,
 ) {
     // Valor centrado por su tinta real en la franja real.
-    let row_rect = ListLayout::strip_rect(y, area.x, area.right());
+    let row_rect = ListLayout::for_font_size(16).strip_rect(y, area.x, area.right());
     let value_y = centered_text_y(text, TextStyle::Body, value, row_rect);
     render_adjustable_value(
         fb,

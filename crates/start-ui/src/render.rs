@@ -1285,9 +1285,10 @@ fn render_settings(
     menu: &InGameMenu<'_>,
     layout: &Layout,
 ) {
-    let row_h = ListLayout::ROW_STEP;
-    let top = ListLayout::block_base_top(SETTINGS_ITEMS.len());
     let style = TextStyle::List;
+    let metrics = ListLayout::for_font_size(text.line_height(style) as u32);
+    let row_h = metrics.row_step;
+    let top = metrics.block_base_top(SETTINGS_ITEMS.len());
     for (index, item) in SETTINGS_ITEMS.iter().enumerate() {
         let x = layout.width / 2 - text.measure(style, item) / 2;
         let y = top + index as i32 * row_h;
@@ -1297,12 +1298,7 @@ fn render_settings(
         } else {
             theme::MUTED
         };
-        let base_rect = Rect::new(
-            x,
-            y,
-            text.measure(style, item),
-            ListLayout::STRIP_BASE_HEIGHT,
-        );
+        let base_rect = Rect::new(x, y, text.measure(style, item), metrics.strip_base_height);
         let text_y = centered_text_y(text, style, item, selection_strip_rect(base_rect));
         if selected {
             draw_selection_strip(fb, base_rect);
@@ -1556,7 +1552,8 @@ pub fn render_in_game(
     } else if menu.controls_mode {
         render_controls(fb, text, menu, layout);
     } else {
-        let block_y = layout.menu_rows_y(IN_GAME_ITEMS.len());
+        let metrics = ListLayout::for_font_size(text.line_height(TextStyle::List) as u32);
+        let block_y = metrics.block_strip_top(IN_GAME_ITEMS.len());
         let now = Instant::now();
         let text_x = layout.list.x + theme::ROW_TEXT_PAD;
         // Save State (0) y Load State (1) comparten el visor, también vacío.
@@ -1570,14 +1567,19 @@ pub fn render_in_game(
             None => (layout.width - text_x - theme::PAD - theme::ROW_TEXT_PAD).max(0),
         };
         for (index, item) in IN_GAME_ITEMS.iter().enumerate() {
-            let row_y = block_y + index as i32 * theme::MENU_ROW_HEIGHT;
-            let row_h = theme::MENU_ROW_HEIGHT - 2 * theme::ROW_INSET;
+            let row_y = block_y + index as i32 * metrics.row_step;
+            let row_h = metrics.strip_height;
             let color = if index == menu.selected {
                 theme::SELECTED
             } else {
                 theme::MUTED
             };
-            let text_y = row_y + (row_h - text.line_height(TextStyle::List)) / 2;
+            let text_y = centered_text_y(
+                text,
+                TextStyle::List,
+                item,
+                Rect::new(text_x, row_y, max_w, row_h),
+            );
             draw_list_text(
                 fb,
                 text,
@@ -4695,7 +4697,8 @@ fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState
         );
         return;
     };
-    let row_h = ListLayout::ROW_STEP;
+    let metrics = ListLayout::for_font_size(text.line_height(TextStyle::List) as u32);
+    let row_h = metrics.row_step;
     // Columna centrada uniforme compartida (528 px, ensanchada solo si la
     // ciudad más larga + su offset no caben), igual que el resto de listas.
     let mut needed = 0;
@@ -4778,12 +4781,12 @@ fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState
     if picker.choosing() {
         let (start, _len, sel) = picker.window();
         let visible = picker.visible_cities();
-        let block_h = ListLayout::block_height(visible.len());
-        let top = ListLayout::block_base_top(visible.len());
+        let block_h = metrics.block_height(visible.len());
+        let top = metrics.block_base_top(visible.len());
         let value_right = right_x;
         for (i, zone) in visible.iter().enumerate() {
             let y = top + i as i32 * row_h;
-            let row_rect = Rect::new(list.x, y, list.w, ListLayout::STRIP_BASE_HEIGHT);
+            let row_rect = Rect::new(list.x, y, list.w, metrics.strip_base_height);
             let selected = i == sel;
             let base_rect = Rect::new(left_x, row_rect.y, value_right - left_x, row_rect.h);
             let strip_rect = selection_strip_rect(base_rect);
@@ -4833,10 +4836,10 @@ fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState
     }
 
     let rows = picker.rows();
-    let top = ListLayout::block_base_top(rows.len());
+    let top = metrics.block_base_top(rows.len());
     for (idx, &row_enum) in rows.iter().enumerate() {
         let y = top + idx as i32 * row_h;
-        let row_rect = Rect::new(list.x, y, list.w, ListLayout::STRIP_BASE_HEIGHT);
+        let row_rect = Rect::new(list.x, y, list.w, metrics.strip_base_height);
         let selected = row_enum == picker.row();
         let base_rect = Rect::new(left_x, row_rect.y, right_x - left_x, row_rect.h);
         let strip_rect = selection_strip_rect(base_rect);
@@ -6188,11 +6191,12 @@ fn draw_help_screen(fb: &mut Framebuffer, text: &TextRenderer, layout: &Layout) 
         "M - Menu",
     ];
     let style = TextStyle::List;
-    let pitch = ListLayout::ROW_STEP;
-    let top = ListLayout::block_base_top(lines.len());
+    let metrics = ListLayout::for_font_size(text.line_height(style) as u32);
+    let pitch = metrics.row_step;
+    let top = metrics.block_base_top(lines.len());
     for (index, line) in lines.iter().enumerate() {
         let line_w = text.measure(style, line);
-        let strip_rect = ListLayout::strip_rect(top + index as i32 * pitch, 0, layout.width);
+        let strip_rect = metrics.strip_rect(top + index as i32 * pitch, 0, layout.width);
         let y = centered_text_y(text, style, line, strip_rect);
         if line_w <= layout.width - 48 {
             let x = (layout.width - line_w) / 2;
@@ -6509,7 +6513,8 @@ mod tests {
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         // 5 filas visibles: la primera (Set Automatically) lleva la franja.
-        let y = ListLayout::block_base_top(5) + ListLayout::STRIP_BASE_HEIGHT / 2;
+        let y = ListLayout::for_font_size(24).block_base_top(5)
+            + ListLayout::for_font_size(24).strip_base_height / 2;
         assert!(
             (0..720).any(|x| fb.pixels()[(y * 720 + x) as usize] == Color::rgb(69, 71, 74).0),
             "selection strip fills behind the selected clock row"
@@ -7693,13 +7698,12 @@ mod tests {
     #[test]
     fn selection_text_is_centered_by_real_ink_in_the_strip() {
         let text = TextRenderer::embedded().unwrap();
-        // Misma fila base que reciben las listas con franja
-        // (`STRIP_BASE_HEIGHT`): la franja real mide `STRIP_HEIGHT` (28 px)
-        // y comparte centro vertical con la base.
-        let base = Rect::new(0, 100, 200, ListLayout::STRIP_BASE_HEIGHT);
-        let strip = selection_strip_rect(base);
-        assert_eq!(strip.h, ListLayout::STRIP_HEIGHT);
         for style in [TextStyle::Body, TextStyle::List] {
+            // Franja proporcional al tamaño de fuente de cada lista.
+            let metrics = ListLayout::for_font_size(text.line_height(style) as u32);
+            let base = Rect::new(0, 100, 200, metrics.strip_base_height);
+            let strip = selection_strip_rect(base);
+            assert_eq!(strip.h, metrics.strip_height, "{style:?} strip height");
             for s in ["Brightness", "Off", "Wi-Fi", "New York", "Sleep Timeout"] {
                 let (offset_y, ink_h) = ink_bounds(&text, style, s);
                 assert!(ink_h > 0, "{s:?} must have visible ink");
@@ -7739,17 +7743,15 @@ mod tests {
             (xmin, xmax, ymin, ymax)
         };
         let center_y = |b: (i32, i32, i32, i32)| (b.2 + b.3) / 2;
-        let mut heights = Vec::new();
-        let mut check_pitch = |name: &str, fb0: &Framebuffer, fb1: &Framebuffer| {
+        let mut heights16 = Vec::new();
+        let check_pitch = |name: &str, fb0: &Framebuffer, fb1: &Framebuffer, expected_step: i32| {
             let b0 = strip_bounds(fb0);
             let b1 = strip_bounds(fb1);
             assert_eq!(
                 center_y(b1) - center_y(b0),
-                ListLayout::ROW_STEP,
-                "{name}: row pitch must be the shared ROW_STEP"
+                expected_step,
+                "{name}: row pitch must match its font-size metrics"
             );
-            heights.push(b0.3 - b0.2 + 1);
-            heights.push(b1.3 - b1.2 + 1);
             (b0, b1)
         };
         let catalog = Catalog::default();
@@ -7767,7 +7769,8 @@ mod tests {
         let fb = render_state(&state);
         state.customize_sel = 1;
         let fb1 = render_state(&state);
-        let (b0, _) = check_pitch("Customize", &fb, &fb1);
+        let (b0, _) = check_pitch("Customize", &fb, &fb1, ListLayout::ROW_STEP);
+        heights16.push(b0.3 - b0.2 + 1);
         assert_eq!(
             (b0.0, b0.1),
             (
@@ -7791,7 +7794,8 @@ mod tests {
         let fb = render_state(&state);
         state.wifi.sel = 1;
         let fb1 = render_state(&state);
-        let (b0, _) = check_pitch("Wi-Fi", &fb, &fb1);
+        let (b0, _) = check_pitch("Wi-Fi", &fb, &fb1, ListLayout::ROW_STEP);
+        heights16.push(b0.3 - b0.2 + 1);
         assert_eq!(
             (b0.0, b0.1),
             (
@@ -7818,7 +7822,8 @@ mod tests {
         let fb = render_state(&state);
         state.bluetooth.sel = 1;
         let fb1 = render_state(&state);
-        let (b0, _) = check_pitch("Bluetooth", &fb, &fb1);
+        let (b0, _) = check_pitch("Bluetooth", &fb, &fb1, ListLayout::ROW_STEP);
+        heights16.push(b0.3 - b0.2 + 1);
         assert_eq!(
             (b0.0, b0.1),
             (
@@ -7838,7 +7843,14 @@ mod tests {
         let fb = render_state(&state);
         state.clock_picker.as_mut().unwrap().down();
         let fb1 = render_state(&state);
-        check_pitch("Date & Time", &fb, &fb1);
+        let (cb0, cb1) = check_pitch(
+            "Date & Time",
+            &fb,
+            &fb1,
+            ListLayout::for_font_size(24).row_step,
+        );
+        assert_eq!(cb0.3 - cb0.2, cb1.3 - cb1.2, "24 px strip height is stable");
+        let clock_strip_h = cb0.3 - cb0.2 + 1;
 
         // start-player (menú in-game): opciones con dos filas.
         let labels: [&str; 2] = ["Screen Scaling", "Screen Effect"];
@@ -7867,7 +7879,8 @@ mod tests {
         };
         let fb = render_ingame(0);
         let fb1 = render_ingame(1);
-        let (b0, _) = check_pitch("start-player in-game", &fb, &fb1);
+        let (b0, _) = check_pitch("start-player in-game", &fb, &fb1, ListLayout::ROW_STEP);
+        heights16.push(b0.3 - b0.2 + 1);
         assert_eq!(
             (b0.0, b0.1),
             (
@@ -7878,10 +7891,16 @@ mod tests {
         );
 
         assert!(
-            heights.windows(2).all(|pair| pair[0] == pair[1]),
-            "every strip list must draw the same strip height, got {heights:?}"
+            heights16.windows(2).all(|pair| pair[0] == pair[1]),
+            "every 16 px strip list must draw the same strip height, got {heights16:?}"
         );
-        assert_eq!(ListLayout::STRIP_HEIGHT, 28);
+        assert_eq!(
+            clock_strip_h,
+            heights16[0] + 12,
+            "24 px strip must be exactly 12 px taller than the 16 px strip (40 vs 28)"
+        );
+        assert_eq!(ListLayout::for_font_size(16).strip_height, 28);
+        assert_eq!(ListLayout::for_font_size(24).strip_height, 40);
     }
 
     #[test]
@@ -9593,27 +9612,34 @@ mod tests {
         render_in_game(&mut fb, &text, &menu, &layout);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
-        let header_w = text.measure(TextStyle::Body, "SETTINGS");
+        let header_w = text.measure(TextStyle::Title, "SETTINGS");
         assert!(
-            (16..16 + header_w).any(|x| (8..24).any(|y| px(x, y) == Color::WHITE.0)),
-            "SETTINGS header must be white 16 px"
+            (16..16 + header_w).any(|x| (8..32).any(|y| px(x, y) == Color::WHITE.0)),
+            "SETTINGS header must be white 24 px"
         );
 
-        let row_h = theme::GAME_ROW_HEIGHT;
-        let top = (layout.height - SETTINGS_ITEMS.len() as i32 * row_h) / 2;
+        let style = TextStyle::List;
+        let metrics = ListLayout::for_font_size(text.line_height(style) as u32);
+        let top = metrics.block_base_top(SETTINGS_ITEMS.len());
         for (index, item) in SETTINGS_ITEMS.iter().enumerate() {
-            let center_y = top + index as i32 * row_h + row_h / 2;
-            let x = layout.width / 2 - text.measure(TextStyle::Body, item) / 2;
-            let y = center_y - text.line_height(TextStyle::Body) / 2;
+            let item_w = text.measure(style, item);
+            let x = layout.width / 2 - item_w / 2;
+            let base_rect = Rect::new(
+                x,
+                top + index as i32 * metrics.row_step,
+                item_w,
+                metrics.strip_base_height,
+            );
+            let y = centered_text_y(&text, style, item, selection_strip_rect(base_rect));
             let expected = if index == 4 {
                 Color::WHITE
             } else {
                 theme::MUTED
             };
             assert!(
-                (x..x + text.measure(TextStyle::Body, item))
-                    .any(|xx| (y..y + 16).any(|yy| px(xx, yy) == expected.0)),
-                "{item} must be centred at 16 px"
+                (x..x + item_w)
+                    .any(|xx| (y..y + text.line_height(style)).any(|yy| px(xx, yy) == expected.0)),
+                "{item} must be centred at 24 px"
             );
         }
 
