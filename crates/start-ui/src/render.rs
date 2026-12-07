@@ -2027,9 +2027,11 @@ fn draw_header(
                         text.line_height(title_style) + 16,
                     )),
                 );
-                let p = text.draw(fb, title_style, x, y, "START", Color::rgb(255, 255, 255));
-                let p = text.draw(fb, title_style, p, y, "-", theme::HEADER);
-                text.draw(fb, title_style, p, y, "UI", theme::HEADER_UI);
+                // Segmentos consecutivos medidos (pen devuelto por cada
+                // `draw`): START morado de marca, guion gris, UI blanco.
+                let p = text.draw(fb, title_style, x, y, "START", SPLASH_ACCENT_COLOR);
+                let p = text.draw(fb, title_style, p, y, "-", WIFI_NETWORK_IDLE_COLOR);
+                text.draw(fb, title_style, p, y, "UI", Color::WHITE);
             }
         } else {
             draw_text_with_drop_shadow_truncated(
@@ -6039,6 +6041,49 @@ mod tests {
             state.route = route;
             assert_eq!(header_title(&state, &catalog), "SETTINGS", "{route:?}");
         }
+    }
+
+    #[test]
+    fn menu_title_start_ui_segments_are_purple_grey_white() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Menu;
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        let has_color = |x0: i32, x1: i32, color: Color| {
+            (x0..x1).any(|x| {
+                (HEADER_LINE_Y..HEADER_LINE_Y + text.line_height(TextStyle::Title))
+                    .any(|y| px(x, y) == color.0)
+            })
+        };
+        let x = HEADER_SIDE_MARGIN;
+        let start_w = text.measure(TextStyle::Title, "START");
+        let dash_w = text.measure(TextStyle::Title, "-");
+        let ui_w = text.measure(TextStyle::Title, "UI");
+        assert!(
+            has_color(x, x + start_w, SPLASH_ACCENT_COLOR),
+            "START segment must be brand purple #AF5FFF"
+        );
+        assert!(
+            has_color(x + start_w, x + start_w + dash_w, WIFI_NETWORK_IDLE_COLOR),
+            "dash segment must be grey #9CA3AF"
+        );
+        assert!(
+            has_color(
+                x + start_w + dash_w,
+                x + start_w + dash_w + ui_w,
+                Color::WHITE
+            ),
+            "UI segment must be pure white"
+        );
+        assert!(
+            !has_color(x, x + start_w + dash_w + ui_w, theme::HEADER_UI),
+            "the old purple UI tone must be gone from the menu title"
+        );
     }
 
     #[test]
