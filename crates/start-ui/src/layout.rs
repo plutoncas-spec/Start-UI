@@ -11,8 +11,8 @@ pub const MENU_CELL_SIZE: i32 = 100;
 /// `Bluetooth`, `Date & Time` y su lista de ciudades, `About`, `Help` y
 /// los menús/subdirectorios in-game de `start-player`).
 ///
-/// - Paso entre filas `ROW_STEP = 34` px; franja real `STRIP_HEIGHT = 28`
-///   px (separación limpia de 6 px entre franjas).
+/// - Paso entre filas `ROW_STEP = 36` px; franja real `STRIP_HEIGHT = 28`
+///   px (separación limpia de 8 px entre franjas).
 /// - El rectángulo que recibe [`crate::render::draw_selection_strip`] es
 ///   la base de la fila (`STRIP_BASE_HEIGHT = 24` px): la franja dibujada
 ///   se expande 2 px arriba/abajo y 14 px a izquierda/derecha.
@@ -24,7 +24,7 @@ pub struct ListLayout;
 
 /// Métricas de lista derivadas proporcionalmente del tamaño de fuente:
 /// mismas relaciones tinta/aire-interior/aire-entre-filas a cualquier
-/// escala (16 px → franja 28 / paso 34; 24 px → franja 40 / paso 48;
+/// escala (16 px → franja 28 / paso 36; 24 px → franja 42 / paso 52;
 /// 32 px → franja 52 / paso 62).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListMetrics {
@@ -40,10 +40,10 @@ pub struct ListMetrics {
 impl ListMetrics {
     pub const fn new(font_px: u32) -> Self {
         let f = font_px as i32;
-        // Anclas exactas: 16 → 28 y 24 → 40; lineal en cualquier escala.
-        let strip_height = f + f / 2 + 4;
-        // Separación entre franjas: 6 px a 16 px, 8 px a 24 px (~font/3).
-        let strip_gap = f / 4 + 2;
+        // Anclas exactas: 16 → 28, 24 → 42, 32 → 56 (1,75 × fuente).
+        let strip_height = f + (3 * f) / 4;
+        // Separación entre franjas: 8 px a 16 px, 10 px a 24 px, 12 a 32.
+        let strip_gap = f / 4 + 4;
         Self {
             font_px,
             strip_height,
@@ -107,11 +107,11 @@ impl ListMetrics {
 }
 
 impl ListLayout {
-    /// Paso vertical entre filas de las listas de 16 px.
+    /// Paso vertical entre filas de las listas de 16 px (36 px).
     pub const ROW_STEP: i32 = Self::for_font_size(16).row_step;
     /// Altura real de la franja selectora de las listas de 16 px.
     pub const STRIP_HEIGHT: i32 = Self::for_font_size(16).strip_height;
-    /// Separación limpia entre franjas consecutivas (34 − 28).
+    /// Separación limpia entre franjas consecutivas (36 − 28).
     pub const STRIP_GAP: i32 = Self::ROW_STEP - Self::STRIP_HEIGHT;
     /// Altura del rectángulo base que se pasa a `draw_selection_strip`
     /// (la franja real se expande ±2 px hasta `STRIP_HEIGHT`).
@@ -128,7 +128,7 @@ impl ListLayout {
     pub const AREA_HEIGHT: i32 = Self::AREA_BOTTOM_Y - Self::AREA_TOP_Y;
 
     /// Métricas proporcionales para listas con fuente de `font_px` px:
-    /// 16 px → paso 34 / franja 28; 24 px → paso 48 / franja 40.
+    /// 16 px → paso 36 / franja 28; 24 px → paso 52 / franja 42.
     pub const fn for_font_size(font_px: u32) -> ListMetrics {
         ListMetrics::new(font_px)
     }
@@ -363,9 +363,9 @@ mod tests {
 
     #[test]
     fn list_layout_is_the_single_shared_strip_geometry() {
-        assert_eq!(ListLayout::ROW_STEP, 34);
+        assert_eq!(ListLayout::ROW_STEP, 36);
         assert_eq!(ListLayout::STRIP_HEIGHT, 28);
-        assert_eq!(ListLayout::STRIP_GAP, 6);
+        assert_eq!(ListLayout::STRIP_GAP, 8);
         assert_eq!(ListLayout::STRIP_BASE_HEIGHT, 24);
         assert_eq!(ListLayout::COLUMN_WIDTH, 528);
         assert_eq!(ListLayout::STRIP_TEXT_PAD_PX, 14);
@@ -377,11 +377,11 @@ mod tests {
         assert_eq!(ListLayout::column_edges(720, 5000), (24, 696));
         assert_eq!(ListLayout::block_height(0), 0);
         assert_eq!(ListLayout::block_height(1), 28);
-        assert_eq!(ListLayout::block_height(2), 62);
-        assert_eq!(ListLayout::block_height(11), 368);
+        assert_eq!(ListLayout::block_height(2), 64);
+        assert_eq!(ListLayout::block_height(10), 352);
         assert_eq!(ListLayout::block_base_top(1), 228);
-        assert_eq!(ListLayout::block_base_top(11), 58);
-        assert_eq!(ListLayout::max_rows(), 11);
+        assert_eq!(ListLayout::block_base_top(10), 66);
+        assert_eq!(ListLayout::max_rows(), 10);
         let first = ListLayout::strip_rect(ListLayout::block_base_top(2), 96, 624);
         let second = ListLayout::strip_rect(
             ListLayout::block_base_top(2) + ListLayout::ROW_STEP,
@@ -400,22 +400,25 @@ mod tests {
 
         // Proporcionalidad por tamaño de fuente (anclas exactas).
         let m16 = ListLayout::for_font_size(16);
-        assert_eq!((m16.strip_height, m16.row_step, m16.strip_gap), (28, 34, 6));
+        assert_eq!((m16.strip_height, m16.row_step, m16.strip_gap), (28, 36, 8));
         assert_eq!(m16.strip_base_height, 24);
         let m24 = ListLayout::for_font_size(24);
-        assert_eq!((m24.strip_height, m24.row_step, m24.strip_gap), (40, 48, 8));
-        assert_eq!(m24.strip_base_height, 36);
+        assert_eq!(
+            (m24.strip_height, m24.row_step, m24.strip_gap),
+            (42, 52, 10)
+        );
+        assert_eq!(m24.strip_base_height, 38);
         let m32 = ListLayout::for_font_size(32);
         assert_eq!(
             (m32.strip_height, m32.row_step, m32.strip_gap),
-            (52, 62, 10)
+            (56, 68, 12)
         );
-        assert_eq!(m24.block_height(2), 88);
+        assert_eq!(m24.block_height(2), 94);
         assert_eq!(m24.max_rows(), 7);
         let r0 = m24.strip_rect(m24.block_base_top(2), 96, 624);
         let r1 = m24.strip_rect(m24.block_base_top(2) + m24.row_step, 96, 624);
-        assert_eq!(r0.h, 40);
-        assert_eq!(r1.y - r0.bottom(), 8);
+        assert_eq!(r0.h, 42);
+        assert_eq!(r1.y - r0.bottom(), 10);
     }
 
     #[test]

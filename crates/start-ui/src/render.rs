@@ -389,12 +389,12 @@ fn footer_hints<'a>(
             }
         }
         Route::Favorites => {
-            if select_held {
-                if !state.favorite_games.is_empty() {
-                    push("Y", pin_hint(state));
-                    push("X", favorite_hint(selected_favorite_is_favorite(state)));
-                }
-            } else if !state.favorite_games.is_empty() {
+            if state.favorite_games.is_empty() {
+                push("B", back);
+            } else if select_held {
+                push("Y", pin_hint(state));
+                push("X", favorite_hint(selected_favorite_is_favorite(state)));
+            } else {
                 let has_resume = selected_favorite_has_resume(state);
                 push("M", "MENU");
                 push("A", if has_resume { "RESUME" } else { "LAUNCH" });
@@ -405,12 +405,12 @@ fn footer_hints<'a>(
             push("A", "SELECT");
         }
         Route::RecentGames => {
-            if select_held {
-                if !state.recent_games.is_empty() {
-                    push("Y", pin_hint(state));
-                    push("X", favorite_hint(selected_recent_is_favorite(state)));
-                }
-            } else if !state.recent_games.is_empty() {
+            if state.recent_games.is_empty() {
+                push("B", back);
+            } else if select_held {
+                push("Y", pin_hint(state));
+                push("X", favorite_hint(selected_recent_is_favorite(state)));
+            } else {
                 let has_resume = selected_recent_has_resume(state);
                 push("M", "MENU");
                 push("A", if has_resume { "RESUME" } else { "LAUNCH" });
@@ -1157,6 +1157,13 @@ pub const SETTINGS_ITEMS: [&str; 7] = [
     "Save Changes",
 ];
 
+/// Solo `B BACK`: para vistas sin acción seleccionable (p. ej. Cheats
+/// vacío), donde el medallón `A SELECT` no debe mostrarse.
+const HINTS_BACK_ONLY: &[Hint] = &[Hint {
+    key: "B",
+    action: "BACK",
+}];
+
 /// Medallones de la subpantalla `Settings` y de la pantalla de mapeo.
 const HINTS_SUBSCREEN: &[Hint] = &[
     Hint {
@@ -1319,43 +1326,44 @@ fn render_options(
 ) {
     let row_h = ListLayout::ROW_STEP;
     let rows = view.labels.len().max(view.values.len()).max(1);
-    let line_h = text.line_height(TextStyle::Body);
     let style = TextStyle::Body;
 
-    // Cheats sin archivo: mensaje en 3 líneas centradas, con la ruta
-    // esperada completa en una sola línea (16 px, o 8 px si no cupiera).
+    // Cheats sin archivo: mensaje en 3 líneas apiladas con el
+    // interlineado estándar de 16 px (`row_step` 36), cada una centrada
+    // por su tinta en su franja virtual y el bloque centrado en el área
+    // útil 56..424. La ruta va completa en una línea (16 px, o 8 px si
+    // no cupiera).
     if view.screen == "Cheats" {
         if let Some(path) = view.detail.strip_prefix("Expected: ") {
-            let cy = layout.height / 2;
-            text.draw_centered(
-                fb,
-                style,
-                layout.width / 2,
-                cy - line_h,
-                CHEATS_EMPTY_LABEL,
-                theme::HEADER,
-            );
-            text.draw_centered(
-                fb,
-                style,
-                layout.width / 2,
-                cy,
-                "Expected path:",
-                theme::HEADER,
-            );
+            let metrics = ListLayout::for_font_size(16);
+            let first_top = metrics.block_strip_top(3);
             let path_style = if text.measure(style, path) <= layout.width - 48 {
                 style
             } else {
                 TextStyle::Small
             };
-            text.draw_centered(
-                fb,
-                path_style,
-                layout.width / 2,
-                cy + line_h,
-                path,
-                theme::HEADER,
-            );
+            let lines: [(&str, TextStyle); 3] = [
+                (CHEATS_EMPTY_LABEL, style),
+                ("Expected path:", style),
+                (path, path_style),
+            ];
+            for (index, (line_text, line_style)) in lines.iter().enumerate() {
+                let strip = Rect::new(
+                    0,
+                    first_top + index as i32 * metrics.row_step,
+                    layout.width,
+                    metrics.strip_height,
+                );
+                let y = centered_text_y(text, *line_style, line_text, strip);
+                text.draw_centered(
+                    fb,
+                    *line_style,
+                    layout.width / 2,
+                    y,
+                    line_text,
+                    theme::HEADER,
+                );
+            }
             return;
         }
     }
@@ -1500,6 +1508,20 @@ fn render_options(
 /// Compone el menú sobre una copia del último frame del core: velo Negro al
 /// 69 % (`RGBA(0,0,0,176)`), cabecera 2x blanca, lista principal 3x a la
 /// izquierda y los medallones de la barra inferior.
+/// ¿La vista in-game actual tiene alguna fila seleccionable (Value o
+/// Category)? Sin ninguna (p. ej. Cheats sin archivo o un mensaje Text
+/// único) no hay acción para `A` y el medallón `A SELECT` se oculta.
+fn in_game_view_has_selectable(view: Option<&InGameOptionsView<'_>>) -> bool {
+    let Some(view) = view else {
+        return true;
+    };
+    (0..view.labels.len()).any(|index| match view.kinds.get(index) {
+        Some(InGameOptionRowKind::Value | InGameOptionRowKind::Category) => true,
+        Some(InGameOptionRowKind::Text) => false,
+        None => !view.values.get(index).copied().unwrap_or("").is_empty(),
+    })
+}
+
 pub fn render_in_game(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -1623,7 +1645,11 @@ pub fn render_in_game(
         HINT_DELETE,
     ];
     let hints = if menu.settings_mode || menu.controls_mode {
-        HINTS_SUBSCREEN
+        if in_game_view_has_selectable(menu.options) {
+            HINTS_SUBSCREEN
+        } else {
+            HINTS_BACK_ONLY
+        }
     } else if matches!(menu.selected, 0 | 1) && menu.slot_occupied {
         slot_hints[3] = if menu.delete_armed {
             HINT_CONFIRM
@@ -3315,25 +3341,27 @@ fn draw_systems_screen(
         return;
     }
 
+    let metrics = ListLayout::for_font_size(32);
     let start = state.system_scroll.min(catalog.systems.len());
     let end = (start + layout.rows).min(catalog.systems.len());
-    let block_y = layout.systems_rows_y(end - start);
+    let block_y = metrics.block_strip_top(end - start);
     for (visible, index) in (start..end).enumerate() {
         let system = &catalog.systems[index];
-        let y = block_y + visible as i32 * theme::ROW_HEIGHT;
-        let row = Rect::new(
-            layout.list.x,
-            y,
-            layout.list.w,
-            theme::ROW_HEIGHT - 2 * theme::ROW_INSET,
-        );
+        let y = block_y + visible as i32 * metrics.row_step;
+        let row = Rect::new(layout.list.x, y, layout.list.w, metrics.strip_height);
         let selected = index == state.system_sel;
 
         // 32 px names centred on the full screen; the focus keeps the text at
-        // this exact X and only adds the triangle to its left.
-        let text_y = row.y + (row.h - text.line_height(TextStyle::Display)) / 2;
+        // this exact X and only adds the triangle to its left. El texto se
+        // centra por su tinta en el rect virtual de 56 px de su fila.
         let text_x = layout.width / 2 - text.measure(TextStyle::Display, &system.name) / 2;
         let max_w = (row.w - 2 * theme::ROW_TEXT_PAD).max(0);
+        let text_y = centered_text_y(
+            text,
+            TextStyle::Display,
+            &system.name,
+            Rect::new(text_x, row.y, max_w, row.h),
+        );
         draw_list_text_with_shadow(
             fb,
             text,
@@ -5011,7 +5039,9 @@ fn radio_toggle_y(layout: &Layout) -> i32 {
 }
 
 fn radio_list_top(layout: &Layout) -> i32 {
-    radio_toggle_y(layout) + ListLayout::ROW_STEP
+    // La fila 0 (toggle) usa métricas de 24 px: la lista de 16 px arranca
+    // un paso de 24 px más abajo (10 px sobre la franja de 42 del toggle).
+    radio_toggle_y(layout) + ListLayout::for_font_size(24).row_step
 }
 
 fn radio_visible_rows(layout: &Layout) -> usize {
@@ -5176,14 +5206,20 @@ fn wrap_status_lines(msg: &str, text: &TextRenderer, max_w: i32) -> Vec<String> 
 /// dentro de 672 px (`720 - 48`), para que nunca se corten por los lados.
 fn draw_status_message(fb: &mut Framebuffer, text: &TextRenderer, list: Rect, msg: &str) {
     let lines = wrap_status_lines(msg, text, 672);
-    let line_h = text.line_height(TextStyle::Body);
-    let bottom_y = list.bottom() - 34;
+    // Interlineado estándar de 16 px (`row_step` 36): el bloque de hasta
+    // dos líneas se ancla con su fondo en la misma posición de siempre
+    // (`list.bottom() - 18`) y cada línea centra su tinta en su franja.
+    let metrics = ListLayout::for_font_size(16);
+    let block_h = metrics.block_height(lines.len());
+    let first_top = list.bottom() - 18 - block_h;
     for (i, line) in lines.iter().enumerate() {
-        let y = if lines.len() == 1 {
-            bottom_y
-        } else {
-            bottom_y - (line_h + 2) + i as i32 * (line_h + 2)
-        };
+        let strip = Rect::new(
+            list.x,
+            first_top + i as i32 * metrics.row_step,
+            list.w,
+            metrics.strip_height,
+        );
+        let y = centered_text_y(text, TextStyle::Body, line, strip);
         text.draw_centered(
             fb,
             TextStyle::Body,
@@ -5241,7 +5277,7 @@ fn draw_bluetooth_screen(
         col.x,
         radio_toggle_y(layout),
         col.w,
-        ListLayout::STRIP_BASE_HEIGHT,
+        ListLayout::for_font_size(24).strip_base_height,
     );
     let toggle_base = Rect::new(left_x, toggle_row.y, right_x - left_x, toggle_row.h);
     let toggle_strip = selection_strip_rect(toggle_base);
@@ -5424,7 +5460,7 @@ fn draw_wifi_screen(
         col.x,
         radio_toggle_y(layout),
         col.w,
-        ListLayout::STRIP_BASE_HEIGHT,
+        ListLayout::for_font_size(24).strip_base_height,
     );
     let toggle_base = Rect::new(left_x, toggle_row.y, right_x - left_x, toggle_row.h);
     let toggle_strip = selection_strip_rect(toggle_base);
@@ -7162,9 +7198,20 @@ mod tests {
 
         assert_eq!(text.measure(TextStyle::Display, "M"), 32);
         let expected_x = (720 - text.measure(TextStyle::Display, name)) / 2;
-        let row_y = layout.systems_rows_y(1);
-        let row_h = theme::ROW_HEIGHT - 2 * theme::ROW_INSET;
-        let text_y = row_y + (row_h - text.line_height(TextStyle::Display)) / 2;
+        let metrics = ListLayout::for_font_size(32);
+        let row_y = metrics.block_strip_top(1);
+        let row_h = metrics.strip_height;
+        let text_y = centered_text_y(
+            &text,
+            TextStyle::Display,
+            name,
+            Rect::new(
+                expected_x,
+                row_y,
+                text.measure(TextStyle::Display, name),
+                row_h,
+            ),
+        );
         assert!(
             row_y > layout.list.y,
             "a single row must be vertically centred"
@@ -7742,15 +7789,16 @@ mod tests {
             assert!(xmin <= xmax, "selection strip must be drawn");
             (xmin, xmax, ymin, ymax)
         };
-        let center_y = |b: (i32, i32, i32, i32)| (b.2 + b.3) / 2;
         let mut heights16 = Vec::new();
+        // El paso se mide entre los tops de franja (en Wi-Fi/Bluetooth el
+        // primer salto es toggle 24 px -> primera fila 16 px: 52 px).
         let check_pitch = |name: &str, fb0: &Framebuffer, fb1: &Framebuffer, expected_step: i32| {
             let b0 = strip_bounds(fb0);
             let b1 = strip_bounds(fb1);
             assert_eq!(
-                center_y(b1) - center_y(b0),
+                b1.2 - b0.2,
                 expected_step,
-                "{name}: row pitch must match its font-size metrics"
+                "{name}: strip tops must pitch by the expected step"
             );
             (b0, b1)
         };
@@ -7794,8 +7842,8 @@ mod tests {
         let fb = render_state(&state);
         state.wifi.sel = 1;
         let fb1 = render_state(&state);
-        let (b0, _) = check_pitch("Wi-Fi", &fb, &fb1, ListLayout::ROW_STEP);
-        heights16.push(b0.3 - b0.2 + 1);
+        let (b0, b1) = check_pitch("Wi-Fi", &fb, &fb1, ListLayout::for_font_size(24).row_step);
+        heights16.push(b1.3 - b1.2 + 1);
         assert_eq!(
             (b0.0, b0.1),
             (
@@ -7822,8 +7870,13 @@ mod tests {
         let fb = render_state(&state);
         state.bluetooth.sel = 1;
         let fb1 = render_state(&state);
-        let (b0, _) = check_pitch("Bluetooth", &fb, &fb1, ListLayout::ROW_STEP);
-        heights16.push(b0.3 - b0.2 + 1);
+        let (b0, b1) = check_pitch(
+            "Bluetooth",
+            &fb,
+            &fb1,
+            ListLayout::for_font_size(24).row_step,
+        );
+        heights16.push(b1.3 - b1.2 + 1);
         assert_eq!(
             (b0.0, b0.1),
             (
@@ -7896,11 +7949,11 @@ mod tests {
         );
         assert_eq!(
             clock_strip_h,
-            heights16[0] + 12,
-            "24 px strip must be exactly 12 px taller than the 16 px strip (40 vs 28)"
+            heights16[0] + 14,
+            "24 px strip must be exactly 14 px taller than the 16 px strip (42 vs 28)"
         );
         assert_eq!(ListLayout::for_font_size(16).strip_height, 28);
-        assert_eq!(ListLayout::for_font_size(24).strip_height, 40);
+        assert_eq!(ListLayout::for_font_size(24).strip_height, 42);
     }
 
     #[test]
@@ -9329,36 +9382,35 @@ mod tests {
         fb.clear(Color::BLACK);
         render_in_game(&mut fb, &text, &menu, &layout);
 
+        // Bloque de 3 líneas con el interlineado estándar de 16 px
+        // (row_step 36), centrado por tinta en el área útil 56..424.
         let style = TextStyle::Body;
-        let line_h = text.line_height(style);
-        let cy = layout.height / 2;
+        let metrics = ListLayout::for_font_size(16);
+        let first_top = metrics.block_strip_top(3);
         let mut expected = Framebuffer::new(720, 480);
         expected.clear(Color::BLACK);
-        text.draw_centered(
-            &mut expected,
-            style,
-            layout.width / 2,
-            cy - line_h,
-            CHEATS_EMPTY_LABEL,
-            theme::HEADER,
-        );
-        text.draw_centered(
-            &mut expected,
-            style,
-            layout.width / 2,
-            cy,
-            "Expected path:",
-            theme::HEADER,
-        );
-        text.draw_centered(
-            &mut expected,
-            style,
-            layout.width / 2,
-            cy + line_h,
-            path,
-            theme::HEADER,
-        );
-        for y in (cy - line_h)..(cy + 2 * line_h) {
+        for (index, line) in [CHEATS_EMPTY_LABEL, "Expected path:", path]
+            .into_iter()
+            .enumerate()
+        {
+            let strip = Rect::new(
+                0,
+                first_top + index as i32 * metrics.row_step,
+                layout.width,
+                metrics.strip_height,
+            );
+            let y = centered_text_y(&text, style, line, strip);
+            text.draw_centered(
+                &mut expected,
+                style,
+                layout.width / 2,
+                y,
+                line,
+                theme::HEADER,
+            );
+        }
+        let band_bottom = first_top + metrics.block_height(3);
+        for y in first_top..band_bottom {
             for x in 0..layout.width {
                 assert_eq!(
                     fb.pixels()[(y * 720 + x) as usize],
@@ -9367,6 +9419,76 @@ mod tests {
                 );
             }
         }
+
+        // Sin filas seleccionables no hay medallón A SELECT: solo B BACK
+        // (casilla derecha), y la casilla de su izquierda queda vacía.
+        let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        let slot_has_white = |slot: i32| {
+            let x0 = hint_cell_x(slot, &layout);
+            (x0..x0 + BADGE_DIAMETER)
+                .any(|x| (badge_y..badge_y + BADGE_DIAMETER).any(|y| px(x, y) == Color::WHITE.0))
+        };
+        assert!(slot_has_white(3), "B BACK medallion stays at the far right");
+        assert!(
+            !slot_has_white(2),
+            "no A SELECT medallion without selectable rows"
+        );
+    }
+
+    #[test]
+    fn status_message_uses_the_shared_16px_row_step() {
+        let text = TextRenderer::embedded().unwrap();
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        let list = Rect::new(0, 300, 720, 138);
+        draw_status_message(
+            &mut fb,
+            &text,
+            list,
+            "Network Not Found While Scanning Nearby Networks Please Try Again",
+        );
+        // Primeras filas de tinta (DIM) de cada línea envuelta: su delta
+        // debe ser exactamente el row_step de 16 px (36).
+        let dim = theme::DIM.0;
+        let mut first_rows: Vec<i32> = Vec::new();
+        let mut prev: Option<i32> = None;
+        for y in 340..438 {
+            if (0..720).any(|x| fb.pixels()[(y * 720 + x) as usize] == dim) {
+                if prev.map_or(true, |p| y > p + 4) {
+                    first_rows.push(y);
+                }
+                prev = Some(y);
+            }
+        }
+        assert_eq!(first_rows.len(), 2, "message must wrap to two lines");
+        assert_eq!(
+            first_rows[1] - first_rows[0],
+            ListLayout::for_font_size(16).row_step
+        );
+    }
+
+    #[test]
+    fn empty_favorites_and_recent_still_show_back_hint() {
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Favorites;
+        let hints = footer_hints(&state, &Catalog::default(), false, &mut buf);
+        assert!(
+            hints.iter().any(|h| h.key == "B"),
+            "Favorites empty keeps B BACK"
+        );
+        assert!(!hints.iter().any(|h| h.key == "A"));
+        state.route = Route::RecentGames;
+        let hints = footer_hints(&state, &Catalog::default(), false, &mut buf);
+        assert!(
+            hints.iter().any(|h| h.key == "B"),
+            "RecentGames empty keeps B BACK"
+        );
+        assert!(!hints.iter().any(|h| h.key == "A"));
     }
 
     #[test]
@@ -10503,10 +10625,10 @@ mod tests {
         assert_eq!(radio_toggle_y(&layout), 64, "toggle pegado a la cabecera");
         assert_eq!(
             radio_list_top(&layout),
-            98,
-            "primera fila un ROW_STEP (34) bajo el toggle: 64+34, gap de franja de 6 px"
+            116,
+            "primera fila un paso de 24 px (52) bajo el toggle: 64+52, gap de franja de 10 px"
         );
-        assert_eq!(radio_visible_rows(&layout), 9);
+        assert_eq!(radio_visible_rows(&layout), 8);
         let text_y = |row_index: i32, label: &str| {
             let (base, style) = if row_index == 0 {
                 (radio_toggle_y(&layout), TextStyle::List)
@@ -10516,7 +10638,12 @@ mod tests {
                     TextStyle::Body,
                 )
             };
-            centered_text_y(&text, style, label, ListLayout::strip_rect(base, 0, 0))
+            centered_text_y(
+                &text,
+                style,
+                label,
+                ListLayout::for_font_size(text.line_height(style) as u32).strip_rect(base, 0, 0),
+            )
         };
         let has_color = |fb: &Framebuffer, row_index: i32, label: &str, color: Color| {
             let name_w = text.measure(TextStyle::Body, label);

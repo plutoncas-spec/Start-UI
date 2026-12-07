@@ -5,7 +5,7 @@ use start_gfx::{Color, Framebuffer, Rect, TextRenderer, TextStyle};
 use start_ui::theme;
 
 use crate::registry::{Module, ModuleCtx};
-use crate::rows::{draw_key_value, StackBuf, ROW_HEIGHT};
+use crate::rows::{block_y, draw_key_value, StackBuf, ROW_HEIGHT};
 
 pub const ABOUT_ITEMS: usize = 5;
 const LABELS: [&str; ABOUT_ITEMS] = ["Version", "Platform", "Battery", "Systems", "ROMs"];
@@ -51,9 +51,10 @@ impl Module for AboutModule {
         let _ = text.draw(fb, logo_style, x, logo_y, "UI", theme::HEADER_UI);
 
         // Lista solo lectura, 5 filas, fuente de lista de juegos (Body via draw_key_value), sin cursor.
+        // Bloque centrado en el área útil igual que el resto de vistas,
+        // sin tapar el logo superior.
         let list_top = logo_y + text.line_height(logo_style) + 24;
-        let block_h = ABOUT_ITEMS as i32 * ROW_HEIGHT;
-        let mut y = list_top.max(area.y + (area.h - block_h).max(0) / 2);
+        let mut y = block_y(area, ABOUT_ITEMS).max(list_top);
 
         for (index, label) in LABELS.iter().enumerate() {
             let mut value = StackBuf::<128>::new();
