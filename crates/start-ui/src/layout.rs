@@ -21,6 +21,10 @@ pub struct Layout {
     pub right_rows: usize,
     /// Full-width single column used by the Systems and Games screens.
     pub list: Rect,
+    /// Columna centrada uniforme (528 px en 720×480: x=96..624) para las
+    /// vistas de lista de menú (Settings, Customize, Wi-Fi, Bluetooth,
+    /// Date & Time, About, Help). Misma Y/alto que `list`.
+    pub menu_list: Rect,
     /// Row capacity for the 32 px Systems list.
     pub rows: usize,
     /// Row capacity for the compact 16 px Games list.
@@ -58,6 +62,9 @@ impl Layout {
             list_h,
         );
 
+        let menu_w = 528.min((width - 48).max(1));
+        let menu_list = Rect::new((width - menu_w) / 2, list_y, menu_w, list_h);
+
         Self {
             width,
             height,
@@ -70,9 +77,19 @@ impl Layout {
             left_rows: rows,
             right_rows: rows,
             list: Rect::new(theme::PAD, list_y, (width - theme::PAD * 2).max(1), list_h),
+            menu_list,
             rows,
             game_rows,
         }
+    }
+
+    /// Bordes (izq, der) de la columna centrada para un contenido de
+    /// `needed` px: mínimo 528 px, ensanchando hasta dejar solo 24 px de
+    /// margen por lado si el texto largo lo exige.
+    pub fn centered_column_edges(width: i32, needed: i32) -> (i32, i32) {
+        let max_w = (width - 48).max(1);
+        let w = needed.max(528).min(max_w);
+        ((width - w) / 2, (width + w) / 2)
     }
 
     /// Y of the Systems list block, centred on the whole screen so the top
@@ -125,6 +142,11 @@ mod tests {
         assert_eq!(layout.left_rows, layout.right_rows);
         assert_eq!(layout.list.x, theme::PAD);
         assert_eq!(layout.list.w, 720 - theme::PAD * 2);
+        assert_eq!((layout.menu_list.x, layout.menu_list.w), (96, 528));
+        assert_eq!(layout.menu_list.right(), 624);
+        assert_eq!(Layout::centered_column_edges(720, 200), (96, 624));
+        assert_eq!(Layout::centered_column_edges(720, 660), (30, 690));
+        assert_eq!(Layout::centered_column_edges(720, 5000), (24, 696));
         assert_eq!(layout.rows, layout.left_rows);
         assert!(
             layout.game_rows > layout.rows,

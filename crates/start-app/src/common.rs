@@ -441,10 +441,13 @@ impl Session {
     }
 
     pub fn content_area(&self) -> Rect {
+        // Columna centrada uniforme de las listas de menú (528 px en
+        // 720×480: x=96..624), igual que `Layout.menu_list` del render.
+        let column = self.layout.menu_list;
         Rect::new(
-            theme::PAD,
+            column.x,
             self.layout.header.h + theme::PAD,
-            self.layout.width - theme::PAD * 2,
+            column.w,
             (self.layout.footer.y - self.layout.header.h - theme::PAD * 2).max(1),
         )
     }

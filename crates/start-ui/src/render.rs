@@ -3186,33 +3186,30 @@ fn draw_customize_screen(
     for (index, (label, value)) in rows.iter().enumerate() {
         let y = top + index as i32 * row_gap;
         let focused = index == selected;
+        // Columna centrada de 528 px (`menu_list`), ensanchada por fila
+        // solo si etiqueta + valor + selector no caben con 20 px extra.
+        let needed = text.measure(style, label)
+            + 20
+            + text.measure(style, value)
+            + text.measure(style, "\u{25c0}\u{25b6}");
+        let (left_x, right_x) = Layout::centered_column_edges(layout.width, needed);
+        let color = if focused { Color::WHITE } else { theme::MUTED };
         if focused {
-            text.draw_selected(fb, style, HINT_SIDE_MARGIN, y, label, Color::WHITE);
-            draw_adjustable_value(
-                fb,
-                text,
-                style,
-                layout.width - HINT_SIDE_MARGIN,
-                y,
-                layout.width / 2,
-                value,
-                true,
-                Color::WHITE,
-            );
+            text.draw_selected(fb, style, left_x, y, label, color);
         } else {
-            text.draw(fb, style, HINT_SIDE_MARGIN, y, label, theme::MUTED);
-            draw_adjustable_value(
-                fb,
-                text,
-                style,
-                layout.width - HINT_SIDE_MARGIN,
-                y,
-                layout.width / 2,
-                value,
-                false,
-                theme::MUTED,
-            );
+            text.draw(fb, style, left_x, y, label, color);
         }
+        draw_adjustable_value(
+            fb,
+            text,
+            style,
+            right_x,
+            y,
+            (right_x - left_x) / 2,
+            value,
+            focused,
+            color,
+        );
     }
 }
 
@@ -4395,7 +4392,7 @@ fn draw_recent_screen(
 /// que Wi-Fi). Al editar, el segmento activo lleva contorno + caret inferior;
 /// en la lista de ciudades hay barra de scroll fina a la derecha.
 fn draw_clock_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, layout: &Layout) {
-    let list = layout.list;
+    let list = layout.menu_list;
     let Some(picker) = &state.clock_picker else {
         text.draw_centered(
             fb,
@@ -4629,6 +4626,15 @@ fn radio_visible_rows(layout: &Layout) -> usize {
     ((layout.list.bottom() - radio_list_top(layout)) / theme::GAME_ROW_HEIGHT).max(1) as usize
 }
 
+/// Columna centrada de las pantallas radio: 528 px (96..624 en 720×480),
+/// ensanchada solo si el contenido más largo (`needed`, con 20 px de
+/// separación etiqueta/valor ya incluidos) no cabe, con 24 px mínimos de
+/// margen lateral. La franja selectora usa exactamente este rect.
+fn radio_column(layout: &Layout, needed: i32) -> Rect {
+    let (x, right) = Layout::centered_column_edges(layout.width, needed);
+    Rect::new(x, layout.list.y, right - x, layout.list.h)
+}
+
 /// Franja de selección translúcida reutilizable (Wi-Fi, Bluetooth,
 /// Date & Time): rectángulo redondeado radio 6 expandido 2 px sobre la
 /// fila, gris claro `#C9CDD6` alfa 88 con cobertura SDF, sin brillo ni
@@ -4743,16 +4749,34 @@ fn draw_bluetooth_screen(
     let on = state.bt_intent;
     let row_h = theme::GAME_ROW_HEIGHT;
     let row_inset = theme::ROW_INSET;
-    let left_x = list.x + theme::ROW_TEXT_PAD;
-    let right_x = list.right() - theme::ROW_TEXT_PAD;
+    // Columna centrada de 528 px, ensanchada solo si algún nombre+estado
+    // no cabe (icono 33 + nombre + 20 + estado, medido en 16 px).
+    let mut needed = 0;
+    for dev in &bt.devices {
+        let mut status = StackBuf::<32>::new();
+        let status_w = if dev.connected {
+            text.measure(TextStyle::Body, "CONNECTED")
+        } else if dev.paired {
+            text.measure(TextStyle::Body, "PAIRED")
+        } else if dev.rssi != 0 {
+            let _ = write!(status, "{} dBm", dev.rssi);
+            text.measure(TextStyle::Body, status.as_str())
+        } else {
+            text.measure(TextStyle::Body, "-- dBm")
+        };
+        let name = if dev.name.is_empty() {
+            dev.address.as_str()
+        } else {
+            dev.name.as_str()
+        };
+        needed = needed.max(33 + text.measure(TextStyle::Body, name) + 20 + status_w);
+    }
+    let col = radio_column(layout, needed);
+    let left_x = col.x + theme::ROW_TEXT_PAD;
+    let right_x = col.right() - theme::ROW_TEXT_PAD;
 
     // Fila 0: interruptor On/Off, siempre visible.
-    let toggle_row = Rect::new(
-        list.x,
-        radio_toggle_y(layout),
-        list.w,
-        row_h - 2 * row_inset,
-    );
+    let toggle_row = Rect::new(col.x, radio_toggle_y(layout), col.w, row_h - 2 * row_inset);
     let toggle_selected = bt.sel == 0;
     if toggle_selected {
         draw_selection_strip(fb, toggle_row);
@@ -4819,7 +4843,7 @@ fn draw_bluetooth_screen(
     for (vis, i) in (bt.scroll..end).enumerate() {
         let dev = &bt.devices[i];
         let y = radio_list_top(layout) + vis as i32 * row_h;
-        let row = Rect::new(list.x, y, list.w, row_h - 2 * row_inset);
+        let row = Rect::new(col.x, y, col.w, row_h - 2 * row_inset);
         let selected = bt.sel == i + 1;
         if selected {
             draw_selection_strip(fb, row);
@@ -4903,16 +4927,28 @@ fn draw_wifi_screen(
     let on = state.wifi_intent;
     let row_h = theme::GAME_ROW_HEIGHT;
     let row_inset = theme::ROW_INSET;
-    let left_x = list.x + theme::ROW_TEXT_PAD;
-    let right_x = list.right() - theme::ROW_TEXT_PAD;
+    // Columna centrada de 528 px, ensanchada solo si algún SSID + estado
+    // (y el candado, si aplica) no cabe con 20 px de separación.
+    let mut needed = 0;
+    for net in &wifi.networks {
+        let status_w = if net.connected {
+            text.measure(TextStyle::Body, "CONNECTED")
+        } else {
+            text.measure(TextStyle::Body, "100%")
+        };
+        let lock_w = if net.secured && !net.connected {
+            icon_box() + icon_outline() + 8
+        } else {
+            0
+        };
+        needed = needed.max(text.measure(TextStyle::Body, &net.ssid) + lock_w + 20 + status_w);
+    }
+    let col = radio_column(layout, needed);
+    let left_x = col.x + theme::ROW_TEXT_PAD;
+    let right_x = col.right() - theme::ROW_TEXT_PAD;
 
     // Fila 0: interruptor On/Off, siempre visible.
-    let toggle_row = Rect::new(
-        list.x,
-        radio_toggle_y(layout),
-        list.w,
-        row_h - 2 * row_inset,
-    );
+    let toggle_row = Rect::new(col.x, radio_toggle_y(layout), col.w, row_h - 2 * row_inset);
     let toggle_selected = wifi.sel == 0;
     if toggle_selected {
         draw_selection_strip(fb, toggle_row);
@@ -4981,7 +5017,7 @@ fn draw_wifi_screen(
     for (vis, i) in (wifi.scroll..end).enumerate() {
         let net = &wifi.networks[i];
         let y = radio_list_top(layout) + vis as i32 * row_h;
-        let row = Rect::new(list.x, y, list.w, row_h - 2 * row_inset);
+        let row = Rect::new(col.x, y, col.w, row_h - 2 * row_inset);
         let selected = wifi.sel == i + 1;
         if selected {
             draw_selection_strip(fb, row);
@@ -5673,15 +5709,14 @@ fn draw_help_screen(fb: &mut Framebuffer, text: &TextRenderer, layout: &Layout) 
     let block_h = (lines.len() as i32 - 1) * pitch + line_h;
     let top = layout.list.y + (layout.list.h - block_h) / 2;
     for (index, line) in lines.iter().enumerate() {
-        let x = (layout.width - text.measure(style, line)) / 2;
-        text.draw(
-            fb,
-            style,
-            x,
-            top + index as i32 * pitch,
-            line,
-            theme::HEADER,
-        );
+        let line_w = text.measure(style, line);
+        let y = top + index as i32 * pitch;
+        if line_w <= layout.width - 48 {
+            let x = (layout.width - line_w) / 2;
+            text.draw(fb, style, x, y, line, theme::HEADER);
+        } else {
+            text.draw_truncated(fb, style, 24, y, layout.width - 48, line, theme::HEADER);
+        }
     }
 }
 
@@ -5952,7 +5987,7 @@ mod tests {
         let top = layout.list.y + (layout.list.h - row_h * 5).max(0) / 2;
         let y = top + row_h / 2;
         assert_eq!(
-            fb.pixels()[(y * 720 + layout.list.x + 3) as usize],
+            fb.pixels()[(y * 720 + layout.menu_list.x + 3) as usize],
             Color::rgb(69, 71, 74).0,
             "selection strip fills behind the selected clock row"
         );
@@ -8772,7 +8807,7 @@ mod tests {
         let row_y = |row: usize| block_y + row as i32 * row_gap;
         let label_w = text.measure(style, "Background");
         assert!(
-            (HINT_SIDE_MARGIN..HINT_SIDE_MARGIN + label_w).any(|x| {
+            (layout.menu_list.x..layout.menu_list.x + label_w).any(|x| {
                 (row_y(0)..row_y(0) + line_h)
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
             }),
@@ -8788,8 +8823,13 @@ mod tests {
             let center_y = row_y(row) + a_ink.offset_y + a_ink.height / 2;
             center_y - (arrow_ink.top + arrow_ink.bottom) / 2 + arrow_ink.top - TEXT_OUTLINE_PX
         };
-        let right = layout.width - HINT_SIDE_MARGIN;
         let check_row = |fb: &Framebuffer, row: usize, value: &str, focused: bool| {
+            let labels = ["Background", "Battery Percentage", "Clock", "Sleep Timeout"];
+            let needed = text.measure(style, labels[row])
+                + 20
+                + text.measure(style, value)
+                + text.measure(style, "\u{25c0}\u{25b6}");
+            let right = Layout::centered_column_edges(layout.width, needed).1;
             let y = row_y(row);
             let ty = tri_y(row);
             let value_w = text.measure(style, value);
@@ -9233,7 +9273,7 @@ mod tests {
                 + device_index * row_h
                 + (row_rect_h - text.line_height(TextStyle::Body)) / 2
         };
-        let name_x = layout.list.x + theme::ROW_TEXT_PAD + icon_box() + icon_outline() + 8;
+        let name_x = layout.menu_list.x + theme::ROW_TEXT_PAD + icon_box() + icon_outline() + 8;
         let has_color = |fb: &Framebuffer, device_index: i32, label: &str, color: Color| {
             let name_w = text.measure(TextStyle::Body, label);
             (name_x..name_x + name_w).any(|x| {
@@ -9266,7 +9306,7 @@ mod tests {
         // Franja tras la fila seleccionada (dispositivo 0, sel=1).
         let strip_y = radio_list_top(&layout) + row_rect_h / 2;
         assert_eq!(
-            fb.pixels()[(strip_y * 720 + layout.list.x + 3) as usize],
+            fb.pixels()[(strip_y * 720 + layout.menu_list.x + 3) as usize],
             Color::rgb(69, 71, 74).0,
             "selection strip fills behind the selected device row"
         );
@@ -9279,7 +9319,7 @@ mod tests {
         draw(&mut toggle_fb, &text, &state, &catalog, &layout);
         let toggle_y = radio_toggle_y(&layout) + row_rect_h / 2;
         assert_eq!(
-            toggle_fb.pixels()[(toggle_y * 720 + layout.list.x + 3) as usize],
+            toggle_fb.pixels()[(toggle_y * 720 + layout.menu_list.x + 3) as usize],
             Color::rgb(69, 71, 74).0,
             "selection strip also covers the On/Off row"
         );
@@ -9331,7 +9371,7 @@ mod tests {
         };
         let has_color = |fb: &Framebuffer, row_index: i32, label: &str, color: Color| {
             let name_w = text.measure(TextStyle::Body, label);
-            let left = layout.list.x + theme::ROW_TEXT_PAD;
+            let left = layout.menu_list.x + theme::ROW_TEXT_PAD;
             (left..left + name_w).any(|x| {
                 (text_y(row_index)..text_y(row_index) + text.line_height(TextStyle::Body))
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0)
@@ -9361,7 +9401,7 @@ mod tests {
         // texto se compone el gris claro (alfa 88) sobre el fondo negro.
         let strip_y = text_y(2) + text.line_height(TextStyle::Body) / 2;
         assert_eq!(
-            fb.pixels()[(strip_y * 720 + layout.list.x + 3) as usize],
+            fb.pixels()[(strip_y * 720 + layout.menu_list.x + 3) as usize],
             Color::rgb(69, 71, 74).0,
             "selection strip fills behind the selected row"
         );
@@ -9374,7 +9414,7 @@ mod tests {
         draw(&mut toggle_fb, &text, &state, &catalog, &layout);
         let toggle_strip_y = text_y(0) + text.line_height(TextStyle::List) / 2;
         assert_eq!(
-            toggle_fb.pixels()[(toggle_strip_y * 720 + layout.list.x + 3) as usize],
+            toggle_fb.pixels()[(toggle_strip_y * 720 + layout.menu_list.x + 3) as usize],
             Color::rgb(69, 71, 74).0,
             "selection strip also covers the On/Off row"
         );
@@ -9406,8 +9446,8 @@ mod tests {
 
         let row_h = theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET;
         let text_y = radio_list_top(&layout) + (row_h - text.line_height(TextStyle::Body)) / 2;
-        let left_x = layout.list.x + theme::ROW_TEXT_PAD;
-        let right_x = layout.list.x + layout.list.w - theme::ROW_TEXT_PAD;
+        let left_x = layout.menu_list.x + theme::ROW_TEXT_PAD;
+        let right_x = layout.menu_list.right() - theme::ROW_TEXT_PAD;
         let pct = " 80%";
         let right_draw_x = right_x - text.measure(TextStyle::Body, pct);
         let lock_w = icon_box();

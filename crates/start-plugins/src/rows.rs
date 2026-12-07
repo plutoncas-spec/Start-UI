@@ -134,6 +134,17 @@ pub fn draw_adjustable_value(
     );
 }
 
+/// Ensancha `area` simétricamente si etiqueta + valor + 20 px no caben en
+/// los 528 px de la columna, respetando 24 px mínimos de margen lateral.
+fn widened_area(area: Rect, fb_w: i32, text: &TextRenderer, label: &str, value: &str) -> Rect {
+    let needed = text.measure(TextStyle::Body, label) + 20 + text.measure(TextStyle::Body, value);
+    if needed <= area.w {
+        return area;
+    }
+    let w = needed.min((fb_w - 48).max(1));
+    Rect::new((fb_w - w) / 2, area.y, w, area.h)
+}
+
 /// A crisp 16 px label on the left and its muted value on the right.
 pub fn draw_key_value(
     fb: &mut Framebuffer,
@@ -144,6 +155,7 @@ pub fn draw_key_value(
     value: &str,
     selected: bool,
 ) {
+    let area = widened_area(area, fb.width() as i32, text, label, value);
     draw_label(fb, text, area, y, label, selected, false);
     draw_value(
         fb,
@@ -166,6 +178,7 @@ pub fn draw_adjustable_key_value(
     value: &str,
     selected: bool,
 ) {
+    let area = widened_area(area, fb.width() as i32, text, label, value);
     draw_label(fb, text, area, y, label, selected, false);
     draw_adjustable_value(
         fb,

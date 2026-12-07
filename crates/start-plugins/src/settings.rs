@@ -30,25 +30,10 @@ const WIFI: usize = 5;
 const BLUETOOTH: usize = 6;
 const DATE_TIME: usize = 7;
 
-/// Separación vertical entre bloques lógicos (tras Volume y tras Bluetooth).
-const GROUP_GAP_PX: i32 = 12;
-
-/// Hueco acumulado antes de `index`: +12 px al cruzar a Wi-Fi y otros
-/// +12 px al cruzar a Date & Time.
-fn group_gap_before(index: usize) -> i32 {
-    let mut gap = 0;
-    if index >= WIFI {
-        gap += GROUP_GAP_PX;
-    }
-    if index >= DATE_TIME {
-        gap += GROUP_GAP_PX;
-    }
-    gap
-}
-
-/// Y del bloque completo (filas + huecos de grupo) centrado en `area`.
+/// Y del bloque completo centrado en `area` (paso vertical uniforme entre
+/// las ocho filas, sin huecos entre grupos).
 fn settings_top(area: Rect) -> i32 {
-    let total = SETTINGS_ITEMS as i32 * ROW_HEIGHT + 2 * GROUP_GAP_PX;
+    let total = SETTINGS_ITEMS as i32 * ROW_HEIGHT;
     area.y + (area.h - total).max(0) / 2
 }
 
@@ -123,11 +108,7 @@ impl Module for SettingsModule {
     fn draw(&self, ctx: &ModuleCtx<'_>, fb: &mut Framebuffer, text: &TextRenderer, area: Rect) {
         // The shell owns the SETTINGS header; this is only the clean 16 px list.
         let mut y = settings_top(area);
-        let mut prev_gap = 0;
         for (index, label) in LABELS.iter().enumerate() {
-            let gap = group_gap_before(index);
-            y += gap - prev_gap;
-            prev_gap = gap;
             let mut value = StackBuf::<128>::new();
             let value: &str = match index {
                 BRIGHTNESS => {
@@ -333,8 +314,7 @@ mod tests {
         SettingsModule::new().draw(&ctx(&state, &catalog, &paths), &mut fb, &text, area);
         // Fila DATE_TIME: el valor es "1:05 PM" en gris (sin foco,
         // la fila no está seleccionada: gris MUTED).
-        let y0 =
-            settings_top(area) + DATE_TIME as i32 * ROW_HEIGHT + group_gap_before(DATE_TIME) + 4;
+        let y0 = settings_top(area) + DATE_TIME as i32 * ROW_HEIGHT + 4;
         let value_w = text.measure(TextStyle::Body, "1:05 PM");
         let right = area.right() - 8;
         let has_white = (right - value_w..right).any(|x| {
@@ -369,8 +349,7 @@ mod tests {
             let value_w = text.measure(style, value);
             right - width - gap - value_w - gap - width
         };
-        let row_y =
-            |row: usize| settings_top(area) + 4 + row as i32 * ROW_HEIGHT + group_gap_before(row);
+        let row_y = |row: usize| settings_top(area) + 4 + row as i32 * ROW_HEIGHT;
         let has_color = |x0: i32, x1: i32, y: i32, color: Color| {
             (x0..x1).any(|x| (y..y + height).any(|py| px(x, py) == color.0))
         };
