@@ -35,10 +35,12 @@ pub fn publish_wifi_radio_state(state: WifiRadioState) {
 /// Último epoch UTC confirmado por una sincronización SNTP en el worker
 /// (0 = ninguno esta sesión). La Session lo consume en su tick de 1 Hz
 /// para persistir `last_known_utc` y refrescar la cabecera al instante.
+/// Se ALMACENA (no max): una corrección hacia atrás de un reloj adelantado
+/// también debe propagarse, si no el desfase nunca se corrige en la UI.
 static NETWORK_SYNCED_UTC: AtomicI64 = AtomicI64::new(0);
 
 pub fn publish_network_synced_utc(epoch: i64) {
-    NETWORK_SYNCED_UTC.fetch_max(epoch, Ordering::AcqRel);
+    NETWORK_SYNCED_UTC.store(epoch, Ordering::Release);
 }
 
 pub fn network_synced_utc() -> i64 {

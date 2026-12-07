@@ -701,8 +701,11 @@ impl Hal for LinuxHal {
             .copied()
             .unwrap_or(self.timezone);
         self.set_timezone(zone)?;
-        let stamp = date_stamp(&clock);
-        run("date", &["-s", &stamp])?;
+        if let Err(error) = set_system_time_utc(clock.utc_secs()) {
+            log::warn!("clock_settime falló ({error}); fallback a `date -s`");
+            let stamp = date_stamp(&clock);
+            run("date", &["-s", &stamp])?;
+        }
         if let Err(error) = run("hwclock", &["-u", "-w"]) {
             log::warn!("RTC write failed: {error}");
         }
@@ -723,31 +726,50 @@ impl Hal for LinuxHal {
 
 /// Servidores SNTP del plan H700 (sin demonios: el rootfs RG34XX no trae
 /// systemd-timesyncd, y `timedatectl` solo se usa si ya existe en la imagen).
-const SNTP_SERVERS: [&str; 2] = ["pool.ntp.org", "time.cloudflare.com"];
+const SNTP_SERVERS: [&str; 3] = ["time.google.com", "time.cloudflare.com", "pool.ntp.org"];
+const SNTP_TIMEOUT_SECS: u64 = 2;
+const SNTP_ATTEMPTS: usize = 2;
 const NTP_EPOCH_OFFSET: i64 = 2_208_988_800;
+const NTP_LOG_PATH: &str = "/tmp/start-ui-ntp.log";
 const TIMEDATECTL: &str = "/usr/bin/timedatectl";
 
 fn apply_network_time(on: bool) -> Result<(), HalError> {
     if on {
-        if Path::new(TIMEDATECTL).is_file() {
-            match timedatectl_set_ntp(true) {
-                Ok(()) => return Ok(()),
-                Err(error) => log::warn!("timedatectl set-ntp yes failed ({error}); SNTP propio"),
+        match sntp_query_cascade() {
+            Some(epoch) => {
+                let before = system_now_secs();
+                let result = set_system_time_utc(epoch);
+                let delta = epoch - before;
+                match &result {
+                    Ok(()) => {
+                        ntp_log(before, Some(epoch), delta, "ok");
+                        publish_network_synced_utc(epoch);
+                        if let Err(error) = run("hwclock", &["-u", "-w"]) {
+                            log::warn!("RTC write failed after SNTP: {error}");
+                        }
+                        let _ = set_timesyncd_ntp(Path::new("/etc"), true);
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        ntp_log(before, Some(epoch), delta, &format!("error: {error}"));
+                        log::warn!("clock_settime falló ({error}); fallback a timedatectl");
+                    }
+                }
+            }
+            None => {
+                let before = system_now_secs();
+                ntp_log(before, None, 0, "error: sin respuesta SNTP");
+                log::warn!("SNTP sin respuesta; fallback a timedatectl");
             }
         }
-        let epoch = SNTP_SERVERS
-            .iter()
-            .find_map(|server| sntp_query_once(server).ok().flatten())
-            .ok_or_else(|| {
-                HalError::Device("SNTP sin respuesta en pool.ntp.org/cloudflare".into())
-            })?;
-        run("date", &["-s", &format!("@{epoch}")])?;
-        publish_network_synced_utc(epoch);
-        if let Err(error) = run("hwclock", &["-u", "-w"]) {
-            log::warn!("RTC write failed after SNTP: {error}");
+        // Fallback solo si el SNTP propio no pudo aplicar la hora: nunca
+        // cortocircuitar la sincronía real con un `set-ntp yes` vacío.
+        if Path::new(TIMEDATECTL).is_file() {
+            return timedatectl_set_ntp(true);
         }
-        let _ = set_timesyncd_ntp(Path::new("/etc"), true);
-        Ok(())
+        Err(HalError::Device(
+            "SNTP sin aplicar (sin respuesta o clock_settime falló)".into(),
+        ))
     } else if Path::new(TIMEDATECTL).is_file() {
         timedatectl_set_ntp(false).map_err(|error| {
             log::warn!("timedatectl set-ntp no failed: {error}");
@@ -761,6 +783,58 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
                 source,
             })
     }
+}
+
+fn system_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Aplica un epoch UTC con la syscall nativa, sin depender de la sintaxis
+/// de `date` de BusyBox (`date -s @…` falla en silencio en el H700).
+pub(crate) fn set_system_time_utc(epoch_secs: i64) -> Result<(), HalError> {
+    let ts = libc::timespec {
+        tv_sec: epoch_secs as libc::time_t,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) };
+    if rc != 0 {
+        Err(HalError::Io {
+            path: PathBuf::from("CLOCK_REALTIME"),
+            source: io::Error::last_os_error(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn ntp_log(before: i64, sntp: Option<i64>, delta: i64, result: &str) {
+    use std::io::Write;
+    let received = sntp.map_or_else(|| "none".to_string(), |e| e.to_string());
+    let line = format!("before={before} sntp={received} delta={delta}s result={result}\n");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(NTP_LOG_PATH)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Cascada SNTP: hasta `SNTP_ATTEMPTS` rondas sobre los servidores en
+/// orden, con `SNTP_TIMEOUT_SECS` por consulta; gana la primera respuesta
+/// válida.
+fn sntp_query_cascade() -> Option<i64> {
+    for _ in 0..SNTP_ATTEMPTS {
+        for server in SNTP_SERVERS {
+            if let Ok(Some(epoch)) = sntp_query_once(server) {
+                return Some(epoch);
+            }
+        }
+    }
+    None
 }
 
 fn timedatectl_set_ntp(on: bool) -> Result<(), HalError> {
@@ -793,7 +867,7 @@ fn sntp_query_once(host: &str) -> Result<Option<i64>, HalError> {
     let socket =
         UdpSocket::bind("0.0.0.0:0").map_err(|e| HalError::Device(format!("SNTP socket: {e}")))?;
     socket
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(SNTP_TIMEOUT_SECS)))
         .map_err(|e| HalError::Device(format!("SNTP timeout: {e}")))?;
     socket
         .connect((host, 123))
@@ -1098,12 +1172,21 @@ mod tests {
 
     #[test]
     fn sntp_response_parses_the_transmit_timestamp_and_rejects_garbage() {
-        let epoch = 1_735_689_600i64; // 2025-01-01T00:00:00Z
+        // 2025-01-01T00:00:00Z: segundos NTP (desde 1900) en big-endian en
+        // los bytes 40..44 menos el offset de épocas 2_208_988_800.
+        let epoch = 1_735_689_600i64;
         let mut packet = [0u8; 48];
-        packet[40..44].copy_from_slice(&((epoch + NTP_EPOCH_OFFSET) as u32).to_be_bytes());
+        packet[40..44].copy_from_slice(&((epoch as u64 + 2_208_988_800) as u32).to_be_bytes());
+        // La fracción (bytes 44..48) no debe alterar los segundos.
+        packet[44..48].copy_from_slice(&0x8000_0000u32.to_be_bytes());
         assert_eq!(parse_sntp_response(&packet), Some(epoch));
+        assert_eq!(epoch + NTP_EPOCH_OFFSET, 3_944_678_400);
         assert_eq!(parse_sntp_response(&packet[..20]), None);
         assert_eq!(parse_sntp_response(&[0u8; 48]), None);
+        // Instantes pre-2020 (reloj muerto) se rechazan como basura.
+        let mut old = [0u8; 48];
+        old[40..44].copy_from_slice(&((1_500_000_000i64 + NTP_EPOCH_OFFSET) as u32).to_be_bytes());
+        assert_eq!(parse_sntp_response(&old), None);
     }
 
     #[test]

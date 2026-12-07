@@ -123,6 +123,11 @@ pub struct Session {
     bt_job: Option<BtJob>,
     /// The saved intent is reconciled once on the first tick, in the worker.
     wifi_startup_pending: bool,
+    /// Último epoch SNTP ya consumido (0 = ninguno); distinto cada vez que
+    /// el worker publica uno nuevo, también hacia atrás.
+    synced_consumed: i64,
+    /// Flanco anterior del enlace Wi-Fi para disparar SNTP al conectar.
+    wifi_was_on: bool,
 }
 
 enum WifiJob {
@@ -407,6 +412,8 @@ impl Session {
             wifi_job: None,
             bt_job: None,
             wifi_startup_pending: true,
+            synced_consumed: 0,
+            wifi_was_on: false,
         }
     }
 
@@ -1003,10 +1010,13 @@ impl Session {
     }
 
     pub fn refresh_status(&mut self, now: Instant) {
-        // SNTP completado en el worker: persistir el nuevo `last_known_utc`
-        // y forzar el snapshot de este mismo tick (cabecera al instante).
+        // SNTP completado en el worker (en cualquier dirección: un reloj
+        // adelantado ~9 min también debe corregirse): persistir el nuevo
+        // `last_known_utc` y forzar el snapshot de este tick (cabecera al
+        // instante con el minuto exacto).
         let synced = start_platform::network_synced_utc();
-        if synced > self.settings.last_known_utc.unwrap_or(0) {
+        if synced != 0 && synced != self.synced_consumed {
+            self.synced_consumed = synced;
             self.settings.last_known_utc = Some(synced);
             self.save_settings();
             self.next_status = now;
@@ -1028,6 +1038,14 @@ impl Session {
                 || self.state.wifi.scanning()
                 || self.state.wifi.connecting();
             let real_on = snap.wifi_state.is_on();
+            // Flanco de subida a Online: sincronizar nada más conectar
+            // (arranque con red guardada incluido), una vez por conexión.
+            if real_on && !self.wifi_was_on && self.settings.network_time {
+                if let Err(error) = self.hal.set_network_time(true) {
+                    log::warn!("cannot start network time sync on Wi-Fi connect: {error}");
+                }
+            }
+            self.wifi_was_on = real_on;
             if real_on != self.settings.wifi {
                 if !wifi_busy
                     && self.wifi_retries < WIFI_MAX_RETRIES
@@ -1740,6 +1758,13 @@ impl Session {
 
     /// Siembra el editor Date & Time (en core) desde el snapshot vivo.
     fn seed_clock(&mut self) {
+        // Entrar en Date & Time con hora de red activa re-sincroniza al
+        // instante (la cabecera se refresca al llegar el epoch publicado).
+        if self.settings.network_time {
+            if let Err(error) = self.hal.set_network_time(true) {
+                log::warn!("cannot start network time sync on clock entry: {error}");
+            }
+        }
         let status = &self.state.status;
         let utc_secs = utc_minutes(
             status.year,
@@ -3149,6 +3174,52 @@ mod tests {
         assert_eq!(session.state.bluetooth.devices.len(), 1);
         assert_eq!(session.state.bluetooth.devices[0].name, "New Pad");
         assert_eq!(session.hal.bt_audio_pcm(), None);
+    }
+
+    #[test]
+    fn entering_clock_and_wifi_connect_edge_trigger_network_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let mock = MockHal::new();
+        let network_time = mock.network_time.clone();
+        let mut session = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(mock),
+            "test",
+        );
+        session.wifi_startup_pending = false;
+        session.settings.network_time = true;
+
+        // Al entrar en Date & Time (seed_clock) se re-sincroniza.
+        session.seed_clock();
+        assert_eq!(
+            *network_time.lock().unwrap(),
+            Some(true),
+            "seed_clock dispara SNTP con network_time activo"
+        );
+
+        // Flanco de subida a Online: un solo disparo por conexión.
+        *network_time.lock().unwrap() = None;
+        session.wifi_was_on = false;
+        let t0 = Instant::now() + Duration::from_secs(2);
+        session.refresh_status(t0);
+        assert_eq!(
+            *network_time.lock().unwrap(),
+            Some(true),
+            "el flanco a Online dispara SNTP"
+        );
+        *network_time.lock().unwrap() = None;
+        session.refresh_status(t0 + Duration::from_secs(2));
+        assert_eq!(
+            *network_time.lock().unwrap(),
+            None,
+            "sin nuevo flanco no se repite el disparo"
+        );
     }
 
     #[test]
