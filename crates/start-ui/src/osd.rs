@@ -13,7 +13,11 @@ use start_gfx::{
     TEXT_OUTLINE_PX,
 };
 
-use crate::{render::draw_frosted_card_bg, theme};
+use crate::{
+    backdrop::CoverImage,
+    render::{draw_frosted_card_bg, draw_icon_drop_shadow, shadow_texture_from_mask},
+    theme,
+};
 
 /// Caja visible del glifo a escala 1, compartida con la cabecera.
 pub(crate) const OSD_ICON_BOX: i32 = ICON_NATIVE_HEIGHT;
@@ -111,10 +115,31 @@ pub(crate) fn osd_bar_silhouette_width() -> i32 {
 
 /// Barra del OSD: marco exterior de 1 px y relleno interior de `OSD_BAR_FILL_HEIGHT` px.
 /// El pozo vacío usa `theme::DIM`; el nivel avanza de izquierda a derecha.
+/// Sombra difuminada de la barra de progreso precalculada una sola vez
+/// desde su silueta rectangular, con los mismos parámetros que la portada.
+fn osd_bar_shadow_texture() -> &'static CoverImage {
+    static TEXTURE: OnceLock<CoverImage> = OnceLock::new();
+    TEXTURE.get_or_init(|| {
+        let margin = 8usize;
+        let width = OSD_BAR_WIDTH as usize + 2 * margin;
+        let height = OSD_BAR_HEIGHT as usize + 2 * margin;
+        let mut mask = vec![0u8; width * height];
+        for y in 0..OSD_BAR_HEIGHT as usize {
+            for x in 0..OSD_BAR_WIDTH as usize {
+                mask[(y + margin) * width + x + margin] = 255;
+            }
+        }
+        shadow_texture_from_mask(&mask, width, height)
+    })
+}
+
 fn draw_osd_bar(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, percent: u8) {
     if w <= 0 || h <= 0 {
         return;
     }
+    debug_assert_eq!((w, h), (OSD_BAR_WIDTH, OSD_BAR_HEIGHT));
+    let shadow = osd_bar_shadow_texture();
+    fb.blit_rgba(x - 8, y - 8 + 2, shadow.width, shadow.height, &shadow.rgba);
 
     // Marco exterior continuo de exactamente `OSD_BAR_FRAME` px.
     fb.fill_rect(Rect::new(x, y, w, h), theme::SELECTED);
@@ -199,6 +224,7 @@ pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdK
     // `osd_icon_silhouette` conserva la geometría reservada del layout.
     // El decodificado vive en caché: sin esto cada frame filtraría 2 KB por
     // icono por el `Box::leak` de `load_rgba_icon`.
+    draw_icon_drop_shadow(fb, icon_x, icon_y, osd_icon(kind), 0);
     draw_rgba_icon(fb, icon_x, icon_y, osd_icon(kind), theme::SELECTED);
 
     draw_osd_bar(fb, bar_x, bar_y, OSD_BAR_WIDTH, OSD_BAR_HEIGHT, value);

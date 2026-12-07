@@ -2944,7 +2944,7 @@ fn dilate_mask(mask: &[u8], width: usize, height: usize, radius: i32) -> Vec<u8>
     out
 }
 
-fn shadow_texture_from_mask(
+pub(crate) fn shadow_texture_from_mask(
     mask: &[u8],
     width: usize,
     height: usize,
@@ -3113,12 +3113,13 @@ fn draw_text_with_drop_shadow_truncated(
 }
 
 thread_local! {
-    static ICON_SHADOW_CACHE: std::cell::RefCell<Vec<(usize, crate::backdrop::CoverImage)>> =
+    static ICON_SHADOW_CACHE:
+        std::cell::RefCell<Vec<((usize, i32), crate::backdrop::CoverImage)>> =
         std::cell::RefCell::new(Vec::new());
 }
 
 /// Sombra difuminada cacheada de un icono RGBA junto con su contorno.
-fn draw_icon_drop_shadow(
+pub(crate) fn draw_icon_drop_shadow(
     fb: &mut Framebuffer,
     x: i32,
     y: i32,
@@ -3128,7 +3129,7 @@ fn draw_icon_drop_shadow(
     let margin = DROP_SHADOW_MARGIN_PX;
     ICON_SHADOW_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let key = icon.rgba.as_ptr() as usize;
+        let key = (icon.rgba.as_ptr() as usize, outline_dilate);
         let pos = cache.iter().position(|(cached_key, _)| *cached_key == key);
         let idx = if let Some(pos) = pos {
             let entry = cache.remove(pos);
@@ -3848,9 +3849,9 @@ pub(crate) fn draw_chamfered_panel(
 
 const FROSTED_BLUR_SCALE_DIVISOR: i32 = 4;
 const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
-/// Tinte oscuro sobre el fondo desenfocado: alfa 144 (un poco más
-/// cristalino/transparente que el anterior 160) + velo claro blanco 38.
-const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 144];
+/// Tinte oscuro sobre el fondo desenfocado: alfa 128 (16 puntos menos que
+/// el anterior 144, más cristalino) + velo claro blanco 38.
+const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 128];
 const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
 const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
@@ -4357,7 +4358,16 @@ fn draw_game_counter_card(
     let text_h = text.line_height(TextStyle::List);
     let text_x = panel_x + (panel_w - text_w) / 2;
     let text_y = panel_y + (panel_h - text_h) / 2;
-    // Texto limpio, sin contorno de 1 px, dentro de la tarjeta.
+    // Texto limpio, sin contorno de 1 px, con su sombra difuminada detrás.
+    draw_text_shadow(
+        fb,
+        text,
+        text_x,
+        text_y,
+        TextStyle::List,
+        label.as_str(),
+        Some(Rect::new(panel_x, panel_y, panel_w, panel_h)),
+    );
     text.draw_plain(
         fb,
         TextStyle::List,
@@ -4384,12 +4394,26 @@ fn draw_game_counter_card(
     let arrow_y = panel_y + (panel_h - BATTERY_ICON_SIZE_PX) / 2;
     let left_cx = panel_x + GAME_META_CARD_PAD_X + 6;
     let right_cx = panel_x + panel_w - GAME_META_CARD_PAD_X - 7;
+    draw_icon_drop_shadow(
+        fb,
+        left_cx - (up_ink.left + up_ink.right) / 2,
+        arrow_y,
+        up_icon,
+        0,
+    );
     draw_rgba_icon(
         fb,
         left_cx - (up_ink.left + up_ink.right) / 2,
         arrow_y,
         up_icon,
         arrow_color_up,
+    );
+    draw_icon_drop_shadow(
+        fb,
+        right_cx - (down_ink.left + down_ink.right) / 2,
+        arrow_y,
+        down_icon,
+        0,
     );
     draw_rgba_icon(
         fb,
@@ -4629,6 +4653,7 @@ fn draw_game_meta_row(
     // Icono nativo 24 px; la tinta de la etiqueta de 20 px se centra en el
     // centro vertical del icono (`centered_text_y` sobre su caja de 24 px).
     let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
+    draw_icon_drop_shadow(fb, row_x, icon_y, icon, 0);
     draw_rgba_icon(fb, row_x, icon_y, icon, theme::SELECTED);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
     let icon_rect = Rect::new(
@@ -4738,6 +4763,7 @@ fn draw_game_metadata_card(
         // derecho simétrico al izquierdo del corazón. Su posición no
         // depende de la longitud del tag (`PS`/`GBA`/`NEOGEO` da igual).
         let fy = first_row_y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
+        draw_icon_drop_shadow(fb, metadata_save_x(&rect), fy, save_rgba(), 0);
         draw_rgba_icon(fb, metadata_save_x(&rect), fy, save_rgba(), theme::SELECTED);
     }
     y += row_h + GAME_META_ROW_GAP;
@@ -6422,8 +6448,8 @@ fn draw_all_games_screen(
 /// (radio 14) deja 22 px de aire por lado alrededor del icono a 2× (48 px).
 const MENU_CARD_SIZE_PX: i32 = 92;
 /// Tinte más oscuro para las tarjetas no seleccionadas del menú (misma
-/// reducción de alfa que el tinte base: 205 → 189).
-const MENU_CARD_DIM_TINT_RGBA: [u8; 4] = [0, 0, 0, 189];
+/// reducción de alfa que el tinte base: 189 → 173).
+const MENU_CARD_DIM_TINT_RGBA: [u8; 4] = [0, 0, 0, 173];
 
 /// Full-screen main menu: a 4x2 grid of 100 px cells, each holding a 92 px
 /// frosted-glass card (same style as the game cards, with its cached drop
@@ -7808,8 +7834,8 @@ mod tests {
 
         // El interior conserva exactamente el frosted glass, sin el anillo:
         // la fila superior interior no se aclara con el contorno exterior.
-        assert_eq!(px(180, 20), Color::rgb(52, 52, 52).0);
-        assert_eq!(px(180, 42), Color::rgb(52, 52, 52).0);
+        assert_eq!(px(180, 20), Color::rgb(55, 55, 55).0);
+        assert_eq!(px(180, 42), Color::rgb(55, 55, 55).0);
     }
 
     #[test]
@@ -8776,8 +8802,10 @@ mod tests {
         let mut other = Framebuffer::new(720, 480);
         other.clear(Color::BLACK);
         draw_osd(&mut other, &layout, OsdKind::ColorTemperature, 0);
+        // La sombra propia de cada icono puede alcanzar unos píxeles fuera
+        // de su caja; el invariante del marco se comprueba más allá de ella.
         for py in y..y + rect_h {
-            for px in x..icon_x {
+            for px in x..icon_x - DROP_SHADOW_MARGIN_PX {
                 assert_eq!(
                     fb.pixels()[(py * 720 + px) as usize],
                     other.pixels()[(py * 720 + px) as usize],
@@ -8785,7 +8813,7 @@ mod tests {
                 );
             }
         }
-        for py in y..tall_top {
+        for py in y..tall_top - DROP_SHADOW_MARGIN_PX {
             for px in x..x + rect_w {
                 assert_eq!(
                     fb.pixels()[(py * 720 + px) as usize],
@@ -8794,7 +8822,7 @@ mod tests {
                 );
             }
         }
-        for py in tall_bottom + 1..y + rect_h {
+        for py in tall_bottom + 1 + DROP_SHADOW_MARGIN_PX..y + rect_h {
             for px in x..x + rect_w {
                 assert_eq!(
                     fb.pixels()[(py * 720 + px) as usize],
@@ -8931,7 +8959,7 @@ mod tests {
         let panel_pixel = osd.pixels()[(panel_y * 720 + panel_x) as usize];
         assert_eq!(
             panel_pixel,
-            Color::rgb(132, 132, 132).0,
+            Color::rgb(146, 146, 146).0,
             "the floating OSD rectangle must use the exact card frosted tint"
         );
 
