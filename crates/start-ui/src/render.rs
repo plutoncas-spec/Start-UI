@@ -2345,10 +2345,10 @@ fn gamepad_icon_rgba() -> &'static start_gfx::RgbaIcon {
 /// Ancho/alto nativo de los iconos de fila Bluetooth.
 const BT_ROW_ICON_PX: i32 = 16;
 
-/// Dibuja un icono PNG de 16×16 a escala nativa (1:1) con el mismo trato
-/// que el texto de 16 px de la fila: contorno negro de 1 px, relleno
-/// tintado por alfa y, en fila seleccionada, la sombra interior del
-/// texto seleccionado. Devuelve el `IconInk` para centrar por tinta.
+/// Dibuja un icono PNG de 16×16 a escala nativa (1:1) **limpio, sin
+/// contorno negro**: solo el relleno tintado por alfa (blanco o gris
+/// según la fila) y, en fila seleccionada, la sombra interior suave del
+/// texto seleccionado. El texto de la fila mantiene su contorno habitual.
 fn draw_bt_row_icon(
     fb: &mut Framebuffer,
     x: i32,
@@ -2372,23 +2372,9 @@ fn draw_bt_row_icon(
             fb.pixels_mut()[(dy * fb_w + dx) as usize] = color.0;
         }
     };
-    // 1. Contorno negro de 1 px alrededor de la silueta.
-    for sy in -1..h + 1 {
-        for sx in -1..w + 1 {
-            if alpha_at(sx, sy) > 0 {
-                continue;
-            }
-            let touches = (-1..=1).any(|dy| {
-                (-1..=1).any(|dx| !(dx == 0 && dy == 0) && alpha_at(sx + dx, sy + dy) > 0)
-            });
-            if touches {
-                put(fb, x + sx, y + sy, Color::BLACK);
-            }
-        }
-    }
-    // 2. Relleno tintado a escala nativa.
+    // Relleno tintado a escala nativa (sin contorno).
     draw_rgba_icon(fb, x, y, icon, tint);
-    // 3. Sombra interior del texto seleccionado (borde inferior de la tinta).
+    // Sombra interior suave del texto seleccionado (borde inferior de la tinta).
     if selected {
         for sy in 0..h {
             for sx in 0..w {
@@ -10643,6 +10629,11 @@ mod tests {
             fb.pixels()[(gp_y * 720 + gp_x) as usize],
             Color::WHITE.0,
             "connected gamepad icon is tinted pure white"
+        );
+        assert_eq!(
+            fb.pixels()[((gp_y - 3) * 720 + layout.menu_list.x + 5) as usize],
+            Color::rgb(69, 71, 74).0,
+            "16px row icons are clean: no 1px black outline above the gamepad"
         );
         let bt_x = layout.menu_list.x + 7;
         let bt_y =
