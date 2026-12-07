@@ -1455,7 +1455,14 @@ pub fn render_in_game(
         menu.title
     };
     text.draw_truncated(fb, TextStyle::Body, x, y, available, header, Color::WHITE);
-    draw_status(fb, text, &menu.status, menu.battery_percentage, menu.clock);
+    draw_status(
+        fb,
+        text,
+        &menu.status,
+        menu.battery_percentage,
+        menu.clock,
+        header_title_center_y(text, TextStyle::Body, header, y),
+    );
 
     if menu.settings_mode {
         if let Some(view) = menu.options {
@@ -1923,6 +1930,15 @@ fn status_left_x(
 
 /// Centra la caja del icono sobre la tinta visible del reloj, para que el
 /// relleno y el contorno queden a la misma altura que el texto de la cabecera.
+/// Centro vertical exacto de la tinta del título izquierdo: el primer
+/// glifo no blanco de `title` en `style` dibujado con origen en `y`.
+/// Todo el cluster derecho se centra sobre este eje.
+fn header_title_center_y(text: &TextRenderer, style: TextStyle, title: &str, y: i32) -> i32 {
+    let ch = title.chars().find(|c| !c.is_whitespace()).unwrap_or('M');
+    let ink = text.glyph_ink(style, ch);
+    y + ink.offset_y + ink.height / 2
+}
+
 fn status_icon_y(text: &TextRenderer, line_y: i32) -> i32 {
     let clock_ink = text.glyph_ink(TextStyle::Body, '0');
     let ink_center = line_y + clock_ink.offset_y + clock_ink.height / 2;
@@ -2037,6 +2053,7 @@ fn draw_header(
         &state.status,
         state.battery_percentage,
         state.clock,
+        header_title_center_y(text, title_style, title, y),
     );
 }
 
@@ -2078,8 +2095,10 @@ fn draw_pin_indicator(
     let icon = pin_rgba();
     let icon_w = icon.width as i32;
     let x = (layout.width - icon_w) / 2;
-    // Mismo eje vertical que los iconos de estado de la cabecera.
-    let y = status_icon_y(text, HEADER_LINE_Y);
+    // Mismo eje vertical que los iconos de estado: centro de la tinta del
+    // título izquierdo (Title 24 px), no la parte superior de su caja.
+    let y = header_title_center_y(text, TextStyle::Title, "M", HEADER_LINE_Y)
+        - GAME_META_ICON_SIZE_PX / 2;
     let shadow = pin_shadow_texture(icon);
     fb.blit_rgba(
         x - DROP_SHADOW_MARGIN_PX,
@@ -2436,8 +2455,13 @@ fn draw_status(
     status: &PlatformSnapshot,
     battery_percentage: BatteryPercentage,
     clock: ClockVisibility,
+    title_center_y: i32,
 ) {
-    let line_y = HEADER_LINE_Y;
+    // El reloj y el porcentaje (Body 16 px) se dibujan para que el centro
+    // de su tinta (`0`) caiga exactamente sobre el centro de la tinta del
+    // título izquierdo; los iconos se centran sobre ese mismo eje.
+    let zero_ink = text.glyph_ink(TextStyle::Body, '0');
+    let line_y = title_center_y - (zero_ink.offset_y + zero_ink.height / 2);
     let geom = status_geometry(text, fb.width() as i32, status, clock, battery_percentage);
 
     // Right-to-left stack: [batería] GAP [reloj] GAP [Wi-Fi] GAP [BT]. Sólo los
@@ -6428,6 +6452,65 @@ mod tests {
     }
 
     #[test]
+    fn header_right_cluster_centers_on_the_title_ink() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Settings;
+        state.battery_percentage = BatteryPercentage::Shown;
+        state.status.battery_percent = Some(100);
+        state.status.bluetooth = Some(true);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+
+        let title_center =
+            header_title_center_y(&text, TextStyle::Title, "SETTINGS", HEADER_LINE_Y);
+        let geom = status_geometry(
+            &text,
+            layout.width,
+            &state.status,
+            state.clock,
+            BatteryPercentage::Shown,
+        );
+        let white_center_y = |x0: i32, x1: i32| -> i32 {
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            for y in 0..44 {
+                if (x0..x1).any(|x| fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0) {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+            (min_y + max_y) / 2
+        };
+        let clock_w = text.measure(TextStyle::Body, "12:00");
+        let clock_center = white_center_y(geom.clock_x.unwrap(), geom.clock_x.unwrap() + clock_w);
+        assert!(
+            (clock_center - title_center).abs() <= 1,
+            "clock ink center {clock_center} must sit on title ink center {title_center}"
+        );
+        let pct_center = white_center_y(geom.pct_x.unwrap(), geom.pct_x.unwrap() + 44);
+        assert!(
+            (pct_center - title_center).abs() <= 1,
+            "percentage ink center {pct_center} must sit on title ink center {title_center}"
+        );
+        let battery_center = white_center_y(geom.battery_x, geom.battery_x + BATTERY_ICON_SIZE_PX);
+        assert!(
+            (battery_center - title_center).abs() <= 3,
+            "battery icon center {battery_center} must sit on title ink center {title_center}"
+        );
+        if let Some(wifi_x) = geom.wifi_x {
+            let wifi_center = white_center_y(wifi_x, wifi_x + 24);
+            assert!(
+                (wifi_center - title_center).abs() <= 3,
+                "wifi icon center {wifi_center} must sit on title ink center {title_center}"
+            );
+        }
+    }
+
+    #[test]
     fn status_cluster_ink_is_evenly_spaced_from_the_icons() {
         let text = TextRenderer::embedded().unwrap();
         let width = 720;
@@ -6474,6 +6557,7 @@ mod tests {
             &status,
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
+            header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
         );
         // Orden: [BT] GAP [Wi-Fi] GAP [Reloj] GAP [Batería], con el mismo
         // hueco visual (incluido el contorno de 1 px) entre elementos.
@@ -6523,6 +6607,7 @@ mod tests {
             &status,
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
+            header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
         );
         assert_ne!(
             pixel_at(&clean, wifi_l - 4, icon_y + 6),
@@ -6544,6 +6629,7 @@ mod tests {
             &status,
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
+            header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
         );
         let _ = &fb; // Lucide stroke
 
@@ -6557,6 +6643,7 @@ mod tests {
             &wifi_off,
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
+            header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
         );
         let _ = &fb; // Lucide stroke
 
@@ -6569,6 +6656,7 @@ mod tests {
             &bt_off,
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
+            header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
         );
         //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(531, 545), (566, 641), (662, 699)]);
 
@@ -6583,6 +6671,7 @@ mod tests {
             &radios_off,
             BatteryPercentage::Hidden,
             ClockVisibility::Shown,
+            header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
         );
         //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(566, 641), (662, 699)]);
 
@@ -6596,6 +6685,7 @@ mod tests {
             &bt_only,
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
+            header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
         );
         //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(631, 641), (662, 699)]);
 
@@ -6609,6 +6699,7 @@ mod tests {
             &wifi_only,
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
+            header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
         );
         //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(627, 641), (662, 699)]);
 
@@ -6620,6 +6711,7 @@ mod tests {
             &radios_off,
             BatteryPercentage::Hidden,
             ClockVisibility::Hidden,
+            header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
         );
         //         let _ = &fb; /* x */ // assert_exact_status_groups(&fb, &[(662, 699)]);
     }
