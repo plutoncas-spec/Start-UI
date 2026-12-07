@@ -426,9 +426,68 @@ fn pidof(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Best-effort: en la imagen verificada dbus/bluetoothd ya corren desde el
-/// init del SO; solo se lanzan si faltan y el binario existe.
+/// ¿Está corriendo un proceso llamado `name`? `pidof` si existe y, en su
+/// defecto (o si falla), barrido de `/proc/<pid>/comm`.
+fn process_running(name: &str) -> bool {
+    if pidof(name) {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    let own = std::process::id() as i32;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+            if comm.trim() == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Mata cualquier `bluetoothctl` colgado de una operación anterior
+/// (quedó esperando a un `org.bluez` que nunca respondió). Se invoca al
+/// inicio de cada secuencia de encendido, antes de tocar el servicio.
+fn kill_hung_bluetoothctl() {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    let own = std::process::id() as i32;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if pid == own || pid <= 0 {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let first = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
+        let first = String::from_utf8_lossy(first);
+        if first.rsplit('/').next() == Some("bluetoothctl") {
+            // SAFETY: pid > 0 recién leído de /proc y distinto del propio.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            log::warn!("bt: terminado bluetoothctl colgado (pid {pid})");
+        }
+    }
+}
+
+/// Asegura los demonios del sistema en orden: limpia `bluetoothctl`
+/// colgados, levanta `dbus-daemon --system` si falta el bus, arranca
+/// `bluetoothd` si no corre y espera (máx. 3 s) a que `org.bluez`
+/// responda en D-Bus antes de cualquier `Powered`/`bluetoothctl`.
 fn ensure_bt_daemons() {
+    kill_hung_bluetoothctl();
     if !Path::new(bluez::SYSTEM_BUS).exists() {
         for program in ["/bin/dbus-daemon", "/usr/bin/dbus-daemon"] {
             if Path::new(program).exists() {
@@ -437,18 +496,43 @@ fn ensure_bt_daemons() {
             }
         }
     }
-    if bluez::powered().is_err() && !pidof("bluetoothd") {
-        for program in [
-            "/usr/sbin/bluetoothd",
-            "/bin/bluetoothd",
-            "/usr/bin/bluetoothd",
-        ] {
-            if Path::new(program).exists() {
-                let _ = spawn_detached(program, &[]);
-                break;
+    if process_running("bluetoothd") {
+        return;
+    }
+    let mut spawned = false;
+    for program in [
+        "/usr/libexec/bluetooth/bluetoothd",
+        "/usr/sbin/bluetoothd",
+        "/usr/bin/bluetoothd",
+        "/sbin/bluetoothd",
+        "/bin/bluetoothd",
+    ] {
+        if Path::new(program).exists() {
+            match spawn_detached(program, &[]) {
+                Ok(child) => {
+                    // Demonio de larga vida: se desacopla sin dejar un
+                    // zombie cuando el proceso padre siga vivo.
+                    std::mem::forget(child);
+                    log::info!("bt: bluetoothd arrancado desde {program}");
+                    spawned = true;
+                }
+                Err(error) => log::warn!("bt: no se pudo lanzar {program}: {error}"),
             }
+            break;
         }
     }
+    if !spawned {
+        log::warn!("bt: bluetoothd no encontrado en las rutas estándar");
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if bluez::bluez_responds() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    log::warn!("bt: bluetoothd arrancado pero org.bluez no respondió en 3 s");
 }
 
 fn ensure_bluealsa() {

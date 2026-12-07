@@ -2,7 +2,7 @@
 //!
 //! Speaks the system bus protocol over `/var/run/dbus/system_bus_socket`:
 //! `AUTH EXTERNAL`, `Hello`-less property calls and native wire-format parsing.
-//! `bluetoothctl` is never spawned.
+//! `/bin/bluetoothctl` is spawned only as a bounded fallback (3 s timeout).
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -459,6 +459,15 @@ fn set_powered_dbus(on: bool) -> io::Result<()> {
     let path = adapter_path()?;
     let mut client = DbusClient::connect()?;
     client.set_property_bool(&path, POWERED, on)
+}
+
+/// ¿Responde `org.bluez` en el bus del sistema? Sonda directa por D-Bus
+/// (`GetManagedObjects`) SIN fallback a `bluetoothctl`: segura para
+/// sondear mientras `bluetoothd` arranca (nunca cuelga al servicio).
+pub fn bluez_responds() -> bool {
+    DbusClient::connect()
+        .and_then(|mut client| client.managed_objects())
+        .is_ok()
 }
 
 pub fn adapter_path() -> io::Result<String> {
@@ -983,14 +992,48 @@ pub fn remove_by_address(address: &str) -> io::Result<()> {
 /// bus D-Bus directo rechaza la autenticación o una llamada.
 const BLUETOOTHCTL: &str = "/bin/bluetoothctl";
 
+/// Timeout duro para cualquier invocación a `bluetoothctl`: sin él, si
+/// `bluetoothd` no corre, el proceso se queda colgado esperando a
+/// `org.bluez` en D-Bus y bloquea al worker para siempre.
+const BLUETOOTHCTL_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn run_bluetoothctl(args: &[&str]) -> io::Result<(bool, String)> {
+    run_bluetoothctl_with_timeout(args, BLUETOOTHCTL_TIMEOUT)
+}
+
+fn run_bluetoothctl_with_timeout(args: &[&str], timeout: Duration) -> io::Result<(bool, String)> {
     if !std::path::Path::new(BLUETOOTHCTL).exists() {
         return Err(io::Error::other("bluetoothctl no disponible"));
     }
-    let output = std::process::Command::new(BLUETOOTHCTL)
+    run_with_timeout(BLUETOOTHCTL, args, timeout)
+}
+
+/// Ejecuta `program` con polling `try_wait`: si excede `timeout`, mata
+/// al hijo (`kill` + `wait`) y devuelve error en vez de colgar.
+fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> io::Result<(bool, String)> {
+    let mut child = std::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
-        .output()?;
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(_) => break,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::other(format!(
+                        "{program} {args:?} excedió el timeout de {timeout:?}; proceso terminado"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let output = child.wait_with_output()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     Ok((output.status.success(), text))
@@ -1293,6 +1336,30 @@ fn agent_session() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_with_timeout_kills_a_hung_child_instead_of_blocking() {
+        // Un hijo que nunca termina (como bluetoothctl sin bluetoothd)
+        // debe morir al agotar el timeout, con error legible y rápido.
+        let start = std::time::Instant::now();
+        let error = run_with_timeout("/bin/sleep", &["5"], Duration::from_millis(150))
+            .expect_err("sleep 5 debe agotar el timeout de 150 ms");
+        assert!(
+            format!("{error}").contains("timeout"),
+            "error legible con timeout: {error}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "no debe bloquear al worker: tardó {:?}",
+            start.elapsed()
+        );
+
+        // Y un hijo rápido devuelve su salida con normalidad.
+        let (success, out) = run_with_timeout("/bin/echo", &["hola"], Duration::from_secs(3))
+            .expect("echo rápido debe terminar");
+        assert!(success);
+        assert_eq!(out.trim(), "hola");
+    }
 
     #[test]
     fn set_powered_call_has_ssv_body_and_boolean_variant() {
