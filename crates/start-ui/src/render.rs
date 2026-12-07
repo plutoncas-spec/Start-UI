@@ -9,9 +9,8 @@ use start_core::{
     STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
 use start_gfx::{
-    draw_icon_24, draw_icon_24_styled, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk,
-    Rect, TextRenderer, TextStyle, ICON_BLUETOOTH_24, ICON_GAMEPAD_24, ICON_HEADPHONES_24,
-    ICON_KEYBOARD_24, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
+    draw_icon_24, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk, Rect, TextRenderer,
+    TextStyle, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
@@ -2324,6 +2323,81 @@ fn unfavorite_rgba() -> &'static start_gfx::RgbaIcon {
 fn save_rgba() -> &'static start_gfx::RgbaIcon {
     static SAVE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
     SAVE_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/save.png")))
+}
+
+/// Icono nativo 16×16 de Bluetooth genérico (resto de dispositivos).
+fn bt_icon_rgba() -> &'static start_gfx::RgbaIcon {
+    static BT_ICON_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+    BT_ICON_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/bt_16px.png")))
+}
+
+/// Icono nativo 16×16 de mando para las filas de gamepad.
+fn gamepad_icon_rgba() -> &'static start_gfx::RgbaIcon {
+    static GAMEPAD_ICON_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+    GAMEPAD_ICON_RGBA.get_or_init(|| {
+        rgba_icon(include_bytes!(
+            "../../../assets/pixel icons/gamepad_16px.png"
+        ))
+    })
+}
+
+/// Ancho/alto nativo de los iconos de fila Bluetooth.
+const BT_ROW_ICON_PX: i32 = 16;
+
+/// Dibuja un icono PNG de 16×16 a escala nativa (1:1) con el mismo trato
+/// que el texto de 16 px de la fila: contorno negro de 1 px, relleno
+/// tintado por alfa y, en fila seleccionada, la sombra interior del
+/// texto seleccionado. Devuelve el `IconInk` para centrar por tinta.
+fn draw_bt_row_icon(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    icon: &start_gfx::RgbaIcon,
+    tint: Color,
+    selected: bool,
+) {
+    let w = icon.width as i32;
+    let h = icon.height as i32;
+    let alpha_at = |sx: i32, sy: i32| -> u8 {
+        if sx < 0 || sy < 0 || sx >= w || sy >= h {
+            return 0;
+        }
+        icon.rgba[((sy * w + sx) * 4 + 3) as usize]
+    };
+    let fb_w = fb.width() as i32;
+    let fb_h = fb.height() as i32;
+    let put = |fb: &mut Framebuffer, dx: i32, dy: i32, color: Color| {
+        if dx >= 0 && dy >= 0 && dx < fb_w && dy < fb_h {
+            fb.pixels_mut()[(dy * fb_w + dx) as usize] = color.0;
+        }
+    };
+    // 1. Contorno negro de 1 px alrededor de la silueta.
+    for sy in -1..h + 1 {
+        for sx in -1..w + 1 {
+            if alpha_at(sx, sy) > 0 {
+                continue;
+            }
+            let touches = (-1..=1).any(|dy| {
+                (-1..=1).any(|dx| !(dx == 0 && dy == 0) && alpha_at(sx + dx, sy + dy) > 0)
+            });
+            if touches {
+                put(fb, x + sx, y + sy, Color::BLACK);
+            }
+        }
+    }
+    // 2. Relleno tintado a escala nativa.
+    draw_rgba_icon(fb, x, y, icon, tint);
+    // 3. Sombra interior del texto seleccionado (borde inferior de la tinta).
+    if selected {
+        for sy in 0..h {
+            for sx in 0..w {
+                if alpha_at(sx, sy) > 0 && alpha_at(sx, sy + 1) == 0 {
+                    put(fb, x + sx, y + sy, start_gfx::TEXT_SELECTED_SHADOW);
+                }
+            }
+        }
+    }
 }
 
 fn platform_rgba() -> &'static start_gfx::RgbaIcon {
@@ -5247,7 +5321,7 @@ fn draw_bluetooth_screen(
     let on = state.bt_intent;
     let row_h = ListLayout::ROW_STEP;
     // Columna centrada de 528 px, ensanchada solo si algún nombre+estado
-    // no cabe (icono 33 + nombre + 20 + estado, medido en 16 px).
+    // no cabe (icono 25 + nombre + 20 + estado, medido en 16 px).
     let mut needed = 0;
     for dev in &bt.devices {
         let mut status = StackBuf::<32>::new();
@@ -5266,7 +5340,7 @@ fn draw_bluetooth_screen(
         } else {
             dev.name.as_str()
         };
-        needed = needed.max(33 + text.measure(TextStyle::Body, name) + 20 + status_w);
+        needed = needed.max(25 + text.measure(TextStyle::Body, name) + 20 + status_w);
     }
     let col = radio_column(layout, needed);
     let left_x = col.x;
@@ -5345,7 +5419,6 @@ fn draw_bluetooth_screen(
 
     let visible_rows = radio_visible_rows(layout);
     let end = (bt.scroll + visible_rows).min(bt.devices.len());
-    let icon_w = icon_box();
     for (vis, i) in (bt.scroll..end).enumerate() {
         let dev = &bt.devices[i];
         let y = radio_list_top(layout) + vis as i32 * row_h;
@@ -5384,18 +5457,18 @@ fn draw_bluetooth_screen(
             fg,
         );
 
-        // Icono de tipo (mando/auriculares/teclado/BT) tintado con el color
-        // de la fila, a la izquierda del nombre como el candado Wi-Fi.
+        // Icono nativo de 16×16 a la izquierda del nombre: mando para
+        // gamepads y Bluetooth genérico para el resto, tintado con el
+        // color de la fila y centrado por su tinta en la franja.
         let icon = match dev.kind {
-            start_core::BtDeviceKind::Gamepad => &ICON_GAMEPAD_24,
-            start_core::BtDeviceKind::Audio => &ICON_HEADPHONES_24,
-            start_core::BtDeviceKind::Keyboard => &ICON_KEYBOARD_24,
-            start_core::BtDeviceKind::Unknown => &ICON_BLUETOOTH_24,
+            start_core::BtDeviceKind::Gamepad => gamepad_icon_rgba(),
+            _ => bt_icon_rgba(),
         };
+        let icon_ink = rgba_alpha_ink(icon);
         let icon_x = left_x;
-        let icon_y = strip_rect.y + (strip_rect.h - icon_w) / 2;
-        draw_icon_24_styled(fb, icon_x, icon_y, icon, fg, icon_scale(), selected);
-        let name_x = icon_x + icon_w + icon_outline() + 8;
+        let icon_y = strip_rect.y + strip_rect.h / 2 - (icon_ink.top + icon_ink.bottom) / 2;
+        draw_bt_row_icon(fb, icon_x, icon_y, icon, fg, selected);
+        let name_x = icon_x + BT_ROW_ICON_PX + icon_outline() + 8;
         let name_w = (right_draw_x - name_x - 12).max(40);
         let name = if dev.name.is_empty() {
             dev.address.as_str()
@@ -10542,7 +10615,7 @@ mod tests {
                 ListLayout::strip_rect(radio_list_top(&layout) + device_index * row_h, 0, 0),
             )
         };
-        let name_x = layout.menu_list.x + icon_box() + icon_outline() + 8;
+        let name_x = layout.menu_list.x + BT_ROW_ICON_PX + icon_outline() + 8;
         let has_color = |fb: &Framebuffer, device_index: i32, label: &str, color: Color| {
             let name_w = text.measure(TextStyle::Body, label);
             (name_x..name_x + name_w).any(|x| {
@@ -10558,6 +10631,27 @@ mod tests {
         assert!(
             has_color(&fb, 0, "DualSense", Color::WHITE),
             "connected device name is pure white"
+        );
+        // Iconos nativos de 16 px: el gamepad conectado se pinta en blanco
+        // (tinta en (2,7) de su caja, centrada por tinta en la franja) y
+        // el resto usa el genérico BT en gris (píxel (7,2) del WH-1000XM5).
+        let gp_x = layout.menu_list.x + 2;
+        let gp_y = radio_list_top(&layout) - 2 + ListLayout::STRIP_HEIGHT / 2
+            - (gamepad_icon_rgba().width as i32) / 2
+            + 7;
+        assert_eq!(
+            fb.pixels()[(gp_y * 720 + gp_x) as usize],
+            Color::WHITE.0,
+            "connected gamepad icon is tinted pure white"
+        );
+        let bt_x = layout.menu_list.x + 7;
+        let bt_y =
+            radio_list_top(&layout) + ListLayout::ROW_STEP - 2 + ListLayout::STRIP_HEIGHT / 2 - 7
+                + 2;
+        assert_eq!(
+            fb.pixels()[(bt_y * 720 + bt_x) as usize],
+            Color::rgb(0x9C, 0xA3, 0xAF).0,
+            "unconnected device uses the generic BT icon in grey"
         );
         assert!(
             has_color(&fb, 1, "WH-1000XM5", grey),
