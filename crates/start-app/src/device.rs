@@ -1,4 +1,7 @@
 use std::error::Error;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use start_core::{Catalog, Config, ResolvedPaths, Route, UserSettings};
@@ -472,4 +475,71 @@ fn present(
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// `start-ui --splash-text`: dibuja el mensaje temprano y espera (el
+/// bootstrap `dmenu.bin` lo mata cuando toca seguir).
+pub fn run_splash_text_device(message: &str) -> Result<(), Box<dyn Error>> {
+    let mut presenter = FbdevPresenter::open()?;
+    let text = TextRenderer::embedded()?;
+    let mut fb = Framebuffer::new(presenter.width().max(1), presenter.height().max(1));
+    start_ui::draw_splash_text_screen(&mut fb, &text, message);
+    presenter.present_boot_handoff(&fb)?;
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn exec_or_err(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), Box<dyn Error>> {
+    let mut command = Command::new(program);
+    command.args(args);
+    let error = command.exec();
+    Err(Box::new(error))
+}
+
+/// `start-ui --install <zip>`: pantalla de instalación sobre fbdev,
+/// instalación completa y `exec` del sistema recién instalado (o del
+/// frontend stock si algo falla, tras mostrar el error 3 s).
+pub fn run_install_device(zip: &Path) -> Result<(), Box<dyn Error>> {
+    let sdcard = zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut presenter = FbdevPresenter::open().ok();
+    let text = TextRenderer::embedded()?;
+    let mut draw = |phase: &str, percent: u8| {
+        if let Some(presenter) = presenter.as_mut() {
+            let mut fb = Framebuffer::new(presenter.width().max(1), presenter.height().max(1));
+            start_ui::draw_install_screen(&mut fb, &text, phase, percent);
+            let _ = presenter.present_boot_handoff(&fb);
+        }
+        log::info!("install: {phase} {percent}%");
+    };
+    match crate::installer::run_install(zip, sdcard, &mut draw) {
+        Ok(()) => {
+            let launch = crate::installer::installed_launch_script(sdcard);
+            if launch.is_file() {
+                let shell = std::ffi::OsStr::new("/bin/sh");
+                return exec_or_err("/bin/sh", &[&shell, launch.as_os_str()]);
+            }
+            let stock = crate::installer::stock_frontend();
+            if stock.is_file() {
+                return exec_or_err(stock.to_str().unwrap_or(""), &[]);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            crate::installer::install_log(sdcard, &format!("install: ERROR {error}"));
+            draw(&format!("Installation failed: {error}"), 0);
+            std::thread::sleep(Duration::from_secs(3));
+            let stock = crate::installer::stock_frontend();
+            if stock.is_file() {
+                if let Some(program) = stock.to_str() {
+                    // No debería volver: si vuelve, propagamos el error.
+                    let _ = exec_or_err(program, &[]);
+                }
+            }
+            Err(error.into())
+        }
+    }
 }

@@ -38,6 +38,10 @@ pub enum Command {
     Run(Args),
     Help,
     Version,
+    /// Instalación/actualización en dispositivo desde un paquete ZIP.
+    Install(PathBuf),
+    /// Pantalla estática de mensaje temprano (bootstrap dmenu.bin).
+    SplashText(String),
 }
 
 pub fn parse_from<I>(args: I) -> Result<Command, String>
@@ -85,6 +89,16 @@ where
                     }
                 });
             }
+            "--install" => {
+                return Ok(Command::Install(PathBuf::from(
+                    iter.next().ok_or("--install needs a zip path")?,
+                )))
+            }
+            "--splash-text" => {
+                return Ok(Command::SplashText(
+                    iter.next().ok_or("--splash-text needs a message")?,
+                ))
+            }
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
             other => return Err(format!("unknown argument `{other}` (try --help)")),
@@ -109,6 +123,8 @@ OPTIONS:
         --probe display      Print framebuffer geometry and exit
         --probe input        List input devices and print events for 3 s
         --probe hal          Print a platform snapshot and exit
+        --install <ZIP>      Install/update from a StartUI.zip and exit
+        --splash-text <TXT>  Show a static splash message and wait
         --device             Use the fbdev/evdev backend (device builds)
     -h, --help               Show this help
     -V, --version            Show the version
@@ -140,6 +156,19 @@ mod tests {
             }
             _ => panic!("expected run"),
         }
+    }
+
+    #[test]
+    fn parses_install_and_splash_text() {
+        match parse(&["--install", "/mnt/sdcard/StartUI.zip"]).unwrap() {
+            Command::Install(path) => assert_eq!(path, PathBuf::from("/mnt/sdcard/StartUI.zip")),
+            _ => panic!("expected install"),
+        }
+        match parse(&["--splash-text", "INSERT TF2 CARD"]).unwrap() {
+            Command::SplashText(text) => assert_eq!(text, "INSERT TF2 CARD"),
+            _ => panic!("expected splash text"),
+        }
+        assert!(parse(&["--install"]).is_err());
     }
 
     #[test]

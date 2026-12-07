@@ -15,9 +15,10 @@ pub use backdrop::{
 };
 pub use layout::{Layout, ListLayout, ListMetrics};
 pub use render::{
-    draw_adjustable_value, draw_list_cursor, draw_osd, draw_splash_screen, render, render_in_game,
-    render_overlays, render_power_screen, render_shell, render_splash_base, splash_text_renderer,
-    InGameMenu, InGameOptionRowKind, InGameOptionsView, CHEATS_EMPTY_LABEL, IN_GAME_ITEMS,
-    MENU_ITEM_LABELS, POWER_ITEMS, SETTINGS_ITEMS, SHADERS_EMPTY_LABEL, SPLASH_ACCENT_COLOR,
-    SPLASH_LABEL_COLOR, VALUE_OFF, VALUE_ON,
+    draw_adjustable_value, draw_install_screen, draw_list_cursor, draw_osd, draw_splash_screen,
+    draw_splash_text_screen, render, render_in_game, render_overlays, render_power_screen,
+    render_shell, render_splash_base, splash_text_renderer, InGameMenu, InGameOptionRowKind,
+    InGameOptionsView, CHEATS_EMPTY_LABEL, IN_GAME_ITEMS, MENU_ITEM_LABELS, POWER_ITEMS,
+    SETTINGS_ITEMS, SHADERS_EMPTY_LABEL, SPLASH_ACCENT_COLOR, SPLASH_LABEL_COLOR, VALUE_OFF,
+    VALUE_ON,
 };

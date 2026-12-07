@@ -4,6 +4,7 @@ mod common;
 mod desktop;
 #[cfg(feature = "device")]
 mod device;
+mod installer;
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -46,6 +47,8 @@ fn run() -> AppResult {
             Ok(())
         }
         Command::Run(parsed) => run_with(parsed),
+        Command::Install(zip) => run_install_cli(&zip),
+        Command::SplashText(message) => run_splash_text_cli(&message),
     }
 }
 
@@ -306,4 +309,41 @@ fn probe_input() -> AppResult {
 #[cfg(not(feature = "device"))]
 fn probe_input() -> AppResult {
     Err("input probe requires a device build (--features device)".into())
+}
+
+/// `start-ui --install <zip>`: instalación/actualización en dispositivo.
+/// En device dibuja la pantalla de instalación sobre fbdev y cede el
+/// control (exec) al sistema recién instalado o al frontend stock.
+fn run_install_cli(zip: &std::path::Path) -> AppResult {
+    #[cfg(feature = "device")]
+    {
+        return device::run_install_device(zip);
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let sdcard = zip
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        installer::run_install(zip, sdcard, &mut |phase, percent| {
+            log::info!("install: {phase} {percent}%");
+        })
+        .map_err(|e| -> Box<dyn Error> { e.into() })
+    }
+}
+
+/// `start-ui --splash-text "<texto>"`: pantalla estática de bootstrap.
+fn run_splash_text_cli(message: &str) -> AppResult {
+    #[cfg(feature = "device")]
+    {
+        return device::run_splash_text_device(message);
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let text = TextRenderer::embedded()?;
+        let mut fb = start_gfx::Framebuffer::new(720, 480);
+        start_ui::draw_splash_text_screen(&mut fb, &text, message);
+        println!("{message}");
+        Ok(())
+    }
 }

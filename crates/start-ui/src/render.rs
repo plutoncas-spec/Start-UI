@@ -563,6 +563,9 @@ pub fn render(
 const SPLASH_BOOTLOGO_BMP: &[u8] = include_bytes!("../../../assets/Bootlogo/bootlogo.bmp");
 /// Sprite del logo central con canal alfa, embebido 1:1.
 const SPLASH_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/anbernic.png");
+/// Logo propio `START-UI` (START morado, `-` gris, UI blanco) de las
+/// pantallas de instalación/bootloader temprano.
+const STARTUI_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/start-ui.png");
 
 /// Ancho del lienzo Splash de referencia (RG34XX).
 pub const SPLASH_WIDTH_PX: i32 = 720;
@@ -875,6 +878,173 @@ pub fn draw_splash_screen(
     if let Some(fraction) = state.splash_fade_fraction(now) {
         darken_towards_black(fb, fraction);
     }
+}
+
+/// Logo propio `start-ui.png` decodificado una sola vez.
+fn startui_logo() -> &'static CoverImage {
+    static LOGO: OnceLock<CoverImage> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        image::load_from_memory_with_format(STARTUI_LOGO_PNG, image::ImageFormat::Png)
+            .map(|img| CoverImage {
+                width: img.width(),
+                height: img.height(),
+                rgba: img.into_rgba8().into_raw(),
+            })
+            .unwrap_or(CoverImage {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            })
+    })
+}
+
+/// Dibuja el logo `START-UI` centrado en `top_y` con escala entera limpia
+/// si excede 480 px de ancho (1:1 si cabe, como el asset de 392 px).
+/// Devuelve la `y` inferior ocupada.
+fn draw_startui_logo_centered(fb: &mut Framebuffer, top_y: i32) -> i32 {
+    let logo = startui_logo();
+    if logo.width == 0
+        || logo.height == 0
+        || logo.rgba.len() != (logo.width * logo.height * 4) as usize
+    {
+        return top_y;
+    }
+    let scale: i32 = if logo.width > 480 {
+        (480 / logo.width).max(1) as i32
+    } else {
+        1
+    };
+    let dw = logo.width as i32 * scale;
+    let dh = logo.height as i32 * scale;
+    let x0 = (fb.width() as i32 - dw) / 2;
+    let fb_w = fb.width() as i32;
+    let fb_h = fb.height() as i32;
+    for dy in 0..dh {
+        let sy = dy / scale;
+        for dx in 0..dw {
+            let sx = dx / scale;
+            let idx = ((sy * logo.width as i32 + sx) * 4) as usize;
+            let a = logo.rgba[idx + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let (dest_x, dest_y) = (x0 + dx, top_y + dy);
+            if dest_x < 0 || dest_y < 0 || dest_x >= fb_w || dest_y >= fb_h {
+                continue;
+            }
+            let dst = Color(fb.pixels()[(dest_y * fb_w + dest_x) as usize]);
+            let blend = |src: u8, dst_c: u8| -> u8 {
+                ((u32::from(src) * a + u32::from(dst_c) * (255 - a) + 127) / 255) as u8
+            };
+            let r = blend(logo.rgba[idx], dst.r());
+            let g = blend(logo.rgba[idx + 1], dst.g());
+            let b = blend(logo.rgba[idx + 2], dst.b());
+            fb.pixels_mut()[(dest_y * fb_w + dest_x) as usize] = Color::rgb(r, g, b).0;
+        }
+    }
+    top_y + dh
+}
+
+/// Pantalla sobria de mensaje temprano (equivalente a `fbsplash`):
+/// fondo negro puro, logo START-UI centrado y el mensaje debajo en
+/// Title 24 blanco. La usa el bootstrap `dmenu.bin` vía `--splash-text`.
+pub fn draw_splash_text_screen(fb: &mut Framebuffer, text: &TextRenderer, message: &str) {
+    fb.clear(Color::BLACK);
+    let logo_h = startui_logo().height as i32;
+    let total_h = logo_h + 28 + 24;
+    let mut y = (fb.height() as i32 - total_h) / 2;
+    y = draw_startui_logo_centered(fb, y);
+    text.draw_centered(
+        fb,
+        TextStyle::Title,
+        fb.width() as i32 / 2,
+        y + 28,
+        message,
+        Color::WHITE,
+    );
+}
+
+/// Pantalla de instalación/actualización: fondo negro, logo START-UI en
+/// la parte superior, título `INSTALLING START-UI`, barra de progreso
+/// limpia de 528×10 (radio 6, pista `#C9CDD6` translúcida, relleno
+/// blanco) con su porcentaje real a la derecha y la fase actual debajo.
+pub fn draw_install_screen(fb: &mut Framebuffer, text: &TextRenderer, phase: &str, percent: u8) {
+    fb.clear(Color::BLACK);
+    let logo_bottom = draw_startui_logo_centered(fb, 56);
+    let cx = fb.width() as i32 / 2;
+    text.draw_centered(
+        fb,
+        TextStyle::Title,
+        cx,
+        logo_bottom + 28,
+        "INSTALLING START-UI",
+        Color::WHITE,
+    );
+    let bar_w = 528;
+    let bar_h = 10;
+    let bar_x = (fb.width() as i32 - bar_w) / 2;
+    let bar_y = logo_bottom + 28 + 48;
+    let bar = Rect::new(bar_x, bar_y, bar_w, bar_h);
+    let fill_w = (bar_w * percent.min(100) as i32) / 100;
+    for y in bar_y..bar_y + bar_h {
+        for x in bar_x..bar_x + bar_w {
+            let coverage = rounded_rect_coverage(x, y, bar, 6.0);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let (r, g, b) = if x < bar_x + fill_w {
+                let v = (255.0 * coverage).round() as u32;
+                (v, v, v)
+            } else {
+                let a = (coverage * 88.0).round() as u32;
+                (
+                    (201 * a + 127) / 255,
+                    (205 * a + 127) / 255,
+                    (214 * a + 127) / 255,
+                )
+            };
+            let fb_w = fb.width() as i32;
+            fb.pixels_mut()[(y * fb_w + x) as usize] = Color::rgb(r as u8, g as u8, b as u8).0;
+        }
+    }
+    let mut pct_buf = [0u8; 8];
+    let pct = format_percent(percent, &mut pct_buf);
+    text.draw(
+        fb,
+        TextStyle::Body,
+        bar_x + bar_w + 16,
+        bar_y - (16 - bar_h) / 2,
+        pct,
+        Color::WHITE,
+    );
+    text.draw_centered(
+        fb,
+        TextStyle::Body,
+        cx,
+        bar_y + bar_h + 16,
+        phase,
+        Color::rgb(0xC9, 0xCD, 0xD6),
+    );
+}
+
+fn format_percent(percent: u8, buf: &mut [u8; 8]) -> &str {
+    let len;
+    let value = percent.min(100);
+    if value >= 100 {
+        buf[0] = b'1';
+        buf[1] = b'0';
+        buf[2] = b'0';
+        len = 3;
+    } else if value >= 10 {
+        buf[0] = b'0' + value / 10;
+        buf[1] = b'0' + value % 10;
+        len = 2;
+    } else {
+        buf[0] = b'0' + value;
+        len = 1;
+    }
+    buf[len] = b'%';
+    std::str::from_utf8(&buf[..=len]).unwrap_or("0%")
 }
 
 /// Alfa de la cortina oscura de las subpantallas del menú: negro puro al
@@ -11468,6 +11638,54 @@ mod tests {
         assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 24);
         // Primera fila del archivo: la inferior de la imagen, en BGR.
         assert_eq!(&bytes[54..57], &[46, 11, 28]);
+    }
+
+    #[test]
+    fn install_screen_draws_logo_title_bar_percent_and_phase() {
+        let text = TextRenderer::embedded().unwrap();
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::rgb(10, 10, 10));
+        draw_install_screen(&mut fb, &text, "Extracting files...", 50);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        assert_eq!(px(0, 0), Color::BLACK.0, "pure black background");
+        // Logo START-UI (assets/Bootlogo/start-ui.png) en la zona superior.
+        let logo_nonblack = (56..110)
+            .flat_map(|y| (164..556).map(move |x| (x, y)))
+            .filter(|&(x, y)| px(x, y) != Color::BLACK.0)
+            .count();
+        assert!(logo_nonblack > 1000, "logo pixels drawn: {logo_nonblack}");
+        // Título en blanco bajo el logo y texto de fase bajo la barra.
+        assert!(
+            (138..162).any(|y| (200..520).any(|x| px(x, y) == Color::WHITE.0)),
+            "INSTALLING START-UI title in white"
+        );
+        assert!(
+            (205..240).any(|y| { (0..720).any(|x| px(x, y) == Color::rgb(0xC9, 0xCD, 0xD6).0) }),
+            "phase label in light grey below the bar"
+        );
+        // Barra 528x10 centrada en y=191: relleno blanco al 50 %, pista a la derecha.
+        assert_eq!(px(150, 191), Color::WHITE.0, "bar fill at 50%");
+        assert_eq!(px(600, 191), Color::rgb(69, 71, 74).0, "bar track at 50%");
+        // Porcentaje a la derecha de la barra.
+        assert!(
+            (630..715).any(|x| (175..205).any(|y| px(x, y) == Color::WHITE.0)),
+            "percent text right of the bar"
+        );
+
+        // Splash-text: fondo negro, logo centrado y mensaje Title debajo.
+        let mut fb = Framebuffer::new(720, 480);
+        draw_splash_text_screen(&mut fb, &text, "HELLO WORLD");
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        assert_eq!(px(0, 0), Color::BLACK.0);
+        let logo_nonblack = (150..300)
+            .flat_map(|y| (164..556).map(move |x| (x, y)))
+            .filter(|&(x, y)| px(x, y) != Color::BLACK.0)
+            .count();
+        assert!(logo_nonblack > 1000, "splash logo drawn: {logo_nonblack}");
+        assert!(
+            (250..330).any(|y| (100..620).any(|x| px(x, y) == Color::WHITE.0)),
+            "splash message in white below the logo"
+        );
     }
 
     #[test]
