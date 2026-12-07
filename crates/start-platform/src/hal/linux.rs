@@ -348,6 +348,56 @@ fn bt_attach_slot() -> &'static Mutex<Option<Child>> {
     BT_ATTACH_CHILD.get_or_init(|| Mutex::new(None))
 }
 
+/// Script oficial de firmware Anbernic para el attach UART Realtek
+/// (`init`/`enable`/`disable`), el mismo camino que usa NextUI en H700.
+/// Sus flags internos de `rtk_hciattach` son los validados por el
+/// firmware stock; si existe en el sistema se prefiere sobre nuestro
+/// attach directo.
+const VENDOR_BT_SCRIPT: &str = "/mnt/vendor/ctrl/setBluetooth.sh";
+const VENDOR_BT_LOCK: &str = "/tmp/.init_bt";
+
+fn vendor_bt_script() -> Option<&'static str> {
+    Path::new(VENDOR_BT_SCRIPT)
+        .exists()
+        .then_some(VENDOR_BT_SCRIPT)
+}
+
+/// Ejecuta un programa acotado en el tiempo (stdio a null): polling
+/// `try_wait` y `kill` al agotar `timeout`, para que un script colgado
+/// jamás se lleve al worker de Bluetooth.
+fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> io::Result<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!(
+                        "{program} {args:?} salió con {status}"
+                    )))
+                };
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::other(format!(
+                        "{program} {args:?} excedió el timeout de {timeout:?}; proceso terminado"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 fn bt_bluealsa_slot() -> &'static Mutex<Option<Child>> {
     BT_BLUEALSA_CHILD.get_or_init(|| Mutex::new(None))
 }
@@ -404,35 +454,60 @@ fn wait_for_hci0() -> bool {
     hci0.exists()
 }
 
-fn ensure_hci0() -> Result<(), HalError> {
+/// Asegura `hci0`, devolviendo `true` si el adaptador se adjuntó en
+/// esta operación (para reiniciar `bluetoothd` y que enumere el nuevo
+/// adaptador, igual que NextUI tras `setBluetooth.sh init`).
+fn ensure_hci0() -> Result<bool, HalError> {
     let hci0 = Path::new("/sys/class/bluetooth/hci0");
+    // Sin ciclo block->unblock: solo desbloquear el radio, como en NextUI.
+    if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, false) {
+        log::debug!("bt: rfkill unblock: {error}");
+    }
+    let vendor = vendor_bt_script();
     if hci0.exists() {
-        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, false) {
-            log::debug!("bt: rfkill unblock: {error}");
+        if let Some(script) = vendor {
+            if let Err(error) = run_bounded(script, &["enable"], Duration::from_secs(5)) {
+                log::debug!("bt: setBluetooth.sh enable: {error}");
+            }
         }
         run_quiet("/bin/hciconfig", &["hci0", "up"]);
-        return Ok(());
+        return Ok(false);
     }
     if attach_process_running() {
-        // Attach ya en curso (otra sesión/arranque): jamás lanzar otro.
+        // Attach ya en curso (otra sesión/arranque): jamás lanzar otro
+        // ni matarlo; solo esperar a que el adaptador aparezca.
         if wait_for_hci0() {
+            if let Some(script) = vendor {
+                if let Err(error) = run_bounded(script, &["enable"], Duration::from_secs(5)) {
+                    log::debug!("bt: setBluetooth.sh enable: {error}");
+                }
+            }
             run_quiet("/bin/hciconfig", &["hci0", "up"]);
-            return Ok(());
+            return Ok(true);
         }
         return Err(HalError::Device(
             "hci0 no apareció tras rtk_hciattach (ya en curso)".into(),
         ));
     }
-    // Único attach: reset limpio del GPIO del chip Realtek antes de
-    // adjuntar la línea UART (block 200 ms -> unblock 300 ms).
-    if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, true) {
-        log::debug!("bt: rfkill block (reset): {error}");
+    if let Some(script) = vendor {
+        // Camino oficial de firmware: limpia el lock del vendor por si un
+        // init anterior quedó interrumpido y adjunta vía su script.
+        let _ = fs::remove_file(VENDOR_BT_LOCK);
+        if let Err(error) = run_bounded(script, &["init"], Duration::from_secs(10)) {
+            log::warn!("bt: setBluetooth.sh init: {error}");
+        }
+        if wait_for_hci0() {
+            if let Err(error) = run_bounded(script, &["enable"], Duration::from_secs(5)) {
+                log::debug!("bt: setBluetooth.sh enable: {error}");
+            }
+            run_quiet("/bin/hciconfig", &["hci0", "up"]);
+            return Ok(true);
+        }
+        return Err(HalError::Device(
+            "hci0 no apareció tras setBluetooth.sh init".into(),
+        ));
     }
-    std::thread::sleep(Duration::from_millis(200));
-    if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, false) {
-        log::debug!("bt: rfkill unblock (reset): {error}");
-    }
-    std::thread::sleep(Duration::from_millis(300));
+    // Respaldo directo (sin script vendor): attach único, jamás dos.
     {
         let mut slot = bt_attach_slot()
             .lock()
@@ -449,7 +524,7 @@ fn ensure_hci0() -> Result<(), HalError> {
     }
     if wait_for_hci0() {
         run_quiet("/bin/hciconfig", &["hci0", "up"]);
-        Ok(())
+        Ok(true)
     } else {
         Err(HalError::Device(
             "hci0 no apareció tras rtk_hciattach".into(),
@@ -475,38 +550,12 @@ fn pidof(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// ¿Está corriendo un proceso llamado `name`? `pidof` si existe y, en su
-/// defecto (o si falla), barrido de `/proc/<pid>/comm`.
-fn process_running(name: &str) -> bool {
-    if pidof(name) {
-        return true;
-    }
+/// Pids (distintos del propio) cuyo `comm` o primer argumento de
+/// `cmdline` coincide con `name`, barrido de `/proc`.
+fn proc_pids_named(name: &str) -> Vec<i32> {
+    let mut pids = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    let own = std::process::id() as i32;
-    for entry in entries.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        if pid == own {
-            continue;
-        }
-        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
-            if comm.trim() == name {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Mata cualquier `bluetoothctl` colgado de una operación anterior
-/// (quedó esperando a un `org.bluez` que nunca respondió). Se invoca al
-/// inicio de cada secuencia de encendido, antes de tocar el servicio.
-fn kill_hung_bluetoothctl() {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return;
+        return pids;
     };
     let own = std::process::id() as i32;
     for entry in entries.flatten() {
@@ -516,18 +565,51 @@ fn kill_hung_bluetoothctl() {
         if pid == own || pid <= 0 {
             continue;
         }
-        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        let first = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
-        let first = String::from_utf8_lossy(first);
-        if first.rsplit('/').next() == Some("bluetoothctl") {
-            // SAFETY: pid > 0 recién leído de /proc y distinto del propio.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-            log::warn!("bt: terminado bluetoothctl colgado (pid {pid})");
+        let mut matches = false;
+        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+            matches = comm.trim() == name;
         }
+        if !matches {
+            if let Ok(cmdline) = fs::read(entry.path().join("cmdline")) {
+                let first = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
+                matches = String::from_utf8_lossy(first).rsplit('/').next() == Some(name);
+            }
+        }
+        if matches {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// ¿Está corriendo un proceso llamado `name`? `pidof` si existe y, en su
+/// defecto (o si falla), barrido de `/proc`.
+fn process_running(name: &str) -> bool {
+    pidof(name) || !proc_pids_named(name).is_empty()
+}
+
+/// Envía `sig` a todos los procesos llamados `name` (para el reinicio
+/// limpio de `bluetoothd` tras un attach nuevo).
+fn kill_named_process(name: &str, sig: i32) {
+    for pid in proc_pids_named(name) {
+        // SAFETY: pid > 0 recién leído de /proc y distinto del propio.
+        unsafe {
+            libc::kill(pid, sig);
+        }
+        log::warn!("bt: señal {sig} enviada a {name} (pid {pid})");
+    }
+}
+
+/// Mata cualquier `bluetoothctl` colgado de una operación anterior
+/// (quedó esperando a un `org.bluez` que nunca respondió). Se invoca al
+/// inicio de cada secuencia de encendido, antes de tocar el servicio.
+fn kill_hung_bluetoothctl() {
+    for pid in proc_pids_named("bluetoothctl") {
+        // SAFETY: pid > 0 recién leído de /proc y distinto del propio.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        log::warn!("bt: terminado bluetoothctl colgado (pid {pid})");
     }
 }
 
@@ -535,18 +617,41 @@ fn kill_hung_bluetoothctl() {
 /// colgados, levanta `dbus-daemon --system` si falta el bus, arranca
 /// `bluetoothd` si no corre y espera (máx. 3 s) a que `org.bluez`
 /// responda en D-Bus antes de cualquier `Powered`/`bluetoothctl`.
-fn ensure_bt_daemons() {
+fn dbus_socket_exists() -> bool {
+    Path::new(bluez::SYSTEM_BUS).exists() || Path::new("/run/dbus/system_bus_socket").exists()
+}
+
+fn ensure_bt_daemons(just_attached: bool) {
     kill_hung_bluetoothctl();
-    if !Path::new(bluez::SYSTEM_BUS).exists() {
+    if !dbus_socket_exists() {
         for program in ["/bin/dbus-daemon", "/usr/bin/dbus-daemon"] {
             if Path::new(program).exists() {
                 let _ = spawn_detached(program, &["--system"]);
                 break;
             }
         }
+        // Esperar a que el socket del bus exista antes de bluetoothd.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !dbus_socket_exists() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     if process_running("bluetoothd") {
-        return;
+        if !just_attached {
+            return;
+        }
+        // Igual que NextUI (`systemctl restart bluetooth` tras un attach
+        // nuevo): un bluetoothd arrancado antes de que existiera hci0
+        // nunca enumera el adaptador recién adjuntado.
+        log::info!("bt: reiniciando bluetoothd tras attach nuevo de hci0");
+        kill_named_process("bluetoothd", libc::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && process_running("bluetoothd") {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if process_running("bluetoothd") {
+            kill_named_process("bluetoothd", libc::SIGKILL);
+        }
     }
     let mut spawned = false;
     for program in [
@@ -598,7 +703,10 @@ fn ensure_bluealsa() {
     if let Ok(mut slot) = bt_bluealsa_slot().lock() {
         let running = matches!(slot.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
         if !running {
-            match spawn_detached("/bin/bluealsa", &["-p", "a2dp-sink"]) {
+            match spawn_detached(
+                "/bin/bluealsa",
+                &["-p", "a2dp-source", "--initial-volume=100"],
+            ) {
                 Ok(child) => *slot = Some(child),
                 Err(error) => log::warn!("bt: no se pudo lanzar bluealsa: {error}"),
             }
@@ -704,8 +812,8 @@ pub(crate) fn bt_forget(address: &str) -> Result<Vec<BtDevice>, HalError> {
 /// los dispositivos Trusted conocidos, como pide el arranque sin tocar la UI.
 pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
     if on {
-        ensure_hci0()?;
-        ensure_bt_daemons();
+        let just_attached = ensure_hci0()?;
+        ensure_bt_daemons(just_attached);
         bluez::spawn_agent();
         let mut powered = false;
         for _ in 0..10 {
@@ -737,6 +845,11 @@ pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
         // rtk_hciattach (matarlo tras adjuntar puede colgar el UART).
         let _ = bluez::set_powered(false);
         hci_down();
+        if let Some(script) = vendor_bt_script() {
+            if let Err(error) = run_bounded(script, &["disable"], Duration::from_secs(5)) {
+                log::debug!("bt: setBluetooth.sh disable: {error}");
+            }
+        }
         publish_bt_audio_pcm(None);
         publish_bluetooth_radio(false);
         Ok(())
@@ -1208,6 +1321,25 @@ fn read_trim(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_bounded_kills_a_hung_child_instead_of_blocking() {
+        // Un script/proceso colgado (como setBluetooth.sh sin responder)
+        // muere al agotar el timeout, con error legible y rápido.
+        let start = Instant::now();
+        let error = run_bounded("/bin/sleep", &["5"], Duration::from_millis(150))
+            .expect_err("sleep 5 debe agotar el timeout de 150 ms");
+        assert!(
+            format!("{error}").contains("timeout"),
+            "error legible: {error}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "no debe bloquear al worker: tardó {:?}",
+            start.elapsed()
+        );
+        run_bounded("/bin/true", &[], Duration::from_secs(3)).expect("true rápido debe salir bien");
+    }
 
     #[test]
     fn brightness_curves_match_nextui() {
