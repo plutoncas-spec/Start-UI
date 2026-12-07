@@ -737,8 +737,44 @@ pub struct ManagedDevice {
     pub uuids: Vec<String>,
 }
 
+/// ¿El texto parece una dirección MAC (con `:` o `-` como separador)?
+fn is_mac_address_text(value: &str) -> bool {
+    let digits: String = value
+        .trim()
+        .chars()
+        .filter(|c| *c != ':' && *c != '-')
+        .collect();
+    digits.len() == 12 && digits.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// ¿`name` es un nombre real (no vacío ni una MAC anónima)?
+fn has_real_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && !is_mac_address_text(name)
+}
+
+/// Nombre a mostrar: `Alias` si es un nombre real; si no, `Name`; si
+/// ninguno lo es (dispositivo BLE anónimo), la dirección como último
+/// recurso (solo se muestra si está emparejado o conectado).
+fn resolve_display_name(alias: &str, name: &str, address: &str) -> String {
+    for candidate in [alias.trim(), name.trim()] {
+        if has_real_name(candidate) {
+            return candidate.to_string();
+        }
+    }
+    address.to_string()
+}
+
+/// Un dispositivo descubierto solo es visible en la lista si tiene un
+/// nombre real reconocible, o si ya está emparejado/conectado. Las MACs
+/// BLE anónimas sin nombre no aportan nada al usuario y se ocultan.
+pub fn is_visible_device(device: &ManagedDevice) -> bool {
+    device.paired || device.connected || has_real_name(&device.name)
+}
+
 /// Parsea la respuesta `a{oa{sa{sv}}}` de `GetManagedObjects` filtrando los
-/// objetos con interfaz `org.bluez.Device1`.
+/// objetos con interfaz `org.bluez.Device1` y los dispositivos sin nombre
+/// real que no estén emparejados ni conectados.
 pub fn parse_managed_objects(body: &[u8]) -> io::Result<Vec<ManagedDevice>> {
     let mut cur = Cursor {
         bytes: body,
@@ -777,17 +813,11 @@ pub fn parse_managed_objects(body: &[u8]) -> io::Result<Vec<ManagedDevice>> {
                     .to_string()
             };
             let flag = |key: &str| get(key).and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut device = ManagedDevice {
+            let address = text("Address");
+            let device = ManagedDevice {
                 path: path.to_string(),
-                address: text("Address"),
-                name: {
-                    let alias = text("Alias");
-                    if alias.is_empty() {
-                        text("Name")
-                    } else {
-                        alias
-                    }
-                },
+                address: address.clone(),
+                name: resolve_display_name(&text("Alias"), &text("Name"), &address),
                 icon: text("Icon"),
                 class: get("Class").and_then(|v| v.as_i64()).unwrap_or(0) as u32,
                 paired: flag("Paired"),
@@ -804,10 +834,9 @@ pub fn parse_managed_objects(body: &[u8]) -> io::Result<Vec<ManagedDevice>> {
                     })
                     .unwrap_or_default(),
             };
-            if device.name.is_empty() {
-                device.name = device.address.clone();
+            if is_visible_device(&device) {
+                devices.push(device);
             }
-            devices.push(device);
         }
     }
     Ok(devices)
@@ -1117,6 +1146,8 @@ pub fn parse_ctl_info(address: &str, out: &str) -> ManagedDevice {
         ..Default::default()
     };
     let yes = |v: &str| v.trim() == "yes";
+    let mut reported_name = String::new();
+    let mut reported_alias = String::new();
     for line in out.lines() {
         let line = line.trim();
         let Some((key, value)) = line.split_once(':') else {
@@ -1124,13 +1155,8 @@ pub fn parse_ctl_info(address: &str, out: &str) -> ManagedDevice {
         };
         let value = value.trim();
         match key {
-            "Name" => device.name = value.to_string(),
-            // Alias manda sobre Name si viene (nombre amistoso del usuario).
-            "Alias" => {
-                if !value.is_empty() {
-                    device.name = value.to_string();
-                }
-            }
+            "Name" => reported_name = value.to_string(),
+            "Alias" => reported_alias = value.to_string(),
             "Icon" => device.icon = value.to_string(),
             "Class" => {
                 device.class = u32::from_str_radix(value.trim_start_matches("0x"), 16).unwrap_or(0);
@@ -1161,9 +1187,7 @@ pub fn parse_ctl_info(address: &str, out: &str) -> ManagedDevice {
             _ => {}
         }
     }
-    if device.name.is_empty() {
-        device.name = device.address.clone();
-    }
+    device.name = resolve_display_name(&reported_alias, &reported_name, address);
     device
 }
 
@@ -1193,7 +1217,9 @@ fn ctl_devices() -> io::Result<Vec<ManagedDevice>> {
         if device.name == device.address && !name.is_empty() {
             device.name = name;
         }
-        devices.push(device);
+        if is_visible_device(&device) {
+            devices.push(device);
+        }
     }
     Ok(devices)
 }
@@ -1505,10 +1531,54 @@ mod tests {
         });
         dict_array_end(&mut body, props);
         dict_array_end(&mut body, ifaces);
+        // Dispositivo BLE anónimo sin emparejar: Name = su MAC. Debe filtrarse.
+        align(&mut body, 8);
+        append_string(&mut body, "/org/bluez/hci0/dev_11_22_33_44_55_66");
+        let ifaces = dict_array_start(&mut body);
+        align(&mut body, 8);
+        append_string(&mut body, "org.bluez.Device1");
+        let props = dict_array_start(&mut body);
+        prop(&mut body, "Address", "s", |b| {
+            append_string(b, "11:22:33:44:55:66")
+        });
+        prop(&mut body, "Name", "s", |b| {
+            append_string(b, "11:22:33:44:55:66")
+        });
+        prop(&mut body, "Icon", "s", |b| {
+            append_string(b, "audio-headphones")
+        });
+        prop(&mut body, "Paired", "b", |b| append_u32(b, 0));
+        prop(&mut body, "Connected", "b", |b| append_u32(b, 0));
+        dict_array_end(&mut body, props);
+        dict_array_end(&mut body, ifaces);
+        // Anónimo pero emparejado: se muestra (con la MAC como nombre).
+        align(&mut body, 8);
+        append_string(&mut body, "/org/bluez/hci0/dev_22_33_44_55_66_77");
+        let ifaces = dict_array_start(&mut body);
+        align(&mut body, 8);
+        append_string(&mut body, "org.bluez.Device1");
+        let props = dict_array_start(&mut body);
+        prop(&mut body, "Address", "s", |b| {
+            append_string(b, "22:33:44:55:66:77")
+        });
+        prop(&mut body, "Name", "s", |b| {
+            append_string(b, "22:33:44:55:66:77")
+        });
+        prop(&mut body, "Paired", "b", |b| append_u32(b, 1));
+        dict_array_end(&mut body, props);
+        dict_array_end(&mut body, ifaces);
         dict_array_end(&mut body, outer);
 
         let devices = parse_managed_objects(&body).expect("fixture parses");
-        assert_eq!(devices.len(), 1, "adapter object filtered out: {devices:?}");
+        assert_eq!(
+            devices.len(),
+            2,
+            "adapter and unnamed unpaired device filtered out: {devices:?}"
+        );
+        let paired_anon = &devices[1];
+        assert_eq!(paired_anon.address, "22:33:44:55:66:77");
+        assert_eq!(paired_anon.name, "22:33:44:55:66:77");
+        assert!(paired_anon.paired);
         let dev = &devices[0];
         assert_eq!(dev.address, "AA:BB:CC:DD:EE:FF");
         assert_eq!(dev.name, "DualSense");
@@ -1563,6 +1633,54 @@ Device AA:BB:CC:DD:EE:FF (public)
         assert_eq!(dev.rssi, -63);
         assert_eq!(dev.uuids, vec!["00001124-0000-1000-8000-00805f9b34fb"]);
         assert_eq!(dev.path, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+    }
+
+    #[test]
+    fn unnamed_ble_devices_are_hidden_unless_paired_or_connected() {
+        let named = |name: &str| ManagedDevice {
+            name: name.to_string(),
+            address: "AA:BB:CC:DD:EE:FF".to_string(),
+            ..Default::default()
+        };
+        assert!(is_visible_device(&named("8BitDo Pro 2")));
+        assert!(is_visible_device(&named("LG CM8450")));
+        assert!(!is_visible_device(&named("AA:BB:CC:DD:EE:FF")));
+        assert!(!is_visible_device(&named("aa-bb-cc-dd-ee-ff")));
+        assert!(!is_visible_device(&named("")));
+
+        let mut anon = named("11:22:33:44:55:66");
+        anon.address = "11:22:33:44:55:66".to_string();
+        assert!(!is_visible_device(&anon));
+        anon.paired = true;
+        assert!(is_visible_device(&anon), "emparejado se muestra");
+        anon.paired = false;
+        anon.connected = true;
+        assert!(is_visible_device(&anon), "conectado se muestra");
+
+        // Alias que es la MAC no tapa un Name real; sin nombre real se
+        // cae a la dirección.
+        assert_eq!(
+            resolve_display_name("AA:BB:CC:DD:EE:FF", "8BitDo Pro 2", "AA:BB:CC:DD:EE:FF"),
+            "8BitDo Pro 2"
+        );
+        assert_eq!(
+            resolve_display_name("", "11:22:33:44:55:66", "11:22:33:44:55:66"),
+            "11:22:33:44:55:66"
+        );
+        assert!(is_mac_address_text("AA-BB-CC-DD-EE-FF"));
+        assert!(!is_mac_address_text("DualSense"));
+
+        // Vía bluetoothctl: Alias=MAC con Name real se resuelve al real…
+        let dev = parse_ctl_info(
+            "AA:BB:CC:DD:EE:FF",
+            "Name: 8BitDo Pro 2\nAlias: AA:BB:CC:DD:EE:FF\nPaired: no\n",
+        );
+        assert_eq!(dev.name, "8BitDo Pro 2");
+        assert!(is_visible_device(&dev));
+        // …y un Name que es la propia MAC queda filtrado sin emparejar.
+        let dev = parse_ctl_info("11:22:33:44:55:66", "Name: 11:22:33:44:55:66\nPaired: no\n");
+        assert_eq!(dev.name, "11:22:33:44:55:66");
+        assert!(!is_visible_device(&dev));
     }
 
     #[test]
