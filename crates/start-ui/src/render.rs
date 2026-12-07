@@ -4225,6 +4225,51 @@ fn draw_game_meta_row(
     );
 }
 
+/// Nombre largo del sistema para la tarjeta de metadatos: el `name` de la
+/// colección limpio de su código entre paréntesis, o el tag si la colección
+/// no lo conoce.
+fn system_display_name<'a>(catalog: &'a Catalog, tag: &'a str) -> &'a str {
+    catalog
+        .systems
+        .iter()
+        .find(|system| system.tag == tag)
+        .map(|system| start_core::clean_system_name(&system.name))
+        .unwrap_or(tag)
+}
+
+/// Recorte con `...` para caber en `max_w` sin desbordar la nota: si cabe
+/// entero se devuelve tal cual (vía `buf`); si no, el prefijo más largo
+/// (por caracteres) que + `...` sigue dentro del ancho.
+fn ellipsis_truncate<'a>(
+    text: &TextRenderer,
+    label: &str,
+    max_w: i32,
+    buf: &'a mut StackBuf<96>,
+) -> &'a str {
+    if text.measure(GAME_META_LABEL_STYLE, label) <= max_w {
+        let _ = write!(buf, "{label}");
+        return buf.as_str();
+    }
+    let mut cut = 0usize;
+    for (idx, _) in label.char_indices() {
+        cut = idx;
+    }
+    while cut > 0 {
+        let candidate = format!("{}...", &label[..cut]);
+        if text.measure(GAME_META_LABEL_STYLE, &candidate) <= max_w {
+            let _ = write!(buf, "{candidate}");
+            return buf.as_str();
+        }
+        cut = label[..cut]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+    }
+    let _ = write!(buf, "...");
+    buf.as_str()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_game_metadata_card(
     fb: &mut Framebuffer,
@@ -4265,8 +4310,17 @@ fn draw_game_metadata_card(
     );
     y += row_h + GAME_META_ROW_GAP;
 
-    let mut platform_buf = [0u8; 32];
-    let platform_label = uppercase_ascii(platform, &mut platform_buf);
+    let mut platform_buf = [0u8; 64];
+    let clean_platform = start_core::clean_system_name(platform);
+    let platform_upper = uppercase_ascii(clean_platform, &mut platform_buf);
+    let platform_text_max_w = (max_w - GAME_META_ICON_SIZE_PX - GAME_META_ICON_GAP).max(0);
+    let mut platform_trimmed = StackBuf::<96>::new();
+    let platform_label = ellipsis_truncate(
+        text,
+        platform_upper,
+        platform_text_max_w,
+        &mut platform_trimmed,
+    );
     draw_game_meta_row(
         fb,
         text,
@@ -4310,7 +4364,7 @@ fn draw_game_metadata_card(
     );
 }
 
-fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 32]) -> &'a str {
+fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 64]) -> &'a str {
     let mut len = 0usize;
     for b in src.bytes() {
         if len + 1 >= buf.len() {
@@ -4421,7 +4475,7 @@ fn draw_favorites_screen(
             text,
             card,
             true,
-            &game.system_tag,
+            system_display_name(catalog, &game.system_tag),
             play_seconds,
             core_label,
             now,
@@ -4480,7 +4534,7 @@ fn draw_recent_screen(
             text,
             card,
             favorite,
-            &game.system_tag,
+            system_display_name(catalog, &game.system_tag),
             play_seconds,
             core_label,
             now,
@@ -5676,7 +5730,7 @@ fn draw_games_screen(
             text,
             card,
             favorite,
-            &system.tag,
+            start_core::clean_system_name(&system.name),
             play_seconds,
             core_label,
             now,
@@ -5744,7 +5798,7 @@ fn draw_all_games_screen(
             text,
             card,
             favorite,
-            &system.tag,
+            start_core::clean_system_name(&system.name),
             play_seconds,
             core_label,
             now,
@@ -7203,6 +7257,69 @@ mod tests {
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0)
             }),
             "metadata labels must render inside the card"
+        );
+    }
+
+    #[test]
+    fn metadata_card_shows_the_clean_long_system_name_with_ellipsis() {
+        let text = TextRenderer::embedded().unwrap();
+        let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
+        let now = Instant::now();
+        let render_platform = |platform: &str| {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            draw_game_metadata_card(
+                &mut fb, &text, rect, false, platform, 3661, "Auto", now, None,
+            );
+            fb
+        };
+        // El nombre con código entre paréntesis se limpia a "Game Boy Advance".
+        let with_code = render_platform("Game Boy Advance (GBA)");
+        let clean = render_platform("Game Boy Advance");
+        assert_eq!(
+            with_code.pixels(),
+            clean.pixels(),
+            "platform row must show the clean long name, without the (GBA) code"
+        );
+
+        // Un nombre excepcionalmente largo se recorta con ... y nunca
+        // cruza el borde interior derecho de la tarjeta de 340 px.
+        let long = render_platform("Una Plataforma Extremadamente Larga Para Probar (UP)");
+        let interior_right = rect.x + rect.w - GAME_META_CARD_PAD_X;
+        for y in rect.y..rect.bottom() {
+            for x in interior_right..rect.right() {
+                assert_ne!(
+                    long.pixels()[(y * 720 + x) as usize],
+                    theme::SELECTED.0,
+                    "long platform ink overflowed the card at ({x},{y})"
+                );
+            }
+        }
+        let mut buf = StackBuf::<96>::new();
+        let text_max_w = rect.w
+            - GAME_META_LIST_LEFT_PAD
+            - GAME_META_CARD_PAD_X
+            - GAME_META_ICON_SIZE_PX
+            - GAME_META_ICON_GAP;
+        let truncated = ellipsis_truncate(
+            &text,
+            "UNA PLATAFORMA EXTREMADAMENTE LARGA PARA PROBAR",
+            text_max_w,
+            &mut buf,
+        );
+        assert!(
+            truncated.ends_with("..."),
+            "long names end with ellipsis: {truncated}"
+        );
+        assert!(
+            text.measure(GAME_META_LABEL_STYLE, truncated) <= text_max_w,
+            "truncated name fits the card text width"
+        );
+        let mut small_buf = StackBuf::<96>::new();
+        assert_eq!(
+            ellipsis_truncate(&text, "GAME BOY ADVANCE", text_max_w, &mut small_buf),
+            "GAME BOY ADVANCE",
+            "short names are kept whole"
         );
     }
 

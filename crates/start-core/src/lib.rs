@@ -17,7 +17,7 @@ pub mod status;
 pub mod systems;
 pub mod timezone;
 
-pub use catalog::{Catalog, Game, System};
+pub use catalog::{clean_system_name, Catalog, Game, System};
 pub use clock_picker::{utc_offset_text, ClockPicker, ClockRow, Part as ClockPart, CITY_PAGE};
 pub use config::{Config, ConfigError, LaunchMode, ResolvedPaths};
 pub use input::{Action, Button, Repeat};

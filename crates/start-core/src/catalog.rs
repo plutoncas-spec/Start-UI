@@ -10,6 +10,22 @@ pub struct Game {
     pub path: PathBuf,
 }
 
+/// Nombre largo limpio de un sistema: sin el código entre paréntesis del
+/// directorio (`Game Boy Advance (GBA)` -> `Game Boy Advance`). Si no hay
+/// sufijo entre paréntesis, devuelve el nombre recortado por la derecha.
+pub fn clean_system_name(name: &str) -> &str {
+    let trimmed = name.trim_end();
+    if trimmed.ends_with(')') {
+        if let Some(idx) = trimmed.rfind(" (") {
+            let clean = trimmed[..idx].trim_end();
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    trimmed
+}
+
 /// One system directory (`Roms/Game Boy Advance (GBA)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct System {
@@ -125,6 +141,18 @@ mod tests {
             });
         }
         catalog
+    }
+
+    #[test]
+    fn clean_system_name_strips_the_parenthesized_code() {
+        assert_eq!(
+            clean_system_name("Game Boy Advance (GBA)"),
+            "Game Boy Advance"
+        );
+        assert_eq!(clean_system_name("Super Nintendo (SNES)"), "Super Nintendo");
+        assert_eq!(clean_system_name("NES"), "NES");
+        assert_eq!(clean_system_name("Amiga (500)  "), "Amiga");
+        assert_eq!(clean_system_name(""), "");
     }
 
     #[test]
