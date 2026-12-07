@@ -5,28 +5,52 @@ use start_gfx::{Framebuffer, Rect, TextRenderer};
 use start_ui::theme;
 
 use crate::registry::{Module, ModuleCtx};
-use crate::rows::{block_y, draw_adjustable_value, draw_label, draw_value, StackBuf, ROW_HEIGHT};
+use crate::rows::{draw_adjustable_value, draw_label, draw_value, StackBuf, ROW_HEIGHT};
 
 pub const SETTINGS_ITEMS: usize = 8;
+/// Orden de la pantalla: pantalla/audio, conectividad y sistema.
 const LABELS: [&str; SETTINGS_ITEMS] = [
-    "Wi-Fi",
-    "Bluetooth",
     "Brightness",
-    "Color Temperature",
     "Saturation",
     "Contrast",
+    "Night Light",
     "Volume",
+    "Wi-Fi",
+    "Bluetooth",
     "Date & Time",
 ];
 
-const WIFI: usize = 0;
-const BLUETOOTH: usize = 1;
-const BRIGHTNESS: usize = 2;
-const COLOR_TEMPERATURE: usize = 3;
-const SATURATION: usize = 4;
-const CONTRAST: usize = 5;
-const VOLUME: usize = 6;
+const BRIGHTNESS: usize = 0;
+const SATURATION: usize = 1;
+const CONTRAST: usize = 2;
+/// Etiqueta corta de `color_temperature` (misma lógica y persistencia).
+const NIGHT_LIGHT: usize = 3;
+const VOLUME: usize = 4;
+const WIFI: usize = 5;
+const BLUETOOTH: usize = 6;
 const DATE_TIME: usize = 7;
+
+/// Separación vertical entre bloques lógicos (tras Volume y tras Bluetooth).
+const GROUP_GAP_PX: i32 = 12;
+
+/// Hueco acumulado antes de `index`: +12 px al cruzar a Wi-Fi y otros
+/// +12 px al cruzar a Date & Time.
+fn group_gap_before(index: usize) -> i32 {
+    let mut gap = 0;
+    if index >= WIFI {
+        gap += GROUP_GAP_PX;
+    }
+    if index >= DATE_TIME {
+        gap += GROUP_GAP_PX;
+    }
+    gap
+}
+
+/// Y del bloque completo (filas + huecos de grupo) centrado en `area`.
+fn settings_top(area: Rect) -> i32 {
+    let total = SETTINGS_ITEMS as i32 * ROW_HEIGHT + 2 * GROUP_GAP_PX;
+    area.y + (area.h - total).max(0) / 2
+}
 
 /// Interactive settings only. Diagnostics moved to the full-screen ABOUT view.
 #[derive(Debug, Default)]
@@ -66,11 +90,11 @@ impl Module for SettingsModule {
                 // Izquierda no hace nada y Derecha/A entran en su pantalla.
                 WIFI | BLUETOOTH => Effect::None,
                 BRIGHTNESS => Effect::Brightness(ctx.state.status.brightness.saturating_sub(1)),
-                COLOR_TEMPERATURE => {
-                    Effect::ColorTemperature(ctx.state.status.color_temperature.saturating_sub(5))
-                }
                 SATURATION => Effect::Saturation(ctx.state.saturation.saturating_sub(1)),
                 CONTRAST => Effect::Contrast(ctx.state.contrast.saturating_sub(1)),
+                NIGHT_LIGHT => {
+                    Effect::ColorTemperature(ctx.state.status.color_temperature.saturating_sub(5))
+                }
                 VOLUME => Effect::Volume(-1),
                 _ => Effect::None,
             },
@@ -78,11 +102,11 @@ impl Module for SettingsModule {
                 WIFI => Effect::Route(Route::Wifi),
                 BLUETOOTH => Effect::Route(Route::Bluetooth),
                 BRIGHTNESS => Effect::Brightness((ctx.state.status.brightness + 1).min(10)),
-                COLOR_TEMPERATURE => {
-                    Effect::ColorTemperature((ctx.state.status.color_temperature + 5).min(100))
-                }
                 SATURATION => Effect::Saturation((ctx.state.saturation + 1).min(9)),
                 CONTRAST => Effect::Contrast((ctx.state.contrast + 1).min(9)),
+                NIGHT_LIGHT => {
+                    Effect::ColorTemperature((ctx.state.status.color_temperature + 5).min(100))
+                }
                 VOLUME => Effect::Volume(1),
                 _ => Effect::None,
             },
@@ -98,27 +122,16 @@ impl Module for SettingsModule {
 
     fn draw(&self, ctx: &ModuleCtx<'_>, fb: &mut Framebuffer, text: &TextRenderer, area: Rect) {
         // The shell owns the SETTINGS header; this is only the clean 16 px list.
-        let mut y = block_y(area, SETTINGS_ITEMS);
+        let mut y = settings_top(area);
+        let mut prev_gap = 0;
         for (index, label) in LABELS.iter().enumerate() {
+            let gap = group_gap_before(index);
+            y += gap - prev_gap;
+            prev_gap = gap;
             let mut value = StackBuf::<128>::new();
             let value: &str = match index {
-                WIFI => match ctx.state.status.wifi {
-                    Some(true) => "Online >",
-                    _ => "Offline >",
-                },
-                BLUETOOTH => {
-                    if ctx.state.bt_intent {
-                        "Online >"
-                    } else {
-                        "Offline >"
-                    }
-                }
                 BRIGHTNESS => {
                     let _ = write!(value, "{}/10", ctx.state.status.brightness);
-                    value.as_str()
-                }
-                COLOR_TEMPERATURE => {
-                    let _ = write!(value, "{}/100", ctx.state.status.color_temperature);
                     value.as_str()
                 }
                 SATURATION => {
@@ -137,9 +150,24 @@ impl Module for SettingsModule {
                         value.as_str()
                     }
                 }
+                NIGHT_LIGHT => {
+                    let _ = write!(value, "{}/100", ctx.state.status.color_temperature);
+                    value.as_str()
+                }
                 VOLUME => {
                     let _ = write!(value, "{}/20", ctx.state.status.volume);
                     value.as_str()
+                }
+                WIFI => match ctx.state.status.wifi {
+                    Some(true) => "Online >",
+                    _ => "Offline >",
+                },
+                BLUETOOTH => {
+                    if ctx.state.bt_intent {
+                        "Online >"
+                    } else {
+                        "Offline >"
+                    }
                 }
                 DATE_TIME => {
                     let status = &ctx.state.status;
@@ -160,17 +188,23 @@ impl Module for SettingsModule {
                 _ => "",
             };
             let selected = index == self.sel;
+            if selected {
+                start_ui::render::draw_selection_strip(
+                    fb,
+                    Rect::new(area.x, y + 2, area.w, ROW_HEIGHT - 4),
+                );
+            }
             // Sin morado en ninguna fila: foco blanco, resto gris neutro.
             let active = false;
             draw_label(fb, text, area, y, label, selected, active);
             let color = theme::focus_color(selected, active);
-            // Brightness, Color Temperature, Saturation, Contrast y Volume
-            // se ajustan con Izquierda/Derecha; Wi-Fi/Bluetooth se muestran
+            // Brightness, Saturation, Contrast, Night Light y Volume se
+            // ajustan con Izquierda/Derecha; Wi-Fi/Bluetooth se muestran
             // como valor plano `Online >`/`Offline >` que entra a su
             // pantalla con A/Derecha, y Date & Time es un salto de pantalla.
             if matches!(
                 index,
-                BRIGHTNESS | COLOR_TEMPERATURE | SATURATION | CONTRAST | VOLUME
+                BRIGHTNESS | SATURATION | CONTRAST | NIGHT_LIGHT | VOLUME
             ) {
                 draw_adjustable_value(fb, text, area, y, value, color, selected);
             } else {
@@ -209,13 +243,13 @@ mod tests {
         assert_eq!(
             LABELS,
             [
-                "Wi-Fi",
-                "Bluetooth",
                 "Brightness",
-                "Color Temperature",
                 "Saturation",
                 "Contrast",
+                "Night Light",
                 "Volume",
+                "Wi-Fi",
+                "Bluetooth",
                 "Date & Time"
             ]
         );
@@ -238,13 +272,19 @@ mod tests {
             "the settings body must not draw a second SETTINGS title"
         );
 
-        let first_y = block_y(area, SETTINGS_ITEMS) + 4;
-        let label_w = text.measure(TextStyle::Body, "Wi-Fi");
+        let first_y = settings_top(area) + 4;
+        let label_w = text.measure(TextStyle::Body, "Brightness");
         assert!((area.x..area.x + label_w).any(|x| {
             (first_y..first_y + text.line_height(TextStyle::Body))
                 .any(|y| px(x, y) == theme::SELECTED.0)
         }));
-        let value_w = text.measure(TextStyle::Body, "Offline >");
+        // Franja translúcida tras la fila seleccionada (Brightness).
+        assert_eq!(
+            px(area.x + area.w / 2, settings_top(area) + ROW_HEIGHT / 2),
+            Color::rgb(69, 71, 74).0,
+            "selection strip fills behind the focused Settings row"
+        );
+        let value_w = text.measure(TextStyle::Body, "7/10");
         let value_right = area.right() - 8;
         let has_value_color = |fb: &Framebuffer, color: Color| {
             (value_right - value_w..value_right).any(|x| {
@@ -254,26 +294,26 @@ mod tests {
         };
         assert!(
             has_value_color(&fb, Color::WHITE),
-            "the focused Wi-Fi row is pure white"
+            "the focused Brightness row is pure white"
         );
 
         let mut module = SettingsModule::new();
-        module.sel = 1;
+        module.sel = SATURATION;
         let mut idle_fb = Framebuffer::new(720, 480);
         idle_fb.clear(Color::BLACK);
         module.draw(&ctx(&state, &catalog, &paths), &mut idle_fb, &text, area);
         assert!(
             has_value_color(&idle_fb, theme::MUTED),
-            "unfocused Wi-Fi value is neutral grey, never purple"
+            "unfocused Brightness value is neutral grey, never purple"
         );
         assert!(
             !has_value_color(&idle_fb, theme::ACTIVE),
-            "no purple highlight may appear on the Wi-Fi row"
+            "no purple highlight may appear on the Settings rows"
         );
         assert_eq!(text.line_height(TextStyle::Body), 16);
         assert!(
-            (area.x..area.right()).all(|x| px(x, first_y + ROW_HEIGHT - 5) == 0),
-            "settings rows must not draw separator bars"
+            (area.x..area.right()).all(|x| px(x, first_y + ROW_HEIGHT - 2) == 0),
+            "settings rows must not draw separator bars below the strip"
         );
     }
 
@@ -293,7 +333,8 @@ mod tests {
         SettingsModule::new().draw(&ctx(&state, &catalog, &paths), &mut fb, &text, area);
         // Fila DATE_TIME: el valor es "1:05 PM" en gris (sin foco,
         // la fila no está seleccionada: gris MUTED).
-        let y0 = block_y(area, SETTINGS_ITEMS) + DATE_TIME as i32 * ROW_HEIGHT + 4;
+        let y0 =
+            settings_top(area) + DATE_TIME as i32 * ROW_HEIGHT + group_gap_before(DATE_TIME) + 4;
         let value_w = text.measure(TextStyle::Body, "1:05 PM");
         let right = area.right() - 8;
         let has_white = (right - value_w..right).any(|x| {
@@ -328,7 +369,8 @@ mod tests {
             let value_w = text.measure(style, value);
             right - width - gap - value_w - gap - width
         };
-        let row_y = |row: usize| block_y(area, SETTINGS_ITEMS) + 4 + row as i32 * ROW_HEIGHT;
+        let row_y =
+            |row: usize| settings_top(area) + 4 + row as i32 * ROW_HEIGHT + group_gap_before(row);
         let has_color = |x0: i32, x1: i32, y: i32, color: Color| {
             (x0..x1).any(|x| (y..y + height).any(|py| px(x, py) == color.0))
         };
@@ -370,39 +412,8 @@ mod tests {
         state.status.volume = 10;
         let mut module = SettingsModule::new();
 
-        // La fila Wi-Fi nunca alterna el radio con la cruceta: Izquierda no
-        // hace nada y Derecha entra en su pantalla, igual que `A`.
-        assert_eq!(
-            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
-            Effect::None
-        );
-        assert_eq!(
-            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
-            Effect::Route(Route::Wifi)
-        );
-        assert_eq!(
-            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
-            Effect::Route(Route::Wifi)
-        );
-
-        // La fila Bluetooth sigue la misma regla que Wi-Fi: Izquierda no
-        // hace nada y Derecha/A entran en su pantalla.
-        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
-        assert_eq!(module.sel, BLUETOOTH);
-        assert_eq!(
-            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
-            Effect::None
-        );
-        assert_eq!(
-            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
-            Effect::Route(Route::Bluetooth)
-        );
-        assert_eq!(
-            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
-            Effect::Route(Route::Bluetooth)
-        );
-
-        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        // Fila 0: Brightness (grupo Pantalla y Audio).
+        assert_eq!(module.sel, BRIGHTNESS);
         assert_eq!(
             module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
             Effect::Brightness(4)
@@ -410,17 +421,6 @@ mod tests {
         assert_eq!(
             module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
             Effect::Brightness(6)
-        );
-
-        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
-        assert_eq!(module.sel, COLOR_TEMPERATURE);
-        assert_eq!(
-            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
-            Effect::ColorTemperature(45)
-        );
-        assert_eq!(
-            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
-            Effect::ColorTemperature(55)
         );
 
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
@@ -446,6 +446,18 @@ mod tests {
         );
 
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(module.sel, NIGHT_LIGHT);
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::ColorTemperature(45)
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::ColorTemperature(55)
+        );
+
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(module.sel, VOLUME);
         assert_eq!(
             module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
             Effect::Volume(-1)
@@ -455,18 +467,57 @@ mod tests {
             Effect::Volume(1)
         );
 
+        // Grupo Conectividad: Wi-Fi/Bluetooth nunca alternan el radio con
+        // la cruceta; Izquierda no hace nada y Derecha/A entran.
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(module.sel, WIFI);
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::None
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Wifi)
+        );
+        assert_eq!(
+            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Wifi)
+        );
+
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(module.sel, BLUETOOTH);
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::None
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Bluetooth)
+        );
+        assert_eq!(
+            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Bluetooth)
+        );
+
+        // Grupo Sistema: Date & Time abre con A (no con cruceta).
+        module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        assert_eq!(module.sel, DATE_TIME);
+        assert_eq!(
+            module.handle(Action::Left, &ctx(&state, &catalog, &paths)),
+            Effect::None
+        );
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::None
+        );
         assert_eq!(
             module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
             Effect::Route(Route::Clock)
         );
 
-        // Con ocho filas, bajar desde Date & Time vuelve a Wi-Fi al reciclar.
+        // Con ocho filas, bajar desde Date & Time vuelve a Brightness.
         module.handle(Action::Down, &ctx(&state, &catalog, &paths));
-        assert_eq!(
-            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
-            Effect::Route(Route::Wifi)
-        );
+        assert_eq!(module.sel, BRIGHTNESS);
         assert_eq!(
             module.handle(Action::Back, &ctx(&state, &catalog, &paths)),
             Effect::Back
@@ -489,6 +540,16 @@ mod tests {
             module.handle(Action::Start, &ctx(&state, &catalog, &paths)),
             Effect::None
         );
+        // Con el nuevo orden la fila 0 es Brightness (A no abre nada);
+        // Wi-Fi es ahora la 6ª fila (índice WIFI).
+        assert_eq!(
+            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
+            Effect::None
+        );
+        for _ in 0..WIFI {
+            module.handle(Action::Down, &ctx(&state, &catalog, &paths));
+        }
+        assert_eq!(module.sel, WIFI);
         assert_eq!(
             module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
             Effect::Route(Route::Wifi)

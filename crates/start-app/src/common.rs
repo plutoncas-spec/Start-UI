@@ -2991,8 +2991,7 @@ mod tests {
         session.state.menu_sel = MENU_SETTINGS;
         session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.route, Route::Settings);
-        session.dispatch(Action::Down, now); // Bluetooth (no ajustable)
-        session.dispatch(Action::Down, now); // Brightness
+        // Brightness es la primera fila: Izquierda baja de 7 a 6.
         session.dispatch(Action::Left, now);
         assert_eq!(session.state.status.brightness, 6);
         session.dispatch(Action::Right, now);
@@ -3646,6 +3645,10 @@ mod tests {
         session.dispatch_press(Button::Start, now);
         assert_eq!(session.state.route, Route::Settings);
 
+        // A sí abre la fila Wi-Fi (índice 5 en el nuevo orden).
+        for _ in 0..5 {
+            session.dispatch(Action::Down, now);
+        }
         session.dispatch_press(Button::A, now);
         assert_eq!(session.state.route, Route::Wifi);
     }
