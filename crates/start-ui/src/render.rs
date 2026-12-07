@@ -88,7 +88,7 @@ const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
 /// (16 px, contorno de 1 px).
 const HINT_LABEL_STYLE: TextStyle = TextStyle::Body;
 /// Estilo de las 4 etiquetas de la tarjeta superior de juegos: 20 px
-/// (`Metadata`), con el contorno estándar de 1 px y su sombra difuminada.
+/// (`Metadata` crisp), sin contorno y con su sombra difuminada.
 const GAME_META_LABEL_STYLE: TextStyle = TextStyle::Metadata;
 /// Clean gap between the badge and its 16 px label.
 const HINT_KEY_ACTION_GAP: i32 = 8;
@@ -4539,10 +4539,30 @@ fn draw_meta_label_plain(
         } else {
             ((elapsed - pause_ms) * speed_px_per_s / 1000) % cycle
         };
-        // Marquee con contorno de 1 px y sombra difuminada, recortado igual
-        // que el texto para respetar el área visible de la etiqueta.
-        let clip_x = text_x - TEXT_OUTLINE_PX;
-        let clip_w = max_w + TEXT_OUTLINE_PX;
+        // Marquee limpio sin contorno: la etiqueta se rasteriza una vez con
+        // `draw_plain` en una scratch y se vuelca recortada, con su sombra
+        // difuminada cacheada detrás y el mismo recorte exacto del texto.
+        let scratch_w = (full_w + sep_w).max(1);
+        let scratch_h = text.line_height(GAME_META_LABEL_STYLE).max(1);
+        let mut scratch = Framebuffer::new(scratch_w as u32, scratch_h as u32);
+        scratch.clear(Color::BLACK);
+        text.draw_plain(&mut scratch, GAME_META_LABEL_STYLE, 0, 0, label, color);
+        let mut rgba = vec![0u8; scratch_w as usize * scratch_h as usize * 4];
+        for (dst, &pixel) in rgba.chunks_exact_mut(4).zip(scratch.pixels().iter()) {
+            if pixel != 0 {
+                dst[0] = ((pixel >> 16) & 0xFF) as u8;
+                dst[1] = ((pixel >> 8) & 0xFF) as u8;
+                dst[2] = (pixel & 0xFF) as u8;
+                dst[3] = 255;
+            }
+        }
+        let clip = Rect::new(text_x, 0, max_w.max(0), fb.height() as i32);
+        let shadow_clip = Rect::new(
+            text_x,
+            text_y - 1,
+            max_w.max(0),
+            text.line_height(GAME_META_LABEL_STYLE) + 2,
+        );
         let mut draw_x = text_x - offset;
         for _ in 0..2 {
             draw_text_shadow(
@@ -4552,50 +4572,38 @@ fn draw_meta_label_plain(
                 text_y,
                 GAME_META_LABEL_STYLE,
                 label,
-                Some(Rect::new(
-                    clip_x,
-                    text_y - 1,
-                    clip_w,
-                    text.line_height(GAME_META_LABEL_STYLE) + 2,
-                )),
+                Some(shadow_clip),
             );
-            text.draw_clipped(
+            blit_rgba_clipped(
                 fb,
-                GAME_META_LABEL_STYLE,
                 draw_x,
                 text_y,
-                clip_x,
-                clip_w,
-                label,
-                color,
+                scratch_w as u32,
+                scratch_h as u32,
+                &rgba,
+                Some(clip),
             );
-            draw_x += full_w;
-            text.draw_clipped(
-                fb,
-                GAME_META_LABEL_STYLE,
-                draw_x,
-                text_y,
-                clip_x,
-                clip_w,
-                sep,
-                color,
-            );
-            draw_x += sep_w;
+            draw_x += cycle;
             if draw_x >= text_x + max_w {
                 break;
             }
         }
     } else {
-        draw_text_with_drop_shadow_truncated(
+        draw_text_shadow(
             fb,
             text,
             text_x,
             text_y,
             GAME_META_LABEL_STYLE,
             label,
-            color,
-            max_w,
+            Some(Rect::new(
+                text_x - 8,
+                text_y - 8,
+                (max_w + 16).max(0),
+                text.line_height(GAME_META_LABEL_STYLE) + 16,
+            )),
         );
+        text.draw_plain(fb, GAME_META_LABEL_STYLE, text_x, text_y, label, color);
     }
 }
 
@@ -7807,9 +7815,9 @@ mod tests {
     #[test]
     fn metadata_labels_use_the_20px_style() {
         let text = TextRenderer::embedded().unwrap();
-        // Las etiquetas de la tarjeta de metadatos usan 20 px (`Metadata`),
-        // con contorno y sombra; las de los medallones inferiores siguen en
-        // 16 px (`Body` vía `HINT_LABEL_STYLE`) sin cambios.
+        // Las etiquetas de la tarjeta de metadatos usan 20 px (`Metadata`)
+        // con supersampling crisp, sin contorno y con sombra; las de los medallones
+        // inferiores siguen en 16 px (`Body` vía `HINT_LABEL_STYLE`).
         assert_eq!(GAME_META_LABEL_STYLE, TextStyle::Metadata);
         assert_eq!(text.line_height(GAME_META_LABEL_STYLE), 20);
         assert_eq!(HINT_LABEL_STYLE, TextStyle::Body);

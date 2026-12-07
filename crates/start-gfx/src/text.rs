@@ -160,8 +160,55 @@ fn outline_bitmap(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
     (out, ow, oh)
 }
 
+/// Downscale por promedio de área de un glifo rasterizado a 32 px al tamaño
+/// destino, con curva de nitidez: la cobertura media se reremapea con una
+/// rampa estrecha (64..192) para que las astas queden uniformes y nítidas.
+fn downscale_crisp(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dst_w * dst_h];
+    for ty in 0..dst_h {
+        let y0 = ty as f32 * src_h as f32 / dst_h as f32;
+        let y1 = (ty + 1) as f32 * src_h as f32 / dst_h as f32;
+        for tx in 0..dst_w {
+            let x0 = tx as f32 * src_w as f32 / dst_w as f32;
+            let x1 = (tx + 1) as f32 * src_w as f32 / dst_w as f32;
+            let mut sum = 0.0f32;
+            let mut area = 0.0f32;
+            for sy in y0.floor() as i32..y1.ceil() as i32 {
+                if sy < 0 || sy >= src_h as i32 {
+                    continue;
+                }
+                let wy = y1.min(sy as f32 + 1.0) - y0.max(sy as f32);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for sx in x0.floor() as i32..x1.ceil() as i32 {
+                    if sx < 0 || sx >= src_w as i32 {
+                        continue;
+                    }
+                    let wx = x1.min(sx as f32 + 1.0) - x0.max(sx as f32);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let weight = wx * wy;
+                    sum += f32::from(src[sy as usize * src_w + sx as usize]) * weight;
+                    area += weight;
+                }
+            }
+            let coverage = if area > 0.0 { sum / area } else { 0.0 };
+            out[ty * dst_w + tx] = if coverage <= 64.0 {
+                0
+            } else if coverage >= 192.0 {
+                255
+            } else {
+                ((coverage - 64.0) * 255.0 / 128.0).round() as u8
+            };
+        }
+    }
+    out
+}
+
 impl Atlas {
-    fn build(font: &Font, px: f32, spacing: f32, keep_gray: bool) -> Self {
+    fn build(font: &Font, px: f32, spacing: f32, keep_gray: bool, crisp20: bool) -> Self {
         let line = font.horizontal_line_metrics(px);
         let ascent = line
             .map(|l| l.ascent.round() as i32)
@@ -186,23 +233,54 @@ impl Atlas {
 
         for code in FIRST_CHAR..=LAST_CHAR {
             let ch = char::from_u32(code as u32).unwrap_or('?');
-            let (metrics, bitmap) = font.rasterize(ch, px);
-            let gray = if keep_gray {
-                Some(bitmap.clone())
-            } else {
-                None
-            };
-            let mut bitmap = bitmap;
-            for coverage in &mut bitmap {
-                *coverage = if *coverage >= COVERAGE_THRESHOLD {
-                    255
+            // 20 px no es múltiplo entero de la rejilla nativa de 8 px (2.5×):
+            // se rasteriza a 32 px (4× entero) y se reduce con promedio de
+            // área + curva crisp, para no deformar las astas 2-3-2-3.
+            let (glyph_w, glyph_h, glyph_left, glyph_top, advance, bitmap, gray) = if crisp20 {
+                let (metrics, hi) = font.rasterize(ch, 32.0);
+                let scale = px / 32.0;
+                let adv = (metrics.advance_width * scale).round() as i16;
+                if metrics.width == 0 || metrics.height == 0 {
+                    (0, 0, 0, 0, adv, Vec::new(), None)
                 } else {
-                    0
-                };
-            }
-            let advance = metrics.advance_width.round() as i16;
+                    let tw = ((metrics.width as f32 * scale).round() as usize).max(1);
+                    let th = ((metrics.height as f32 * scale).round() as usize).max(1);
+                    let bmp = downscale_crisp(&hi, metrics.width, metrics.height, tw, th);
+                    let left = (metrics.xmin as f32 * scale).round() as i16;
+                    let scaled_ymin = (metrics.ymin as f32 * scale).round() as i32;
+                    (
+                        tw,
+                        th,
+                        left,
+                        -(scaled_ymin + th as i32) as i16,
+                        adv,
+                        bmp,
+                        None,
+                    )
+                }
+            } else {
+                let (metrics, raw) = font.rasterize(ch, px);
+                let gray = if keep_gray { Some(raw.clone()) } else { None };
+                let mut bitmap = raw;
+                for coverage in &mut bitmap {
+                    *coverage = if *coverage >= COVERAGE_THRESHOLD {
+                        255
+                    } else {
+                        0
+                    };
+                }
+                (
+                    metrics.width,
+                    metrics.height,
+                    metrics.xmin as i16,
+                    -(metrics.ymin + metrics.height as i32) as i16,
+                    metrics.advance_width.round() as i16,
+                    bitmap,
+                    gray,
+                )
+            };
 
-            if metrics.width == 0 || metrics.height == 0 {
+            if glyph_w == 0 || glyph_h == 0 {
                 glyphs[code - FIRST_CHAR] = Glyph {
                     advance,
                     ..Glyph::default()
@@ -210,10 +288,9 @@ impl Atlas {
                 continue;
             }
 
-            let (outline, outline_w, outline_h) =
-                outline_bitmap(&bitmap, metrics.width, metrics.height);
+            let (outline, outline_w, outline_h) = outline_bitmap(&bitmap, glyph_w, glyph_h);
 
-            if pen_x + metrics.width > ATLAS_WIDTH {
+            if pen_x + glyph_w > ATLAS_WIDTH {
                 pen_x = 0;
                 pen_y += row_height + 1;
                 row_height = 0;
@@ -227,18 +304,18 @@ impl Atlas {
             glyphs[code - FIRST_CHAR] = Glyph {
                 x: pen_x as u16,
                 y: pen_y as u16,
-                w: metrics.width as u16,
-                h: metrics.height as u16,
-                left: metrics.xmin as i16,
-                top: -(metrics.ymin + metrics.height as i32) as i16,
+                w: glyph_w as u16,
+                h: glyph_h as u16,
+                left: glyph_left,
+                top: glyph_top,
                 advance,
                 outline_x: outline_pen_x as u16,
                 outline_y: outline_pen_y as u16,
             };
-            rows.push((pen_x, pen_y, metrics.width, metrics.height, bitmap, gray));
+            rows.push((pen_x, pen_y, glyph_w, glyph_h, bitmap, gray));
             outline_rows.push((outline_pen_x, outline_pen_y, outline_w, outline_h, outline));
-            pen_x += metrics.width + 1;
-            row_height = row_height.max(metrics.height);
+            pen_x += glyph_w + 1;
+            row_height = row_height.max(glyph_h);
             outline_pen_x += outline_w + 1;
             outline_row_height = outline_row_height.max(outline_h);
         }
@@ -315,16 +392,16 @@ impl TextRenderer {
     pub fn from_bytes(data: &[u8]) -> Result<Self, TextError> {
         let font = Font::from_bytes(data, FontSettings::default()).map_err(TextError::Font)?;
         let atlases = [
-            Atlas::build(&font, SIZES[0].0, SIZES[0].1, false),
-            Atlas::build(&font, SIZES[1].0, SIZES[1].1, false),
-            Atlas::build(&font, SIZES[2].0, SIZES[2].1, false),
-            Atlas::build(&font, SIZES[3].0, SIZES[3].1, false),
-            Atlas::build(&font, SIZES[4].0, SIZES[4].1, false),
-            Atlas::build(&font, SIZES[5].0, SIZES[5].1, true), // Badge: conserva gray para subpixel
-            Atlas::build(&font, SIZES[6].0, SIZES[6].1, false), // List
-            Atlas::build(&font, SIZES[7].0, SIZES[7].1, false), // MenuList
-            Atlas::build(&font, SIZES[8].0, SIZES[8].1, false), // Power: 32 px (4x)
-            Atlas::build(&font, SIZES[9].0, SIZES[9].1, false), // Metadata: 20 px
+            Atlas::build(&font, SIZES[0].0, SIZES[0].1, false, false),
+            Atlas::build(&font, SIZES[1].0, SIZES[1].1, false, false),
+            Atlas::build(&font, SIZES[2].0, SIZES[2].1, false, false),
+            Atlas::build(&font, SIZES[3].0, SIZES[3].1, false, false),
+            Atlas::build(&font, SIZES[4].0, SIZES[4].1, false, false),
+            Atlas::build(&font, SIZES[5].0, SIZES[5].1, true, false), // Badge: gray subpixel
+            Atlas::build(&font, SIZES[6].0, SIZES[6].1, false, false), // List
+            Atlas::build(&font, SIZES[7].0, SIZES[7].1, false, false), // MenuList
+            Atlas::build(&font, SIZES[8].0, SIZES[8].1, false, false), // Power: 32 px (4x)
+            Atlas::build(&font, SIZES[9].0, SIZES[9].1, false, true), // Metadata: crisp 20 px
         ];
         let mut r = Self {
             atlases,
@@ -1013,6 +1090,38 @@ mod tests {
     }
 
     #[test]
+    fn metadata_20px_keeps_even_stems() {
+        let text = TextRenderer::embedded().unwrap();
+        assert_eq!(SIZES[TextStyle::Metadata.index()], (20.0, 1.0));
+        assert_eq!(text.line_height(TextStyle::Metadata), 20);
+        assert_eq!(text.measure(TextStyle::Metadata, "M"), 20);
+
+        // Las dos astas de la `H` (sin contorno) miden lo mismo cerca del
+        // borde superior: el supersampling crisp no las deforma a 2/3 px.
+        let mut fb = Framebuffer::new(64, 32);
+        fb.clear(Color::BLACK);
+        text.draw_plain(&mut fb, TextStyle::Metadata, 0, 0, "H", Color::WHITE);
+        let ink_row = (0..32)
+            .find(|&y| (0..64).any(|x| fb.pixels()[y * 64 + x] != 0))
+            .unwrap();
+        let mut runs: Vec<usize> = Vec::new();
+        let mut run = 0usize;
+        for x in 0..64 {
+            if fb.pixels()[(ink_row + 1) * 64 + x] != 0 {
+                run += 1;
+            } else if run > 0 {
+                runs.push(run);
+                run = 0;
+            }
+        }
+        if run > 0 {
+            runs.push(run);
+        }
+        assert_eq!(runs.len(), 2, "H stems at row parametrization: {runs:?}");
+        assert_eq!(runs[0], runs[1], "H stems must be equally thick: {runs:?}");
+    }
+
+    #[test]
     fn draws_pixels_for_text() {
         let text = TextRenderer::embedded().unwrap();
         let mut fb = Framebuffer::new(200, 40);
@@ -1040,7 +1149,12 @@ mod tests {
     #[test]
     fn every_glyph_is_a_binary_mask() {
         let text = TextRenderer::embedded().unwrap();
-        for atlas in &text.atlases {
+        for (index, atlas) in text.atlases.iter().enumerate() {
+            // Metadata conserva la alfa intermedia de su curva crisp
+            // (supersampling 32→20); el resto de estilos son binarios.
+            if index == TextStyle::Metadata.index() {
+                continue;
+            }
             for (name, pixels) in [("glyph", &atlas.pixels), ("outline", &atlas.outline_pixels)] {
                 assert!(
                     pixels
