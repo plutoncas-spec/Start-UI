@@ -964,26 +964,30 @@ pub fn draw_splash_text_screen(fb: &mut Framebuffer, text: &TextRenderer, messag
     );
 }
 
-/// Pantalla de instalación/actualización: fondo negro, logo START-UI en
-/// la parte superior, título `INSTALLING START-UI`, barra de progreso
-/// limpia de 528×10 (radio 6, pista `#C9CDD6` translúcida, relleno
-/// blanco) con su porcentaje real a la derecha y la fase actual debajo.
+/// Pantalla de instalación/actualización: fondo negro, logo START-UI
+/// justo sobre la mitad vertical (borde inferior ≈230 px en 480p), y el
+/// bloque de progreso en la zona baja: título `INSTALLING`, barra limpia
+/// de 528×10 (radio 6, pista `#C9CDD6` translúcida, relleno blanco) con
+/// su porcentaje real a la derecha (y≈384) y la fase actual debajo (≈406).
 pub fn draw_install_screen(fb: &mut Framebuffer, text: &TextRenderer, phase: &str, percent: u8) {
     fb.clear(Color::BLACK);
-    let logo_bottom = draw_startui_logo_centered(fb, 56);
-    let cx = fb.width() as i32 / 2;
+    let fb_w = fb.width() as i32;
+    let fb_h = fb.height() as i32;
+    let logo_top = fb_h / 2 - 12 - startui_logo().height as i32;
+    let _logo_bottom = draw_startui_logo_centered(fb, logo_top);
+    let cx = fb_w / 2;
+    let bar_w = 528;
+    let bar_h = 10;
+    let bar_x = (fb_w - bar_w) / 2;
+    let bar_y = fb_h - 96;
     text.draw_centered(
         fb,
         TextStyle::Title,
         cx,
-        logo_bottom + 28,
-        "INSTALLING START-UI",
+        bar_y - 40,
+        "INSTALLING",
         Color::WHITE,
     );
-    let bar_w = 528;
-    let bar_h = 10;
-    let bar_x = (fb.width() as i32 - bar_w) / 2;
-    let bar_y = logo_bottom + 28 + 48;
     let bar = Rect::new(bar_x, bar_y, bar_w, bar_h);
     let fill_w = (bar_w * percent.min(100) as i32) / 100;
     for y in bar_y..bar_y + bar_h {
@@ -1021,7 +1025,7 @@ pub fn draw_install_screen(fb: &mut Framebuffer, text: &TextRenderer, phase: &st
         fb,
         TextStyle::Body,
         cx,
-        bar_y + bar_h + 16,
+        bar_y + bar_h + 12,
         phase,
         Color::rgb(0xC9, 0xCD, 0xD6),
     );
@@ -11648,27 +11652,27 @@ mod tests {
         draw_install_screen(&mut fb, &text, "Extracting files...", 50);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
         assert_eq!(px(0, 0), Color::BLACK.0, "pure black background");
-        // Logo START-UI (assets/Bootlogo/start-ui.png) en la zona superior.
-        let logo_nonblack = (56..110)
+        // Logo START-UI justo sobre la mitad vertical (inferior ≈228 px).
+        let logo_nonblack = (170..235)
             .flat_map(|y| (164..556).map(move |x| (x, y)))
             .filter(|&(x, y)| px(x, y) != Color::BLACK.0)
             .count();
         assert!(logo_nonblack > 1000, "logo pixels drawn: {logo_nonblack}");
-        // Título en blanco bajo el logo y texto de fase bajo la barra.
+        // Título INSTALLING en blanco sobre la barra, en la zona baja.
         assert!(
-            (138..162).any(|y| (200..520).any(|x| px(x, y) == Color::WHITE.0)),
-            "INSTALLING START-UI title in white"
+            (340..372).any(|y| (200..520).any(|x| px(x, y) == Color::WHITE.0)),
+            "INSTALLING title in white above the bar"
         );
         assert!(
-            (205..240).any(|y| { (0..720).any(|x| px(x, y) == Color::rgb(0xC9, 0xCD, 0xD6).0) }),
+            (400..430).any(|y| { (0..720).any(|x| px(x, y) == Color::rgb(0xC9, 0xCD, 0xD6).0) }),
             "phase label in light grey below the bar"
         );
-        // Barra 528x10 centrada en y=191: relleno blanco al 50 %, pista a la derecha.
-        assert_eq!(px(150, 191), Color::WHITE.0, "bar fill at 50%");
-        assert_eq!(px(600, 191), Color::rgb(69, 71, 74).0, "bar track at 50%");
+        // Barra 528x10 con top en y=384: relleno blanco al 50 %, pista a la derecha.
+        assert_eq!(px(150, 389), Color::WHITE.0, "bar fill at 50%");
+        assert_eq!(px(600, 389), Color::rgb(69, 71, 74).0, "bar track at 50%");
         // Porcentaje a la derecha de la barra.
         assert!(
-            (630..715).any(|x| (175..205).any(|y| px(x, y) == Color::WHITE.0)),
+            (630..715).any(|x| (378..402).any(|y| px(x, y) == Color::WHITE.0)),
             "percent text right of the bar"
         );
 
