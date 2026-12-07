@@ -97,6 +97,16 @@ pub const FRONTEND_LABELS: FrontendLabels = [
     &["Off", "On"],
 ];
 
+/// Fotografía de un nivel de la pila de navegación de `Options`: al
+/// volver atrás (`B`) se restaura exactamente su selección (el scroll de
+/// las listas se deriva de la selección, así que queda restaurado con ella).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionsNavFrame {
+    pub screen: OptionsScreen,
+    pub category: Option<String>,
+    pub selected: usize,
+}
+
 /// Estado de navegación y edición de `Options`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InGameOptionsState {
@@ -113,6 +123,10 @@ pub struct InGameOptionsState {
     pub category: Option<String>,
     /// Origen del marquee de la fila seleccionada.
     pub marquee_started: Option<Instant>,
+    /// Pila de niveles padre: cada entrada guarda `(screen, category,
+    /// selected)` del nivel que se estaba mirando antes de entrar en un
+    /// submenú; `B` lo restaura en lugar de resetear a 0.
+    pub stack: Vec<OptionsNavFrame>,
 }
 
 /// Ventana de visibilidad del aviso de guardado en `Save Changes`.
@@ -147,12 +161,33 @@ impl Default for InGameOptionsState {
             confirmation_at: None,
             category: None,
             marquee_started: None,
+            stack: Vec::new(),
         }
     }
 }
 
 impl InGameOptionsState {
+    fn push_current(&mut self) {
+        self.stack.push(OptionsNavFrame {
+            screen: self.screen,
+            category: self.category.clone(),
+            selected: self.selected,
+        });
+    }
+
+    fn restore(&mut self, frame: OptionsNavFrame) {
+        self.screen = frame.screen;
+        self.category = frame.category;
+        self.selected = frame.selected;
+        self.confirmation = None;
+        self.confirmation_at = None;
+        self.marquee_started = None;
+    }
+
+    /// Entrada hacia adelante a un submenú: guarda el nivel actual en la
+    /// pila y el submenú nuevo arranca en su primera fila.
     pub fn enter(&mut self, screen: OptionsScreen) {
+        self.push_current();
         self.screen = screen;
         self.selected = 0;
         self.confirmation = None;
@@ -161,7 +196,27 @@ impl InGameOptionsState {
         self.marquee_started = None;
     }
 
+    /// Vuelta atrás (`B`): restaura el nivel padre guardado al entrar
+    /// (misma pantalla, categoría y selección); si la pila está vacía,
+    /// cae en `parent` con la selección a 0.
+    pub fn go_back(&mut self, parent: OptionsScreen) {
+        match self.stack.pop() {
+            Some(frame) => self.restore(frame),
+            None => {
+                self.screen = parent;
+                self.selected = 0;
+                self.confirmation = None;
+                self.confirmation_at = None;
+                self.category = None;
+                self.marquee_started = None;
+            }
+        }
+    }
+
+    /// Salida completa del menú `Options` (cerrar/reabrir el menú de
+    /// pausa): limpia la pila para que la próxima apertura nazca limpia.
     pub fn leave(&mut self) {
+        self.stack.clear();
         self.screen = OptionsScreen::Settings;
         self.selected = 0;
         self.confirmation = None;
@@ -171,15 +226,21 @@ impl InGameOptionsState {
     }
 
     pub fn enter_category(&mut self, key: &str) {
+        self.push_current();
         self.category = Some(key.to_owned());
         self.selected = 0;
         self.marquee_started = None;
     }
 
     pub fn leave_category(&mut self) {
-        self.category = None;
-        self.selected = 0;
-        self.marquee_started = None;
+        match self.stack.pop() {
+            Some(frame) => self.restore(frame),
+            None => {
+                self.category = None;
+                self.selected = 0;
+                self.marquee_started = None;
+            }
+        }
     }
 
     pub fn move_selection(&mut self, up: bool, len: usize) {
@@ -455,6 +516,51 @@ cpu_speed=1
         state.leave_category();
         assert!(state.category.is_none());
         state.move_selection(false, 0);
+        assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn back_restores_parent_selection_after_entering_a_submenu() {
+        // Settings -> Emulator (raíz) -> categoría Audio -> B: la raíz
+        // debe recuperar la fila de la categoría (Audio), no volver a 0.
+        let mut state = InGameOptionsState::default();
+        state.enter(OptionsScreen::Settings);
+        state.enter(OptionsScreen::Emulator);
+        state.selected = 2; // fila Audio en la raíz
+        state.enter_category("audio");
+        assert_eq!(state.category.as_deref(), Some("audio"));
+        assert_eq!(state.selected, 0, "un submenú nuevo arranca en 0");
+        state.move_selection(false, 5);
+        state.move_selection(false, 5);
+        assert_eq!(state.selected, 2);
+        state.leave_category();
+        assert_eq!(state.category, None);
+        assert_eq!(
+            state.selected, 2,
+            "B desde Audio restaura la fila padre de la raíz de Emulator"
+        );
+
+        // Shaders -> ShaderParameters -> B: restaura el cursor de Shaders.
+        let mut state = InGameOptionsState::default();
+        state.enter(OptionsScreen::Settings);
+        state.enter(OptionsScreen::Shaders);
+        state.selected = 4;
+        state.enter(OptionsScreen::ShaderParameters);
+        assert_eq!(state.selected, 0);
+        state.selected = 1;
+        state.go_back(OptionsScreen::Shaders);
+        assert_eq!(state.screen, OptionsScreen::Shaders);
+        assert_eq!(state.selected, 4);
+
+        // Frontend -> B: vuelve a Settings (padre) sin tocar su cursor.
+        state.go_back(OptionsScreen::Settings);
+        assert_eq!(state.screen, OptionsScreen::Settings);
+
+        // Salir por completo del menú limpia la pila: la próxima entrada
+        // a un submenú vuelve a arrancar en 0.
+        state.leave();
+        assert!(state.stack.is_empty());
+        state.enter(OptionsScreen::Emulator);
         assert_eq!(state.selected, 0);
     }
 

@@ -82,7 +82,14 @@ pub struct NavFrame {
     pub allgame_scroll: usize,
     pub recent_sel: usize,
     pub recent_scroll: usize,
+    pub favorite_sel: usize,
+    pub favorite_scroll: usize,
     pub menu_sel: usize,
+    pub customize_sel: usize,
+    pub wifi_sel: usize,
+    pub wifi_scroll: usize,
+    pub bluetooth_sel: usize,
+    pub bluetooth_scroll: usize,
 }
 
 /// Side effect requested by the state machine. The app decides how to run it.
@@ -910,7 +917,14 @@ impl AppState {
             allgame_scroll: self.allgame_scroll,
             recent_sel: self.recent_sel,
             recent_scroll: self.recent_scroll,
+            favorite_sel: self.favorite_sel,
+            favorite_scroll: self.favorite_scroll,
             menu_sel: self.menu_sel,
+            customize_sel: self.customize_sel,
+            wifi_sel: self.wifi.sel,
+            wifi_scroll: self.wifi.scroll,
+            bluetooth_sel: self.bluetooth.sel,
+            bluetooth_scroll: self.bluetooth.scroll,
         }
     }
 
@@ -925,7 +939,14 @@ impl AppState {
         self.allgame_scroll = f.allgame_scroll;
         self.recent_sel = f.recent_sel;
         self.recent_scroll = f.recent_scroll;
+        self.favorite_sel = f.favorite_sel;
+        self.favorite_scroll = f.favorite_scroll;
         self.menu_sel = f.menu_sel;
+        self.customize_sel = f.customize_sel;
+        self.wifi.sel = f.wifi_sel;
+        self.wifi.scroll = f.wifi_scroll;
+        self.bluetooth.sel = f.bluetooth_sel;
+        self.bluetooth.scroll = f.bluetooth_scroll;
     }
 
     pub fn push_nav(&mut self) {
@@ -1621,7 +1642,11 @@ impl AppState {
             && a.game_sel == b.game_sel
             && a.allgame_sel == b.allgame_sel
             && a.recent_sel == b.recent_sel
+            && a.favorite_sel == b.favorite_sel
             && a.menu_sel == b.menu_sel
+            && a.customize_sel == b.customize_sel
+            && a.wifi_sel == b.wifi_sel
+            && a.bluetooth_sel == b.bluetooth_sel
     }
 
     fn push_nav_unique(&mut self) {
@@ -2652,6 +2677,46 @@ mod tests {
         );
         assert_eq!(state.route, Route::Games);
         assert_eq!(state.handle(Action::Confirm, &catalog, now), Effect::Launch);
+    }
+
+    #[test]
+    fn back_restores_the_parent_sel_and_scroll_exactly() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+
+        // Padre Favorites con (sel, scroll) propios: al volver de Wi-Fi
+        // debe recuperarlos tal cual, sin pisar el estado del hijo.
+        state.route = Route::Favorites;
+        state.favorite_sel = 2;
+        state.favorite_scroll = 1;
+        state.wifi.sel = 3;
+        state.wifi.scroll = 2;
+        state.apply_effect(Effect::Route(Route::Wifi));
+        assert_eq!(state.route, Route::Wifi);
+        state.wifi.sel = 0;
+        state.wifi.scroll = 0;
+        state.favorite_sel = 0;
+        state.favorite_scroll = 0;
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
+        assert_eq!(state.route, Route::Favorites);
+        assert_eq!(state.favorite_sel, 2, "parent Favorites sel restored");
+        assert_eq!(state.favorite_scroll, 1, "parent Favorites scroll restored");
+        assert_eq!(
+            state.wifi.sel, 3,
+            "frame snapshot restores the pre-entry child state"
+        );
+
+        // Padre Menu: su cursor vuelve intacto tras salir de Customize.
+        state.route = Route::Menu;
+        state.menu_sel = MENU_CUSTOMIZE;
+        state.customize_sel = 3;
+        state.apply_effect(Effect::Route(Route::Customize));
+        state.customize_sel = 0;
+        state.menu_sel = 0;
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
+        assert_eq!(state.route, Route::Menu);
+        assert_eq!(state.menu_sel, MENU_CUSTOMIZE);
     }
 
     #[test]

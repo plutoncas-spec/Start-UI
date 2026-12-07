@@ -2456,7 +2456,6 @@ fn handle_menu_action(
                 }
                 2 => {
                     ui.settings_mode = true;
-                    ui.settings_selected = 0;
                 }
                 3 => {
                     core.reset();
@@ -2532,7 +2531,7 @@ fn handle_emulator_action(
             if ui.options.category.is_some() {
                 ui.options.leave_category();
             } else {
-                ui.options.enter(OptionsScreen::Settings);
+                ui.options.go_back(OptionsScreen::Settings);
             }
         }
         Button::Y => return Ok(true),
@@ -2598,7 +2597,7 @@ fn handle_settings_action(
                 } else {
                     OptionsScreen::Settings
                 };
-                ui.options.enter(back);
+                ui.options.go_back(back);
                 ui.settings_mode = true;
             }
             Button::Y => return Ok(true),
@@ -2831,7 +2830,6 @@ fn handle_settings_action(
         Button::A => match ui.settings_selected {
             0 => {
                 ui.options.enter(OptionsScreen::Frontend);
-                ui.settings_selected = 0;
             }
             2 => {
                 reload_shader_preset(ui, sdcard, system_path);
@@ -2864,7 +2862,6 @@ fn handle_settings_action(
             4 => {
                 ui.settings_mode = false;
                 ui.controls_mode = true;
-                ui.controls_selected = 0;
                 ui.capturing = false;
                 refresh_controls(ui, pad);
                 ui.set_message("Controls", now);

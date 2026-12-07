@@ -540,6 +540,41 @@ mod tests {
     }
 
     #[test]
+    fn back_from_a_subscreen_keeps_the_settings_cursor() {
+        let cfg = Config::default();
+        let paths = cfg.resolved();
+        let catalog = Catalog::default();
+        let state = AppState::new(PlatformSnapshot::mock());
+        let mut module = SettingsModule::new();
+
+        // Cursor en Date & Time: Confirm abre el submenú y B regresa; la
+        // fila de Settings debe seguir en Date & Time, no en Brightness.
+        module.sel = DATE_TIME;
+        assert_eq!(
+            module.handle(Action::Confirm, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Clock)
+        );
+        assert_eq!(module.sel, DATE_TIME);
+        assert_eq!(
+            module.handle(Action::Back, &ctx(&state, &catalog, &paths)),
+            Effect::Back
+        );
+        assert_eq!(module.sel, DATE_TIME);
+
+        // Igual con Wi-Fi desde su fila.
+        module.sel = WIFI;
+        assert_eq!(
+            module.handle(Action::Right, &ctx(&state, &catalog, &paths)),
+            Effect::Route(Route::Wifi)
+        );
+        assert_eq!(
+            module.handle(Action::Back, &ctx(&state, &catalog, &paths)),
+            Effect::Back
+        );
+        assert_eq!(module.sel, WIFI);
+    }
+
+    #[test]
     fn settings_strip_uses_the_shared_list_layout_geometry() {
         let cfg = Config::default();
         let paths = cfg.resolved();
