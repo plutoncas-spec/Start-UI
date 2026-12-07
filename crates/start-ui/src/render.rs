@@ -4610,6 +4610,24 @@ const WIFI_NETWORK_IDLE_COLOR: Color = Color::rgb(0x9C, 0xA3, 0xAF);
 const WIFI_STRIP_COLOR: Color = Color::rgb(0xC9, 0xCD, 0xD6);
 const WIFI_STRIP_ALPHA: u8 = 88;
 const WIFI_STRIP_RADIUS_PX: f32 = 6.0;
+/// Hueco entre la cabecera y el interruptor maestro en Wi-Fi/Bluetooth:
+/// en 720×480 el toggle queda en `y = 44 + 20 = 64`, pegado a SETTINGS.
+const RADIO_TOGGLE_GAP_PX: i32 = 20;
+/// Separación limpia entre el borde inferior del interruptor y la primera
+/// fila de la lista (redes/dispositivos) en Wi-Fi/Bluetooth.
+const RADIO_LIST_GAP_PX: i32 = 14;
+
+fn radio_toggle_y(layout: &Layout) -> i32 {
+    (layout.header.bottom() + RADIO_TOGGLE_GAP_PX).min(layout.list.y)
+}
+
+fn radio_list_top(layout: &Layout) -> i32 {
+    radio_toggle_y(layout) + (theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET) + RADIO_LIST_GAP_PX
+}
+
+fn radio_visible_rows(layout: &Layout) -> usize {
+    ((layout.list.bottom() - radio_list_top(layout)) / theme::GAME_ROW_HEIGHT).max(1) as usize
+}
 
 /// Franja de selección translúcida reutilizable (Wi-Fi, Bluetooth,
 /// Date & Time): rectángulo redondeado radio 6 expandido 2 px sobre la
@@ -4729,7 +4747,12 @@ fn draw_bluetooth_screen(
     let right_x = list.right() - theme::ROW_TEXT_PAD;
 
     // Fila 0: interruptor On/Off, siempre visible.
-    let toggle_row = Rect::new(list.x, list.y, list.w, row_h - 2 * row_inset);
+    let toggle_row = Rect::new(
+        list.x,
+        radio_toggle_y(layout),
+        list.w,
+        row_h - 2 * row_inset,
+    );
     let toggle_selected = bt.sel == 0;
     if toggle_selected {
         draw_selection_strip(fb, toggle_row);
@@ -4778,7 +4801,7 @@ fn draw_bluetooth_screen(
         } else {
             bt.status.as_str()
         };
-        let below_top = list.y + row_h;
+        let below_top = radio_list_top(layout);
         text.draw_centered(
             fb,
             TextStyle::Body,
@@ -4790,12 +4813,12 @@ fn draw_bluetooth_screen(
         return;
     }
 
-    let visible_rows = (layout.game_rows - 1).max(1);
+    let visible_rows = radio_visible_rows(layout);
     let end = (bt.scroll + visible_rows).min(bt.devices.len());
     let icon_w = icon_box();
     for (vis, i) in (bt.scroll..end).enumerate() {
         let dev = &bt.devices[i];
-        let y = list.y + row_h + vis as i32 * row_h;
+        let y = radio_list_top(layout) + vis as i32 * row_h;
         let row = Rect::new(list.x, y, list.w, row_h - 2 * row_inset);
         let selected = bt.sel == i + 1;
         if selected {
@@ -4884,7 +4907,12 @@ fn draw_wifi_screen(
     let right_x = list.right() - theme::ROW_TEXT_PAD;
 
     // Fila 0: interruptor On/Off, siempre visible.
-    let toggle_row = Rect::new(list.x, list.y, list.w, row_h - 2 * row_inset);
+    let toggle_row = Rect::new(
+        list.x,
+        radio_toggle_y(layout),
+        list.w,
+        row_h - 2 * row_inset,
+    );
     let toggle_selected = wifi.sel == 0;
     if toggle_selected {
         draw_selection_strip(fb, toggle_row);
@@ -4933,7 +4961,7 @@ fn draw_wifi_screen(
         } else {
             wifi.status.as_str()
         };
-        let below_top = list.y + row_h;
+        let below_top = radio_list_top(layout);
         text.draw_centered(
             fb,
             TextStyle::Body,
@@ -4948,11 +4976,11 @@ fn draw_wifi_screen(
     // Lista de redes bajo el interruptor: misma geometría que Games menos
     // la fila del interruptor. Conectada en blanco puro; el resto, gris
     // apagado. Sin morado en ningún texto de la lista.
-    let visible_rows = (layout.game_rows - 1).max(1);
+    let visible_rows = radio_visible_rows(layout);
     let end = (wifi.scroll + visible_rows).min(wifi.networks.len());
     for (vis, i) in (wifi.scroll..end).enumerate() {
         let net = &wifi.networks[i];
-        let y = list.y + row_h + vis as i32 * row_h;
+        let y = radio_list_top(layout) + vis as i32 * row_h;
         let row = Rect::new(list.x, y, list.w, row_h - 2 * row_inset);
         let selected = wifi.sel == i + 1;
         if selected {
@@ -9201,8 +9229,7 @@ mod tests {
         let row_h = theme::GAME_ROW_HEIGHT;
         let row_rect_h = row_h - 2 * theme::ROW_INSET;
         let text_y = |device_index: i32| {
-            layout.list.y
-                + row_h
+            radio_list_top(&layout)
                 + device_index * row_h
                 + (row_rect_h - text.line_height(TextStyle::Body)) / 2
         };
@@ -9237,7 +9264,7 @@ mod tests {
             );
         }
         // Franja tras la fila seleccionada (dispositivo 0, sel=1).
-        let strip_y = layout.list.y + row_h + row_rect_h / 2;
+        let strip_y = radio_list_top(&layout) + row_rect_h / 2;
         assert_eq!(
             fb.pixels()[(strip_y * 720 + layout.list.x + 3) as usize],
             Color::rgb(69, 71, 74).0,
@@ -9250,7 +9277,7 @@ mod tests {
         let mut toggle_fb = Framebuffer::new(720, 480);
         toggle_fb.clear(Color::BLACK);
         draw(&mut toggle_fb, &text, &state, &catalog, &layout);
-        let toggle_y = layout.list.y + row_rect_h / 2;
+        let toggle_y = radio_toggle_y(&layout) + row_rect_h / 2;
         assert_eq!(
             toggle_fb.pixels()[(toggle_y * 720 + layout.list.x + 3) as usize],
             Color::rgb(69, 71, 74).0,
@@ -9286,10 +9313,21 @@ mod tests {
         ];
         let grey = Color::rgb(0x9C, 0xA3, 0xAF);
         let row_h = theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET;
+        assert_eq!(radio_toggle_y(&layout), 64, "toggle pegado a la cabecera");
+        assert_eq!(
+            radio_list_top(&layout),
+            110,
+            "primera fila 14px bajo el borde del toggle (64+32+14)"
+        );
+        assert_eq!(radio_visible_rows(&layout), 8);
         let text_y = |row_index: i32| {
-            layout.list.y
-                + row_index * theme::GAME_ROW_HEIGHT
-                + (row_h - text.line_height(TextStyle::Body)) / 2
+            if row_index == 0 {
+                radio_toggle_y(&layout) + (row_h - text.line_height(TextStyle::List)) / 2
+            } else {
+                radio_list_top(&layout)
+                    + (row_index - 1) * theme::GAME_ROW_HEIGHT
+                    + (row_h - text.line_height(TextStyle::Body)) / 2
+            }
         };
         let has_color = |fb: &Framebuffer, row_index: i32, label: &str, color: Color| {
             let name_w = text.measure(TextStyle::Body, label);
@@ -9367,9 +9405,7 @@ mod tests {
         draw(&mut fb, &text, &state, &catalog, &layout);
 
         let row_h = theme::GAME_ROW_HEIGHT - 2 * theme::ROW_INSET;
-        let text_y = layout.list.y
-            + theme::GAME_ROW_HEIGHT
-            + (row_h - text.line_height(TextStyle::Body)) / 2;
+        let text_y = radio_list_top(&layout) + (row_h - text.line_height(TextStyle::Body)) / 2;
         let left_x = layout.list.x + theme::ROW_TEXT_PAD;
         let right_x = layout.list.x + layout.list.w - theme::ROW_TEXT_PAD;
         let pct = " 80%";
