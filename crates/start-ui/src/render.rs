@@ -2295,9 +2295,9 @@ fn unfavorite_rgba() -> &'static start_gfx::RgbaIcon {
         .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/unfavorite.png")))
 }
 #[allow(dead_code)]
-fn floppy_rgba() -> &'static start_gfx::RgbaIcon {
-    static FLOPPY_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
-    FLOPPY_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/disk.png")))
+fn save_rgba() -> &'static start_gfx::RgbaIcon {
+    static SAVE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+    SAVE_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/save.png")))
 }
 
 fn platform_rgba() -> &'static start_gfx::RgbaIcon {
@@ -4390,7 +4390,7 @@ fn ellipsis_truncate<'a>(
 /// tarjeta: mismo margen interior hacia el borde derecho que el icono del
 /// corazón hacia el borde izquierdo (`GAME_META_LIST_LEFT_PAD`), de modo
 /// que ambos iconos quedan simétricos en las esquinas superiores.
-fn metadata_floppy_x(card: &Rect) -> i32 {
+fn metadata_save_x(card: &Rect) -> i32 {
     card.x + card.w - GAME_META_LIST_LEFT_PAD - GAME_META_ICON_SIZE_PX
 }
 
@@ -4440,13 +4440,7 @@ fn draw_game_metadata_card(
         // derecho simétrico al izquierdo del corazón. Su posición no
         // depende de la longitud del tag (`PS`/`GBA`/`NEOGEO` da igual).
         let fy = first_row_y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
-        draw_rgba_icon(
-            fb,
-            metadata_floppy_x(&rect),
-            fy,
-            floppy_rgba(),
-            theme::SELECTED,
-        );
+        draw_rgba_icon(fb, metadata_save_x(&rect), fy, save_rgba(), theme::SELECTED);
     }
     y += row_h + GAME_META_ROW_GAP;
 
@@ -7551,7 +7545,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_card_floppy_sits_top_right_symmetric_to_the_heart_with_saves() {
+    fn metadata_card_save_icon_sits_top_right_symmetric_to_the_heart_with_saves() {
         let text = TextRenderer::embedded().unwrap();
         let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
         let now = Instant::now();
@@ -7579,7 +7573,7 @@ mod tests {
         // Simetría de márgenes: el corazón va a `GAME_META_LIST_LEFT_PAD`
         // del borde izquierdo; el disquete, al mismo margen del derecho.
         let heart_x = rect.x + GAME_META_LIST_LEFT_PAD;
-        let expected_x = metadata_floppy_x(&rect);
+        let expected_x = metadata_save_x(&rect);
         assert_eq!(
             expected_x,
             rect.x + rect.w - GAME_META_LIST_LEFT_PAD - GAME_META_ICON_SIZE_PX
@@ -7587,23 +7581,23 @@ mod tests {
         assert_eq!(
             rect.right() - (expected_x + GAME_META_ICON_SIZE_PX),
             heart_x - rect.x,
-            "floppy right margin must mirror the heart left margin"
+            "save right margin must mirror the heart left margin"
         );
-        // El arte de disk.png empieza en la columna 3 de su caja 24×24.
-        let ink_dx = 3;
+        // El arte de save.png empieza en la columna 2 de su caja 24×24.
+        let ink_dx = 2;
         for platform in ["PS", "NEOGEO"] {
             let fb = render(platform, true);
             let found = white_x_in_band(&fb, first_y, rect.x + 250)
-                .unwrap_or_else(|| panic!("floppy must be drawn for {platform}"));
+                .unwrap_or_else(|| panic!("save icon must be drawn for {platform}"));
             assert_eq!(
                 found,
                 expected_x + ink_dx,
-                "floppy ink starts at the top-right x for tag {platform} (same row as the heart)"
+                "save ink starts at the top-right x for tag {platform} (same row as the heart)"
             );
             assert_eq!(
                 white_x_in_band(&fb, platform_y, rect.x + 250),
                 None,
-                "floppy must leave the platform row for tag {platform}"
+                "save icon must leave the platform row for tag {platform}"
             );
         }
         // Sin guardados no hay disquete en la esquina superior derecha.
@@ -7611,7 +7605,7 @@ mod tests {
         assert_eq!(
             white_x_in_band(&fb, first_y, rect.x + 250),
             None,
-            "no floppy icon without saves"
+            "no save icon without saves"
         );
     }
 
