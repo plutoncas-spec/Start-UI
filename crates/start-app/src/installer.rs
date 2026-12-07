@@ -380,21 +380,40 @@ struct BmpImage {
     pixels: Vec<[u8; 3]>,
 }
 
-fn decode_bmp24(bytes: &[u8]) -> Option<BmpImage> {
-    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+/// Dimensiones del panel de un BMP existente: acepta cualquier cabecera
+/// DIB estándar (`dib_size >= 40`: INFO 40, V2 52, V3 56, V4 108, V5 124)
+/// — `width` en 18..22 y `height` absoluto en 22..26 siempre que haya
+/// magic `BM` y dimensiones positivas, sin exigir 40 bytes ni 24 bpp.
+fn bmp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 26 || &bytes[0..2] != b"BM" {
         return None;
     }
-    let data_offset = u32le(bytes, 10).ok()? as usize;
+    let dib_size = u32le(bytes, 14).ok()?;
+    if dib_size < 40 {
+        return None;
+    }
     let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+    let height = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
+    if width <= 0 || height == 0 {
+        return None;
+    }
+    Some((width as u32, height.unsigned_abs()))
+}
+
+/// Decodifica BMP sin compresión (`BI_RGB`) de 16 (RGB555), 24 o 32 bpp
+/// (BGRA) con cualquier cabecera DIB estándar >= 40 bytes.
+fn decode_bmp(bytes: &[u8]) -> Option<BmpImage> {
+    let (width, height) = bmp_dimensions(bytes)?;
+    let data_offset = u32le(bytes, 10).ok()? as usize;
     let height_signed = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
     let planes = u16le(bytes, 26).ok()?;
     let bpp = u16le(bytes, 28).ok()?;
     let compression = u32le(bytes, 30).ok()?;
-    if width <= 0 || height_signed == 0 || planes != 1 || bpp != 24 || compression != 0 {
+    if planes != 1 || compression != 0 || !matches!(bpp, 16 | 24 | 32) {
         return None;
     }
-    let height = height_signed.unsigned_abs();
-    let stride = ((width as usize * 3 + 3) / 4) * 4;
+    let bytes_per_pixel = (bpp / 8) as usize;
+    let stride = ((width as usize * bpp as usize + 31) / 32) * 4;
     let mut pixels = vec![[0u8; 3]; width as usize * height as usize];
     for file_row in 0..height as usize {
         let y = if height_signed > 0 {
@@ -404,13 +423,32 @@ fn decode_bmp24(bytes: &[u8]) -> Option<BmpImage> {
         };
         let row_start = data_offset + file_row * stride;
         for x in 0..width as usize {
-            let i = row_start + x * 3;
-            let (b, g, r) = (*bytes.get(i)?, *bytes.get(i + 1)?, *bytes.get(i + 2)?);
-            pixels[y * width as usize + x] = [r, g, b];
+            let i = row_start + x * bytes_per_pixel;
+            let pixel = match bpp {
+                16 => {
+                    let v = u16le(bytes, i).ok()?;
+                    let expand = |c: u16| ((c * 255) / 31) as u8;
+                    [
+                        expand((v >> 10) & 0x1f),
+                        expand((v >> 5) & 0x1f),
+                        expand(v & 0x1f),
+                    ]
+                }
+                24 => {
+                    let (b, g, r) = (*bytes.get(i)?, *bytes.get(i + 1)?, *bytes.get(i + 2)?);
+                    [r, g, b]
+                }
+                _ => {
+                    // 32 bpp: BGRA (B, G, R, A).
+                    let (b, g, r) = (*bytes.get(i)?, *bytes.get(i + 1)?, *bytes.get(i + 2)?);
+                    [r, g, b]
+                }
+            };
+            pixels[y * width as usize + x] = pixel;
         }
     }
     Some(BmpImage {
-        width: width as u32,
+        width,
         height,
         pixels,
     })
@@ -553,17 +591,17 @@ fn install_bootlogo(sdcard: &Path, packaged: Option<&Path>) {
         let _ = run_ok("umount", &[&mount.display().to_string()]);
     };
     let existing_bytes = fs::read(mount.join("bootlogo.bmp")).ok();
-    let Some(original) = existing_bytes.as_deref().and_then(decode_bmp24) else {
+    let Some((panel_w, panel_h)) = existing_bytes.as_deref().and_then(bmp_dimensions) else {
         install_log(sdcard, "bootlogo: BMP actual no válido; no se toca");
         cleanup(mount);
         return;
     };
-    let Some(source) = fs::read(&chosen).ok().and_then(|b| decode_bmp24(&b)) else {
+    let Some(source) = fs::read(&chosen).ok().and_then(|b| decode_bmp(&b)) else {
         install_log(sdcard, "bootlogo: BMP elegido no válido; no se toca");
         cleanup(mount);
         return;
     };
-    let resized = resize_bmp_nearest(&source, original.width, original.height);
+    let resized = resize_bmp_nearest(&source, panel_w, panel_h);
     let new_bytes = encode_bmp24(&resized);
     let backup_path = mount.join("bootlogo.baseos.bmp");
     if !backup_path.exists() {
@@ -893,6 +931,61 @@ mod tests {
     }
 
     #[test]
+    fn bmp_extended_headers_and_32bpp_decode() {
+        // BITMAPV5HEADER (124 bytes) + 32 bpp BGRA, 2x2 bottom-up:
+        // la partición boot-resource de BaseOS usa este formato.
+        let dib = 124usize;
+        let offset = 14 + dib;
+        let mut bytes = vec![0u8; offset + 16];
+        bytes[0..2].copy_from_slice(b"BM");
+        let file_len = bytes.len() as u32;
+        bytes[2..6].copy_from_slice(&file_len.to_le_bytes());
+        bytes[10..14].copy_from_slice(&(offset as u32).to_le_bytes());
+        bytes[14..18].copy_from_slice(&(dib as u32).to_le_bytes());
+        bytes[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bytes[22..26].copy_from_slice(&2i32.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&32u16.to_le_bytes());
+        // Fila inferior (primera en fichero): rojo, verde (BGRA).
+        bytes[offset..offset + 4].copy_from_slice(&[0, 0, 255, 255]);
+        bytes[offset + 4..offset + 8].copy_from_slice(&[0, 255, 0, 255]);
+        // Fila superior: azul, blanco.
+        bytes[offset + 8..offset + 12].copy_from_slice(&[255, 0, 0, 255]);
+        bytes[offset + 12..offset + 16].copy_from_slice(&[255, 255, 255, 255]);
+
+        assert_eq!(bmp_dimensions(&bytes), Some((2, 2)));
+        let img = decode_bmp(&bytes).expect("V5 32bpp debe decodificar");
+        assert_eq!((img.width, img.height), (2, 2));
+        assert_eq!(img.pixels[0], [0, 0, 255], "top-left azul");
+        assert_eq!(img.pixels[1], [255, 255, 255], "top-right blanco");
+        assert_eq!(img.pixels[2], [255, 0, 0], "bottom-left rojo");
+        assert_eq!(img.pixels[3], [0, 255, 0], "bottom-right verde");
+
+        // BITMAPV4HEADER (108 bytes) + 16 bpp RGB555, 1x1 rojo puro.
+        let dib = 108usize;
+        let offset = 14 + dib;
+        let mut bytes = vec![0u8; offset + 4];
+        bytes[0..2].copy_from_slice(b"BM");
+        bytes[10..14].copy_from_slice(&(offset as u32).to_le_bytes());
+        bytes[14..18].copy_from_slice(&(dib as u32).to_le_bytes());
+        bytes[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bytes[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&16u16.to_le_bytes());
+        bytes[offset..offset + 2].copy_from_slice(&0x7c00u16.to_le_bytes());
+        assert_eq!(bmp_dimensions(&bytes), Some((1, 1)));
+        let img = decode_bmp(&bytes).expect("V4 16bpp debe decodificar");
+        assert_eq!(img.pixels, vec![[255, 0, 0]]);
+
+        // Cabecera no estándar (< 40) sigue rechazándose.
+        let mut tiny = vec![0u8; 54];
+        tiny[0..2].copy_from_slice(b"BM");
+        tiny[14..18].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(bmp_dimensions(&tiny), None);
+        assert!(decode_bmp(&tiny).is_none());
+    }
+
+    #[test]
     fn boot_partition_parses_partname_from_uevent() {
         assert!(uevent_is_boot_partition(
             "MAJOR=179\nMINOR=2\nPARTNAME=volumn\n"
@@ -923,7 +1016,7 @@ mod tests {
             pixels: vec![[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]],
         };
         let bytes = encode_bmp24(&img);
-        let decoded = decode_bmp24(&bytes).expect("bmp válido");
+        let decoded = decode_bmp(&bytes).expect("bmp válido");
         assert_eq!((decoded.width, decoded.height), (2, 2));
         assert_eq!(decoded.pixels, img.pixels);
         let big = resize_bmp_nearest(&decoded, 4, 4);
