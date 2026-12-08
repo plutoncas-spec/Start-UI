@@ -448,6 +448,9 @@ pub fn run(
                         if let Some(p) = presenter.as_mut() {
                             p.resync();
                         }
+                        if let Some(g) = gpu.as_mut() {
+                            g.reset_gl_state_for_ui();
+                        }
                         session.finish_launch_session(Instant::now());
                         session.resync();
                         // Resetear last_input_at; dibujar; presentar vía `present`.
@@ -460,6 +463,9 @@ pub fn run(
                         session.reset_menu_modifier();
                         if let Some(p) = presenter.as_mut() {
                             p.resync();
+                        }
+                        if let Some(g) = gpu.as_mut() {
+                            g.reset_gl_state_for_ui();
                         }
                         log::error!("start-player failed: {error}");
                         session.finish_launch_session(Instant::now());

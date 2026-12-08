@@ -170,7 +170,7 @@ impl FbdevPresenter {
                 >= line_length
                     .saturating_mul(var.yres as usize)
                     .saturating_mul(2);
-        let page = visible_page(var.yres, var.yoffset, double);
+        let page = page_for_yoffset(var.yres, var.yoffset, var.yres_virtual);
 
         // Never clear the mapping here. The kernel bootlogo is already on the
         // panel and must stay visible until the first complete Start-UI frame
@@ -233,14 +233,21 @@ impl FbdevPresenter {
 
         if self.double {
             self.wait_vsync();
-            let back = 1 - self.page;
+            // Ping-pong clásico sobre las páginas 0/1 del presenter: con
+            // triple buffer del kernel (página real 2) el back es la 0.
+            let back = if self.page == 0 { 1 } else { 0 };
             self.write_page(framebuffer, width, height, back);
             if self.pan(back) {
                 self.page = back;
             } else {
-                self.double = false;
-                self.write_page(framebuffer, width, height, 0);
-                self.page = 0;
+                // Pan falló: no escribir a ciegas en la 0 (podría no ser
+                // la visible y el frame viejo quedaría congelado);
+                // resincronizar desde el kernel y dibujar en la página
+                // visible real derivada de su `yoffset`.
+                log::warn!("fbdev present: pan a página {back} falló; resync desde kernel");
+                self.resync();
+                let visible = self.page;
+                self.write_page(framebuffer, width, height, visible);
             }
         } else {
             self.write_page(framebuffer, width, height, 0);
@@ -294,14 +301,15 @@ impl FbdevPresenter {
         let rect = fit_rect(aspect, self.width, self.height);
         if self.double {
             self.wait_vsync();
-            let back = 1 - self.page;
+            let back = if self.page == 0 { 1 } else { 0 };
             self.write_nearest_page(src, sw as usize, sh as usize, rect, back);
             if self.pan(back) {
                 self.page = back;
             } else {
-                self.double = false;
-                self.write_nearest_page(src, sw as usize, sh as usize, rect, 0);
-                self.page = 0;
+                log::warn!("fbdev present_nearest: pan a página {back} falló; resync desde kernel");
+                self.resync();
+                let visible = self.page;
+                self.write_nearest_page(src, sw as usize, sh as usize, rect, visible);
             }
         } else {
             self.write_nearest_page(src, sw as usize, sh as usize, rect, 0);
@@ -370,27 +378,85 @@ impl FbdevPresenter {
         unsafe {
             std::ptr::write_bytes(self.map, 0, self.map_len);
         }
-        self.var.yoffset = 0;
-        self.page = 0;
+        // Llevar el `yoffset` del kernel a 0 (o resincronizar desde él si
+        // falla): no basta con anotarlo en la copia local, el driver
+        // seguiría mostrando la página que EGL dejó rotando.
+        if self.pan(0) {
+            self.page = 0;
+        } else {
+            log::warn!("fbdev clear_all_black: pan a 0 falló; resync desde kernel");
+            self.resync();
+        }
     }
 
-    /// Resincroniza fbdev tras cerrar GPU/EGL: yoffset=0, unblank, activate now.
-    /// Necesario en H700/libmali donde EGL puede dejar fb0 negro o desalineado.
+    /// Resincroniza fbdev tras volver de EGL/GLES releyendo la geometría
+    /// **real** del kernel: Mali rota el `yoffset` entre buffers
+    /// (0/480/960) durante `eglSwapBuffers`, así que la página visible se
+    /// deriva del `yoffset` actual (p. ej. 960 → página 2) en vez de
+    /// forzar 0 con la copia cacheada — síntoma anterior: frames de la UI
+    /// escritos en un buffer distinto del visible sobre el frame del juego.
+    /// Solo se panea a 0 si el offset no está alineado a una página, y
+    /// cualquier fallo se registra en log en vez de silenciarse.
     pub fn resync(&mut self) {
-        let mut var = self.var;
-        var.yoffset = 0;
-        var.activate = 0; // FB_ACTIVATE_NOW
-        unsafe {
-            libc::ioctl(self.fd, FBIOBLANK, 0); // FB_BLANK_UNBLANK
-            let mut r = libc::ioctl(self.fd, FBIOPUT_VSCREENINFO, &mut var as *mut _);
-            if r < 0 {
-                r = libc::ioctl(self.fd, FBIOPAN_DISPLAY, &mut var as *mut _);
+        let mut var = FbVarScreeninfo::default();
+        match ioctl_ptr(self.fd, FBIOGET_VSCREENINFO, &mut var) {
+            Ok(()) => {
+                self.var = var;
             }
-            if r >= 0 {
-                self.var.yoffset = 0;
-                self.page = 0;
+            Err(error) => {
+                log::warn!("fbdev resync: FBIOGET_VSCREENINFO failed: {error}; usando var cacheada")
             }
         }
+        let mut fix = FbFixScreeninfo::default();
+        match ioctl_ptr(self.fd, FBIOGET_FSCREENINFO, &mut fix) {
+            Ok(()) => {
+                if fix.line_length > 0 {
+                    self.line_length = fix.line_length as usize;
+                }
+            }
+            Err(error) => {
+                log::warn!("fbdev resync: FBIOGET_FSCREENINFO failed: {error}")
+            }
+        }
+        if self.var.yres > 0 {
+            self.height = self.var.yres;
+        }
+        if self.var.xres > 0 {
+            self.width = self.var.xres;
+        }
+        self.double = self.var.yres_virtual >= self.var.yres.saturating_mul(2)
+            && self.map_len
+                >= self
+                    .line_length
+                    .saturating_mul(self.var.yres as usize)
+                    .saturating_mul(2);
+        self.page = page_for_yoffset(self.var.yres, self.var.yoffset, self.var.yres_virtual);
+
+        // SAFETY: fd válido durante toda la vida del presenter.
+        unsafe {
+            libc::ioctl(self.fd, FBIOBLANK, 0); // FB_BLANK_UNBLANK
+        }
+
+        if self.var.yres > 0 && self.var.yoffset % self.var.yres != 0 {
+            if self.pan(0) {
+                self.page = 0;
+                log::info!("fbdev resync: yoffset desalineado; paneado a página 0");
+            } else {
+                log::warn!(
+                    "fbdev resync: yoffset={} desalineado y el pan a 0 falló; página real derivada={}",
+                    self.var.yoffset,
+                    self.page
+                );
+            }
+        }
+        log::info!(
+            "fbdev resync: page={} yoffset={} double={} virtual={}x{}",
+            self.page,
+            self.var.yoffset,
+            self.double,
+            self.var.xres_virtual,
+            self.var.yres_virtual
+        );
     }
 
     fn write_page(&mut self, framebuffer: &Framebuffer, width: u32, height: u32, page: usize) {
@@ -479,6 +545,21 @@ impl Drop for FbdevPresenter {
     }
 }
 
+/// Página visible según el `yoffset` real del kernel. Soporta triple
+/// buffer (Mali/EGL rota 0/480/960 con `yres_virtual=1440`):
+/// `(yoffset / yres) % buffers`; sin multibuffer siempre 0.
+fn page_for_yoffset(yres: u32, yoffset: u32, yres_virtual: u32) -> usize {
+    if yres == 0 {
+        return 0;
+    }
+    let buffers = (yres_virtual / yres).max(1) as usize;
+    if buffers <= 1 {
+        0
+    } else {
+        ((yoffset / yres) as usize) % buffers
+    }
+}
+
 /// Which page the bootlogo is currently displayed on. `present` writes the
 /// other page and flips to it, so `open` must leave this untouched.
 fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (usize, usize, usize, usize) {
@@ -498,14 +579,6 @@ fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (usize, usize, usize, usize)
     (x, y, w as usize, h as usize)
 }
 
-fn visible_page(yres: u32, yoffset: u32, double: bool) -> usize {
-    if double && yoffset >= yres {
-        1
-    } else {
-        0
-    }
-}
-
 fn ioctl_ptr<T>(fd: RawFd, request: IoctlRequest, arg: &mut T) -> io::Result<()> {
     // SAFETY: the caller guarantees `arg` points to a structure of the size
     // expected by `request`.
@@ -519,12 +592,24 @@ fn ioctl_ptr<T>(fd: RawFd, request: IoctlRequest, arg: &mut T) -> io::Result<()>
 
 #[cfg(test)]
 mod tests {
-    use super::visible_page;
+    use super::page_for_yoffset;
 
     #[test]
-    fn bootlogo_page_is_preserved() {
-        assert_eq!(visible_page(480, 0, false), 0);
-        assert_eq!(visible_page(480, 0, true), 0);
-        assert_eq!(visible_page(480, 480, true), 1);
+    fn page_for_yoffset_supports_triple_buffer() {
+        // Mali/EGL rota tres buffers de 480 bajo un virtual de 1440.
+        assert_eq!(page_for_yoffset(480, 0, 1440), 0);
+        assert_eq!(page_for_yoffset(480, 480, 1440), 1);
+        assert_eq!(page_for_yoffset(480, 960, 1440), 2);
+        assert_eq!(page_for_yoffset(480, 1440, 1440), 0);
+        assert_eq!(page_for_yoffset(480, 500, 1440), 1);
+    }
+
+    #[test]
+    fn page_for_yoffset_clamps_single_and_double_buffer() {
+        assert_eq!(page_for_yoffset(480, 0, 480), 0);
+        assert_eq!(page_for_yoffset(480, 480, 480), 0);
+        assert_eq!(page_for_yoffset(480, 480, 960), 1);
+        assert_eq!(page_for_yoffset(480, 960, 960), 0);
+        assert_eq!(page_for_yoffset(0, 480, 1440), 0);
     }
 }

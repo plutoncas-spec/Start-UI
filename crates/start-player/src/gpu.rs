@@ -1112,6 +1112,10 @@ impl Gpu {
             }
             bind_fb(GL_FRAMEBUFFER, 0);
             (self.gl_use_program)(self.prog);
+            // Restaurar el viewport completo: el último pase lo dejó
+            // fijado al rect de presentación del juego; sin esto, el
+            // siguiente present no-shader (UI) saldría encogido ahí.
+            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
             // no-op: clean shader, no brightness/temp default
             runtime.frame_count = runtime.frame_count.wrapping_add(1);
             if let Some(gl_finish) = self.gl_finish {
@@ -1557,6 +1561,10 @@ impl Gpu {
             return;
         }
         unsafe {
+            // Viewport siempre completo en el camino no-shader: el último
+            // pase del shader lo deja fijado al rect del juego y sin esto
+            // la UI volvería encogida en ese rect sobre el frame anterior.
+            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
             (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
             (self.gl_clear)(GL_COLOR_BUFFER_BIT);
             (self.gl_bind_texture)(GL_TEXTURE_2D, self.tex);
@@ -1683,6 +1691,21 @@ impl Gpu {
         let zx = (self.w as f32 * 0.5) - zw * 0.5;
         let zy = (self.h as f32 * 0.5) - zh * 0.5;
         self.present_scaled_bright(pixels, sw, sh, zx, zy, zw, zh, brightness.clamp(0.0, 1.5));
+    }
+
+    /// Restaura el estado GL básico al devolver el control a la UI:
+    /// viewport a pantalla completa (el shader lo deja en el rect del
+    /// juego), framebuffer por defecto, programa limpio y scissor off.
+    /// Sin swap: el siguiente present ya dibuja con el estado correcto.
+    pub fn reset_gl_state_for_ui(&mut self) {
+        unsafe {
+            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
+            if let Some(bind_fb) = self.gl_bind_framebuffer {
+                bind_fb(GL_FRAMEBUFFER, 0);
+            }
+            (self.gl_use_program)(self.prog);
+            (self.gl_disable)(0x0C11 /* GL_SCISSOR_TEST */);
+        }
     }
 
     pub fn close(&mut self) {
