@@ -67,8 +67,14 @@ pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 const GAME_CARDS_GAP_PX: i32 = 20;
 /// Desplazamiento vertical en conjunto de portada + tarjetas.
 const GAME_CARDS_LIFT_PX: i32 = 20;
-/// Altura del contador de posición (`1 / N` + flechas PNG) sobre la barra inferior.
-const GAME_POSITION_COUNTER_HEIGHT: i32 = 44;
+/// Altura del contador de posición (`1 / N` + flechas PNG) sobre la barra
+/// inferior. Derivada para que el conjunto TARJETA + gap + CONTADOR
+/// iguale exactamente los 300 px de la portada (216 + 20 + 64): con el
+/// borde superior de TARJETA alineado al de la portada, el borde
+/// inferior del CONTADOR queda alineado al píxel con el inferior.
+const GAME_POSITION_COUNTER_HEIGHT: i32 = crate::backdrop::COVER_SIZE_PX as i32
+    - (4 * GAME_META_ROW_H_PX + 3 * GAME_META_ROW_GAP + 2 * GAME_META_CARD_PAD_Y)
+    - GAME_CARDS_GAP_PX;
 /// Padding interno de la tarjeta de metadatos.
 const GAME_META_CARD_PAD_X: i32 = 14;
 const GAME_META_CARD_PAD_Y: i32 = 14;
@@ -4402,7 +4408,7 @@ fn draw_game_position_counter(
     draw_game_counter_card(fb, text, card, selected, total);
 }
 
-/// Tarjeta contador (`372×44` en 720×480, mismo ancho simétrico que
+/// Tarjeta contador (`372×64` en 720×480, mismo ancho simétrico que
 /// `TARJETA`) con frosted glass y el anillo exacto de la portada.
 /// Flecha del contador: relleno tintado sobre su sombra paralela
 /// difuminada (dibujada antes por el llamador). Solo la flecha no
@@ -4996,14 +5002,17 @@ fn game_meta_card_rect(layout: &Layout) -> Rect {
     let cover_size = crate::backdrop::COVER_SIZE_PX as i32;
     let cover = game_cover_rect(layout, cover_size, cover_size);
     let (x, w) = layout.game_cards_horizontal(cover, GAME_CARDS_GAP_PX);
-    // Anclaje vertical fijo a la caja de portada de 300×300, presente o no
-    // haya portada cargada: el grupo TARJETA + CONTADOR se centra siempre
-    // sobre esa misma caja, así que las tarjetas nunca se desplazan cuando
-    // un juego no tiene portada.
-    let cover_h = cover.h;
-    let cover_top = cover.y;
-    let group_h = h + GAME_CARDS_GAP_PX + GAME_POSITION_COUNTER_HEIGHT;
-    let y = cover_top + (cover_h - group_h) / 2;
+    // Alineación vertical exacta con la portada canónica de 300×300,
+    // presente o no haya portada cargada: el borde superior de TARJETA
+    // coincide con el superior de la portada y, como
+    // `h + GAME_CARDS_GAP_PX + GAME_POSITION_COUNTER_HEIGHT == cover.h`
+    // (300), el borde inferior del CONTADOR coincide al píxel con el
+    // inferior de la portada. Las tarjetas nunca se desplazan sin portada.
+    debug_assert_eq!(
+        h + GAME_CARDS_GAP_PX + GAME_POSITION_COUNTER_HEIGHT,
+        cover.h
+    );
+    let y = cover.y;
     Rect::new(x, y, w, h)
 }
 
@@ -7874,6 +7883,20 @@ mod tests {
             card.h,
             4 * GAME_META_ROW_H_PX + 3 * GAME_META_ROW_GAP + 2 * GAME_META_CARD_PAD_Y
         );
+        // Alineación vertical exacta con la portada (300 px): el borde
+        // superior de TARJETA y el inferior del CONTADOR coinciden al
+        // píxel con los de la portada.
+        let counter_top = card.bottom() + GAME_CARDS_GAP_PX;
+        assert_eq!(card.y, cover.y);
+        assert_eq!(
+            counter_top + GAME_POSITION_COUNTER_HEIGHT,
+            cover.y + cover.h
+        );
+        assert_eq!(
+            card.h + GAME_CARDS_GAP_PX + GAME_POSITION_COUNTER_HEIGHT,
+            cover.h
+        );
+        assert_eq!(GAME_POSITION_COUNTER_HEIGHT, 64);
         // Anillo idéntico al de la portada: 3 px, alfa 62 (radio base 14).
         assert_eq!(GAME_CARD_RING_WIDTH_PX, 3.0);
         assert_eq!(
@@ -8039,7 +8062,7 @@ mod tests {
         let center_x = card.x + card.w / 2;
         let mut has_white = false;
         for x in center_x - 60..center_x + 60 {
-            for y in panel_y..panel_y + 44 {
+            for y in panel_y..panel_y + GAME_POSITION_COUNTER_HEIGHT {
                 if px(x, y) == theme::BADGE_LABEL.0 {
                     has_white = true;
                     assert_ne!(
