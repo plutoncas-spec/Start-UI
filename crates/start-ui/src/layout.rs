@@ -298,6 +298,27 @@ impl Layout {
         let top = self.header.bottom();
         top + ((grid_y - top - line_height) / 2).max(0)
     }
+
+    /// Bordes horizontales simétricos de las tarjetas de juegos
+    /// (`TARJETA` superior + `CONTADOR` inferior) respecto a la portada:
+    ///
+    /// - `cards_x = right_margin`, donde
+    ///   `right_margin = screen_width - (cover.x + cover.w)` (14 px en
+    ///   720×480 con la portada de 300×300 en `x=406`).
+    /// - `cards_right = cover.x - card_gap`, con `card_gap` la separación
+    ///   vertical entre ambas tarjetas (20 px), reutilizada aquí como
+    ///   separación entre el borde derecho de las tarjetas y el borde
+    ///   izquierdo de la portada.
+    /// - `cards_w = cards_right - cards_x` (372 px en 720×480).
+    ///
+    /// Devuelve `(cards_x, cards_w)`.
+    pub fn game_cards_horizontal(&self, cover: Rect, card_gap: i32) -> (i32, i32) {
+        let right_margin = self.width - (cover.x + cover.w);
+        let cards_x = right_margin;
+        let cards_right = cover.x - card_gap;
+        let cards_w = (cards_right - cards_x).max(1);
+        (cards_x, cards_w)
+    }
 }
 
 #[cfg(test)]
@@ -419,6 +440,22 @@ mod tests {
         let r1 = m24.strip_rect(m24.block_base_top(2) + m24.row_step, 96, 624);
         assert_eq!(r0.h, 42);
         assert_eq!(r1.y - r0.bottom(), 10);
+    }
+
+    #[test]
+    fn game_cards_horizontal_mirrors_the_cover_margins() {
+        let layout = Layout::new(720, 480);
+        let cover = Rect::new(406, 106, 300, 300);
+        let (cards_x, cards_w) = layout.game_cards_horizontal(cover, 20);
+        let right_margin = layout.width - (cover.x + cover.w);
+        assert_eq!(right_margin, 14);
+        assert_eq!(cards_x, right_margin);
+        assert_eq!(
+            cards_x + cards_w,
+            cover.x - 20,
+            "separación tarjetas↔portada = separación entre tarjetas"
+        );
+        assert_eq!((cards_x, cards_w), (14, 372));
     }
 
     #[test]

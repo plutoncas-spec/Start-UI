@@ -61,14 +61,10 @@ const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
 const BADGE_OUTLINE_PX: i32 = 2;
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
-/// Gap horizontal entre tarjeta de metadatos y portada.
-pub const GAMES_LIST_GAP: i32 = 24;
-/// Ancho fijo de la tarjeta de metadatos (`TARJETA` + `CONTADOR`).
-const GAME_META_CARD_WIDTH_PX: i32 = 340;
-/// Separación vertical entre `TARJETA` y `CONTADOR`.
+/// Separación vertical entre `TARJETA` y `CONTADOR`; también es la
+/// separación horizontal entre las tarjetas y la portada (ver
+/// `Layout::game_cards_horizontal` en `layout.rs`).
 const GAME_CARDS_GAP_PX: i32 = 20;
-/// Desplazamiento horizontal de las tarjetas respecto al margen izquierdo.
-const GAME_CARD_RIGHT_SHIFT_PX: i32 = 10;
 /// Desplazamiento vertical en conjunto de portada + tarjetas.
 const GAME_CARDS_LIFT_PX: i32 = 20;
 /// Altura del contador de posición (`1 / N` + flechas PNG) sobre la barra inferior.
@@ -76,7 +72,10 @@ const GAME_POSITION_COUNTER_HEIGHT: i32 = 44;
 /// Padding interno de la tarjeta de metadatos.
 const GAME_META_CARD_PAD_X: i32 = 14;
 const GAME_META_CARD_PAD_Y: i32 = 14;
-const GAME_META_ROW_GAP: i32 = 10;
+/// Alto de cada fila de la tarjeta a 24 px: 32 px a 20 px escalado ×1,2.
+const GAME_META_ROW_H_PX: i32 = 38;
+/// Gap entre filas a 24 px: 10 px a 20 px escalado ×1,2.
+const GAME_META_ROW_GAP: i32 = 12;
 const GAME_META_ICON_GAP: i32 = 15;
 /// Margen izquierdo interno del bloque 4 filas; derecho usa `GAME_META_CARD_PAD_X`.
 const GAME_META_LIST_LEFT_PAD: i32 = 22;
@@ -87,9 +86,11 @@ const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
 /// Estilo único de las etiquetas de los medallones inferiores
 /// (16 px, contorno de 1 px).
 const HINT_LABEL_STYLE: TextStyle = TextStyle::Body;
-/// Estilo de las 4 etiquetas de la tarjeta superior de juegos: 20 px
-/// (`Metadata` crisp), sin contorno y con su sombra difuminada.
-const GAME_META_LABEL_STYLE: TextStyle = TextStyle::Metadata;
+/// Estilo de las 4 etiquetas de la tarjeta superior de juegos: 24 px
+/// (`Title` directo; 24 px es múltiplo exacto 3× de la rejilla nativa
+/// de 8 px, sin necesidad del supersampling crisp de los 20 px),
+/// sin contorno y con su sombra difuminada.
+const GAME_META_LABEL_STYLE: TextStyle = TextStyle::Title;
 /// Clean gap between the badge and its 16 px label.
 const HINT_KEY_ACTION_GAP: i32 = 8;
 /// Standard left/right margin of the interface on a 720 px screen.
@@ -3713,7 +3714,9 @@ fn draw_customize_screen(
 ///  3. bilinear smooth upscale; compone `tint_rgba`; dibuja detrás la sombra
 ///     difuminada SDF cacheada, recorta con la cobertura SDF suavizada
 ///     `CARD_CORNER_RADIUS_PX` y remata con el anillo cristalino blanco
-///     translúcido exterior (2 px, alfa máxima 72).
+///     translúcido exterior (por defecto 2 px, alfa máxima 72; las
+///     tarjetas de juego usan el anillo exacto de la portada vía
+///     `draw_blurred_card_bg_with_ring`).
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
@@ -3722,6 +3725,29 @@ pub(crate) fn draw_blurred_card_bg(
     rect: Rect,
     radius: i32,
     tint_rgba: [u8; 4],
+) {
+    draw_blurred_card_bg_with_ring(
+        canvas,
+        rect,
+        radius,
+        tint_rgba,
+        CARD_RING_WIDTH_PX,
+        CARD_RING_MAX_ALPHA,
+    );
+}
+
+/// Igual que [`draw_blurred_card_bg`] pero con el anillo cristalino
+/// exterior a medida (`ring_width_px` de banda fuera del borde y
+/// `ring_max_alpha`): las tarjetas de juego pasan el anillo exacto de
+/// la portada (3 px, alfa 62).
+#[allow(clippy::too_many_arguments)]
+fn draw_blurred_card_bg_with_ring(
+    canvas: &mut Framebuffer,
+    rect: Rect,
+    radius: i32,
+    tint_rgba: [u8; 4],
+    ring_width_px: f32,
+    ring_max_alpha: u16,
 ) {
     if rect.w <= 0 || rect.h <= 0 {
         return;
@@ -3778,7 +3804,13 @@ pub(crate) fn draw_blurred_card_bg(
             canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &entry.rgba);
         }
     });
-    draw_card_crystalline_ring(canvas, rect, CARD_CORNER_RADIUS_PX);
+    draw_card_crystalline_ring(
+        canvas,
+        rect,
+        CARD_CORNER_RADIUS_PX,
+        ring_width_px,
+        ring_max_alpha,
+    );
 }
 
 /// Fondo cristalino exacto de las tarjetas de juegos, para reutilizarlo en el
@@ -3968,26 +4000,50 @@ fn draw_card_drop_shadow(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
 /// superior (+10) para un vidrio un poco más cristalino y luminoso.
 const CARD_RING_WIDTH_PX: f32 = 2.0;
 const CARD_RING_MAX_ALPHA: u16 = crate::backdrop::COVER_RING_MAX_ALPHA + 10;
+/// Contorno de las tarjetas de juegos idéntico al anillo exterior de la
+/// portada (`cover_ring` en `backdrop.rs`): banda de 3 px fuera del
+/// borde sobre el radio base de 14 px (radio exterior 17 px, igual que
+/// la máscara de la portada dilatada 3 px), blanco translúcido con
+/// alfa máxima `COVER_RING_MAX_ALPHA` (62). Solo para `TARJETA` y
+/// `CONTADOR`; el resto de tarjetas conserva el anillo 2 px / 72.
+const GAME_CARD_RING_WIDTH_PX: f32 = 3.0;
+const GAME_CARD_RING_MAX_ALPHA: u16 = crate::backdrop::COVER_RING_MAX_ALPHA;
 const CARD_RING_CACHE_CAPACITY: usize = 8;
 
 thread_local! {
     static CARD_RING_CACHE:
-        std::cell::RefCell<Vec<(i32, i32, u32, crate::backdrop::CoverImage)>> =
+        std::cell::RefCell<Vec<(i32, i32, u32, u32, u16, crate::backdrop::CoverImage)>> =
         std::cell::RefCell::new(Vec::new());
 }
 
-/// Anillo cristalino de una tarjeta, cacheado por `(w, h, radius)`: blanco
-/// puro translúcido solo en la banda exterior al rectángulo redondeado.
-/// La cobertura del anillo es la del rectángulo expandido 2 px menos la
-/// del rectángulo original (mismo criterio que `cover_ring` en las
-/// portadas), así que el perfil cae suavemente a ambos lados del borde
-/// con anti-aliasing SDF y nunca cubre el interior opaco de la tarjeta.
-fn draw_card_crystalline_ring(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
-    let margin = CARD_RING_WIDTH_PX as i32;
+/// Anillo cristalino de una tarjeta, cacheado por
+/// `(w, h, radius, ring_width_px, ring_max_alpha)`: blanco puro
+/// translúcido solo en la banda exterior al rectángulo redondeado.
+/// La cobertura del anillo es la del rectángulo expandido
+/// `ring_width_px` menos la del rectángulo original (mismo criterio
+/// que `cover_ring` en las portadas), así que el perfil cae
+/// suavemente a ambos lados del borde con anti-aliasing SDF y nunca
+/// cubre el interior opaco de la tarjeta.
+fn draw_card_crystalline_ring(
+    canvas: &mut Framebuffer,
+    rect: Rect,
+    radius: f32,
+    ring_width_px: f32,
+    ring_max_alpha: u16,
+) {
+    let margin = ring_width_px as i32;
     CARD_RING_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let key = (rect.w, rect.h, radius.to_bits());
-        let pos = cache.iter().position(|(w, h, r, _)| (*w, *h, *r) == key);
+        let key = (
+            rect.w,
+            rect.h,
+            radius.to_bits(),
+            ring_width_px.to_bits(),
+            ring_max_alpha,
+        );
+        let pos = cache
+            .iter()
+            .position(|(w, h, r, rw, ra, _)| (*w, *h, *r, *rw, *ra) == key);
         let idx = if let Some(pos) = pos {
             let entry = cache.remove(pos);
             cache.insert(0, entry);
@@ -4003,7 +4059,7 @@ fn draw_card_crystalline_ring(canvas: &mut Framebuffer, rect: Rect, radius: f32)
                     let ly = cy as i32 - margin;
                     let sdf = rounded_rect_sdf(lx, ly, bounds, radius);
                     let inside = (0.5 - sdf).clamp(0.0, 1.0);
-                    let expanded = (0.5 - (sdf - CARD_RING_WIDTH_PX)).clamp(0.0, 1.0);
+                    let expanded = (0.5 - (sdf - ring_width_px)).clamp(0.0, 1.0);
                     let ring = (expanded - inside).max(0.0);
                     if ring <= 0.0 {
                         continue;
@@ -4012,7 +4068,7 @@ fn draw_card_crystalline_ring(canvas: &mut Framebuffer, rect: Rect, radius: f32)
                     rgba[idx] = 255;
                     rgba[idx + 1] = 255;
                     rgba[idx + 2] = 255;
-                    rgba[idx + 3] = (ring * CARD_RING_MAX_ALPHA as f32).round() as u8;
+                    rgba[idx + 3] = (ring * ring_max_alpha as f32).round() as u8;
                 }
             }
             let texture = crate::backdrop::CoverImage {
@@ -4020,11 +4076,21 @@ fn draw_card_crystalline_ring(canvas: &mut Framebuffer, rect: Rect, radius: f32)
                 height: height as u32,
                 rgba,
             };
-            cache.insert(0, (rect.w, rect.h, radius.to_bits(), texture));
+            cache.insert(
+                0,
+                (
+                    rect.w,
+                    rect.h,
+                    radius.to_bits(),
+                    ring_width_px.to_bits(),
+                    ring_max_alpha,
+                    texture,
+                ),
+            );
             cache.truncate(CARD_RING_CACHE_CAPACITY);
             0
         };
-        let texture = &cache[idx].3;
+        let texture = &cache[idx].5;
         canvas.blit_rgba(
             rect.x - margin,
             rect.y - margin,
@@ -4329,7 +4395,8 @@ fn draw_game_position_counter(
     draw_game_counter_card(fb, text, card, selected, total);
 }
 
-/// Tarjeta contador (`340×44`) con frosted glass; mantiene posición, borde, flechas y texto.
+/// Tarjeta contador (`372×44` en 720×480, mismo ancho simétrico que
+/// `TARJETA`) con frosted glass y el anillo exacto de la portada.
 /// Flecha del contador: relleno tintado sobre su sombra paralela
 /// difuminada (dibujada antes por el llamador). Solo la flecha no
 /// seleccionada lleva contorno de 1 px en gris medio opaco (`#5A6270`)
@@ -4388,13 +4455,15 @@ fn draw_game_counter_card(
     let panel_h = GAME_POSITION_COUNTER_HEIGHT;
     let panel_x = card.x;
     let panel_w = card.w;
-    // Mismo x/w que TARJETA; 10 px de separación vertical con TARJETA.
+    // Mismo x/w que TARJETA; separación vertical `GAME_CARDS_GAP_PX`.
     let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
-    draw_blurred_card_bg(
+    draw_blurred_card_bg_with_ring(
         fb,
         Rect::new(panel_x, panel_y, panel_w, panel_h),
         FROSTED_BLUR_RADIUS_REDUCED,
         FROSTED_TINT_RGBA,
+        GAME_CARD_RING_WIDTH_PX,
+        GAME_CARD_RING_MAX_ALPHA,
     );
 
     let mut label = StackBuf::<16>::new();
@@ -4697,7 +4766,7 @@ fn draw_game_meta_row(
     let text_max_w = (available_w - icon_w - GAME_META_ICON_GAP).max(0);
     // Todos los iconos comparten la misma x (columna vertical); justificación izquierda.
     let row_x = x;
-    // Icono nativo 24 px; la tinta de la etiqueta de 20 px se centra en el
+    // Icono nativo 24 px; la tinta de la etiqueta de 24 px se centra en el
     // centro vertical del icono (`centered_text_y` sobre su caja de 24 px).
     let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
     draw_icon_drop_shadow(fb, row_x, icon_y, icon, 0);
@@ -4777,10 +4846,17 @@ fn draw_game_metadata_card(
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
-    draw_blurred_card_bg(fb, rect, FROSTED_BLUR_RADIUS_REDUCED, FROSTED_TINT_RGBA);
+    draw_blurred_card_bg_with_ring(
+        fb,
+        rect,
+        FROSTED_BLUR_RADIUS_REDUCED,
+        FROSTED_TINT_RGBA,
+        GAME_CARD_RING_WIDTH_PX,
+        GAME_CARD_RING_MAX_ALPHA,
+    );
 
     // Bloque 4 filas centrado horiz/vertical; justificación izquierda (`x` fijo, sin centrado por fila).
-    let row_h = 32;
+    let row_h = GAME_META_ROW_H_PX;
     let total_rows_h = 4 * row_h + 3 * GAME_META_ROW_GAP;
     let x = rect.x + GAME_META_LIST_LEFT_PAD;
     let mut y = rect.y + (rect.h - total_rows_h).max(0) / 2;
@@ -4883,21 +4959,42 @@ fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 64]) -> &'a str {
     std::str::from_utf8(&buf[..len]).unwrap_or("-")
 }
 
+/// Rectángulo de la portada de juegos: pegada al margen derecho
+/// (`theme::PAD`) y elevada `GAME_CARDS_LIFT_PX` sobre los medallones
+/// inferiores. Idéntica en las 4 pantallas (`Games`, `AllGames`,
+/// `Favorites`, `RecentGames`).
+fn game_cover_rect(layout: &Layout, w: i32, h: i32) -> Rect {
+    Rect::new(
+        layout.width - theme::PAD - w,
+        cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX,
+        w,
+        h,
+    )
+}
+
 fn game_meta_card_rect(layout: &Layout) -> Rect {
-    let row_h = 32;
+    let row_h = GAME_META_ROW_H_PX;
     let row_gap = GAME_META_ROW_GAP;
     let pad_y = GAME_META_CARD_PAD_Y;
-    // Compacta: 4 filas + padding simétrico, sin espacio vacío inferior.
+    // Compacta: 4 filas a 24 px + padding simétrico, sin espacio vacío inferior.
     let content_h = 4 * row_h + 3 * row_gap;
     let h = (content_h + 2 * pad_y).max(24);
-    let x = layout.list.x + GAME_CARD_RIGHT_SHIFT_PX;
-    let w = GAME_META_CARD_WIDTH_PX;
+    // Horizontal simétrico respecto a la portada canónica de 300×300
+    // (`Layout::game_cards_horizontal`): `cards_x = right_margin` y
+    // `cards_right = cover.x - card_gap`, con `card_gap` = separación
+    // vertical entre tarjetas (20 px). En 720×480: x=14 (mismo margen
+    // derecho que la portada), right=386 (20 px a la portada), w=372.
+    // Canónica, presente o no haya portada cargada, igual que el
+    // anclaje vertical siguiente: las tarjetas nunca se desplazan.
+    let cover_size = crate::backdrop::COVER_SIZE_PX as i32;
+    let cover = game_cover_rect(layout, cover_size, cover_size);
+    let (x, w) = layout.game_cards_horizontal(cover, GAME_CARDS_GAP_PX);
     // Anclaje vertical fijo a la caja de portada de 300×300, presente o no
     // haya portada cargada: el grupo TARJETA + CONTADOR se centra siempre
     // sobre esa misma caja, así que las tarjetas nunca se desplazan cuando
     // un juego no tiene portada.
-    let cover_h = crate::backdrop::COVER_SIZE_PX as i32;
-    let cover_top = cover_bottom_y(layout, cover_h) - GAME_CARDS_LIFT_PX;
+    let cover_h = cover.h;
+    let cover_top = cover.y;
     let group_h = h + GAME_CARDS_GAP_PX + GAME_POSITION_COUNTER_HEIGHT;
     let y = cover_top + (cover_h - group_h) / 2;
     Rect::new(x, y, w, h)
@@ -4958,13 +5055,7 @@ fn draw_favorites_screen(
         return;
     }
 
-    let cover_rect = cover.map(|img| {
-        let w = img.width as i32;
-        let h = img.height as i32;
-        let x = layout.width - theme::PAD - w;
-        let y = cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX;
-        Rect::new(x, y, w, h)
-    });
+    let cover_rect = cover.map(|img| game_cover_rect(layout, img.width as i32, img.height as i32));
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
         draw_cover_with_shadow(fb, img, rect);
     }
@@ -5015,13 +5106,7 @@ fn draw_recent_screen(
         return;
     }
 
-    let cover_rect = cover.map(|img| {
-        let w = img.width as i32;
-        let h = img.height as i32;
-        let x = layout.width - theme::PAD - w;
-        let y = cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX;
-        Rect::new(x, y, w, h)
-    });
+    let cover_rect = cover.map(|img| game_cover_rect(layout, img.width as i32, img.height as i32));
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
         draw_cover_with_shadow(fb, img, rect);
     }
@@ -6364,13 +6449,7 @@ fn draw_games_screen(
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let list_y = game_list_content_top(layout, text);
     let games = catalog.games(state.system_sel);
-    let cover_rect = cover.map(|img| {
-        let w = img.width as i32;
-        let h = img.height as i32;
-        let x = layout.width - theme::PAD - w;
-        let y = cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX;
-        Rect::new(x, y, w, h)
-    });
+    let cover_rect = cover.map(|img| game_cover_rect(layout, img.width as i32, img.height as i32));
     if let (Some(img), Some(r)) = (cover, cover_rect) {
         draw_cover_with_shadow(fb, img, r);
     }
@@ -6435,13 +6514,7 @@ fn draw_all_games_screen(
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let list_y = game_list_content_top(layout, text);
     let total = catalog.all_games().len();
-    let cover_rect = cover.map(|img| {
-        let w = img.width as i32;
-        let h = img.height as i32;
-        let x = layout.width - theme::PAD - w;
-        let y = cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX;
-        Rect::new(x, y, w, h)
-    });
+    let cover_rect = cover.map(|img| game_cover_rect(layout, img.width as i32, img.height as i32));
     if let (Some(img), Some(r)) = (cover, cover_rect) {
         draw_cover_with_shadow(fb, img, r);
     }
@@ -7768,6 +7841,30 @@ mod tests {
     }
 
     #[test]
+    fn game_cards_rect_is_symmetric_with_cover_identical_ring() {
+        let layout = Layout::new(720, 480);
+        let card = game_meta_card_rect(&layout);
+        let cover = game_cover_rect(&layout, 300, 300);
+        // Márgenes simétricos: izquierda = derecha de la portada.
+        assert_eq!(card.x, layout.width - (cover.x + cover.w));
+        // Separación tarjetas↔portada = separación vertical entre tarjetas.
+        assert_eq!(cover.x - card.right(), GAME_CARDS_GAP_PX);
+        assert_eq!((card.x, card.w), (14, 372));
+        // Alto a 24 px: 4 filas + 3 gaps + padding simétrico.
+        assert_eq!(
+            card.h,
+            4 * GAME_META_ROW_H_PX + 3 * GAME_META_ROW_GAP + 2 * GAME_META_CARD_PAD_Y
+        );
+        // Anillo idéntico al de la portada: 3 px, alfa 62 (radio base 14).
+        assert_eq!(GAME_CARD_RING_WIDTH_PX, 3.0);
+        assert_eq!(
+            GAME_CARD_RING_MAX_ALPHA,
+            crate::backdrop::COVER_RING_MAX_ALPHA
+        );
+        assert_eq!(CARD_CORNER_RADIUS_PX, 14.0);
+    }
+
+    #[test]
     fn metadata_and_counter_card_y_are_identical_with_and_without_cover() {
         let text = TextRenderer::embedded().unwrap();
         let catalog = catalog_with_system("Game Boy Advance");
@@ -7916,7 +8013,7 @@ mod tests {
         let background = Color::rgb(40, 40, 40);
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(background);
-        let card = Rect::new(14, 100, 340, 186);
+        let card = Rect::new(14, 100, 372, 216);
         draw_game_position_counter(&mut fb, &text, card, 0, 2);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
         let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
@@ -8036,13 +8133,13 @@ mod tests {
     }
 
     #[test]
-    fn metadata_labels_use_the_20px_style() {
+    fn metadata_labels_use_the_24px_style() {
         let text = TextRenderer::embedded().unwrap();
-        // Las etiquetas de la tarjeta de metadatos usan 20 px (`Metadata`)
-        // con supersampling crisp, sin contorno y con sombra; las de los medallones
+        // Las etiquetas de la tarjeta de metadatos usan 24 px (`Title`
+        // directo), sin contorno y con sombra; las de los medallones
         // inferiores siguen en 16 px (`Body` vía `HINT_LABEL_STYLE`).
-        assert_eq!(GAME_META_LABEL_STYLE, TextStyle::Metadata);
-        assert_eq!(text.line_height(GAME_META_LABEL_STYLE), 20);
+        assert_eq!(GAME_META_LABEL_STYLE, TextStyle::Title);
+        assert_eq!(text.line_height(GAME_META_LABEL_STYLE), 24);
         assert_eq!(HINT_LABEL_STYLE, TextStyle::Body);
         assert_eq!(text.line_height(HINT_LABEL_STYLE), 16);
         // La tinta de la etiqueta queda centrada en el icono de 24 px.
@@ -8056,9 +8153,9 @@ mod tests {
     }
 
     #[test]
-    fn metadata_card_long_labels_stay_inside_the_card_at_20px() {
+    fn metadata_card_long_labels_stay_inside_the_card_at_24px() {
         let text = TextRenderer::embedded().unwrap();
-        let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
+        let rect = game_meta_card_rect(&Layout::new(720, 480));
         // Ancho útil de texto tras icono, gap y paddings de la tarjeta.
         let text_max_w = rect.w
             - GAME_META_LIST_LEFT_PAD
@@ -8087,7 +8184,7 @@ mod tests {
 
         let interior_right = rect.x + rect.w - GAME_META_CARD_PAD_X;
         // Ningún píxel de tinta blanca de etiquetas/iconos cruza el margen
-        // interior derecho de la tarjeta de 340 px.
+        // interior derecho de la tarjeta de 372 px.
         for y in rect.y..rect.bottom() {
             for x in interior_right..rect.right() {
                 assert_ne!(
@@ -8110,7 +8207,7 @@ mod tests {
     #[test]
     fn metadata_card_shows_the_short_tag_and_ellipsizes_long_names() {
         let text = TextRenderer::embedded().unwrap();
-        let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
+        let rect = game_meta_card_rect(&Layout::new(720, 480));
         let now = Instant::now();
         let render_platform = |platform: &str| {
             let mut fb = Framebuffer::new(720, 480);
@@ -8130,7 +8227,7 @@ mod tests {
         );
 
         // Un nombre excepcionalmente largo se recorta con ... y nunca
-        // cruza el borde interior derecho de la tarjeta de 340 px.
+        // cruza el borde interior derecho de la tarjeta de 372 px.
         let long = render_platform("Una Plataforma Extremadamente Larga Para Probar (UP)");
         let interior_right = rect.x + rect.w - GAME_META_CARD_PAD_X;
         for y in rect.y..rect.bottom() {
@@ -8173,7 +8270,7 @@ mod tests {
     #[test]
     fn metadata_card_save_icon_sits_top_right_symmetric_to_the_heart_with_saves() {
         let text = TextRenderer::embedded().unwrap();
-        let rect = Rect::new(20, 40, GAME_META_CARD_WIDTH_PX, 186);
+        let rect = game_meta_card_rect(&Layout::new(720, 480));
         let now = Instant::now();
         let render = |platform: &str, has_saves: bool| {
             let mut fb = Framebuffer::new(720, 480);
@@ -8185,7 +8282,7 @@ mod tests {
         };
         // Primera fila del bloque centrado: misma banda que el corazón, y
         // segunda fila (plataforma), donde ya NO debe aparecer el disquete.
-        let row_h = 32;
+        let row_h = GAME_META_ROW_H_PX;
         let total_rows_h = 4 * row_h + 3 * GAME_META_ROW_GAP;
         let first_y = rect.y + (rect.h - total_rows_h).max(0) / 2;
         let platform_y = first_y + row_h + GAME_META_ROW_GAP;
@@ -8209,7 +8306,7 @@ mod tests {
             heart_x - rect.x,
             "save right margin must mirror the heart left margin"
         );
-        // A 20 px, la primera etiqueta termina antes del disquete.
+        // A 24 px, la primera etiqueta termina antes del disquete.
         let label_x = heart_x + GAME_META_ICON_SIZE_PX + GAME_META_ICON_GAP;
         for label in ["Favorite", "Add"] {
             assert!(
