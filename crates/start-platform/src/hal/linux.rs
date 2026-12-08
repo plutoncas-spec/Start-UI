@@ -5,6 +5,7 @@ use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -138,6 +139,14 @@ impl LinuxHal {
     }
 
     fn bluetooth(&self) -> Option<bool> {
+        // Transición en curso: manda la intención optimista registrada en
+        // `set_bluetooth`, no el atómico/probe intermedio (que aún dice
+        // el estado anterior y revertiría el interruptor en la UI).
+        if BT_POWER_IN_FLIGHT.load(Ordering::Acquire) {
+            if let Some(on) = self.bluetooth {
+                return Some(on);
+            }
+        }
         // El atómico lo mantiene el worker BT (attach + BlueZ); el probe
         // D-Bus solo se usa hasta la primera publicación, nunca por tick.
         bluetooth_radio_state()
@@ -342,6 +351,17 @@ static BT_ATTACH_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 /// Serializa los toggles de potencia: dos `bt_set_power` jamás corren a
 /// la vez aunque el usuario pulse `A` varias veces seguidas.
 static BT_POWER_LOCK: Mutex<()> = Mutex::new(());
+/// Transición de potencia BT en curso (worker): mientras está activa,
+/// `snapshot` devuelve la intención optimista (`self.bluetooth`) y no el
+/// atómico/probe intermedio, que aún refleja el estado anterior y hacía
+/// revertir el interruptor a OFF (o a ON al apagar) a mitad del toggle.
+static BT_POWER_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Hasta cuánto esperar a que `org.bluez` registre `hci0` desde frío
+/// (firmware Realtek + `bluetoothd` tardan ~7-10 s en el H700; el antiguo
+/// límite de 6 s vencía justo antes de que el adaptador terminara).
+const BT_BLUEZ_REGISTER_TIMEOUT: Duration = Duration::from_secs(14);
+/// Cadencia del sondeo D-Bus directo mientras `org.bluez` registra.
+const BT_BLUEZ_POLL: Duration = Duration::from_millis(200);
 static BT_BLUEALSA_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 
 fn bt_attach_slot() -> &'static Mutex<Option<Child>> {
@@ -536,7 +556,12 @@ fn ensure_hci0() -> Result<bool, HalError> {
 /// `rtk_hciattach` queda vivo a propósito (matarlo tras adjuntar la
 /// línea `rtk_h5` puede colgar el driver UART del kernel).
 fn hci_down() {
-    run_quiet("/bin/hciconfig", &["hci0", "down"]);
+    if Path::new("/sys/class/bluetooth/hci0").exists() {
+        if let Err(error) = run_bounded("/bin/hciconfig", &["hci0", "down"], Duration::from_secs(2))
+        {
+            log::debug!("bt: hciconfig hci0 down: {error}");
+        }
+    }
 }
 
 fn pidof(name: &str) -> bool {
@@ -613,10 +638,28 @@ fn kill_hung_bluetoothctl() {
     }
 }
 
+/// Espera a que `org.bluez` responda en el bus del sistema sondeando por
+/// D-Bus directo (`GetManagedObjects`, sin `bluetoothctl`: esa herramienta
+/// se cuelga esperando al demonio mientras aún está registrando `hci0`).
+/// Polling cada 200 ms hasta `timeout`.
+fn wait_bluez_responds(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if bluez::bluez_responds() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(BT_BLUEZ_POLL);
+    }
+}
+
 /// Asegura los demonios del sistema en orden: limpia `bluetoothctl`
 /// colgados, levanta `dbus-daemon --system` si falta el bus, arranca
-/// `bluetoothd` si no corre y espera (máx. 3 s) a que `org.bluez`
-/// responda en D-Bus antes de cualquier `Powered`/`bluetoothctl`.
+/// `bluetoothd` si no corre y espera (máx. 14 s, polling D-Bus directo
+/// cada 200 ms) a que `org.bluez` registre `hci0` antes de cualquier
+/// `Powered`/`bluetoothctl`.
 fn dbus_socket_exists() -> bool {
     Path::new(bluez::SYSTEM_BUS).exists() || Path::new("/run/dbus/system_bus_socket").exists()
 }
@@ -638,6 +681,14 @@ fn ensure_bt_daemons(just_attached: bool) {
     }
     if process_running("bluetoothd") {
         if !just_attached {
+            // El demonio ya corre, pero `org.bluez` puede estar aún
+            // registrando `hci0` tras un arranque en frío: se espera al
+            // bus (hasta 14 s) antes de dar por bueno el adaptador.
+            if !wait_bluez_responds(BT_BLUEZ_REGISTER_TIMEOUT) {
+                log::warn!(
+                    "bt: org.bluez no respondió en {BT_BLUEZ_REGISTER_TIMEOUT:?} (demonio ya en curso)"
+                );
+            }
             return;
         }
         // Igual que NextUI (`systemctl restart bluetooth` tras un attach
@@ -679,17 +730,14 @@ fn ensure_bt_daemons(just_attached: bool) {
         log::warn!("bt: bluetoothd no encontrado en las rutas estándar");
         return;
     }
-    // El binario (5,7 MB) tarda en cargarse desde flash: poda inicial
-    // tranquila y luego sondeo cada 300 ms hasta 6 s.
-    std::thread::sleep(Duration::from_millis(1500));
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        if bluez::bluez_responds() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(300));
+    // El binario (5,7 MB) tarda en cargarse desde flash y el registro de
+    // `hci0` en `org.bluez` puede llevar ~7-10 s desde frío: sondeo D-Bus
+    // directo cada 200 ms hasta 14 s (nunca `bluetoothctl` aquí, se cuelga).
+    if !wait_bluez_responds(BT_BLUEZ_REGISTER_TIMEOUT) {
+        log::warn!(
+            "bt: bluetoothd arrancado pero org.bluez no respondió en {BT_BLUEZ_REGISTER_TIMEOUT:?}"
+        );
     }
-    log::warn!("bt: bluetoothd arrancado pero org.bluez no respondió en 6 s");
 }
 
 fn ensure_bluealsa() {
@@ -815,17 +863,26 @@ pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
         let just_attached = ensure_hci0()?;
         ensure_bt_daemons(just_attached);
         bluez::spawn_agent();
+        // Powered=true por D-Bus directo (Properties.Set; el fallback a
+        // `bluetoothctl` dentro de `bluez::set_powered` ya va acotado a
+        // 3 s con stdin cerrado) y confirmación antes de dar el
+        // encendido por bueno. Sin confirmación se devuelve error en
+        // vez de publicar un ON falso que el siguiente snapshot
+        // revertiría a OFF (la segunda/third pulsación que veía el usuario).
+        let deadline = Instant::now() + Duration::from_secs(6);
         let mut powered = false;
-        for _ in 0..10 {
+        while Instant::now() < deadline {
             let _ = bluez::set_powered(true);
             if bluez::powered().unwrap_or(false) {
                 powered = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(BT_BLUEZ_POLL);
         }
         if !powered {
-            log::warn!("bt: Powered no confirmado por BlueZ; radio rfkill+UART activa");
+            return Err(HalError::Device(
+                "bt: Powered=true no confirmado por BlueZ tras el registro".into(),
+            ));
         }
         publish_bluetooth_radio(true);
         // Reconexión automática de Trusted (audífonos y mandos conocidos).
@@ -841,8 +898,15 @@ pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
         let _ = bt_list();
         Ok(())
     } else {
-        // Solo Powered=false + hciconfig down: ni rfkill block ni tocar
-        // rtk_hciattach (matarlo tras adjuntar puede colgar el UART).
+        // Apagado ordenado y completo: discovery off → Powered=false →
+        // hciconfig down → vendor disable → rfkill block. Jamás tocar
+        // `rtk_hciattach` (matarlo tras adjuntar puede colgar el UART);
+        // el siguiente encendido desbloquea rfkill en `ensure_hci0`.
+        kill_hung_bluetoothctl();
+        let adapter = bluez::adapter_path().unwrap_or_else(|_| "/org/bluez/hci0".to_string());
+        if let Err(error) = bluez::stop_discovery(&adapter) {
+            log::debug!("bt: StopDiscovery: {error}");
+        }
         let _ = bluez::set_powered(false);
         hci_down();
         if let Some(script) = vendor_bt_script() {
@@ -850,6 +914,10 @@ pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
                 log::debug!("bt: setBluetooth.sh disable: {error}");
             }
         }
+        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, true) {
+            log::debug!("bt: rfkill block bluetooth: {error}");
+        }
+        kill_hung_bluetoothctl();
         publish_bt_audio_pcm(None);
         publish_bluetooth_radio(false);
         Ok(())
@@ -906,13 +974,21 @@ impl Hal for LinuxHal {
 
     fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError> {
         // Attach Realtek + D-Bus pueden tardar segundos: hilo propio, como
-        // el SNTP. El estado real llega por el atómico BT en el snapshot.
+        // el SNTP. El estado real llega por el atómico BT en el snapshot;
+        // mientras tanto manda la intención optimista (`BT_POWER_IN_FLIGHT`
+        // + `self.bluetooth`) para que ningún snapshot intermedio revierta
+        // el interruptor visual a mitad de la transición.
         self.bluetooth = Some(on);
+        BT_POWER_IN_FLIGHT.store(true, Ordering::Release);
         std::thread::spawn(move || {
             let _power_guard = BT_POWER_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Err(error) = bt_set_power(on) {
+            let result = bt_set_power(on);
+            // El atómico ya publicó el estado final de esta transición:
+            // desde aquí vuelve a mandar el snapshot real.
+            BT_POWER_IN_FLIGHT.store(false, Ordering::Release);
+            if let Err(error) = result {
                 publish_bluetooth_radio(false);
                 log::warn!("bluetooth power {on}: {error}");
             }
@@ -1497,6 +1573,14 @@ mod tests {
         assert_eq!(wpa_ctrl::IFACE, "wlan0");
         assert_eq!(wpa_ctrl::SOCKET_DIR, "/tmp/wifi/sockets");
         assert_eq!(bluez::SYSTEM_BUS, "/var/run/dbus/system_bus_socket");
+    }
+
+    #[test]
+    fn bt_bluez_registration_wait_is_14s_polled_at_200ms() {
+        // Frío real en H700: org.bluez tarda ~7-10 s en registrar hci0;
+        // el antiguo límite de 6 s vencía justo antes de que subiera.
+        assert_eq!(BT_BLUEZ_REGISTER_TIMEOUT, Duration::from_secs(14));
+        assert_eq!(BT_BLUEZ_POLL, Duration::from_millis(200));
     }
 
     #[test]
