@@ -217,7 +217,8 @@ pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdK
     // Centro vertical exacto con el icono: mismo eje horizontal central.
     let bar_y = icon_y + (icon_size - OSD_BAR_HEIGHT) / 2;
 
-    // Mismo fondo cristalino que las tarjetas de la vista de juegos.
+    // Mismo fondo cristalino que las tarjetas de juegos y de menú, con el
+    // anillo exterior traslúcido exacto de la portada (3 px, alfa 62).
     draw_frosted_card_bg(fb, rect);
 
     // PNG RGBA nativo 24×24 limpio a escala 1:1, sin contorno de 1 px;

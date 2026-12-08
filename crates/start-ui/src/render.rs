@@ -3815,9 +3815,16 @@ fn draw_blurred_card_bg_with_ring(
 
 /// Fondo cristalino exacto de las tarjetas de juegos, para reutilizarlo en el
 /// OSD: mismo tinte, mismo radio SDF, misma sombra difuminada y mismo
-/// anillo cristalino exterior translúcido.
+/// anillo cristalino exterior translúcido de la portada (3 px, alfa 62).
 pub(crate) fn draw_frosted_card_bg(fb: &mut Framebuffer, rect: Rect) {
-    draw_blurred_card_bg(fb, rect, FROSTED_BLUR_RADIUS_REDUCED, FROSTED_TINT_RGBA);
+    draw_blurred_card_bg_with_ring(
+        fb,
+        rect,
+        FROSTED_BLUR_RADIUS_REDUCED,
+        FROSTED_TINT_RGBA,
+        GAME_CARD_RING_WIDTH_PX,
+        GAME_CARD_RING_MAX_ALPHA,
+    );
 }
 
 /// Marco con un bloque de chaflán por esquina: contorno negro al 50 % y relleno
@@ -6564,9 +6571,12 @@ fn draw_all_games_screen(
 }
 
 /// Lado de cada tarjeta cristalina del menú principal, dentro de su celda
-/// de `MENU_CELL_SIZE` px con separación simétrica. Con 92 px la tarjeta
-/// (radio 14) deja 22 px de aire por lado alrededor del icono a 2× (48 px).
-const MENU_CARD_SIZE_PX: i32 = 92;
+/// de `MENU_CELL_SIZE` px con separación simétrica. Con 86 px (6 px menos
+/// que los 92 px históricos en ambos ejes, manteniendo cada tarjeta
+/// centrada en su celda) la tarjeta (radio 14) deja 19 px de aire por
+/// lado alrededor del icono a 2× (48 px) y 7 px de separación limpia
+/// entre tarjetas vecinas.
+const MENU_CARD_SIZE_PX: i32 = 86;
 /// Tinte de los iconos de tarjetas no seleccionadas: gris perla claro
 /// `#B8BEC8` con alfa 235 sobre su sombra difuminada (la seleccionada
 /// va en blanco puro `#FFFFFF`, alfa 255).
@@ -6614,12 +6624,13 @@ fn draw_rgba_icon_with_alpha(
 }
 
 /// Recolorea a blanco puro totalmente opaco el anillo cristalino que
-/// `draw_blurred_card_bg` ya dibuja alrededor de la tarjeta seleccionada:
-/// exactamente la misma banda exterior (expandida `CARD_RING_WIDTH_PX`
-/// menos el interior, como `draw_card_crystalline_ring`), sin añadir
-/// ningún marco extra ni cambiar el grosor del contorno habitual.
+/// `draw_blurred_card_bg_with_ring` ya dibuja alrededor de la tarjeta
+/// seleccionada: exactamente la misma banda exterior (expandida
+/// `GAME_CARD_RING_WIDTH_PX`, 3 px como en la portada y las tarjetas de
+/// juegos, menos el interior, como `draw_card_crystalline_ring`), sin
+/// añadir ningún marco extra ni cambiar el grosor del contorno.
 fn draw_selected_card_ring(fb: &mut Framebuffer, card: Rect) {
-    let margin = CARD_RING_WIDTH_PX as i32;
+    let margin = GAME_CARD_RING_WIDTH_PX as i32;
     let fb_w = fb.width() as i32;
     let fb_h = fb.height() as i32;
     for y in (card.y - margin)..(card.bottom() + margin) {
@@ -6629,7 +6640,7 @@ fn draw_selected_card_ring(fb: &mut Framebuffer, card: Rect) {
             }
             let sdf = rounded_rect_sdf(x, y, card, CARD_CORNER_RADIUS_PX);
             let inside = (0.5 - sdf).clamp(0.0, 1.0);
-            let expanded = (0.5 - (sdf - CARD_RING_WIDTH_PX)).clamp(0.0, 1.0);
+            let expanded = (0.5 - (sdf - GAME_CARD_RING_WIDTH_PX)).clamp(0.0, 1.0);
             let ring = (expanded - inside).max(0.0);
             if ring <= 0.0 {
                 continue;
@@ -6648,8 +6659,9 @@ fn draw_selected_card_ring(fb: &mut Framebuffer, card: Rect) {
 /// reducción de alfa que el tinte base: 173 → 143).
 const MENU_CARD_DIM_TINT_RGBA: [u8; 4] = [0, 0, 0, 143];
 
-/// Full-screen main menu: a 4x2 grid of 100 px cells, each holding a 92 px
-/// frosted-glass card (same style as the game cards, with its cached drop
+/// Full-screen main menu: a 4x2 grid of 100 px cells, each holding an 86 px
+/// frosted-glass card (same style as the game cards — including the cover's
+/// 3 px / alpha-62 translucent outer ring — with its cached drop
 /// shadow) and a 48x48 icon — the native 24x24 pixel-art scaled exactly 2x
 /// with nearest neighbour — centred inside it. Only the first two rows
 /// (200 px) hold active actions and that block is centred vertically
@@ -6687,7 +6699,14 @@ fn draw_menu_screen(
         } else {
             MENU_CARD_DIM_TINT_RGBA
         };
-        draw_blurred_card_bg(fb, card, FROSTED_BLUR_RADIUS_REDUCED, tint);
+        draw_blurred_card_bg_with_ring(
+            fb,
+            card,
+            FROSTED_BLUR_RADIUS_REDUCED,
+            tint,
+            GAME_CARD_RING_WIDTH_PX,
+            GAME_CARD_RING_MAX_ALPHA,
+        );
         if selected {
             draw_selected_card_ring(fb, card);
         }
@@ -9257,20 +9276,27 @@ mod tests {
             "the floating OSD rectangle must use the exact card frosted tint"
         );
 
-        // Anillo cristalino: justo sobre el borde superior el blanco
-        // translúcido (alfa 72) se compone sobre la sombra (34 -> 96).
+        // Anillo cristalino de la portada (3 px, alfa 62): justo sobre
+        // el borde superior el blanco translúcido se compone sobre la
+        // sombra (34 -> 88).
         let mut ring_fb = Framebuffer::new(720, 480);
         ring_fb.clear(Color::rgb(40, 40, 40));
         draw_osd(&mut ring_fb, &layout, OsdKind::Volume, 100);
         let center_x = rect.x + rect.w / 2;
         assert_eq!(
             ring_fb.pixels()[((rect.y - 1) * 720 + center_x) as usize],
-            Color::rgb(96, 96, 96).0,
+            Color::rgb(88, 88, 88).0,
             "the crystalline ring sits just above the panel edge"
         );
+        // Tercera fila del anillo (3 px, como la portada): sigue
+        // aclarándose sobre el fondo; a 4 px ya solo queda la sombra.
         assert!(
-            ring_fb.pixels()[((rect.y - 3) * 720 + center_x) as usize] < Color::rgb(40, 40, 40).0,
-            "only the drop shadow reaches 3 px above the panel"
+            ring_fb.pixels()[((rect.y - 3) * 720 + center_x) as usize] > Color::rgb(40, 40, 40).0,
+            "the 3 px cover ring reaches 3 px above the panel"
+        );
+        assert!(
+            ring_fb.pixels()[((rect.y - 4) * 720 + center_x) as usize] < Color::rgb(40, 40, 40).0,
+            "only the drop shadow reaches 4 px above the panel"
         );
         assert_eq!(
             ring_fb.pixels()[((rect.y - 8) * 720 + center_x) as usize],
@@ -10814,9 +10840,9 @@ mod tests {
         let (grid_x, grid_y) = layout.menu_grid_origin();
         assert_eq!((grid_x, grid_y), (160, 148));
         assert_eq!(MENU_CELL_SIZE, 100);
-        assert_eq!(MENU_CARD_SIZE_PX, 92);
+        assert_eq!(MENU_CARD_SIZE_PX, 86);
         let card_pad = (MENU_CELL_SIZE - MENU_CARD_SIZE_PX) / 2;
-        assert_eq!(card_pad, 4);
+        assert_eq!(card_pad, 7);
         let icon_pad = card_pad + (MENU_CARD_SIZE_PX - 48) / 2;
         assert_eq!(icon_pad, 26);
 
@@ -10836,7 +10862,7 @@ mod tests {
         assert_eq!(header_title(&state, &catalog), "START-UI");
 
         // Los ocho iconos a 2× (48x48, vecino más cercano) se centran dentro
-        // de su tarjeta frosted de 92x92 con 22 px de aire por lado; el
+        // de su tarjeta frosted de 86x86 con 19 px de aire por lado; el
         // seleccionado va a blanco puro con borde blanco opaco de 1 px y
         // el resto en gris perla #AEB4BE opaco.
         for index in 0..MENU_ITEMS {
@@ -10850,22 +10876,23 @@ mod tests {
                 let has_ink =
                     (x..x + 48).any(|sx| (y..y + 48).any(|sy| px(sx, sy) == theme::SELECTED.0));
                 assert!(has_ink, "cell {index} must be a 2x 48x48 pure-white icon");
-                // El anillo cristalino habitual, recoloreado a blanco
-                // puro opaco: filas exteriores -1/-2 blancas, -3 no.
-                for dy in [-2, -1] {
+                // El anillo cristalino de la portada (3 px), recoloreado a
+                // blanco puro opaco en la seleccionada: filas exteriores
+                // -1/-2/-3 blancas, -4 no.
+                for dy in [-3, -2, -1] {
                     assert_eq!(
-                        px(card_x + 46, card_y + dy),
+                        px(card_x + MENU_CARD_SIZE_PX / 2, card_y + dy),
                         Color::WHITE.0,
                         "selected ring row {dy}"
                     );
                 }
                 assert_ne!(
-                    px(card_x + 46, card_y - 3),
+                    px(card_x + MENU_CARD_SIZE_PX / 2, card_y - 4),
                     Color::WHITE.0,
-                    "selected ring keeps the usual crystalline thickness"
+                    "selected ring keeps the cover crystalline thickness"
                 );
                 assert_eq!(
-                    px(card_x + 46, card_y + MENU_CARD_SIZE_PX),
+                    px(card_x + MENU_CARD_SIZE_PX / 2, card_y + MENU_CARD_SIZE_PX),
                     Color::WHITE.0,
                     "selected bottom ring"
                 );

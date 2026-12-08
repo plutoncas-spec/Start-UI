@@ -3084,11 +3084,21 @@ impl OsdOverlayOwned {
 }
 
 pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverlayOwned> {
+    // El overlay incluye el anillo exterior traslúcido de la píldora
+    // (3 px, el mismo grosor que la portada y las tarjetas de juegos):
+    // sin este margen el anillo quedaría recortado en el overlay GPU.
+    const RING_MARGIN_PX: i32 = 3;
     let rect = start_ui::osd::osd_rect(layout);
-    let x = rect.x.max(0) as u32;
-    let y = rect.y.max(0) as u32;
-    let w = rect.w.max(0) as u32;
-    let h = rect.h.max(0) as u32;
+    let x = (rect.x - RING_MARGIN_PX).clamp(0, layout.width);
+    let y = (rect.y - RING_MARGIN_PX).clamp(0, layout.height);
+    let right = (rect.right() + RING_MARGIN_PX).clamp(0, layout.width);
+    let bottom = (rect.bottom() + RING_MARGIN_PX).clamp(0, layout.height);
+    let (x, y, w, h) = (
+        x as u32,
+        y as u32,
+        (right - x).max(0) as u32,
+        (bottom - y).max(0) as u32,
+    );
     if w == 0 || h == 0 {
         return None;
     }
@@ -3096,7 +3106,8 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
     // Técnica de doble pase (negro/blanco) para extraer alpha del OSD.
     // Los pases se dibujan a tamaño de panel completo (`draw_osd` usa
     // coordenadas del layout) y solo se suben los píxeles del
-    // sub-rectángulo `osd_rect`; dibujar en un framebuffer recortado
+    // sub-rectángulo `osd_rect` ampliado con el margen del anillo;
+    // dibujar en un framebuffer recortado
     // dejaba la píldora fuera del buffer y la extracción salía negra.
     let count = (w * h) as usize;
     let mut rgba = Vec::with_capacity(count * 4);
@@ -3174,6 +3185,13 @@ mod tests {
         assert!(
             center.0 > 0 || center.1 > 0 || center.2 > 0,
             "pill center must have visible color: {center:?}"
+        );
+        // El anillo exterior traslúcido de la portada (3 px) entra en el
+        // overlay: la fila superior del margen es blanca translúcida.
+        let ring = px(ov.w / 2, 1);
+        assert!(
+            ring.3 > 0 && ring.0 > 100 && ring.1 > 100 && ring.2 > 100,
+            "cover ring must be present in the overlay: {ring:?}"
         );
         // Esquinas exteriores (fuera de la tarjeta redondeada): alpha < 255.
         for (cx, cy) in [(0, 0), (ov.w - 1, 0), (0, ov.h - 1), (ov.w - 1, ov.h - 1)] {
