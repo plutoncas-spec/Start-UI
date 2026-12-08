@@ -750,25 +750,11 @@ pub fn run(
     // `apply_controller_devices` antes de `retro_load_game`: cores como
     // FCEUmm dejan los puertos de mando NULL hasta inicializar la máquina.
     let t_core = t0.elapsed();
-    // === Micro-paso 4: Fase A (entrada), 8 frames VSync 60 FPS, ANTES de RetroCore::load ===
-    if let Some(g) = gpu.as_mut() {
-        if let Some(ui_fb) = ui_frame.as_ref() {
-            // UI acercándose 1.00 -> 1.08 hacia negro, 6 frames.
-            for step in 1..=6u8 {
-                let t = crate::transition::ease((step as f32) / 6.0);
-                let scale = 1.0 + 0.08 * t;
-                let brightness = 1.0 - t;
-                g.present_framebuffer_zoom(
-                    ui_fb.pixels(),
-                    ui_fb.width(),
-                    ui_fb.height(),
-                    scale,
-                    brightness,
-                );
-            }
-        }
-        g.clear_all_black();
-    }
+    // Preparación síncrona completa antes de animar: la UI de Start-UI
+    // sigue visible en pantalla (sin presents ni negro intermedio) hasta
+    // que el primer frame real del juego está listo. La animación de
+    // entrada (Fases A+B contiguas, `cubic_out`) se presenta justo tras
+    // esta preparación, sin `clear_all_black` entre fases.
     let t0 = Instant::now();
     RetroCore::load(&mut core, &launch.rom)?;
     // Tras `retro_load_game` el core (FCEUmm) ya ejecutó `SET_CORE_OPTIONS_V2` y
@@ -811,9 +797,11 @@ pub fn run(
     // Ejecutar siempre un frame para presentar estado real restaurado/arranque real.
     run_frame_with_cheats(&mut core, &cheats.cheats, ButtonMask::default());
     let t_state = t0.elapsed();
-    let t0 = Instant::now();
-    let _ = core.start_audio();
-    let t_audio = t0.elapsed();
+    // `start_audio` se difiere a después de la animación de entrada
+    // (antes del bucle principal), igual que la salida difiere el
+    // guardado: ningún trabajo bloqueante entre las Fases A y B.
+    // (Asignado siempre en el bloque diferido, antes del log `boot_open`.)
+    let mut t_audio: Duration;
 
     let width = presenter.as_ref().map(FbdevPresenter::width).unwrap_or(720);
     let height = presenter
@@ -873,7 +861,10 @@ pub fn run(
     ui.options.loaded_from = loaded.1;
     apply_frontend_live(&ui.frontend, gpu);
     apply_shader_live(&ui, gpu, true);
-    core.apply_controller_devices();
+    // Sin segunda `apply_controller_devices`: la llamada útil es la de
+    // tras `retro_load_game`; es idempotente (fija los mismos puertos
+    // desde `host.controllers`/`analog_available`, sin estado propio)
+    // y repetirla aquí solo robaba tiempo al arranque.
     if resumed {
         ui.set_message("Reanudado", Instant::now());
     }
@@ -913,16 +904,8 @@ pub fn run(
     let mut fps = 0.0_f64;
     #[allow(unused_assignments)]
     let mut frametime_ms = 0.0_f64;
-    write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
-    eprintln!(
-        "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
-        t_core.as_millis(),
-        t_rom.as_millis(),
-        t_state.as_millis(),
-        t_audio.as_millis(),
-        t_gpu.as_millis(),
-        t_boot.elapsed().as_millis()
-    );
+    // `write_auto_resume` y el log `boot_open` se difieren a después de
+    // la animación de entrada, junto a `start_audio` (ver tras la Fase B).
 
     // Entrada directa: presentar primer frame real del juego (nunca blanco).
     // run_frame ya se ejecutó tras cargar resume.state; si el core no entregó
@@ -936,40 +919,77 @@ pub fn run(
         fh = h;
     }
     let aspect = RetroCore::geometry(&core).aspect_ratio;
-    if !pixels.is_empty() && fw > 0 && fh > 0 {
-        if let Some(g) = gpu.as_mut() {
-            // === Micro-paso 4: Fase B (entrada), 8 frames VSync 60 FPS ===
-            // Subir textura del juego a GPU en negro (scale 0.92) antes de animar.
+    let has_frame = !pixels.is_empty() && fw > 0 && fh > 0;
+    if let Some(g) = gpu.as_mut() {
+        // === Entrada: Fase A (UI sale) + Fase B (juego entra) contiguas,
+        // 4 pasos por fase con `cubic_out` (ease-out), sin trabajo
+        // bloqueante ni negro entre medias. Ritmo simétrico a la salida.
+        if let Some(ui_fb) = ui_frame.as_ref() {
+            // Fase A: UI acercándose 1.00 -> 1.06 hacia negro, 4 frames.
+            for step in 1..=4u8 {
+                let t = crate::transition::cubic_out((step as f32) / 4.0);
+                let scale = 1.0 + 0.06 * t;
+                let brightness = 1.0 - t;
+                g.present_framebuffer_zoom(
+                    ui_fb.pixels(),
+                    ui_fb.width(),
+                    ui_fb.height(),
+                    scale,
+                    brightness,
+                );
+            }
+        }
+        if has_frame {
+            // Fase B: subir textura del juego a GPU en negro (scale 0.92)
+            // y expandirse desde el centro 0.92 -> 1.00, 4 frames.
             g.present_with_active_shader_zoom(pixels, fw, fh, aspect, 0.92, 0.0);
-            // Expandiéndose desde el centro 0.92 -> 1.00, 6 frames.
-            for step in 1..=6u8 {
-                let t = crate::transition::ease((step as f32) / 6.0);
+            for step in 1..=4u8 {
+                let t = crate::transition::cubic_out((step as f32) / 4.0);
                 let scale = 0.92 + 0.08 * t;
                 let brightness = t;
                 g.present_with_active_shader_zoom(pixels, fw, fh, aspect, scale, brightness);
             }
         } else {
-            crate::video::blit_frontend(
-                pixels,
-                fw,
-                fh,
-                aspect,
-                ui.frontend.screen_scaling,
-                &mut game_frame,
-            );
-            game_frame.apply_color_grade(ui.status.color_temperature, ui.saturation, ui.contrast);
-            if let Some(device) = presenter.as_mut() {
-                device.present(&game_frame)?;
-            }
+            // Sin frame de core: mantener negro.
+            let black = [0u32; 4];
+            g.present(&black, 2, 2, 3.0 / 2.0);
         }
-    } else if let Some(g) = gpu.as_mut() {
-        // Sin frame de core: mantener negro (GPU ya limpió buffers en open).
-        let black = [0u32; 4];
-        g.present(&black, 2, 2, 3.0 / 2.0);
+    } else if has_frame {
+        // Fallback sin GPU intacto: un solo blit + present del primer frame.
+        crate::video::blit_frontend(
+            pixels,
+            fw,
+            fh,
+            aspect,
+            ui.frontend.screen_scaling,
+            &mut game_frame,
+        );
+        game_frame.apply_color_grade(ui.status.color_temperature, ui.saturation, ui.contrast);
+        if let Some(device) = presenter.as_mut() {
+            device.present(&game_frame)?;
+        }
     } else if let Some(device) = presenter.as_mut() {
         game_frame.clear(start_gfx::Color::BLACK);
         device.present(&game_frame)?;
     }
+
+    // Trabajo bloqueante diferido a DESPUÉS de la animación de entrada
+    // (como el guardado tras la animación de salida): audio ALSA y
+    // marcador de auto-resume, justo antes del bucle principal. Durante
+    // la Fase B no hay `retro_run`, así que el audio no pierde muestras.
+    let t_audio_start = Instant::now();
+    let _ = core.start_audio();
+    t_audio = t_audio_start.elapsed();
+    write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
+    eprintln!(
+        "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
+        t_core.as_millis(),
+        t_rom.as_millis(),
+        t_state.as_millis(),
+        t_audio.as_millis(),
+        t_gpu.as_millis(),
+        t_boot.elapsed().as_millis()
+    );
     let mut last_present = Instant::now();
     let mut voluntary_quit = false;
 
@@ -1982,11 +2002,11 @@ pub fn run(
 
     // === Micro-paso 3: transición GPU VSync 60 FPS, salida === (mantener `gpu` abierto)
     if let Some(g) = gpu.as_mut() {
-        // Fase A (juego o menú in-game recogiéndose hacia el centro 1.00 -> 0.92, 6 frames).
+        // Fase A (juego o menú in-game recogiéndose hacia el centro 1.00 -> 0.92, 4 frames `cubic_out`).
         if ui.menu {
             // Menú in-game activo: zoom-in + fade sobre `game_frame` CPU.
-            for step in 1..=6u8 {
-                let t = crate::transition::ease((step as f32) / 6.0);
+            for step in 1..=4u8 {
+                let t = crate::transition::cubic_out((step as f32) / 4.0);
                 let scale = 1.0 - 0.08 * t;
                 let brightness = 1.0 - t;
                 g.present_framebuffer_zoom(
@@ -2002,8 +2022,8 @@ pub fn run(
             let (last_px, lfw, lfh) = RetroCore::video(&core);
             let laspect = RetroCore::geometry(&core).aspect_ratio;
             if !last_px.is_empty() {
-                for step in 1..=6u8 {
-                    let t = crate::transition::ease((step as f32) / 6.0);
+                for step in 1..=4u8 {
+                    let t = crate::transition::cubic_out((step as f32) / 4.0);
                     let scale = 1.0 - 0.08 * t;
                     let brightness = 1.0 - t;
                     g.present_with_active_shader_zoom(
@@ -2012,10 +2032,10 @@ pub fn run(
                 }
             }
         }
-        // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 6 frames; último frame 1.0).
+        // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 4 frames `cubic_out`; último frame 1.0).
         if let Some(to_ui) = ui_frame.as_ref() {
-            for step in 1..=6u8 {
-                let t = crate::transition::ease((step as f32) / 6.0);
+            for step in 1..=4u8 {
+                let t = crate::transition::cubic_out((step as f32) / 4.0);
                 let scale = 1.06 - 0.06 * t;
                 let brightness = t;
                 g.present_framebuffer_zoom(

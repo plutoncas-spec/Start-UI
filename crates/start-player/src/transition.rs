@@ -42,8 +42,9 @@ pub fn ease(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// cubic_out: 1 - (1-t)^3
-fn cubic_out(t: f32) -> f32 {
+/// cubic_out: 1 - (1-t)^3 (ease-out usada por las animaciones de
+/// entrada/salida de juego en `session`, 4 pasos por fase con VSync).
+pub fn cubic_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
     1.0 - inv * inv * inv
