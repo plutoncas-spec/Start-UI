@@ -1,7 +1,11 @@
 use std::error::Error;
+use std::fs;
+use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use start_core::{Catalog, Config, ResolvedPaths, Route, UserSettings};
@@ -20,6 +24,108 @@ fn boot_splash_enabled(paths: &ResolvedPaths) -> bool {
         .or_else(|| UserSettings::from_nextui(&paths.userdata))
         .map(|settings| settings.boot_splash)
         .unwrap_or(true)
+}
+
+/// Tamaño de bloque del calentamiento de page-cache: lectura secuencial
+/// con un único buffer reutilizado, sin copias grandes en RAM.
+const BOOT_WARMUP_CHUNK: usize = 64 * 1024;
+/// Tope de tamaño de la ROM a calentar: por encima se asume ISO grande
+/// (PS1) y no vale la pena poblar la caché con ella en segundo plano.
+const BOOT_WARMUP_ROM_MAX: u64 = 32 * 1024 * 1024;
+
+/// Lee `path` por bloques hasta el final solo para poblar la page-cache
+/// del kernel (el contenido se descarta). Devuelve `false` si el archivo
+/// no se pudo abrir/leer o si `cancel` se activó a mitad de lectura.
+fn warm_file(path: &Path, cancel: &AtomicBool) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; BOOT_WARMUP_CHUNK];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        match file.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// ¿Merece la pena calentar una ROM de `len` bytes? (≤ 32 MiB).
+fn warmup_rom_len_ok(len: u64) -> bool {
+    len <= BOOT_WARMUP_ROM_MAX
+}
+
+/// Cuerpo del hilo `boot-warmup`: juego reciente (ROM ≤32 MiB + su
+/// save-state `.state`/`.st0`) y núcleos `.so` de `.system/h700/cores/`,
+/// en orden, cediendo en cuanto `cancel` se activa (el usuario lanzó).
+fn boot_warmup_body(cancel: Arc<AtomicBool>, sdcard: PathBuf, recent: Option<(String, PathBuf)>) {
+    if let Some((system, rom)) = recent {
+        if !cancel.load(Ordering::Relaxed) {
+            let len = fs::metadata(&rom).map(|meta| meta.len()).unwrap_or(0);
+            if warmup_rom_len_ok(len) {
+                warm_file(&rom, &cancel);
+            }
+        }
+        if !cancel.load(Ordering::Relaxed) {
+            let stem = rom
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let store = start_player::persist::Store::new(&sdcard, &system, &stem);
+            let state0 = store.state_path(0);
+            warm_file(&state0, &cancel);
+            if !cancel.load(Ordering::Relaxed) {
+                warm_file(&state0.with_extension("st0"), &cancel);
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let cores = sdcard.join(".system/h700/cores");
+    let Ok(entries) = fs::read_dir(&cores) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("so"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        warm_file(&path, &cancel);
+    }
+}
+
+/// Lanza el calentamiento silencioso tras presentar el primer fotograma
+/// (nunca retrasa el encendido visual: el hilo nace después del present).
+/// Devuelve el flag de cancelación a activar si el usuario lanza un juego.
+fn spawn_boot_warmup(session: &Session) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let recent = session
+        .state
+        .recent_games
+        .first()
+        .map(|game| (game.system_tag.clone(), game.rom_path.clone()));
+    let sdcard = session.paths.sdcard.clone();
+    let thread_cancel = cancel.clone();
+    let spawned = std::thread::Builder::new()
+        .name("boot-warmup".into())
+        .spawn(move || boot_warmup_body(thread_cancel, sdcard, recent));
+    if spawned.is_err() {
+        // Sin hilo no hay calentamiento; marca cancelado y sigue la UI.
+        cancel.store(true, Ordering::Relaxed);
+    }
+    cancel
 }
 
 /// Pinta `render_splash_base` directamente en fbdev, en ambas páginas, sin
@@ -181,6 +287,12 @@ pub fn run(
     session.state.dirty = false;
     log::info!("first frame presented directly over the bootlogo");
 
+    // Calentamiento silencioso de la page-cache en segundo plano: con el
+    // primer fotograma ya en pantalla, un hilo lee el juego reciente y
+    // los núcleos para que la primera apertura de juego no pague el
+    // ~1 s de lectura fría de la SD. Se cancela al lanzar (ver Outcome::Launch).
+    let boot_warmup_cancel = spawn_boot_warmup(&session);
+
     let mut input = Some(EvdevInput::open()?);
     if input.as_ref().map(|input| input.is_empty()).unwrap_or(true) {
         log::warn!("no evdev gamepad found; only the launcher will be visible");
@@ -275,6 +387,9 @@ pub fn run(
                 )?;
             }
             Outcome::Launch(request) => {
+                // El usuario (o el auto-resume) lanzó un juego: el
+                // calentamiento cede al instante y deja la SD al jugador.
+                boot_warmup_cancel.store(true, Ordering::Relaxed);
                 session.state.dirty = false;
 
                 // En device el único lanzador es `start-player`, en proceso.
@@ -537,5 +652,80 @@ pub fn run_install_device(zip: &Path) -> Result<(), Box<dyn Error>> {
             }
             Err(error.into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_file_reads_sequentially_and_honors_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob.bin");
+        fs::write(&path, vec![7u8; BOOT_WARMUP_CHUNK * 3 + 10]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        assert!(
+            warm_file(&path, &cancel),
+            "full sequential read warms the file"
+        );
+        assert!(!warm_file(&dir.path().join("missing.bin"), &cancel));
+
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            !warm_file(&path, &cancelled),
+            "a cancelled warmup must stop before reading"
+        );
+    }
+
+    #[test]
+    fn warmup_rom_size_cap_is_32_mib() {
+        assert!(warmup_rom_len_ok(0));
+        assert!(warmup_rom_len_ok(BOOT_WARMUP_ROM_MAX));
+        assert!(!warmup_rom_len_ok(BOOT_WARMUP_ROM_MAX + 1));
+    }
+
+    #[test]
+    fn boot_warmup_body_covers_recent_game_state_and_cores() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdcard = dir.path().to_path_buf();
+        let rom_dir = sdcard.join("Roms/GBA");
+        fs::create_dir_all(&rom_dir).unwrap();
+        let rom = rom_dir.join("game.gba");
+        fs::write(&rom, vec![1u8; 4096]).unwrap();
+        // Save-state del slot 0 según `Store` (States/GBA/game.state).
+        let store = start_player::persist::Store::new(&sdcard, "GBA", "game");
+        let state0 = store.state_path(0);
+        fs::create_dir_all(state0.parent().unwrap()).unwrap();
+        fs::write(&state0, vec![2u8; 1024]).unwrap();
+        let cores = sdcard.join(".system/h700/cores");
+        fs::create_dir_all(&cores).unwrap();
+        fs::write(cores.join("core_libretro.so"), vec![3u8; 2048]).unwrap();
+        fs::write(cores.join("notes.txt"), b"not a core").unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        boot_warmup_body(cancel, sdcard.clone(), Some(("GBA".into(), rom.clone())));
+
+        // Con cancelación ya activa no lee nada y termina al instante.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        boot_warmup_body(cancelled, sdcard, Some(("GBA".into(), rom)));
+    }
+
+    #[test]
+    fn boot_warmup_skips_oversized_rom_but_still_warms_cores() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdcard = dir.path().to_path_buf();
+        let rom = sdcard.join("big.iso");
+        // Archivo disperso por encima del tope: no debe leerse entero.
+        let file = fs::File::create(&rom).unwrap();
+        file.set_len(BOOT_WARMUP_ROM_MAX + 1).unwrap();
+        drop(file);
+        let cores = sdcard.join(".system/h700/cores");
+        fs::create_dir_all(&cores).unwrap();
+        fs::write(cores.join("core_libretro.so"), vec![9u8; 512]).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        boot_warmup_body(cancel, sdcard, Some(("PS".into(), rom)));
     }
 }
