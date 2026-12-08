@@ -4516,36 +4516,27 @@ fn draw_game_counter_card(
     };
     let up_icon = arrow_up_rgba();
     let down_icon = arrow_down_rgba();
-    let up_ink = rgba_alpha_ink(up_icon);
-    let down_ink = rgba_alpha_ink(down_icon);
     let arrow_y = panel_y + (panel_h - BATTERY_ICON_SIZE_PX) / 2;
-    let left_cx = panel_x + GAME_META_CARD_PAD_X + 6;
-    let right_cx = panel_x + panel_w - GAME_META_CARD_PAD_X - 7;
-    draw_icon_drop_shadow(
-        fb,
-        left_cx - (up_ink.left + up_ink.right) / 2,
-        arrow_y,
-        up_icon,
-        0,
-    );
+    // Alineación exacta con los iconos de TARJETA: la caja de la flecha
+    // izquierda arranca en la misma `x` que los iconos de metadatos
+    // (`panel_x + GAME_META_LIST_LEFT_PAD`) y la de la derecha deja el
+    // mismo margen interno respecto al borde derecho. El número queda
+    // centrado en el espacio intermedio (y en el panel, simétrico).
+    let left_x = panel_x + GAME_META_LIST_LEFT_PAD;
+    let right_x = panel_x + panel_w - GAME_META_LIST_LEFT_PAD - down_icon.width as i32;
+    draw_icon_drop_shadow(fb, left_x, arrow_y, up_icon, 0);
     draw_counter_arrow(
         fb,
-        left_cx - (up_ink.left + up_ink.right) / 2,
+        left_x,
         arrow_y,
         up_icon,
         arrow_color_up,
         arrow_color_up != theme::BADGE_LABEL,
     );
-    draw_icon_drop_shadow(
-        fb,
-        right_cx - (down_ink.left + down_ink.right) / 2,
-        arrow_y,
-        down_icon,
-        0,
-    );
+    draw_icon_drop_shadow(fb, right_x, arrow_y, down_icon, 0);
     draw_counter_arrow(
         fb,
-        right_cx - (down_ink.left + down_ink.right) / 2,
+        right_x,
         arrow_y,
         down_icon,
         arrow_color_down,
@@ -8015,8 +8006,9 @@ mod tests {
         // Flecha arriba (no seleccionada): contorno #5A6270 y relleno MUTED.
         let up = arrow_up_rgba();
         let up_ink = rgba_alpha_ink(up);
-        let up_cx = card.x + GAME_META_CARD_PAD_X + 6;
-        let up_x = up_cx - (up_ink.left + up_ink.right) / 2;
+        // Alineada con los iconos de la tarjeta superior: misma `x`.
+        let up_x = card.x + GAME_META_LIST_LEFT_PAD;
+        assert_eq!(up_x - card.x, GAME_META_LIST_LEFT_PAD);
         assert_eq!(
             px(
                 up_x + (up_ink.left + up_ink.right) / 2,
@@ -8033,8 +8025,12 @@ mod tests {
         // Flecha abajo (seleccionada): blanca pura y SIN contorno gris.
         let down = arrow_down_rgba();
         let down_ink = rgba_alpha_ink(down);
-        let down_cx = card.x + card.w - GAME_META_CARD_PAD_X - 7;
-        let down_x = down_cx - (down_ink.left + down_ink.right) / 2;
+        // Simetría derecha exacta: mismo margen interno que a la izquierda.
+        let down_x = card.x + card.w - GAME_META_LIST_LEFT_PAD - down.width as i32;
+        assert_eq!(
+            card.right() - (down_x + down.width as i32),
+            GAME_META_LIST_LEFT_PAD
+        );
         assert_ne!(
             px(
                 down_x + (down_ink.left + down_ink.right) / 2,
