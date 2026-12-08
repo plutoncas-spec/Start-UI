@@ -53,6 +53,12 @@ const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
 const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
 const GL_VERTEX_SHADER: GLenum = 0x8B31;
+/// Offset en bytes del atributo UV dentro de cada vértice (posición
+/// `x,y` primero: 2 floats × 4 bytes). Con 0 se muestrea la posición
+/// como UV y la imagen sale apelotonada en una esquina con los bordes
+/// clampeados estirados por el resto de la pantalla.
+const UV_ATTRIB_OFFSET: usize = 8;
+
 const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
 const GL_COMPILE_STATUS: GLenum = 0x8B81;
 const GL_LINK_STATUS: GLenum = 0x8B82;
@@ -141,6 +147,8 @@ pub struct Gpu {
     u_saturation: GLint,
     u_contrast: GLint,
     u_bright: GLint,
+    /// 1.0 solo durante `draw_osd_quad`: el shader emite el alfa de la textura.
+    u_osd_alpha: GLint,
     /// -1.0 = warm, 0.0 = neutral, 1.0 = cool.
     temp: f32,
     /// Saturation boost `0.0..=0.6` (step/9*0.6) and contrast boost
@@ -503,7 +511,7 @@ impl Gpu {
             );
 
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
-            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uEffect;uniform float uTemp;uniform float uSaturation;uniform float uContrast;uniform float uBright;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=c.bgr;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*warm-0.12*cool,1.0-0.05*abs(uTemp),1.0-0.18*warm+0.15*cool);rgb=rgb*max(tint,vec3(0.0));float luma=dot(rgb,vec3(0.2126,0.7152,0.0722));rgb=mix(vec3(luma),rgb,1.0+uSaturation);rgb=(rgb-0.5)*(1.0+uContrast)+0.5;gl_FragColor=vec4(clamp(rgb*uBright,0.0,1.0),1.0);}\0";
+            let fs_src = b"precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uEffect;uniform float uTemp;uniform float uSaturation;uniform float uContrast;uniform float uBright;uniform float uOsdAlpha;void main(){vec4 c=texture2D(uTex,vUv);vec3 rgb=c.bgr;float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*warm-0.12*cool,1.0-0.05*abs(uTemp),1.0-0.18*warm+0.15*cool);rgb=rgb*max(tint,vec3(0.0));float luma=dot(rgb,vec3(0.2126,0.7152,0.0722));rgb=mix(vec3(luma),rgb,1.0+uSaturation);rgb=(rgb-0.5)*(1.0+uContrast)+0.5;gl_FragColor=vec4(clamp(rgb*uBright,0.0,1.0),mix(1.0,c.a,clamp(uOsdAlpha,0.0,1.0)));}\0";
             let prog = make_prog(
                 gl_create_shader,
                 gl_shader_source,
@@ -526,6 +534,7 @@ impl Gpu {
             let u_saturation_name = b"uSaturation\0";
             let u_contrast_name = b"uContrast\0";
             let u_effect_name = b"uEffect\0";
+            let u_osd_alpha_name = b"uOsdAlpha\0";
             let a_pos = gl_get_attrib_location(prog, a_pos_name.as_ptr().cast());
             let a_uv = gl_get_attrib_location(prog, a_uv_name.as_ptr().cast());
             let u_tex = gl_get_uniform_location(prog, u_tex_name.as_ptr().cast());
@@ -535,6 +544,7 @@ impl Gpu {
             let u_saturation = gl_get_uniform_location(prog, u_saturation_name.as_ptr().cast());
             let u_contrast = gl_get_uniform_location(prog, u_contrast_name.as_ptr().cast());
             let u_effect = gl_get_uniform_location(prog, u_effect_name.as_ptr().cast());
+            let u_osd_alpha = gl_get_uniform_location(prog, u_osd_alpha_name.as_ptr().cast());
             let mut vbo = 0u32;
             gl_gen_buffers(1, &mut vbo);
             gl_bind_buffer(GL_ARRAY_BUFFER, vbo);
@@ -557,7 +567,7 @@ impl Gpu {
                 GL_FLOAT,
                 GL_FALSE,
                 16,
-                8usize as *const c_void,
+                UV_ATTRIB_OFFSET as *const c_void,
             );
             gl_uniform1i(u_tex, 0);
             gl_uniform1f(u_bright, 1.0);
@@ -566,6 +576,7 @@ impl Gpu {
             gl_uniform1f(u_saturation, 0.0);
             gl_uniform1f(u_contrast, 0.0);
             gl_uniform1f(u_effect, 0.0);
+            gl_uniform1f(u_osd_alpha, 0.0);
             gl_active_texture(GL_TEXTURE0);
             gl_bind_texture(GL_TEXTURE_2D, tex);
             gl_pixel_storei(0x0CF5 /*UNPACK_ALIGNMENT*/, 1);
@@ -595,6 +606,7 @@ impl Gpu {
                 u_saturation,
                 u_contrast,
                 u_bright,
+                u_osd_alpha,
                 // no-op: clean shader, no color vars
                 temp: 0.0,
                 saturation: 0.0,
@@ -1121,7 +1133,7 @@ impl Gpu {
                             GL_FLOAT,
                             GL_FALSE,
                             16,
-                            ptr::null(),
+                            UV_ATTRIB_OFFSET as *const c_void,
                         );
                     }
                     (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
@@ -1167,7 +1179,7 @@ impl Gpu {
                     GL_FLOAT,
                     GL_FALSE,
                     16,
-                    ptr::null(),
+                    UV_ATTRIB_OFFSET as *const c_void,
                 );
                 (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
             }
@@ -1261,6 +1273,8 @@ impl Gpu {
             (self.gl_uniform1f)(self.u_saturation, 0.0);
             (self.gl_uniform1f)(self.u_contrast, 0.0);
             (self.gl_uniform1f)(self.u_effect, 0.0);
+            (self.gl_uniform1f)(self.u_bright, 1.0);
+            (self.gl_uniform1f)(self.u_osd_alpha, 1.0);
             (self.gl_active_texture)(GL_TEXTURE0);
             (self.gl_bind_texture)(GL_TEXTURE_2D, self.osd_tex);
             if self.osd_tex_w != overlay.w || self.osd_tex_h != overlay.h {
@@ -1313,10 +1327,12 @@ impl Gpu {
                 GL_FLOAT,
                 GL_FALSE,
                 16,
-                8usize as *const c_void,
+                UV_ATTRIB_OFFSET as *const c_void,
             );
             (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
             (self.gl_disable)(GL_BLEND);
+            // Restaurar el modo normal: el shader vuelve a emitir alpha 1.
+            (self.gl_uniform1f)(self.u_osd_alpha, 0.0);
         }
     }
 
@@ -1455,7 +1471,7 @@ impl Gpu {
                 GL_FLOAT,
                 GL_FALSE,
                 16,
-                8usize as *const c_void,
+                UV_ATTRIB_OFFSET as *const c_void,
             );
             (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
             if let Some(gl_finish) = self.gl_finish {

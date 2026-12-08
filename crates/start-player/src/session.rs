@@ -3092,38 +3092,41 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
     }
 
     // Técnica de doble pase (negro/blanco) para extraer alpha del OSD.
-    // SOLO se asignan/suben w*h píxeles del sub-rectángulo osd_rect recortado,
-    // nunca un framebuffer RGBA de pantalla completa (720x480) por frame.
+    // Los pases se dibujan a tamaño de panel completo (`draw_osd` usa
+    // coordenadas del layout) y solo se suben los píxeles del
+    // sub-rectángulo `osd_rect`; dibujar en un framebuffer recortado
+    // dejaba la píldora fuera del buffer y la extracción salía negra.
     let count = (w * h) as usize;
     let mut rgba = Vec::with_capacity(count * 4);
-    // framebuffers CPU recortados a w x h (no fullscreen).
-    let mut fb_black = Framebuffer::new(w, h);
+    let mut fb_black = Framebuffer::new(layout.width as u32, layout.height as u32);
     fb_black.clear(Color::BLACK);
     start_ui::draw_osd(&mut fb_black, layout, kind, value);
-    let mut fb_white = Framebuffer::new(w, h);
+    let mut fb_white = Framebuffer::new(layout.width as u32, layout.height as u32);
     fb_white.clear(Color(0xFFFFFF));
     start_ui::draw_osd(&mut fb_white, layout, kind, value);
     let black_full = fb_black.pixels();
     let white_full = fb_white.pixels();
-    let w_usize = w as usize;
-    let h_usize = h as usize;
-    for row in 0..h_usize {
-        for col in 0..w_usize {
-            let idx = row * w_usize + col;
+    let stride = layout.width as usize;
+    for row in 0..h {
+        for col in 0..w {
+            let idx = ((y + row) as usize * stride) + (x + col) as usize;
             let b = black_full[idx];
-            let w = white_full[idx];
+            let wpx = white_full[idx];
             // Extraer componentes RGB de 24-bit (0xRRGGBB)
             let br = ((b >> 16) & 0xFF) as u16;
             let bg = ((b >> 8) & 0xFF) as u16;
             let bb = (b & 0xFF) as u16;
-            let wr = ((w >> 16) & 0xFF) as u16;
-            let wg = ((w >> 8) & 0xFF) as u16;
-            let wb = (w & 0xFF) as u16;
-            // alpha = max(white - black) por componente, escalado a 0..255
+            let wr = ((wpx >> 16) & 0xFF) as u16;
+            let wg = ((wpx >> 8) & 0xFF) as u16;
+            let wb = (wpx & 0xFF) as u16;
+            // blanco - negro por canal = 255 - A_real (el fondo blanco
+            // aporta 255*(1-A/255) y el color se cancela): el alpha real
+            // es 255 menos esa diferencia, no la diferencia misma.
             let ar = wr.saturating_sub(br);
             let ag = wg.saturating_sub(bg);
             let ab = wb.saturating_sub(bb);
-            let alpha = ar.max(ag).max(ab).min(255) as u8;
+            let diff = ar.max(ag).max(ab).min(255);
+            let alpha = (255 - diff) as u8;
             // Si alpha == 0, color = 0. Si no, color = black * 255 / alpha
             let r = if alpha == 0 {
                 0
@@ -3154,6 +3157,31 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
 mod tests {
     use super::*;
     use start_core::hold_reached;
+
+    #[test]
+    fn osd_overlay_extracts_pill_with_real_alpha() {
+        let layout = Layout::new(720, 480);
+        let ov = osd_overlay(OsdKind::Volume, 12, &layout).expect("overlay");
+        let px = |x: u32, y: u32| {
+            let i = ((y * ov.w + x) * 4) as usize;
+            (ov.rgba[i], ov.rgba[i + 1], ov.rgba[i + 2], ov.rgba[i + 3])
+        };
+        // Centro de la píldora: alpha real (>0) y color visible.
+        let center = px(ov.w / 2, ov.h / 2);
+        assert!(center.3 > 0, "pill center alpha must be real: {center:?}");
+        assert!(
+            center.0 > 0 || center.1 > 0 || center.2 > 0,
+            "pill center must have visible color: {center:?}"
+        );
+        // Esquinas exteriores (fuera de la tarjeta redondeada): alpha < 255.
+        for (cx, cy) in [(0, 0), (ov.w - 1, 0), (0, ov.h - 1), (ov.w - 1, ov.h - 1)] {
+            assert!(
+                px(cx, cy).3 < 255,
+                "corner ({cx},{cy}) must be (semi)transparent: {:?}",
+                px(cx, cy)
+            );
+        }
+    }
 
     #[test]
     fn transition_step_counts_give_uniform_rhythm() {
