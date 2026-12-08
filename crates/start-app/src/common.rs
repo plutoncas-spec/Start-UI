@@ -535,6 +535,7 @@ impl Session {
                 sel.checked_add(1),
                 sel.checked_sub(1),
                 sel.checked_add(2),
+                sel.checked_sub(2),
             ]
         };
         let mut roms: Vec<PathBuf> = Vec::new();
@@ -586,9 +587,10 @@ impl Session {
         self.cover_cache.invalidate_changed_media_dirs(&roms);
 
         if let Some((first, neighbors)) = roms.split_first() {
-            // La selección tiene prioridad máxima en la cola LIFO del
-            // trabajador (cancelando lo obsoleto); sus vecinas (`+1`, `-1`,
-            // `+2`) solo se precargan cuando ella ya ha terminado.
+            // La selección tiene prioridad máxima en la cola del trabajador
+            // (generación vigente, descartando lo obsoleto); sus vecinas
+            // (`+1`, `-1`, `+2`, `-2`) se precargan de inmediato con
+            // prioridad baja FIFO.
             self.cover_cache.ensure_rom(Some(first));
             self.cover_cache.prefetch_roms(neighbors);
         } else if key.is_some() {

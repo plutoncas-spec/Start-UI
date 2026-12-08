@@ -4,11 +4,11 @@
 //! screen then copies that cached frame, so drawing stays allocation-free and
 //! cannot flicker. No per-system art is loaded or cached at all.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime};
@@ -237,41 +237,73 @@ enum CoverKey {
 
 /// Cola LIFO del hilo trabajador de portadas.
 ///
-/// La última clave en entrar es la siguiente en procesarse. Al pedir una
-/// portada con prioridad (la selección actual) se cancelan las claves en
-/// cola que ya no lo son: el trabajador nunca pierde tiempo decodificando
-/// portadas intermedias de un desplazamiento rápido. Una portada ya en
-/// curso de decodificación no se puede cancelar, pero solo hay una.
+/// La portada de la selección actual (`priority`) siempre se procesa
+/// antes que cualquier prefetch. Cada trabajo lleva la **generación** de
+/// selección con la que se encoló: al cambiar de selección, la generación
+/// avanza y todo lo encolado con la vieja se descarta al extraerlo, sin
+/// decodificarlo. Una portada ya en curso de decodificación no se puede
+/// cancelar, pero solo hay una y su resultado solo poblará la caché.
 #[derive(Default)]
 struct CoverWorkQueue {
-    /// Pila LIFO de `(clave, instante de encolado)` para medir `queue_wait`.
-    stack: Vec<(CoverKey, std::time::Instant)>,
+    /// Trabajo de la selección actual: máximo uno, siempre el primero.
+    priority: Option<(CoverKey, std::time::Instant, u64)>,
+    /// Prefetch de vecinas (FIFO, prioridad baja) de la generación vigente.
+    prefetch: VecDeque<(CoverKey, std::time::Instant, u64)>,
+    /// Generación de selección vigente; lo de otra generación es obsoleto.
+    generation: u64,
     shutdown: bool,
 }
 
 impl CoverWorkQueue {
-    /// Apila una clave de prefetch si no está ya en cola.
-    fn push_prefetch(&mut self, key: CoverKey, enqueued_at: std::time::Instant) {
-        if !self.stack.iter().any(|(queued, _)| queued == &key) {
-            self.stack.push((key, enqueued_at));
+    /// Encola una vecina a prioridad baja si pertenece a la generación
+    /// vigente y no está ya en cola ni como prioridad.
+    fn push_prefetch(&mut self, key: CoverKey, enqueued_at: std::time::Instant, generation: u64) {
+        if generation != self.generation {
+            return;
         }
+        if matches!(&self.priority, Some((queued, _, _)) if queued == &key) {
+            return;
+        }
+        if self.prefetch.iter().any(|(queued, _, _)| queued == &key) {
+            return;
+        }
+        self.prefetch.push_back((key, enqueued_at, generation));
     }
 
-    /// Deja `key` como lo próximo a procesar, cancelando el resto de la
-    /// cola. Devuelve las claves canceladas para limpiar `pending`.
-    fn push_priority(&mut self, key: CoverKey, enqueued_at: std::time::Instant) -> Vec<CoverKey> {
+    /// Deja `key` como prioridad inmediata de `generation`, cancelando la
+    /// prioridad y el prefetch anteriores. Devuelve las claves canceladas
+    /// para limpiar `pending`.
+    fn push_priority(
+        &mut self,
+        key: CoverKey,
+        enqueued_at: std::time::Instant,
+        generation: u64,
+    ) -> Vec<CoverKey> {
+        self.generation = generation;
         let mut removed = Vec::new();
-        self.stack.retain(|(queued, _)| {
-            if queued == &key {
-                true
-            } else {
-                removed.push(queued.clone());
-                false
+        if let Some((old, _, _)) = self.priority.take() {
+            if old != key {
+                removed.push(old);
             }
-        });
-        if !self.stack.iter().any(|(queued, _)| queued == &key) {
-            self.stack.push((key, enqueued_at));
         }
+        for (queued, _, _) in self.prefetch.drain(..) {
+            if queued != key {
+                removed.push(queued);
+            }
+        }
+        self.priority = Some((key, enqueued_at, generation));
+        removed
+    }
+
+    /// Avanza la generación y cancela todo lo encolado (prioridad y
+    /// prefetch). Devuelve las claves canceladas para limpiar `pending`.
+    fn invalidate(&mut self, generation: u64) -> Vec<CoverKey> {
+        self.generation = generation;
+        let mut removed = Vec::new();
+        if let Some((old, _, _)) = self.priority.take() {
+            removed.push(old);
+        }
+        removed.extend(self.prefetch.drain(..).map(|(queued, _, _)| queued));
         removed
     }
 
@@ -279,20 +311,52 @@ impl CoverWorkQueue {
     /// canceladas para limpiar `pending`.
     fn cancel_except(&mut self, keep: Option<&CoverKey>) -> Vec<CoverKey> {
         let mut removed = Vec::new();
-        self.stack.retain(|(queued, _)| {
-            if Some(queued) == keep {
-                true
+        if let Some(job) = self.priority.take() {
+            if Some(&job.0) == keep {
+                self.priority = Some(job);
             } else {
-                removed.push(queued.clone());
-                false
+                removed.push(job.0);
             }
-        });
+        }
+        let mut retained = VecDeque::new();
+        for job in self.prefetch.drain(..) {
+            if Some(&job.0) == keep {
+                retained.push_back(job);
+            } else {
+                removed.push(job.0);
+            }
+        }
+        self.prefetch = retained;
         removed
     }
 
+    /// Extrae el siguiente trabajo válido: primero la prioridad vigente y
+    /// después el prefetch FIFO, descartando lo de generaciones viejas.
     fn take_next(&mut self) -> Option<(CoverKey, std::time::Instant)> {
-        self.stack.pop()
+        loop {
+            if let Some((key, enqueued_at, generation)) = self.priority.take() {
+                if generation == self.generation {
+                    return Some((key, enqueued_at));
+                }
+                continue;
+            }
+            match self.prefetch.pop_front() {
+                Some((key, enqueued_at, generation)) if generation == self.generation => {
+                    return Some((key, enqueued_at))
+                }
+                Some(_) => continue,
+                None => return None,
+            }
+        }
     }
+}
+
+/// Trabajo de escritura de caché en disco: lo procesa un hilo escritor
+/// dedicado para que el worker de decodificación nunca espere a `sync_all`.
+struct CoverWriteJob {
+    key: CoverKey,
+    path: PathBuf,
+    image: CoverImage,
 }
 
 /// Telemetría de una solicitud de portada, medida con `Instant` en el
@@ -437,25 +501,29 @@ fn lock_cover_queue(shared: &SharedCoverQueue) -> MutexGuard<'_, CoverWorkQueue>
 /// fondo/sombra sin la carátula. Llamar a [`CoverCache::poll`] una vez por
 /// frame incorpora los resultados ya listos del trabajador.
 ///
-/// La cola es LIFO con cancelación: la selección actual siempre se procesa
-/// primero y las peticiones viejas se descartan. El prefetch de vecinas se
-/// difiere hasta que la selección actual ha terminado, y las portadas ya
-/// procesadas se reutilizan desde una caché persistente en disco
-/// (directorio fijado con `with_disk_cache_dir`, ver `load_cover_timed`).
+/// La cola separa prioridad (selección actual) de prefetch (vecinas, FIFO
+/// a baja prioridad) y lleva una generación por selección: al cambiar de
+/// juego, lo encolado de la generación anterior se descarta sin
+/// decodificar. Las portadas procesadas se reutilizan desde una caché
+/// persistente en disco (directorio fijado con `with_disk_cache_dir`, ver
+/// `load_cover_timed`), escrita por un hilo escritor dedicado para que el
+/// worker de decodificación nunca espere a `sync_all`.
 ///
-/// Las ausencias (`None`) solo se conservan mientras el juego sigue
-/// seleccionado: al volver a seleccionarlo se reintentan, y la invalidación
-/// por `mtime` de `.media/` permite recargar portadas nuevas o reemplazadas
-/// sin reiniciar.
+/// Las ausencias (`None`) son estables: se conservan en selección y en
+/// prefetch mientras el `mtime` de su carpeta `.media/` no cambie; la
+/// invalidación por `mtime` las purga para recargar portadas nuevas o
+/// reemplazadas sin reiniciar.
 pub struct CoverCache {
     current: Option<CoverKey>,
-    /// Más reciente primero; incluye ausencias (`None`) solo hasta la
-    /// próxima reselección o invalidación de su carpeta `.media/`.
+    /// Más reciente primero; incluye ausencias (`None`) estables hasta que
+    /// el `mtime` de su `.media/` las invalide.
     entries: Vec<(CoverKey, Option<CoverImage>)>,
     pending: HashSet<CoverKey>,
-    /// Vecinas pedidas mientras la selección aún no ha terminado; se
-    /// envían al trabajador en cuanto su resultado llega (`poll`).
-    deferred_prefetch: Vec<CoverKey>,
+    /// Generación de la selección vigente (avanza en cada cambio): lo
+    /// encolado con otra generación es obsoleto y se descarta sin decode.
+    generation: u64,
+    /// Canal acotado hacia el hilo escritor de la caché en disco.
+    write_tx: Option<SyncSender<CoverWriteJob>>,
     /// Último `mtime` visto por carpeta `.media/`; ver
     /// [`CoverCache::invalidate_changed_media_dirs`].
     media_mtimes: HashMap<PathBuf, SystemTime>,
@@ -488,7 +556,8 @@ impl CoverCache {
             current: None,
             entries: Vec::new(),
             pending: HashSet::new(),
-            deferred_prefetch: Vec::new(),
+            generation: 0,
+            write_tx: None,
             media_mtimes: HashMap::new(),
             worker_queue: None,
             result_rx: None,
@@ -518,7 +587,7 @@ impl CoverCache {
         self.current = None;
         self.current_telemetry = None;
         *self.presented_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        self.deferred_prefetch.clear();
+        self.generation = self.generation.wrapping_add(1);
         self.cancel_queued_except(None);
     }
 
@@ -544,7 +613,6 @@ impl CoverCache {
                 self.current_telemetry = telemetry;
             }
         }
-        self.submit_deferred_prefetch_if_ready();
         changed
     }
 
@@ -575,35 +643,20 @@ impl CoverCache {
         }
     }
 
-    fn current_finished(&self) -> bool {
-        match self.current.as_ref() {
-            None => true,
-            Some(current) => self.entries.iter().any(|(key, _)| key == current),
-        }
-    }
-
-    fn submit_deferred_prefetch_if_ready(&mut self) {
-        if self.deferred_prefetch.is_empty() || !self.current_finished() {
-            return;
-        }
-        let keys = std::mem::take(&mut self.deferred_prefetch);
-        self.enqueue_prefetch_batch(keys);
-    }
-
     /// Marca `rom` como selección actual y la solicita al trabajador si falta.
     ///
-    /// Una ausencia cacheada solo se respeta mientras ese juego sigue
-    /// seleccionado: al volver a seleccionarlo (o tras `clear()`) se descarta
-    /// y se reintenta en segundo plano por si la portada ya existe en disco.
+    /// Una ausencia cacheada es estable: se respeta en selección y en
+    /// prefetch hasta que el `mtime` de su `.media/` la invalide (ver
+    /// `invalidate_changed_media_dirs`).
     pub fn ensure_rom(&mut self, rom: Option<&Path>) {
         self.select_key(rom.map(|path| CoverKey::Rom(path.to_path_buf())));
     }
 
-    /// Precarga portadas vecinas en segundo plano, en el orden dado, pero
-    /// solo cuando la selección actual ya ha terminado: mientras tanto
-    /// quedan diferidas (y se descartan si el usuario sigue desplazándose).
-    /// Las ausencias vecinas también se reintentan en cada cambio de
-    /// selección que las vuelve a pedir.
+    /// Precarga portadas vecinas en segundo plano, en el orden dado y con
+    /// prioridad baja **de inmediato** (sin esperar a que termine la
+    /// selección actual): la cola con generaciones descarta lo obsoleto
+    /// si el usuario sigue desplazándose. Las ausencias vecinas cacheadas
+    /// no se reintentan mientras su `.media/` no cambie.
     pub fn prefetch_roms(&mut self, roms: &[PathBuf]) {
         self.poll();
         let keys: Vec<CoverKey> = roms
@@ -611,11 +664,7 @@ impl CoverCache {
             .map(|rom| CoverKey::Rom(rom.clone()))
             .filter(|key| Some(key) != self.current.as_ref())
             .collect();
-        if self.current_finished() {
-            self.enqueue_prefetch_batch(keys);
-        } else {
-            self.deferred_prefetch = keys;
-        }
+        self.enqueue_prefetch_batch(keys);
     }
 
     /// Compatibilidad: selecciona directamente una ruta de portada ya resuelta.
@@ -625,21 +674,16 @@ impl CoverCache {
 
     fn select_key(&mut self, key: Option<CoverKey>) {
         let changed = self.current != key;
-        if changed {
-            // Antes de incorporar resultados: un `poll` no debe liberar el
-            // prefetch diferido de la selección que se está abandonando.
-            self.deferred_prefetch.clear();
-        }
         self.poll();
         self.current = key.clone();
         if changed {
-            // Las vecinas diferidas y lo encolado eran de la selección
-            // anterior: se cancelan para que el trabajador solo procese
-            // la nueva selección (estilo pila LIFO).
-            self.deferred_prefetch.clear();
+            // Nueva generación: lo encolado de la selección anterior se
+            // invalida (se descarta sin decodificar) y la prioridad pasa
+            // a ser solo la nueva selección.
+            self.generation = self.generation.wrapping_add(1);
             self.current_telemetry = None;
             *self.presented_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            self.cancel_queued_except(key.as_ref());
+            self.invalidate_queued(self.generation);
         }
         let Some(key) = key else {
             return;
@@ -661,18 +705,28 @@ impl CoverCache {
                 telemetry.finished_at = Instant::now();
                 self.current_telemetry = Some(telemetry);
             }
-            Some(pos) => {
-                if changed {
-                    // Reselección tras otra selección o ruta: la ausencia
-                    // deja de ser permanente y se reintenta en segundo plano.
-                    self.entries.remove(pos);
-                    self.request_one(key, true);
-                }
+            Some(_) => {
+                // Ausencia cacheada: estable mientras el `mtime` de su
+                // `.media/` no cambie (`invalidate_changed_media_dirs` la
+                // purga en ese caso). No se borra ni se reintenta.
             }
             None => {
                 self.request_one(key, true);
             }
         }
+    }
+
+    /// Avanza la generación en cola y cancela prioridad+prefetch vigentes,
+    /// limpiando `pending` de lo cancelado.
+    fn invalidate_queued(&mut self, generation: u64) {
+        let Some(shared) = self.worker_queue.clone() else {
+            return;
+        };
+        let removed = lock_cover_queue(&shared).invalidate(generation);
+        for stale in removed {
+            self.pending.remove(&stale);
+        }
+        shared.1.notify_all();
     }
 
     /// Invalidación ligera por `mtime` de las carpetas `.media/` de `roms`.
@@ -717,15 +771,20 @@ impl CoverCache {
         self.entries
             .retain(|(key, _)| !entry_in_media_dir(key, dir));
         self.pending.retain(|key| !entry_in_media_dir(key, dir));
-        self.deferred_prefetch
-            .retain(|key| !entry_in_media_dir(key, dir));
         // Lo aún en cola para esta carpeta tampoco debe procesarse: la
         // siguiente petición lo recargará ya invalidado.
         if let Some(shared) = self.worker_queue.clone() {
-            lock_cover_queue(&shared)
-                .stack
-                .retain(|(key, _)| !entry_in_media_dir(key, dir));
+            let mut queue = lock_cover_queue(&shared);
+            if matches!(&queue.priority, Some((key, _, _)) if entry_in_media_dir(key, dir)) {
+                queue.priority = None;
+            }
+            queue
+                .prefetch
+                .retain(|(key, _, _)| !entry_in_media_dir(key, dir));
         }
+        // El índice de resolución de esta carpeta caduca con su `mtime`:
+        // la siguiente resolución lo reconstruirá escaneando una vez.
+        drop_media_index(dir);
     }
 
     fn touch(&mut self, key: &CoverKey) -> bool {
@@ -746,24 +805,22 @@ impl CoverCache {
     }
 
     /// Registra `key` en `pending` si procede. Devuelve `true` solo para
-    /// claves nuevas que hay que encolar. Una ausencia cacheada nunca
-    /// bloquea un nuevo intento explícito: se descarta primero.
+    /// claves nuevas que hay que encolar. Una clave ya en caché —imagen o
+    /// ausencia estable— devuelve `false` sin tocar su entrada.
     fn prepare_request(&mut self, key: &CoverKey) -> bool {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
-            if self.entries[pos].1.is_some() {
-                return false;
-            }
-            self.entries.remove(pos);
+        if self.entries.iter().any(|(k, _)| k == key) {
+            return false;
         }
         self.pending.insert(key.clone())
     }
 
     fn request_one(&mut self, key: CoverKey, priority: bool) {
         if !self.prepare_request(&key) {
-            // Ya en vuelo (o ya cacheada): una prioridad aun así debe
-            // cancelar lo demás en cola para procesarse lo antes posible.
+            // Ya en vuelo (o ya cacheada): una prioridad aun así promueve
+            // la clave a prioridad de la generación vigente, cancelando
+            // lo demás en cola para procesarse lo antes posible.
             if priority {
-                self.cancel_queued_except(Some(&key));
+                self.promote(&key);
             }
             return;
         }
@@ -776,9 +833,9 @@ impl CoverCache {
         let removed = {
             let mut queue = lock_cover_queue(&shared);
             if priority {
-                queue.push_priority(key.clone(), Instant::now())
+                queue.push_priority(key.clone(), Instant::now(), self.generation)
             } else {
-                queue.push_prefetch(key.clone(), Instant::now());
+                queue.push_prefetch(key.clone(), Instant::now(), self.generation);
                 Vec::new()
             }
         };
@@ -790,9 +847,26 @@ impl CoverCache {
         shared.1.notify_all();
     }
 
-    /// Encola un lote de prefetch conservando su orden: al ser la cola una
-    /// pila LIFO, se apilan en orden inverso para procesar primero el
-    /// primer vecino pedido.
+    /// Promueve una clave ya en vuelo/encolada a prioridad de la generación
+    /// vigente, cancelando el resto de la cola.
+    fn promote(&mut self, key: &CoverKey) {
+        let Some(shared) = self.worker_queue.clone() else {
+            return;
+        };
+        let removed = {
+            let mut queue = lock_cover_queue(&shared);
+            queue.push_priority(key.clone(), Instant::now(), self.generation)
+        };
+        for stale in removed {
+            if stale != *key {
+                self.pending.remove(&stale);
+            }
+        }
+        shared.1.notify_all();
+    }
+
+    /// Encola un lote de prefetch conservando su orden (FIFO): el primer
+    /// vecino pedido es el primero en procesarse tras la prioridad.
     fn enqueue_prefetch_batch(&mut self, keys: Vec<CoverKey>) {
         let fresh: Vec<CoverKey> = keys
             .into_iter()
@@ -811,8 +885,8 @@ impl CoverCache {
         };
         {
             let mut queue = lock_cover_queue(&shared);
-            for key in fresh.iter().rev() {
-                queue.push_prefetch(key.clone(), Instant::now());
+            for key in fresh.iter() {
+                queue.push_prefetch(key.clone(), Instant::now(), self.generation);
             }
         }
         shared.1.notify_all();
@@ -842,6 +916,38 @@ impl CoverCache {
         let disk_cache_dir = self.disk_cache_dir.clone();
         let (result_tx, result_rx) =
             channel::<(CoverKey, Option<CoverImage>, Option<CoverTelemetry>)>();
+        // Hilo escritor dedicado: la escritura de la caché en disco
+        // (tmp + `sync_all` + rename) nunca bloquea al worker de
+        // decodificación. Canal acotado con deduplicación por clave al
+        // drenar: si se llena, `try_send` descarta la escritura (la
+        // caché es oportunista y se regenerará en la próxima visita).
+        if self.write_tx.is_none() && self.disk_cache_dir.is_some() {
+            let (write_tx, write_rx) = sync_channel::<CoverWriteJob>(8);
+            let writer_cache_dir = self.disk_cache_dir.clone();
+            let _ = thread::Builder::new()
+                .name("start-cover-writer".into())
+                .spawn(move || {
+                    while let Ok(first) = write_rx.recv() {
+                        let mut batch: HashMap<CoverKey, (PathBuf, CoverImage)> = HashMap::new();
+                        batch.insert(first.key, (first.path, first.image));
+                        while let Ok(job) = write_rx.try_recv() {
+                            batch.insert(job.key, (job.path, job.image));
+                        }
+                        if let Some(cache_dir) = writer_cache_dir.as_deref() {
+                            for (path, image) in batch.values() {
+                                if let Err(error) = write_cover_disk_cache(path, cache_dir, image) {
+                                    log::debug!(
+                                        "cannot persist cover cache for {}: {error}",
+                                        path.display()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            self.write_tx = Some(write_tx);
+        }
+        let write_tx = self.write_tx.clone();
         thread::spawn(move || loop {
             let (key, enqueued_at) = {
                 let mut queue = lock_cover_queue(&worker_queue);
@@ -863,8 +969,9 @@ impl CoverCache {
                 process_cover_key(&key, enqueued_at, popped_at, disk_cache_dir.as_deref());
             telemetry.finished_at = Instant::now();
             // La portada se envía al hilo principal ANTES de escribir el
-            // `.rgba` en la microSD: la escritura (con su `sync`) nunca
-            // retrasa la aparición en pantalla.
+            // `.rgba` en la microSD, y la escritura la hace el hilo
+            // escritor dedicado: el worker pasa al siguiente trabajo al
+            // instante, sin esperar nunca a `sync_all`.
             if result_tx
                 .send((key, image, Some(telemetry.clone())))
                 .is_err()
@@ -872,12 +979,12 @@ impl CoverCache {
                 return;
             }
             if let Some((path, write_image)) = write_payload {
-                if let Some(cache_dir) = disk_cache_dir.as_deref() {
-                    let write_start = Instant::now();
-                    if let Err(error) = write_cover_disk_cache(&path, cache_dir, &write_image) {
-                        log::debug!("cannot persist cover cache for {}: {error}", path.display());
-                    }
-                    telemetry.cache_write_ms = write_start.elapsed().as_millis();
+                if let Some(tx) = &write_tx {
+                    let _ = tx.try_send(CoverWriteJob {
+                        key: CoverKey::Cover(path.clone()),
+                        path,
+                        image: write_image,
+                    });
                 }
             }
             telemetry.total_worker_ms = popped_at.elapsed().as_millis();
@@ -911,31 +1018,62 @@ fn entry_in_media_dir(key: &CoverKey, dir: &Path) -> bool {
     }
 }
 
-/// Busca carátula en `<rom_dir>/.media/<rom_stem>.png`, con fallback case-insensitive.
+/// Índice en memoria por carpeta `.media/`: `stem en minúsculas -> ruta`.
+/// Se construye con **una sola** lectura del directorio y se reutiliza
+/// para todos los juegos de esa carpeta (lookup O(1), 0 syscalls tras el
+/// primer escaneo). Lo invalida `purge_media_dir` cuando el `mtime` del
+/// directorio cambia (detectado en `invalidate_changed_media_dirs`).
+fn media_index() -> &'static Arc<Mutex<HashMap<PathBuf, HashMap<String, PathBuf>>>> {
+    static INDEX: OnceLock<Arc<Mutex<HashMap<PathBuf, HashMap<String, PathBuf>>>>> =
+        OnceLock::new();
+    INDEX.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+}
+
+/// Descarta el índice de una carpeta `.media/` (su `mtime` cambió).
+fn drop_media_index(dir: &Path) {
+    media_index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(dir);
+}
+
+/// Busca carátula en `<rom_dir>/.media/<rom_stem>.png` vía el índice por
+/// carpeta (stem case-insensitive), sin releer el directorio en cada juego.
 pub fn find_cover(rom: &Path) -> Option<PathBuf> {
-    let dir = rom.parent()?;
-    let media = dir.join(".media");
-    let stem = rom.file_stem()?.to_string_lossy().to_string();
-    let exact = media.join(format!("{stem}.png"));
-    if exact.is_file() {
-        return Some(exact);
+    let media = media_dir_for_rom(rom)?;
+    let stem = rom.file_stem()?.to_string_lossy().to_lowercase();
+    let mut index = media_index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entries) = index.get(&media) {
+        return entries.get(&stem).cloned();
     }
-    // Fallback: cualquier .png en .media cuyo stem case-insensitive coincida con rom_stem
-    let entries = fs::read_dir(&media).ok()?;
-    let mut candidates: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                && p.file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&stem))
-        })
-        .collect();
-    candidates.sort();
-    candidates.into_iter().next()
+    // Primer uso de esta carpeta: un único escaneo (ordenado para que la
+    // elección entre variantes de caso sea determinista). Si la carpeta
+    // no existe aún no se cachea nada: podrá aparecer en la próxima visita.
+    let read_dir = fs::read_dir(&media).ok()?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut entries: HashMap<String, PathBuf> = HashMap::new();
+    for path in paths {
+        if let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) {
+            entries.entry(file_stem.to_lowercase()).or_insert(path);
+        }
+    }
+    let found = entries.get(&stem).cloned();
+    index.insert(media, entries);
+    found
 }
 
 fn decode_rgba(path: &Path) -> Option<CoverImage> {
@@ -1195,20 +1333,21 @@ fn remove_file_best_effort(path: &Path, what: &str) {
 /// (360 KB) directamente al buffer destino, sin decodificar ni copiarlo.
 #[cfg(test)]
 fn read_cover_disk_cache(path: &Path, cache_dir: &Path) -> Option<CoverImage> {
-    read_cover_disk_cache_reason(path, Some(cache_dir)).0
+    let original_len = cover_original_len(path)?;
+    read_cover_disk_cache_reason(path, Some(cache_dir), original_len).0
 }
 
 /// Como [`read_cover_disk_cache`], pero devuelve también el motivo exacto
 /// del miss para la telemetría (`no_cache_file`, `bad_magic`,
 /// `size_mismatch`, …; vacío en acierto). Sin directorio de caché
 /// configurado siempre es miss con motivo `no_disk_cache_dir`.
+/// `original_len` lo pasa el llamante (ya leído con un único `metadata`):
+/// el hit es **una sola apertura** del `.rgba`, sin stats ni limpiezas extra.
 fn read_cover_disk_cache_reason(
     path: &Path,
     cache_dir: Option<&Path>,
+    original_len: u64,
 ) -> (Option<CoverImage>, &'static str) {
-    let Some(original_len) = cover_original_len(path) else {
-        return (None, "original_missing");
-    };
     let Some(cache_dir) = cache_dir else {
         return (None, "no_disk_cache_dir");
     };
@@ -1335,7 +1474,9 @@ struct TimedCoverLoad {
 /// devuelve `needs_write` para que el trabajador lo haga tras enviar la
 /// imagen al hilo principal.
 fn load_cover_timed(path: &Path, cache_dir: Option<&Path>) -> Option<TimedCoverLoad> {
-    if cover_original_len(path).is_none() {
+    // Único `metadata` del camino de lectura: existencia + tamaño para
+    // validar la entrada persistente (sin reaperturas ni stats repetidos).
+    let Some(original_len) = cover_original_len(path) else {
         // El original ya no existe: su entrada en disco nunca podrá
         // validar otra vez, así que se limpia en vez de dejarla huérfana.
         if let Some(cache_dir) = cache_dir {
@@ -1347,30 +1488,18 @@ fn load_cover_timed(path: &Path, cache_dir: Option<&Path>) -> Option<TimedCoverL
             remove_file_best_effort(&cache_path, "stale cover cache");
         }
         return None;
-    }
-    // Un `.rgba.tmp` presente aquí solo puede venir de una escritura
-    // interrumpida por un apagón: el `.rgba` vigente (si lo hay) es el
-    // único que manda, y el temporal se borra antes de seguir.
-    if let Some(cache_dir) = cache_dir {
-        let cache_path = cover_disk_cache_path(path, cache_dir);
-        remove_file_best_effort(
-            &cover_disk_cache_tmp_path(&cache_path),
-            "orphaned temporary cover cache",
-        );
-    }
+    };
 
     let read_start = Instant::now();
-    // Dimensiones originales leyendo solo la cabecera de la imagen.
-    let (orig_w, orig_h) = image::ImageReader::open(path)
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
-        .unwrap_or((0, 0));
-    let (cached, miss_reason) = read_cover_disk_cache_reason(path, cache_dir);
+    // Hit: una sola apertura del `.rgba` pre-escalado, sin leer cabeceras
+    // de imagen ni tocar temporales (el `.tmp` huérfano de un apagón lo
+    // limpia la propia escritura al republicar, nunca la lectura).
+    let (cached, miss_reason) = read_cover_disk_cache_reason(path, cache_dir, original_len);
     if let Some(image) = cached {
         return Some(TimedCoverLoad {
             image,
-            orig_w,
-            orig_h,
+            orig_w: 0,
+            orig_h: 0,
             source: "SD_CACHE_HIT",
             miss_reason: "",
             disk_read_decode_ms: read_start.elapsed().as_millis(),
@@ -1471,10 +1600,51 @@ fn process_cover_key(
     }
 }
 
+/// Downscale por **media de caja** entero (patrón `shrink` de slot):
+/// cada píxel destino promedia el rectángulo fuente que le corresponde,
+/// con aritmética entera. Sustituye al `resize_exact(Triangle)` de la
+/// crate `image`, cuyo filtrado ponderado era el tramo caro del miss en
+/// el Cortex-A53; al reducir (o identidad por bloques si se amplia) la
+/// calidad es equivalente para portadas ya destinadas a 300×300.
+fn box_average_downscale(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    if dw == 0 || dh == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; dw * dh * 4];
+    if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+        return out;
+    }
+    for y in 0..dh {
+        let y0 = y * sh / dh;
+        let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
+        for x in 0..dw {
+            let x0 = x * sw / dw;
+            let x1 = ((x + 1) * sw / dw).max(x0 + 1).min(sw);
+            let mut acc = [0u32; 4];
+            for sy in y0..y1 {
+                let row = sy * sw * 4;
+                for sx in x0..x1 {
+                    let i = row + sx * 4;
+                    for c in 0..4 {
+                        acc[c] += u32::from(src[i + c]);
+                    }
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)) as u32;
+            let o = (y * dw + x) * 4;
+            for c in 0..4 {
+                out[o + c] = ((acc[c] + n / 2) / n) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Decodifica una portada cronometrando decode/resize/máscara. La
-/// normaliza a `300x300` con `Triangle` si no mide ya eso y le aplica la
-/// máscara de esquinas redondeadas antes de cachearla. El enmascarado se
-/// hace en sitio sobre el buffer ya escalado, sin copias intermedias
+/// normaliza a `300x300` con media de caja si no mide ya eso y le aplica
+/// la máscara de esquinas redondeadas antes de cachearla. El enmascarado
+/// se hace en sitio sobre el buffer ya escalado, sin copias intermedias
 /// extra más allá de la conversión a RGBA de la propia librería.
 #[allow(clippy::type_complexity)]
 fn decode_cover_timed(path: &Path) -> Option<(CoverImage, u32, u32, u128, u128, u128)> {
@@ -1485,16 +1655,18 @@ fn decode_cover_timed(path: &Path) -> Option<(CoverImage, u32, u32, u128, u128, 
     let (orig_w, orig_h) = (image.width(), image.height());
 
     let resize_start = Instant::now();
-    let image = if image.width() == COVER_SIZE_PX && image.height() == COVER_SIZE_PX {
-        image
+    let src_rgba = image.into_rgba8();
+    let mut rgba = if orig_w == COVER_SIZE_PX && orig_h == COVER_SIZE_PX {
+        src_rgba.into_raw()
     } else {
-        image.resize_exact(
+        box_average_downscale(
+            src_rgba.as_raw(),
+            orig_w,
+            orig_h,
             COVER_SIZE_PX,
             COVER_SIZE_PX,
-            image::imageops::FilterType::Triangle,
         )
     };
-    let mut rgba = image.into_rgba8().into_raw();
     let resize_ms = resize_start.elapsed().as_millis();
 
     let mask_start = Instant::now();
@@ -1518,8 +1690,9 @@ fn decode_cover_timed(path: &Path) -> Option<(CoverImage, u32, u32, u128, u128, 
     ))
 }
 
-/// Decodifica una portada, la normaliza a `300x300` con `Triangle` si no mide
-/// ya eso y le aplica la máscara de esquinas redondeadas antes de cachearla.
+/// Decodifica una portada, la normaliza a `300x300` con media de caja si
+/// no mide ya eso y le aplica la máscara de esquinas redondeadas antes de
+/// cachearla.
 #[cfg(test)]
 fn decode_cover(path: &Path) -> Option<CoverImage> {
     decode_cover_timed(path).map(|(image, ..)| image)
@@ -1776,38 +1949,95 @@ mod tests {
     }
 
     #[test]
-    fn cover_work_queue_is_lifo_and_priority_cancels_obsolete() {
+    fn cover_work_queue_priority_first_fifo_prefetch_and_generation_discard() {
         let key = |name: &str| CoverKey::Rom(PathBuf::from(name));
         let now = Instant::now();
         let mut queue = CoverWorkQueue::default();
         let pop_key = |queue: &mut CoverWorkQueue| queue.take_next().map(|(key, _)| key);
 
-        queue.push_prefetch(key("a"), now);
-        queue.push_prefetch(key("b"), now);
-        assert_eq!(
-            pop_key(&mut queue),
-            Some(key("b")),
-            "el último en entrar sale primero"
-        );
+        // Prefetch FIFO en la generación 0: primero en entrar, primero en salir.
+        queue.push_prefetch(key("a"), now, 0);
+        queue.push_prefetch(key("b"), now, 0);
+        assert_eq!(pop_key(&mut queue), Some(key("a")));
 
-        queue.push_prefetch(key("c"), now);
-        queue.push_prefetch(key("d"), now);
-        let removed = queue.push_priority(key("sel"), now);
-        assert_eq!(removed, vec![key("a"), key("c"), key("d")]);
+        // La prioridad de la generación 1 cancela todo lo anterior en cola.
+        queue.push_prefetch(key("c"), now, 0);
+        queue.push_prefetch(key("d"), now, 0);
+        let removed = queue.push_priority(key("sel"), now, 1);
+        assert_eq!(removed, vec![key("b"), key("c"), key("d")]);
         assert_eq!(pop_key(&mut queue), Some(key("sel")));
         assert_eq!(pop_key(&mut queue), None);
 
         // Una clave ya encolada promovida a prioridad se queda arriba.
-        queue.push_prefetch(key("x"), now);
-        queue.push_prefetch(key("y"), now);
-        let removed = queue.push_priority(key("x"), now);
+        queue.push_prefetch(key("x"), now, 1);
+        queue.push_prefetch(key("y"), now, 1);
+        let removed = queue.push_priority(key("x"), now, 1);
         assert_eq!(removed, vec![key("y")]);
         assert_eq!(pop_key(&mut queue), Some(key("x")));
 
-        queue.push_prefetch(key("a"), now);
-        queue.push_prefetch(key("b"), now);
+        // Al avanzar la generación, lo encolado se descarta sin extraerlo
+        // para decodificar, y lo de la generación vieja no entra ya.
+        queue.push_prefetch(key("a"), now, 1);
+        queue.push_prefetch(key("b"), now, 1);
+        assert_eq!(queue.invalidate(2), vec![key("a"), key("b")]);
+        queue.push_prefetch(key("c"), now, 1);
+        assert_eq!(pop_key(&mut queue), None);
+        queue.push_prefetch(key("c"), now, 2);
+        assert_eq!(pop_key(&mut queue), Some(key("c")));
+
+        queue.push_prefetch(key("a"), now, 2);
+        queue.push_prefetch(key("b"), now, 2);
         assert_eq!(queue.cancel_except(None), vec![key("a"), key("b")]);
         assert_eq!(pop_key(&mut queue), None);
+    }
+
+    #[test]
+    fn box_average_downscale_averages_blocks() {
+        // 4x4 -> 2x2: cada destino promedia su cuadrante 2x2 (2x2 -> 4x4
+        // actúa como bloques sólidos al ampliar).
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let r = ((y >= 2) as u32 * 80 + (x >= 2) as u32 * 40) as u8;
+                let i = (y * 4 + x) * 4;
+                src[i] = r;
+                src[i + 1] = 10;
+                src[i + 2] = 20;
+                src[i + 3] = 255;
+            }
+        }
+        let out = box_average_downscale(&src, 4, 4, 2, 2);
+        assert_eq!(
+            out,
+            vec![0, 10, 20, 255, 40, 10, 20, 255, 80, 10, 20, 255, 120, 10, 20, 255]
+        );
+    }
+
+    #[test]
+    fn decode_cover_downscales_large_png_to_300() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.png");
+        let img = image::RgbaImage::from_pixel(600, 300, image::Rgba([200, 30, 30, 255]));
+        img.save(&path).unwrap();
+        let cover = decode_cover(&path).expect("300x300 cover");
+        assert_eq!((cover.width, cover.height), (COVER_SIZE_PX, COVER_SIZE_PX));
+        assert_eq!(center_rgba(&cover), [200, 30, 30, 255]);
+    }
+
+    #[test]
+    fn find_cover_resolves_via_media_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom_dir = dir.path().join("game");
+        let media = rom_dir.join(".media");
+        fs::create_dir_all(&media).unwrap();
+        let img = image::RgbaImage::from_pixel(10, 10, image::Rgba([10, 20, 30, 255]));
+        img.save(media.join("GaMe.PnG")).unwrap();
+        img.save(media.join("other.png")).unwrap();
+        let rom = rom_dir.join("game.rom");
+        assert_eq!(find_cover(&rom), Some(media.join("GaMe.PnG")));
+        // Segunda resolución: sale del índice ya construido.
+        assert_eq!(find_cover(&rom), Some(media.join("GaMe.PnG")));
+        assert_eq!(find_cover(&rom_dir.join("missing.rom")), None);
     }
 
     #[test]
@@ -1992,13 +2222,16 @@ mod tests {
     }
 
     #[test]
-    fn cover_cache_missing_cover_is_retried_after_reselection() {
+    fn cover_cache_negative_entry_is_stable_until_media_mtime_changes() {
         let dir = tempfile::tempdir().unwrap();
         let rom_dir = dir.path().join("game");
-        fs::create_dir_all(&rom_dir).unwrap();
+        let media = rom_dir.join(".media");
+        fs::create_dir_all(&media).unwrap();
         let rom = rom_dir.join("game.rom");
 
         let mut cache = CoverCache::none();
+        // Como hace la sesión al llegar: registrar el sello de la carpeta.
+        cache.invalidate_changed_media_dirs(std::slice::from_ref(&rom));
         cache.ensure_rom(Some(&rom));
         poll_until(&mut cache, |cache| {
             cache
@@ -2008,20 +2241,37 @@ mod tests {
         });
         assert!(cache.image().is_none(), "cover starts missing");
 
-        // La portada aparece despues; seguir con el mismo juego no rebusca.
+        // La portada aparece en disco: sin revalidar el `mtime`, la
+        // ausencia se mantiene estable en la misma selección y al volver.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         temp_rom_with_cover(dir.path(), "game");
         cache.ensure_rom(Some(&rom));
-        cache.poll();
-        assert!(
-            cache.image().is_none(),
-            "same selection keeps the negative entry until reselection"
-        );
-
-        // Al volver a seleccionarlo (current limpio de por medio) se reintenta.
         cache.clear();
         cache.ensure_rom(Some(&rom));
+        for _ in 0..10 {
+            cache.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            cache.image().is_none(),
+            "negative entry must hold until the media dir mtime is rechecked"
+        );
+
+        // Al revalidar el `mtime`, la ausencia (y su índice) se purga y
+        // la siguiente petición ya encuentra la portada.
+        cache.invalidate_changed_media_dirs(std::slice::from_ref(&rom));
+        assert!(
+            cache
+                .entries
+                .iter()
+                .all(|(key, _)| key != &CoverKey::Rom(rom.clone())),
+            "mtime change must purge the negative entry (and its index)"
+        );
+        cache.ensure_rom(Some(&rom));
         poll_until(&mut cache, |cache| cache.image().is_some());
-        let image = cache.image().expect("cover loaded after reselection");
+        let image = cache
+            .image()
+            .expect("cover loaded after mtime invalidation");
         assert_eq!(center_rgba(image), [200, 30, 30, 255]);
     }
 

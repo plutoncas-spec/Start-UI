@@ -8,8 +8,11 @@
 //! - Otros frentes: `.mcr` / `.eep` / `.fla` junto al stem en `Saves/`.
 //! - Save states: `States/<sistema>/<stem>.state[0..9]` y `.st0`..`.st9`.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// Extensiones de SRAM reconocidas (minúsculas, sin punto).
 const SRAM_EXTS: [&str; 5] = ["sav", "srm", "mcr", "eep", "fla"];
@@ -101,33 +104,64 @@ fn stem_matches_state(file_name_lower: &str, stems: &[String]) -> bool {
     false
 }
 
-fn dir_has_save(dir: &Path, stems: &[String], states: bool) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
+/// Caché de listados por directorio: `(mtime del directorio, [(nombre en
+/// minúsculas, tamaño)])`. Se comparte entre llamadas porque
+/// `game_has_saves` se consulta en cada cambio de selección: sin esto,
+/// cada pulsación pagaba hasta tres `read_dir` síncronos en el hilo
+/// principal. Un cambio de `mtime` (archivo creado/borrado/renombrado en
+/// la carpeta) invalida la entrada y se reconstruye una sola vez.
+fn dir_listing_cache() -> &'static Mutex<HashMap<PathBuf, (SystemTime, Vec<(String, u64)>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, Vec<(String, u64)>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Ejecuta `f` sobre el listado cacheado de `dir` (reconstruyéndolo solo
+/// si su `mtime` cambió). Directorio ausente → `false` sin tocar la caché.
+fn with_dir_listing<F: FnOnce(&[(String, u64)]) -> bool>(dir: &Path, f: F) -> bool {
+    let Ok(stamp) = fs::metadata(dir).and_then(|meta| meta.modified()) else {
         return false;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        let matched = if states {
-            stem_matches_state(&name, stems)
-        } else {
-            stem_matches_sram(&name, stems)
-        };
-        if matched
-            && entry
-                .metadata()
-                .map(|m| m.is_file() && m.len() > 0)
-                .unwrap_or(false)
-        {
-            return true;
+    let mut cache = dir_listing_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fresh = matches!(cache.get(dir), Some((seen, _)) if *seen == stamp);
+    if !fresh {
+        let mut names: Vec<(String, u64)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    names.push((entry.file_name().to_string_lossy().to_lowercase(), len));
+                }
+            }
         }
+        cache.insert(dir.to_path_buf(), (stamp, names));
     }
-    false
+    match cache.get(dir) {
+        Some((_, names)) => f(names),
+        None => false,
+    }
+}
+
+fn dir_has_save(dir: &Path, stems: &[String], states: bool) -> bool {
+    with_dir_listing(dir, |names| {
+        names.iter().any(|(name, len)| {
+            *len > 0
+                && if states {
+                    stem_matches_state(name, stems)
+                } else {
+                    stem_matches_sram(name, stems)
+                }
+        })
+    })
 }
 
 /// ¿Tiene el juego (`system_tag`, ruta de la ROM) alguna partida guardada
 /// (SRAM `.sav/.srm/.mcr/.eep/.fla` o save state `.state[N]`/`.stN`)
 /// bajo la raíz de la tarjeta SD? Pensado para llamarse solo al cambiar
-/// de selección (una lectura de directorio por sistema como máximo).
+/// de selección: los listados por directorio se cachean validados por
+/// `mtime` (ver `with_dir_listing`), sin `read_dir` por pulsación.
 pub fn game_has_saves(sdcard_root: &Path, system_tag: &str, rom_path: &Path) -> bool {
     let stems = candidate_stems(rom_path);
     let sram_dirs = [
@@ -196,6 +230,30 @@ mod tests {
         assert!(
             !game_has_saves(root, "GBA", rom),
             "miniatura no es guardado"
+        );
+    }
+
+    #[test]
+    fn listing_cache_revalidates_when_dir_mtime_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rom = Path::new("Roms/GBA/Pokemon.gba");
+        write_file(&root.join("Saves/GBA/other.txt"), b"data");
+        assert!(
+            !game_has_saves(root, "GBA", rom),
+            "sin partida al principio"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_file(&root.join("Saves/GBA/Pokemon.sav"), b"data");
+        assert!(
+            game_has_saves(root, "GBA", rom),
+            "el mtime nuevo invalida el listado cacheado"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::remove_file(root.join("Saves/GBA/Pokemon.sav")).unwrap();
+        assert!(
+            !game_has_saves(root, "GBA", rom),
+            "al borrarla, el listado se reconstruye"
         );
     }
 
