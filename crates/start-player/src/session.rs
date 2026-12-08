@@ -1313,7 +1313,10 @@ pub fn run(
                         unsafe {
                             libc::sync();
                         }
-                        match system::perform(start_platform::system::PowerAction::PowerOff) {
+                        match system::perform(
+                            start_platform::system::PowerAction::PowerOff,
+                            &sdcard_root,
+                        ) {
                             Ok(()) => std::process::exit(0),
                             Err(error) => {
                                 eprintln!("start-player: auto power off falló: {error}");
@@ -1378,7 +1381,7 @@ pub fn run(
                         "start-player: power screen: {} selected; saved resume.state and .sav",
                         action.as_str()
                     );
-                    match system::perform(action) {
+                    match system::perform(action, &sdcard_root) {
                         Ok(()) => eprintln!(
                             "start-player: {} accepted; waiting for init",
                             action.as_str()

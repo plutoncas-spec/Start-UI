@@ -1,24 +1,28 @@
 //! Clean reset and power-off for the device backend.
 //!
-//! BaseOS 1.4.0 ships `/sbin/reboot` and `/sbin/poweroff` as small shims that
-//! hand the request to `/usr/bin/busybox` **without** `-f`, so BusyBox `init`
-//! runs `rcK` and drives the H700 PMIC. Calling `reboot -f` or
-//! `libc::reboot(RB_AUTOBOOT)` directly skips that path and can leave the SOC
-//! alive with a blank framebuffer, so the forced syscall is only a last
-//! resort when the standard binary is absent or fails.
+//! Blindada tras el cuelgue real «Reset deja la consola en negro hasta
+//! forzar el botón»: la secuencia (patrón `slot` + `reboot_next` de
+//! NextUI para H700) deja traza en tmpfs, bloquea SIGTERM/SIGINT/SIGHUP
+//! para que el `rcK` de BusyBox no nos mate a mitad, vacía con timeouts
+//! acotados (sync en hilo auxiliar, unload del módulo Wi-Fi `8821cs`),
+//! desmonta la SD con `MNT_DETACH`, libera stdout/stderr y solo entonces
+//! ejecuta la escalera final acotada: syscall directa del kernel →
+//! `busybox <cmd> -f` (3 s) → shim `/sbin` (3 s), con gracia total de
+//! ~10 s antes de devolver error y restaurar la UI. Para PowerOff se
+//! ejecuta además la secuencia PMIC AXP2202 de NextUI (el handler
+//! genérico axp20x escribe el registro `0x32`, que en el AXP2202 no
+//! apaga los raíles: pantalla negra con la consola «encendida»).
 
 use std::io;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-#[cfg(feature = "device")]
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
-#[cfg(feature = "device")]
 use std::fs;
-#[cfg(feature = "device")]
+#[cfg(any(feature = "device", target_os = "linux"))]
 use std::path::PathBuf;
-#[cfg(feature = "device")]
-use std::time::Instant;
 
 #[cfg(feature = "device")]
 use start_core::UserSettings;
@@ -315,7 +319,8 @@ fn write_suspend_state() -> io::Result<()> {
     Err(last_error.unwrap_or_else(|| io::Error::other("suspend state write failed")))
 }
 
-/// The only user-space entry points allowed: no `-f`, so `init` keeps control.
+/// Shim estándar de BaseOS (BusyBox sin `-f`): último peldaño de la
+/// escalera, por si la syscall directa y `busybox -f` fallaran.
 pub fn power_command(action: PowerAction) -> &'static str {
     match action {
         PowerAction::Reset => "/sbin/reboot",
@@ -323,63 +328,374 @@ pub fn power_command(action: PowerAction) -> &'static str {
     }
 }
 
-/// Flush storage, then ask `init` to reboot or power off directly.
-/// If the standard binary is absent or fails, falls back to the forced
-/// `libc::reboot` syscall (after another `sync`) so the hardware action
-/// still happens. Minimal `launch.sh` only execs the UI, so no `/tmp`
-/// sentinel is involved.
-pub fn perform(action: PowerAction) -> io::Result<()> {
-    // Native flush: the old `sync` subprocess added a fork on every power action.
-    #[cfg(unix)]
-    unsafe {
-        libc::sync();
-    }
+/// Traza del apagado/reinicio en tmpfs (nunca en la SD: puede estar
+/// desmontada). Sin buffer + `sync_all` por línea, patrón NextUI.
+pub const POWER_TRACE_PATH: &str = "/tmp/startui-power.txt";
+/// Timeout de cada `sync` acotado de la preparación.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Módulo Wi-Fi del H700 que `slot` descarga antes de reiniciar/apagar:
+/// si sigue cargado, el reinicio puede colgarse esperando al driver.
+const WIFI_MODULE: &str = "8821cs";
+/// Espera máxima a que `rmmod` complete.
+const WIFI_UNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cadencia de sondeo de `rmmod` mientras se espera.
+const WIFI_UNLOAD_POLL: Duration = Duration::from_millis(50);
+/// Timeout de cada peldaño de la escalera final lanzado como proceso.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// Presupuesto total de gracia de la escalera antes de devolver error.
+const LADDER_GRACE: Duration = Duration::from_secs(10);
 
-    let program = power_command(action);
-    if Path::new(program).exists() {
-        match Command::new(program).status() {
-            Ok(status) if status.success() => {
-                log::info!(
-                    "{} via {program} accepted; waiting for init",
-                    action.as_str()
-                );
-                return Ok(());
-            }
-            Ok(status) => {
-                log::warn!("{program} returned {status}; falling back to the forced reboot");
-            }
-            Err(error) => {
-                log::warn!("cannot run {program}: {error}; falling back to the forced reboot");
-            }
-        }
-    } else {
-        log::warn!("{program} is missing; falling back to the forced reboot");
-    }
+/// Registros AXP2202 (nombres del BSP de Allwinner): el control de
+/// apagado vive en 0x27, no en el 0x32 genérico de axp20x.
+#[cfg(target_os = "linux")]
+const AXP_I2C_ADDR: u8 = 0x34;
+#[cfg(target_os = "linux")]
+const AXP_FALLBACK_DEVICE: &str = "/dev/i2c-5";
+#[cfg(target_os = "linux")]
+const AXP_IRQ_EN_FIRST: u8 = 0x40;
+#[cfg(target_os = "linux")]
+const AXP_IRQ_EN_LAST: u8 = 0x44;
+#[cfg(target_os = "linux")]
+const AXP_IRQ_STATE_FIRST: u8 = 0x48;
+#[cfg(target_os = "linux")]
+const AXP_IRQ_STATE_LAST: u8 = 0x4C;
+#[cfg(target_os = "linux")]
+const AXP_PWROFF_EN: u8 = 0x22;
+#[cfg(target_os = "linux")]
+const AXP_PWROFF_EN_VALUE: u8 = 0x0A;
+#[cfg(target_os = "linux")]
+const AXP_SOFT_PWROFF: u8 = 0x27;
+#[cfg(target_os = "linux")]
+const AXP_SOFT_PWROFF_VALUE: u8 = 0x01;
 
-    #[cfg(target_os = "linux")]
+/// Añade una línea a la traza de tmpfs (best-effort, nunca bloqueante
+/// más allá del `sync_all` de la propia línea en tmpfs).
+fn power_trace(step: &str) {
+    use std::io::Write;
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(POWER_TRACE_PATH)
     {
-        let how: libc::c_int = match action {
-            PowerAction::Reset => libc::RB_AUTOBOOT as libc::c_int,
-            PowerAction::PowerOff => libc::RB_POWER_OFF as libc::c_int,
-        };
-        // Último recurso: el reinicio/apagado forzado del kernel tras otro
-        // `sync`. No depende de cerrar fds de video/audio desde el espacio
-        // de usuario (los datos ya están volcados), y solo se alcanza si la
-        // vía estándar vía `init` no estaba o falló.
+        let _ = writeln!(file, "{} {step}", now_epoch());
+        let _ = file.sync_all();
+    }
+}
+
+/// Bloquea SIGTERM/SIGINT/SIGHUP: la barrida `rcK` de init no debe
+/// matarnos a mitad de la secuencia (patrón NextUI `reboot_next`).
+#[cfg(target_os = "linux")]
+fn block_shutdown_signals() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGHUP);
+        libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn block_shutdown_signals() {}
+
+/// `sync()` acotado: el syscall corre en un hilo auxiliar y se abandona
+/// si no vuelve en `timeout` (un hilo filtrado inofensivo si la SD está
+/// wedged; de todos modos el proceso va a morir con la acción).
+#[cfg(unix)]
+fn sync_bounded(timeout: Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
         unsafe {
             libc::sync();
-            libc::reboot(how);
         }
-        Err(io::Error::last_os_error())
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(timeout).is_ok()
+}
+
+#[cfg(not(unix))]
+fn sync_bounded(_timeout: Duration) -> bool {
+    true
+}
+
+/// Descarga el módulo Wi-Fi (`8821cs`) con espera acotada, patrón `slot`:
+/// si ya estaba descargado o `rmmod` no existe, se sigue sin más.
+#[cfg(unix)]
+fn unload_wifi_module() {
+    let spawned = Command::new("rmmod")
+        .arg(WIFI_MODULE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawned else {
+        power_trace("rmmod unavailable; continuing");
+        return;
+    };
+    let deadline = Instant::now() + WIFI_UNLOAD_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    power_trace("rmmod 8821cs timed out; continuing anyway");
+                    break;
+                }
+                std::thread::sleep(WIFI_UNLOAD_POLL);
+            }
+            Err(error) => {
+                power_trace(&format!("rmmod 8821cs wait failed: {error}"));
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn unload_wifi_module() {}
+
+/// Desmontaje perezoso de la SD (`MNT_DETACH`): no bloquea aunque haya
+/// procesos con fds/cwd en la tarjeta (patrón NextUI `run_flush`).
+#[cfg(target_os = "linux")]
+fn umount_detach(path: &Path) -> bool {
+    let Ok(c_path) = CString::new(path.to_string_lossy().as_ref()) else {
+        return false;
+    };
+    let result = unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH) };
+    result == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn umount_detach(_path: &Path) -> bool {
+    false
+}
+
+/// Redirige stdout/stderr a `/dev/null` (patrón `release_logs` de slot):
+/// ningún log abierto sobre la SD puede bloquear la salida del proceso.
+#[cfg(unix)]
+fn release_stdio() {
+    use std::os::unix::io::AsRawFd;
+    if let Ok(null) = fs::OpenOptions::new().write(true).open("/dev/null") {
+        unsafe {
+            libc::dup2(null.as_raw_fd(), 1);
+            libc::dup2(null.as_raw_fd(), 2);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn release_stdio() {}
+
+/// Lanza un proceso con timeout: si no termina a tiempo se le mata y se
+/// devuelve `TimedOut`. Ningún peldaño de la escalera espera sin límite.
+fn run_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(status),
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{program} {args:?} timed out"),
+                    ));
+                }
+                std::thread::sleep(WIFI_UNLOAD_POLL);
+            }
+        }
+    }
+}
+
+/// Peldaño 2 de la escalera: `busybox <cmd> -f` (reinicio/apagado forzado
+/// del kernel vía BusyBox, sin pasar por init).
+fn busybox_args(action: PowerAction) -> (&'static str, &'static [&'static str]) {
+    match action {
+        PowerAction::Reset => ("busybox", &["reboot", "-f"]),
+        PowerAction::PowerOff => ("busybox", &["poweroff", "-f"]),
+    }
+}
+
+/// Peldaño 1: comando de la syscall directa del kernel.
+#[cfg(target_os = "linux")]
+fn reboot_how(action: PowerAction) -> libc::c_int {
+    match action {
+        PowerAction::Reset => libc::RB_AUTOBOOT as libc::c_int,
+        PowerAction::PowerOff => libc::RB_POWER_OFF as libc::c_int,
+    }
+}
+
+/// Abre el bus I2C del PMIC AXP2202 (dirección 0x34; se busca el bus cuyo
+/// dispositivo `axp*` exista y, si no, `/dev/i2c-5`), patrón NextUI.
+#[cfg(target_os = "linux")]
+fn axp_open() -> Option<i32> {
+    let mut device = PathBuf::from(AXP_FALLBACK_DEVICE);
+    if let Ok(entries) = fs::read_dir("/sys/bus/i2c/devices") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((bus, addr)) = name.split_once('-') else {
+                continue;
+            };
+            let Ok(addr) = u32::from_str_radix(addr, 16) else {
+                continue;
+            };
+            if addr != u32::from(AXP_I2C_ADDR) {
+                continue;
+            }
+            let chip = fs::read_to_string(entry.path().join("name")).unwrap_or_default();
+            if chip.trim().starts_with("axp") {
+                device = PathBuf::from(format!("/dev/i2c-{bus}"));
+                break;
+            }
+        }
+    }
+    let c_path = CString::new(device.to_string_lossy().as_ref()).ok()?;
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // `I2C_SLAVE`/`I2C_SLAVE_FORCE` de <linux/i2c-dev.h> como valores
+    // crudos: la crate `libc` no los expone en todos los targets.
+    const I2C_SLAVE: libc::Ioctl = 0x0703;
+    const I2C_SLAVE_FORCE: libc::Ioctl = 0x0706;
+    let first = unsafe { libc::ioctl(fd, I2C_SLAVE, libc::c_ulong::from(AXP_I2C_ADDR)) };
+    if first < 0 {
+        let forced = unsafe { libc::ioctl(fd, I2C_SLAVE_FORCE, libc::c_ulong::from(AXP_I2C_ADDR)) };
+        if forced < 0 {
+            unsafe {
+                libc::close(fd);
+            }
+            return None;
+        }
+    }
+    Some(fd)
+}
+
+#[cfg(target_os = "linux")]
+fn axp_write(fd: i32, reg: u8, value: u8) -> bool {
+    let buffer = [reg, value];
+    let written = unsafe { libc::write(fd, buffer.as_ptr().cast(), buffer.len()) };
+    written == buffer.len() as isize
+}
+
+/// Secuencia limpia del AXP2202 para **apagar** (patrón NextUI
+/// `axp_power_off`): enmascarar y limpiar todas las IRQ (una IRQ pendiente
+/// sin enmascarar mantiene el pin bajo >16 ms y el PMU vuelve a encender),
+/// habilitar fuentes de apagado, pausa de 50 ms y corte de raíles,
+/// con 1 s de latch antes de seguir. **Solo PowerOff**: reiniciar es
+/// trabajo del SoC, no del PMIC.
+#[cfg(target_os = "linux")]
+fn axp_power_off() {
+    let Some(fd) = axp_open() else {
+        power_trace("axp2202: PMIC not found; continuing to kernel fallback");
+        return;
+    };
+    for reg in AXP_IRQ_EN_FIRST..=AXP_IRQ_EN_LAST {
+        axp_write(fd, reg, 0x00);
+    }
+    for reg in AXP_IRQ_STATE_FIRST..=AXP_IRQ_STATE_LAST {
+        axp_write(fd, reg, 0xFF);
+    }
+    axp_write(fd, AXP_PWROFF_EN, AXP_PWROFF_EN_VALUE);
+    std::thread::sleep(Duration::from_millis(50));
+    let cut = axp_write(fd, AXP_SOFT_PWROFF, AXP_SOFT_PWROFF_VALUE);
+    unsafe {
+        libc::close(fd);
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    power_trace(if cut {
+        "axp2202: soft power-off written"
+    } else {
+        "axp2202: soft power-off write failed; continuing"
+    });
+}
+
+/// Secuencia blindada de Reset/PowerOff (ver cabecera del módulo).
+/// Solo vuelve con `Err` tras agotar la escalera (~10 s máx. por peldaño
+/// más la preparación acotada): si la máquina se reinicia/apaga, el
+/// kernel no regresa. `sdcard_path` es la ruta resuelta de la SD a
+/// desmontar perezosamente antes del último flush.
+pub fn perform(action: PowerAction, sdcard_path: &Path) -> io::Result<()> {
+    power_trace(&format!("{}: selected", action.as_str()));
+    block_shutdown_signals();
+    power_trace("signals blocked (TERM/INT/HUP); bounded sync 1");
+    let synced = sync_bounded(SYNC_TIMEOUT);
+    power_trace(&format!(
+        "sync1 done ({synced}); unloading wifi module {WIFI_MODULE}"
+    ));
+    unload_wifi_module();
+    power_trace("wifi unload attempted; umount sdcard (DETACH)");
+    let unmounted = umount_detach(sdcard_path);
+    power_trace(&format!(
+        "umount attempted (detached={unmounted}); bounded sync 2"
+    ));
+    let synced = sync_bounded(SYNC_TIMEOUT);
+    release_stdio();
+    power_trace(&format!(
+        "sync2 done ({synced}); stdio released; entering final ladder"
+    ));
+
+    let ladder_start = Instant::now();
+    #[cfg(target_os = "linux")]
+    {
+        if action == PowerAction::PowerOff {
+            axp_power_off();
+        }
+        // Peldaño 1: sync rápido acotado + syscall directa del kernel.
+        // Si tiene éxito, el kernel reinicia/apaga y no se vuelve.
+        sync_bounded(Duration::from_secs(1));
+        power_trace("rung1: direct reboot syscall");
+        let result = unsafe { libc::reboot(reboot_how(action)) };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            log::warn!("direct reboot syscall returned {error}");
+            power_trace(&format!("rung1 syscall returned error: {error}"));
+        }
+        // Peldaño 2: busybox forzado, 3 s.
+        let (program, args) = busybox_args(action);
+        power_trace(&format!("rung2: {program} {args:?} (3s)"));
+        match run_bounded(program, args, COMMAND_TIMEOUT) {
+            Ok(status) => power_trace(&format!("rung2 {program} exited {status}")),
+            Err(error) => power_trace(&format!("rung2 {program} failed: {error}")),
+        }
+        // Peldaño 3: shim estándar de BaseOS vía init, 3 s.
+        let program = power_command(action);
+        power_trace(&format!("rung3: {program} (3s)"));
+        match run_bounded(program, &[], COMMAND_TIMEOUT) {
+            Ok(status) => power_trace(&format!("rung3 {program} exited {status}")),
+            Err(error) => power_trace(&format!("rung3 {program} failed: {error}")),
+        }
+        power_trace("ladder exhausted");
     }
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "power actions are only implemented on Linux",
-        ))
+    // Gracia total ~10 s desde el inicio de la escalera: si init/kernel
+    // están actuando, la máquina ya se habrá reiniciado/apagado. Solo si
+    // todo falló se devuelve error para que la UI se restaure, en vez de
+    // dejar la consola colgada en negro para siempre.
+    let deadline = ladder_start + LADDER_GRACE;
+    let now = Instant::now();
+    if now < deadline {
+        std::thread::sleep(deadline - now);
     }
+    power_trace("still running after ladder; returning error");
+    Err(io::Error::other(format!(
+        "{} ladder exhausted; init did not act",
+        action.as_str()
+    )))
 }
 
 #[cfg(test)]
@@ -406,6 +722,52 @@ mod tests {
             assert!(program.starts_with("/sbin/"));
             assert!(!program.contains(' '));
         }
+    }
+
+    #[test]
+    fn power_ladder_timeouts_and_modules_are_bounded() {
+        assert_eq!(SYNC_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(WIFI_MODULE, "8821cs");
+        assert_eq!(WIFI_UNLOAD_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(WIFI_UNLOAD_POLL, Duration::from_millis(50));
+        assert_eq!(COMMAND_TIMEOUT, Duration::from_secs(3));
+        assert_eq!(LADDER_GRACE, Duration::from_secs(10));
+        assert_eq!(POWER_TRACE_PATH, "/tmp/startui-power.txt");
+    }
+
+    #[test]
+    fn busybox_rung_uses_forced_reboot_and_poweroff() {
+        assert_eq!(
+            busybox_args(PowerAction::Reset),
+            ("busybox", &["reboot", "-f"][..])
+        );
+        assert_eq!(
+            busybox_args(PowerAction::PowerOff),
+            ("busybox", &["poweroff", "-f"][..])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_syscall_rungs_map_to_kernel_commands() {
+        assert_eq!(
+            reboot_how(PowerAction::Reset),
+            libc::RB_AUTOBOOT as libc::c_int
+        );
+        assert_eq!(
+            reboot_how(PowerAction::PowerOff),
+            libc::RB_POWER_OFF as libc::c_int
+        );
+        assert_eq!(libc::MNT_DETACH, 2);
+        assert_eq!(AXP_PWROFF_EN, 0x22);
+        assert_eq!(AXP_PWROFF_EN_VALUE, 0x0A);
+        assert_eq!(AXP_SOFT_PWROFF, 0x27);
+        assert_eq!(AXP_SOFT_PWROFF_VALUE, 0x01);
+        assert_eq!(AXP_IRQ_EN_FIRST, 0x40);
+        assert_eq!(AXP_IRQ_EN_LAST, 0x44);
+        assert_eq!(AXP_IRQ_STATE_FIRST, 0x48);
+        assert_eq!(AXP_IRQ_STATE_LAST, 0x4C);
+        assert_eq!(AXP_I2C_ADDR, 0x34);
     }
 
     #[test]

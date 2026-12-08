@@ -412,11 +412,12 @@ fn resolve_auto_resume(session: &Session) -> Option<LaunchRequest> {
         core_name,
     })
 }
-/// Ejecuta Reset/Power directo: oscurece el framebuffer a negro y lo
-/// presenta como último frame (para que no quede una imagen congelada),
-/// sincroniza vía `system::perform` y sale del proceso si init acepta. Si
-/// la acción falla y el hardware sigue vivo, la UI se repinta tal cual
-/// estaba antes de volver al bucle.
+/// Ejecuta Reset/Power con la secuencia blindada de `system::perform`
+/// (traza en tmpfs, señales bloqueadas, flush acotado, unload Wi-Fi,
+/// umount perezoso y escalera final con timeouts; ver allí): oscurece el
+/// framebuffer a negro y lo presenta como último frame. `perform` solo
+/// vuelve con error tras agotar la escalera; en ese caso la UI se
+/// repinta tal cual estaba antes de volver al bucle.
 fn run_power_action(
     session: &mut Session,
     gpu: &mut Option<start_player::gpu::Gpu>,
@@ -437,7 +438,7 @@ fn run_power_action(
             action.as_str()
         );
     }
-    match system::perform(action) {
+    match system::perform(action, &session.paths.sdcard) {
         Ok(()) => std::process::exit(0),
         Err(error) => {
             log::error!("{} failed: {error}; restoring the UI", action.as_str());
