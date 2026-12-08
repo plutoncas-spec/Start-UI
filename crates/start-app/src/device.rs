@@ -26,9 +26,9 @@ fn boot_splash_enabled(paths: &ResolvedPaths) -> bool {
         .unwrap_or(true)
 }
 
-/// Pasos del zoom de encendido (~230 ms a 60 FPS): el mismo ritmo que la
-/// Fase A de entrada al juego y la Fase B de salida en `start-player`.
-const BOOT_ZOOM_STEPS: u8 = 14;
+/// Pasos del zoom de encendido (~100 ms a 60 FPS): el mismo ritmo que las
+/// transiciones de entrada/salida de juego en `start-player`.
+const BOOT_ZOOM_STEPS: u8 = 6;
 
 /// Tamaño de bloque del calentamiento de page-cache: lectura secuencial
 /// con un único buffer reutilizado, sin copias grandes en RAM.
@@ -259,7 +259,7 @@ pub fn run(
             p.present_boot_handoff(&session.fb)?;
         }
     } else if let Some(g) = gpu.as_mut() {
-        // === Zoom suave de encendido: 14 pasos VSync ≈230 ms (ease) ===
+        // === Zoom suave de encendido: 6 pasos VSync ≈100 ms (`cubic_out`) ===
         // Disparar ya la portada inicial (idempotente tras el draw de
         // arriba): el worker la decodifica en paralelo al zoom.
         session.update_cover_cache();
@@ -272,7 +272,7 @@ pub fn run(
         );
         for step in 1..=BOOT_ZOOM_STEPS {
             cover_arrived_during_zoom |= session.cover_cache.poll();
-            let t = ease(step as f32 / BOOT_ZOOM_STEPS as f32);
+            let t = start_player::transition::cubic_out(step as f32 / BOOT_ZOOM_STEPS as f32);
             let scale = 0.94 + 0.06 * t;
             g.present_framebuffer_zoom(
                 session.fb.pixels(),
@@ -619,12 +619,6 @@ fn present(
     Ok(())
 }
 
-/// Curva cúbica ease(t) = t*t*(3.0 - 2.0*t), 0..=1 (misma que start-player).
-fn ease(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// `start-ui --splash-text`: dibuja el mensaje temprano y espera (el
 /// el llamador lo mata cuando toca seguir).
 pub fn run_splash_text_device(message: &str) -> Result<(), Box<dyn Error>> {
@@ -693,7 +687,7 @@ mod tests {
 
     #[test]
     fn boot_zoom_steps_match_player_transition_rhythm() {
-        assert_eq!(BOOT_ZOOM_STEPS, 14);
+        assert_eq!(BOOT_ZOOM_STEPS, 6);
     }
 
     #[test]

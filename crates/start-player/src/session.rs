@@ -670,13 +670,15 @@ impl Ui {
     }
 }
 
-/// Pasos de la Fase A de entrada (UI a negro): ~230 ms a 60 FPS, el mismo
-/// ritmo que el arranque de Start-UI y la Fase B de salida.
-const ENTRY_UI_EXIT_STEPS: u8 = 14;
-/// Pasos del fundido del juego (Fase B de entrada / Fase A de salida): ~100 ms.
+/// Pasos por fase de las transiciones de juego (~100 ms a 60 FPS),
+/// uniformes en los tres puntos: salida de la UI (Fase A de entrada,
+/// Fase B de salida) y fundido del juego (Fase B de entrada, Fase A de
+/// salida) comparten exactamente el mismo ritmo.
+const ENTRY_UI_EXIT_STEPS: u8 = 6;
+/// Pasos del fundido del juego (Fase B de entrada / Fase A de salida).
 const GAME_FADE_STEPS: u8 = 6;
 /// Pasos de la Fase B de salida (UI desde negro): iguala entrada y arranque.
-const UI_RETURN_STEPS: u8 = 14;
+const UI_RETURN_STEPS: u8 = 6;
 
 /// Ejecuta un juego hasta `Quit` o cierre del dispositivo de entrada.
 ///
@@ -692,7 +694,7 @@ pub fn run(
 ) -> PlayerResult<()> {
     let t_boot = Instant::now();
     // === Fase A inmediata (respuesta al pulsar A en 0 ms) ===
-    // La UI se recoge y oscurece en 14 pasos `cubic_out` (~230 ms) ANTES de abrir el
+    // La UI se recoge y oscurece en 6 pasos `cubic_out` (~100 ms) ANTES de abrir el
     // core o cargar nada: la interfaz responde al instante y nunca parece
     // congelada durante la carga (en PS1, core+ROM+estado ≈ 1 s). La
     // pantalla queda en negro (brillo 0) mientras la carga síncrona corre
@@ -2087,7 +2089,7 @@ pub fn run(
     }
 
     if let Some(g) = gpu.as_mut() {
-        // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 14 frames `cubic_out`; último frame 1.0).
+        // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 6 frames `cubic_out`; último frame 1.0).
         if let Some(to_ui) = ui_frame.as_ref() {
             for step in 1..=UI_RETURN_STEPS {
                 let t = crate::transition::cubic_out(step as f32 / UI_RETURN_STEPS as f32);
@@ -3185,11 +3187,10 @@ mod tests {
 
     #[test]
     fn transition_step_counts_give_uniform_rhythm() {
-        // Arranque y Fase B de salida comparten 14 pasos (~230 ms);
-        // los fundidos del juego (entrada B / salida A), 6 (~100 ms).
-        assert_eq!(ENTRY_UI_EXIT_STEPS, 14);
+        // Las tres transiciones comparten 6 pasos (~100 ms) por fase.
+        assert_eq!(ENTRY_UI_EXIT_STEPS, 6);
         assert_eq!(GAME_FADE_STEPS, 6);
-        assert_eq!(UI_RETURN_STEPS, 14);
+        assert_eq!(UI_RETURN_STEPS, 6);
         assert_eq!(UI_RETURN_STEPS, ENTRY_UI_EXIT_STEPS);
     }
 
