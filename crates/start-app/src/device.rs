@@ -348,16 +348,12 @@ pub fn run(
             Outcome::None => {}
         }
 
-        // Cambio de ruta: instantáneo, sin fundido. Cambio de juego:
-        // fundido suave de selección de 160 ms compuesto en
-        // `Session::draw` (portada, título, metadatos y contador; fondo,
-        // barra de estado y vidrio de las tarjetas, fijos). Se repinta
-        // mientras dura el de selección.
+        // Cambios de ruta y de juego: instantáneos, sin fundido; la
+        // portada llega vía `CoverCache::poll` en `tick` (marca `dirty`).
         // El BaseOS puede repintar el bootlogo tarde durante el arranque.
         // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
         if !session.suspended
             && (session.state.dirty
-                || session.selection_transition_pending()
                 || session.config.ui.always_redraw
                 || now < boot_settled_until
                 || session.state.osd.visible(now).is_some())
@@ -368,15 +364,12 @@ pub fn run(
         }
 
         // Con portadas pendientes se sondea el trabajador cada 4 ms para
-        // presentarlas en cuanto llegan; durante el fundido de selección
-        // de juego también se repinta a ese ritmo; sin nada pendiente se
-        // ahorra CPU.
-        let sleep_ms =
-            if session.cover_cache.has_pending() || session.selection_transition_active(now) {
-                4
-            } else {
-                10
-            };
+        // presentarlas en cuanto llegan; sin nada pendiente se ahorra CPU.
+        let sleep_ms = if session.cover_cache.has_pending() {
+            4
+        } else {
+            10
+        };
         std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 

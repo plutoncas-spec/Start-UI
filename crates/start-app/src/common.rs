@@ -132,19 +132,6 @@ pub struct Session {
     synced_consumed: i64,
     /// Flanco anterior del enlace Wi-Fi para disparar SNTP al conectar.
     wifi_was_on: bool,
-    /// Ruta del último frame dibujado: el cambio de ruta es instantáneo
-    /// (sin fundido); solo si la ruta no cambió se detecta el cambio de
-    /// juego para el fundido de selección.
-    last_drawn_route: Option<Route>,
-    /// Fundido suave al cambiar de juego dentro de una pantalla de
-    /// juegos: frame anterior e instante de inicio, y clave
-    /// `(tag de sistema, ruta ROM)` del último juego dibujado. Solo se
-    /// funden portada, título, interior de metadatos y número del
-    /// contador; el resto (fondo, vidrio de tarjetas, estado, pie) queda
-    /// fijo. Ver `compose_game_selection_transition` en start-ui.
-    selection_transition_prev: Option<Vec<u32>>,
-    selection_transition_started_at: Option<Instant>,
-    last_selected_game_key: Option<(String, PathBuf)>,
 }
 
 enum WifiJob {
@@ -221,30 +208,6 @@ fn plugin_id(route: Route) -> Option<&'static str> {
         | Route::Help
         | Route::Splash
         | Route::Menu => None,
-    }
-}
-
-/// Clave `(tag de sistema, ruta ROM)` del juego seleccionado en las
-/// pantallas de juegos; `None` en el resto de rutas o sin selección.
-/// Sirve para detectar el cambio de juego con el cursor (`↑`/`↓`/`L`/`R`).
-fn selected_game_key(state: &AppState, catalog: &Catalog) -> Option<(String, PathBuf)> {
-    match state.route {
-        Route::Games => {
-            let system = catalog.system(state.system_sel)?;
-            let game = state.selected_game(catalog)?;
-            Some((system.tag.clone(), game.path.clone()))
-        }
-        Route::AllGames => state
-            .selected_all_game(catalog)
-            .map(|(system, game)| (system.tag.clone(), game.path.clone())),
-        Route::Favorites => state
-            .favorite_games
-            .get(state.favorite_sel)
-            .map(|game| (game.system_tag.clone(), game.rom_path.clone())),
-        Route::RecentGames => state
-            .selected_recent()
-            .map(|game| (game.system_tag.clone(), game.rom_path.clone())),
-        _ => None,
     }
 }
 
@@ -459,10 +422,6 @@ impl Session {
             wifi_startup_pending: true,
             synced_consumed: 0,
             wifi_was_on: false,
-            last_drawn_route: None,
-            selection_transition_prev: None,
-            selection_transition_started_at: None,
-            last_selected_game_key: None,
         }
     }
 
@@ -486,11 +445,6 @@ impl Session {
         self.fb = Framebuffer::new(width, height);
         self.layout = Layout::new(width, height);
         self.backdrops = Backdrops::load(&self.paths.sdcard, width, height);
-        // El frame anterior ya no mide lo mismo: sin fundido pendiente.
-        self.selection_transition_prev = None;
-        self.selection_transition_started_at = None;
-        self.last_drawn_route = None;
-        self.last_selected_game_key = None;
         self.state.dirty = true;
     }
 
@@ -598,34 +552,6 @@ impl Session {
         }
     }
 
-    /// ¿Sigue activo el fundido al cambiar de juego en `now`?
-    pub fn selection_transition_active(&self, now: Instant) -> bool {
-        match self.selection_transition_started_at {
-            Some(started) if self.selection_transition_prev.is_some() => {
-                now.saturating_duration_since(started)
-                    < start_ui::render::SELECTION_TRANSITION_DURATION
-            }
-            _ => false,
-        }
-    }
-
-    /// Fundido de selección aún sin cerrar (incluido el frame final
-    /// limpio posterior a los 160 ms).
-    pub fn selection_transition_pending(&self) -> bool {
-        self.selection_transition_prev.is_some() && self.selection_transition_started_at.is_some()
-    }
-
-    /// Instante exacto en que termina el fundido de selección, si aún
-    /// no ha llegado.
-    pub fn selection_transition_deadline(&self, now: Instant) -> Option<Instant> {
-        if !self.selection_transition_pending() {
-            return None;
-        }
-        self.selection_transition_started_at
-            .map(|started| started + start_ui::render::SELECTION_TRANSITION_DURATION)
-            .filter(|deadline| *deadline > now)
-    }
-
     pub fn draw(&mut self, now: Instant) {
         self.state
             .ensure_visible(self.layout.rows, self.layout.game_rows, &self.catalog);
@@ -639,26 +565,8 @@ impl Session {
             start_ui::log_cover_present(&telemetry.name, latency);
         }
 
-        // Cambio entre rutas: instantáneo, sin fundido (la pantalla nueva
-        // se presenta tal cual en el mismo fotograma). Solo al cambiar de
-        // juego en la misma pantalla de juegos se guarda el frame anterior
-        // como origen del fundido de selección (portada/título/metadatos/
-        // contador); fondo, vidrio, barra de estado y medallones, fijos.
-        let current_game_key = selected_game_key(&self.state, &self.catalog);
-        if self.state.power_modal.is_none() {
-            if self.last_drawn_route == Some(self.state.route) {
-                if let (Some(previous_key), Some(key)) =
-                    (&self.last_selected_game_key, &current_game_key)
-                {
-                    if previous_key != key {
-                        self.selection_transition_prev = Some(self.fb.pixels().to_vec());
-                        self.selection_transition_started_at = Some(now);
-                    }
-                }
-            }
-            self.last_drawn_route = Some(self.state.route);
-            self.last_selected_game_key.clone_from(&current_game_key);
-        }
+        // Cambios de ruta y de juego: inmediatos, sin fundido; la pantalla
+        // y la portada nuevas se presentan tal cual en este fotograma.
 
         if let Some(selected) = self.state.power_modal {
             self.backdrops.draw(&mut self.fb);
@@ -718,34 +626,6 @@ impl Session {
         // carátula o módulo; así nunca queda tapado por el cuerpo de la vista.
         start_ui::render_overlays(&mut self.fb, &self.text, &self.state, &self.layout, now);
         self.apply_color_grade();
-
-        // Fundido al cambiar de juego: mismo instante de composición
-        // (tras overlays y grado). Solo se funden portada, título del
-        // juego, interior de metadatos y número del contador; fondo,
-        // vidrio de las tarjetas, barra de estado y medallones quedan
-        // intactos en todo momento.
-        if let Some(previous) = self.selection_transition_prev.take() {
-            let progress = self
-                .selection_transition_started_at
-                .and_then(|started| start_ui::render::selection_transition_progress(started, now));
-            match progress {
-                Some(progress) => {
-                    start_ui::render::compose_game_selection_transition(
-                        &previous,
-                        &mut self.fb,
-                        &self.text,
-                        &self.state,
-                        &self.catalog,
-                        &self.layout,
-                        progress,
-                    );
-                    self.selection_transition_prev = Some(previous);
-                }
-                None => {
-                    self.selection_transition_started_at = None;
-                }
-            }
-        }
     }
 
     /// Soft grade goes last so it never changes text metrics or geometry.
@@ -2814,7 +2694,7 @@ mod tests {
     }
 
     #[test]
-    fn game_selection_change_starts_transition_inside_games() {
+    fn game_selection_change_is_immediate() {
         let (_dir, mut session) = session();
         session.catalog.systems.push(start_core::System {
             name: "Game Boy Advance".into(),
@@ -2836,37 +2716,29 @@ mod tests {
         session.state.game_sel = 0;
         let t0 = Instant::now();
         session.draw(t0);
-        assert!(!session.selection_transition_pending());
-        assert_eq!(
-            session.last_selected_game_key,
-            Some(("GBA".into(), std::path::PathBuf::from("alpha.gba")))
-        );
+        let before = session.fb.pixels().to_vec();
 
-        // Mover el cursor a otro juego: fundido de selección, sin ruta.
+        // Sin fundido: el nuevo juego se dibuja ya en este mismo frame.
         session.state.game_sel = 1;
         let t1 = t0 + Duration::from_millis(16);
         session.draw(t1);
-        assert!(session.selection_transition_active(t1));
-        assert!(session.selection_transition_pending());
-        assert_eq!(
-            session.selection_transition_deadline(t1),
-            Some(t1 + Duration::from_millis(160))
+        let layout = session.layout;
+        let title_y = layout.header.h + 15;
+        let title_changed = (layout.list.x..layout.list.x + 240).any(|x| {
+            (title_y..title_y + 32).any(|y| {
+                before[(y * layout.width + x) as usize]
+                    != session.fb.pixels()[(y * layout.width + x) as usize]
+            })
+        });
+        assert!(
+            title_changed,
+            "game title must change in the same frame (no transition)"
         );
-
-        // Al cumplirse los 160 ms queda el frame final limpio y se cierra.
-        let t_end = t1 + Duration::from_millis(160);
-        assert!(!session.selection_transition_active(t_end));
-        assert!(session.selection_transition_pending());
-        session.draw(t_end);
-        assert!(!session.selection_transition_pending());
-        assert!(session.selection_transition_prev.is_none());
-
-        // Cambiar de ruta no dispara el fundido de selección.
-        session.state.route = Route::Systems;
-        let t2 = t_end + Duration::from_millis(16);
-        session.draw(t2);
-        assert!(!session.selection_transition_pending());
-        assert_eq!(session.last_drawn_route, Some(Route::Systems));
+        assert_ne!(
+            before,
+            session.fb.pixels(),
+            "frame must already show the new game"
+        );
     }
 
     #[test]
