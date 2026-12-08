@@ -1889,51 +1889,25 @@ pub fn run(
                 g.set_color_temperature(ui.status.color_temperature);
                 g.set_saturation_contrast(ui.saturation, ui.contrast);
                 if let Some((kind, value)) = osd {
-                    // Fase 4: composición del OSD en GPU sin doble escalado.
-                    // Si hay shader activo, usamos present_with_active_shader_and_osd
-                    // para componer el overlay en GPU (una sola pasada + blending).
-                    // Si no hay shader, mantenemos el camino CPU habitual.
-                    if g.has_shader() {
-                        let key = (kind, value);
-                        let need = !matches!(&osd_overlay_cache, Some((k, _)) if *k == key);
-                        if need {
-                            osd_overlay_cache = crate::session::osd_overlay(kind, value, &layout)
-                                .map(|ov| (key, ov));
-                        }
-                        if let Some((_, ov)) = osd_overlay_cache.as_ref() {
-                            g.present_with_active_shader_and_osd(
-                                pixels,
-                                fw,
-                                fh,
-                                aspect,
-                                Some(&ov.as_overlay()),
-                            );
-                        } else {
-                            g.present_with_active_shader(pixels, fw, fh, aspect, 1.0);
-                        }
-                    } else {
-                        // CPU/fallback sin shader: ruta directa, OSD dibujado en CPU.
-                        crate::video::blit_frontend(
+                    // Misma ruta GPU con y sin OSD (sin escalado por CPU):
+                    // el overlay se compone en GPU sobre el pipeline
+                    // habitual y los píxeles del juego no cambian de
+                    // muestreo mientras está visible.
+                    let key = (kind, value);
+                    let need = !matches!(&osd_overlay_cache, Some((k, _)) if *k == key);
+                    if need {
+                        osd_overlay_cache =
+                            crate::session::osd_overlay(kind, value, &layout).map(|ov| (key, ov));
+                    }
+                    match osd_overlay_cache.as_ref() {
+                        Some((_, ov)) => g.present_with_active_shader_and_osd(
                             pixels,
                             fw,
                             fh,
                             aspect,
-                            ui.frontend.screen_scaling,
-                            &mut game_frame,
-                        );
-                        start_ui::draw_osd(&mut game_frame, &layout, kind, value);
-                        // Frame ya escalado por `blit_frontend`: presentación directa
-                        // a panel completo, sin re-aplicar el `Screen Scaling`.
-                        g.present_scaled_bright(
-                            game_frame.pixels(),
-                            game_frame.width(),
-                            game_frame.height(),
-                            0.0,
-                            0.0,
-                            game_frame.width() as f32,
-                            game_frame.height() as f32,
-                            1.0,
-                        );
+                            Some(&ov.as_overlay()),
+                        ),
+                        None => g.present_with_active_shader_and_osd(pixels, fw, fh, aspect, None),
                     }
                 } else if ui.frontend.debug_hud == 1 {
                     // Debug HUD conectado (no se borra): FPS + frametime, sin OSD.

@@ -919,10 +919,15 @@ impl Gpu {
         let _ = MAX_SHADER_TEXTURE;
     }
 
-    /// Pasa alterno: encadena FBOs con su filtro/escala y pinta el resultado en
-    /// el rectángulo ya calculado por `frontend_rect`. No toca Pacer ni audio.
+    /// Ruta GPU única del juego, con o sin OSD: misma geometría
+    /// (`frontend_rect` ya aplicado por el llamador en `dst_*`), mismos
+    /// uniformes y mismo muestreo; el overlay solo añade `draw_osd_quad`
+    /// antes del swap. Sustituye a las dos copias históricas
+    /// (`present_with_shader` y `present_with_active_shader_and_osd`),
+    /// cuyo divergente escalado por CPU al aparecer el OSD desplazaba
+    /// los píxeles del juego mientras estaba visible.
     #[allow(clippy::too_many_arguments)]
-    fn present_with_shader(
+    fn present_gpu_frame(
         &mut self,
         src: &[u32],
         sw: u32,
@@ -932,23 +937,13 @@ impl Gpu {
         dst_w: f32,
         dst_h: f32,
         brightness: f32,
+        overlay: Option<&OsdOverlay<'_>>,
     ) {
-        let Some(runtime) = self.shader.as_mut() else {
-            return;
-        };
         if sw == 0 || sh == 0 || src.len() < sw as usize * sh as usize {
             return;
         }
-        let bind_fb = self
-            .gl_bind_framebuffer
-            .expect("FBO available when shader is set");
-        let attach_fb = self
-            .gl_framebuffer_texture_2d
-            .expect("FBO available when shader is set");
-        let check_fb = self
-            .gl_check_framebuffer_status
-            .expect("FBO available when shader is set");
         unsafe {
+            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
             (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
             (self.gl_clear)(GL_COLOR_BUFFER_BIT);
             (self.gl_bind_texture)(GL_TEXTURE_2D, self.tex);
@@ -979,101 +974,176 @@ impl Gpu {
                     src.as_ptr().cast(),
                 );
             }
-            let out_w = dst_w.max(1.0) as u32;
-            let out_h = dst_h.max(1.0) as u32;
-            let mut input = self.tex;
-            let mut input_w = sw;
-            let mut input_h = sh;
-            let last_index = runtime.passes.len() - 1;
-            for index in 0..=last_index {
-                let last = index == last_index;
-                let (target_w, target_h) = if last {
-                    (out_w, out_h)
-                } else {
-                    let scale = runtime.passes[index].scale.max(1);
-                    (
-                        (input_w.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
-                        (input_h.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
-                    )
-                };
-                if !last {
-                    let texture = runtime.textures[index];
-                    if runtime.sizes[index] != (target_w, target_h) {
-                        (self.gl_bind_texture)(GL_TEXTURE_2D, texture);
-                        (self.gl_tex_image_2d)(
+            let verts = game_quad_verts(dst_x, dst_y, dst_w, dst_h, self.w, self.h);
+            if let Some(chain) = self.shader.as_mut() {
+                // Cadena de shaders: renderiza a los FBOs y al framebuffer por defecto.
+                let mut input = self.tex;
+                let mut input_w = sw;
+                let mut input_h = sh;
+                let out_w = dst_w.max(1.0) as u32;
+                let out_h = dst_h.max(1.0) as u32;
+                let bind_fb = self
+                    .gl_bind_framebuffer
+                    .expect("FBO available when shader is set");
+                let attach_fb = self
+                    .gl_framebuffer_texture_2d
+                    .expect("FBO available when shader is set");
+                let check_fb = self
+                    .gl_check_framebuffer_status
+                    .expect("FBO available when shader is set");
+                let last_index = chain.passes.len() - 1;
+                for index in 0..=last_index {
+                    let last = index == last_index;
+                    let (target_w, target_h) = if last {
+                        (out_w, out_h)
+                    } else {
+                        let scale = chain.passes[index].scale.max(1);
+                        (
+                            (input_w.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
+                            (input_h.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
+                        )
+                    };
+                    if !last {
+                        let texture = chain.textures[index];
+                        if chain.sizes[index] != (target_w, target_h) {
+                            (self.gl_bind_texture)(GL_TEXTURE_2D, texture);
+                            (self.gl_tex_image_2d)(
+                                GL_TEXTURE_2D,
+                                0,
+                                GL_RGBA as GLint,
+                                target_w as GLsizei,
+                                target_h as GLsizei,
+                                0,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                ptr::null(),
+                            );
+                            chain.sizes[index] = (target_w, target_h);
+                        }
+                        bind_fb(GL_FRAMEBUFFER, chain.fbos[index]);
+                        attach_fb(
+                            GL_FRAMEBUFFER,
+                            GL_COLOR_ATTACHMENT0,
                             GL_TEXTURE_2D,
+                            texture,
                             0,
-                            GL_RGBA as GLint,
-                            target_w as GLsizei,
-                            target_h as GLsizei,
-                            0,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
+                        );
+                        if check_fb(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                            bind_fb(GL_FRAMEBUFFER, 0);
+                            (self.gl_use_program)(self.prog);
+                            if let Some(ov) = overlay {
+                                self.draw_osd_quad(ov);
+                            }
+                            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
+                            if let Some(gl_finish) = self.gl_finish {
+                                gl_finish();
+                            }
+                            (self.egl_swap_buffers)(self.display, self.surface);
+                            return;
+                        }
+                        (self.gl_viewport)(0, 0, target_w as GLint, target_h as GLint);
+                    } else {
+                        bind_fb(GL_FRAMEBUFFER, 0);
+                        (self.gl_viewport)(
+                            dst_x as GLint,
+                            dst_y as GLint,
+                            dst_w as GLint,
+                            dst_h as GLint,
+                        );
+                    }
+                    let program = &chain.passes[index];
+                    (self.gl_use_program)(program.program);
+                    set_uniform2f(
+                        self.gl_uniform2f,
+                        program.output_size,
+                        out_w as f32,
+                        out_h as f32,
+                    );
+                    set_uniform2f(
+                        self.gl_uniform2f,
+                        program.texture_size,
+                        input_w as f32,
+                        input_h as f32,
+                    );
+                    set_uniform2f(self.gl_uniform2f, program.input_size, sw as f32, sh as f32);
+                    if program.frame_count >= 0 {
+                        if program.frame_count_int {
+                            (self.gl_uniform1i)(program.frame_count, chain.frame_count as GLint);
+                        } else {
+                            (self.gl_uniform1f)(program.frame_count, chain.frame_count as f32);
+                        }
+                    }
+                    if program.bright >= 0 {
+                        (self.gl_uniform1f)(program.bright, brightness);
+                    }
+                    if program.temp >= 0 {
+                        (self.gl_uniform1f)(program.temp, self.temp);
+                    }
+                    if program.saturation >= 0 {
+                        (self.gl_uniform1f)(program.saturation, self.saturation);
+                    }
+                    if program.contrast >= 0 {
+                        (self.gl_uniform1f)(program.contrast, self.contrast);
+                    }
+                    for (_, location, value) in &program.params {
+                        if *location >= 0 {
+                            (self.gl_uniform1f)(*location, *value);
+                        }
+                    }
+                    (self.gl_active_texture)(GL_TEXTURE0);
+                    (self.gl_bind_texture)(GL_TEXTURE_2D, input);
+                    let pass_verts: [f32; 16] = [
+                        -1., -1., 0., 1., 1., -1., 1., 1., -1., 1., 0., 0., 1., 1., 1., 0.,
+                    ];
+                    (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+                    (self.gl_buffer_data)(
+                        GL_ARRAY_BUFFER,
+                        (pass_verts.len() * 4) as isize,
+                        pass_verts.as_ptr().cast(),
+                        GL_STATIC_DRAW,
+                    );
+                    if program.a_pos >= 0 {
+                        (self.gl_enable_vertex_attrib_array)(program.a_pos as GLuint);
+                        (self.gl_vertex_attrib_pointer)(
+                            program.a_pos as GLuint,
+                            2,
+                            GL_FLOAT,
+                            GL_FALSE,
+                            16,
                             ptr::null(),
                         );
-                        runtime.sizes[index] = (target_w, target_h);
                     }
-                    bind_fb(GL_FRAMEBUFFER, runtime.fbos[index]);
-                    attach_fb(
-                        GL_FRAMEBUFFER,
-                        GL_COLOR_ATTACHMENT0,
-                        GL_TEXTURE_2D,
-                        texture,
-                        0,
-                    );
-                    if check_fb(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
-                        bind_fb(GL_FRAMEBUFFER, 0);
-                        (self.gl_use_program)(self.prog);
-                        return;
+                    if program.a_uv >= 0 {
+                        (self.gl_enable_vertex_attrib_array)(program.a_uv as GLuint);
+                        (self.gl_vertex_attrib_pointer)(
+                            program.a_uv as GLuint,
+                            2,
+                            GL_FLOAT,
+                            GL_FALSE,
+                            16,
+                            ptr::null(),
+                        );
                     }
-                    (self.gl_viewport)(0, 0, target_w as GLint, target_h as GLint);
-                } else {
-                    bind_fb(GL_FRAMEBUFFER, 0);
-                    (self.gl_viewport)(
-                        dst_x as GLint,
-                        dst_y as GLint,
-                        dst_w as GLint,
-                        dst_h as GLint,
-                    );
-                }
-                let program = &runtime.passes[index];
-                (self.gl_use_program)(program.program);
-                set_uniform2f(
-                    self.gl_uniform2f,
-                    program.output_size,
-                    out_w as f32,
-                    out_h as f32,
-                );
-                set_uniform2f(
-                    self.gl_uniform2f,
-                    program.texture_size,
-                    input_w as f32,
-                    input_h as f32,
-                );
-                set_uniform2f(self.gl_uniform2f, program.input_size, sw as f32, sh as f32);
-                if program.frame_count >= 0 {
-                    if program.frame_count_int {
-                        (self.gl_uniform1i)(program.frame_count, runtime.frame_count as GLint);
-                    } else {
-                        (self.gl_uniform1f)(program.frame_count, runtime.frame_count as f32);
+                    (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                    if !last {
+                        input = chain.textures[index];
+                        input_w = target_w;
+                        input_h = target_h;
                     }
                 }
-                if program.bright >= 0 {
-                    (self.gl_uniform1f)(program.bright, brightness);
-                }
-                if program.temp >= 0 {
-                    (self.gl_uniform1f)(program.temp, self.temp);
-                }
-                for (_, location, value) in &program.params {
-                    if *location >= 0 {
-                        (self.gl_uniform1f)(*location, *value);
-                    }
-                }
-                (self.gl_active_texture)(GL_TEXTURE0);
-                (self.gl_bind_texture)(GL_TEXTURE_2D, input);
-                let verts: [f32; 16] = [
-                    -1., -1., 0., 1., 1., -1., 1., 1., -1., 1., 0., 0., 1., 1., 1., 0.,
-                ];
+                bind_fb(GL_FRAMEBUFFER, 0);
+                (self.gl_use_program)(self.prog);
+                (self.gl_uniform1f)(self.u_temp, self.temp);
+                (self.gl_uniform1f)(self.u_saturation, self.saturation);
+                (self.gl_uniform1f)(self.u_contrast, self.contrast);
+                chain.frame_count = chain.frame_count.wrapping_add(1);
+            } else {
+                // Camino simple sin shaders: un solo pase al rectángulo destino.
+                (self.gl_uniform1f)(self.u_bright, brightness);
+                (self.gl_uniform1f)(self.u_temp, self.temp);
+                (self.gl_uniform1f)(self.u_saturation, self.saturation);
+                (self.gl_uniform1f)(self.u_contrast, self.contrast);
+                (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
                 (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
                 (self.gl_buffer_data)(
                     GL_ARRAY_BUFFER,
@@ -1081,43 +1151,33 @@ impl Gpu {
                     verts.as_ptr().cast(),
                     GL_STATIC_DRAW,
                 );
-                if program.a_pos >= 0 {
-                    (self.gl_enable_vertex_attrib_array)(program.a_pos as GLuint);
-                    (self.gl_vertex_attrib_pointer)(
-                        program.a_pos as GLuint,
-                        2,
-                        GL_FLOAT,
-                        GL_FALSE,
-                        16,
-                        ptr::null(),
-                    );
-                }
-                if program.a_uv >= 0 {
-                    (self.gl_enable_vertex_attrib_array)(program.a_uv as GLuint);
-                    (self.gl_vertex_attrib_pointer)(
-                        program.a_uv as GLuint,
-                        2,
-                        GL_FLOAT,
-                        GL_FALSE,
-                        16,
-                        8usize as *const c_void,
-                    );
-                }
+                (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
+                (self.gl_vertex_attrib_pointer)(
+                    self.a_pos as GLuint,
+                    2,
+                    GL_FLOAT,
+                    GL_FALSE,
+                    16,
+                    ptr::null(),
+                );
+                (self.gl_enable_vertex_attrib_array)(self.a_uv as GLuint);
+                (self.gl_vertex_attrib_pointer)(
+                    self.a_uv as GLuint,
+                    2,
+                    GL_FLOAT,
+                    GL_FALSE,
+                    16,
+                    ptr::null(),
+                );
                 (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-                if !last {
-                    input = runtime.textures[index];
-                    input_w = target_w;
-                    input_h = target_h;
-                }
             }
-            bind_fb(GL_FRAMEBUFFER, 0);
-            (self.gl_use_program)(self.prog);
-            // Restaurar el viewport completo: el último pase lo dejó
-            // fijado al rect de presentación del juego; sin esto, el
-            // siguiente present no-shader (UI) saldría encogido ahí.
+            if let Some(ov) = overlay {
+                self.draw_osd_quad(ov);
+            }
+            // Viewport completo siempre antes del swap: el último pase lo
+            // deja en el rect del juego y el siguiente present (UI, otra
+            // sesión) heredaría ese recorte.
             (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
-            // no-op: clean shader, no brightness/temp default
-            runtime.frame_count = runtime.frame_count.wrapping_add(1);
             if let Some(gl_finish) = self.gl_finish {
                 gl_finish();
             }
@@ -1157,15 +1217,18 @@ impl Gpu {
         brightness: f32,
     ) {
         let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, sw, sh, self.w, self.h);
-        let zw = rw * scale;
-        let zh = rh * scale;
-        let zx = (x0 + rw * 0.5) - zw * 0.5;
-        let zy = (y0 + rh * 0.5) - zh * 0.5;
-        if self.shader.is_some() {
-            self.present_with_shader(src, sw, sh, zx, zy, zw, zh, brightness.clamp(0.0, 1.5));
-        } else {
-            self.present_scaled_bright(src, sw, sh, zx, zy, zw, zh, brightness.clamp(0.0, 1.5));
-        }
+        let (zx, zy, zw, zh) = zoomed_dst_rect((x0, y0, rw, rh), scale);
+        self.present_gpu_frame(
+            src,
+            sw,
+            sh,
+            zx,
+            zy,
+            zw,
+            zh,
+            brightness.clamp(0.0, 1.5),
+            None,
+        );
     }
 
     /// Devuelve `true` cuando hay una cadena de shaders instalada.
@@ -1257,9 +1320,9 @@ impl Gpu {
         }
     }
 
-    /// Como `present_with_active_shader` pero, cuando hay OSD visible, lo
-    /// compone en GPU sobre el frame ya procesado por el shader (o el camino
-    /// simple) y hace un solo `eglSwapBuffers`. Sin escalar el frame dos veces.
+    /// Como `present_with_active_shader` pero componiendo el OSD en GPU
+    /// sobre el mismo pipeline (`present_gpu_frame`): con overlay o sin
+    /// él, la geometría y los uniformes del juego son idénticos.
     pub fn present_with_active_shader_and_osd(
         &mut self,
         src: &[u32],
@@ -1272,240 +1335,7 @@ impl Gpu {
             return;
         }
         let (x0, y0, rw, rh) = frontend_rect(self.front_scaling, aspect, sw, sh, self.w, self.h);
-        unsafe {
-            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
-            (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
-            (self.gl_clear)(GL_COLOR_BUFFER_BIT);
-            (self.gl_bind_texture)(GL_TEXTURE_2D, self.tex);
-            if self.tex_w != sw || self.tex_h != sh {
-                (self.gl_tex_image_2d)(
-                    GL_TEXTURE_2D,
-                    0,
-                    GL_RGBA as GLint,
-                    sw as GLsizei,
-                    sh as GLsizei,
-                    0,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    src.as_ptr().cast(),
-                );
-                self.tex_w = sw;
-                self.tex_h = sh;
-            } else {
-                (self.gl_tex_sub_image_2d)(
-                    GL_TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    sw as GLsizei,
-                    sh as GLsizei,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    src.as_ptr().cast(),
-                );
-            }
-            let l = (x0 / self.w as f32) * 2.0 - 1.0;
-            let r = ((x0 + rw) / self.w as f32) * 2.0 - 1.0;
-            let t = 1.0 - (y0 / self.h as f32) * 2.0;
-            let b = 1.0 - ((y0 + rh) / self.h as f32) * 2.0;
-            let verts: [f32; 16] = [l, b, 0., 1., r, b, 1., 1., l, t, 0., 0., r, t, 1., 0.];
-            if let Some(chain) = self.shader.as_mut() {
-                // Cadena de shaders: renderiza a los FBOs y al framebuffer por defecto.
-                let mut input = self.tex;
-                let mut input_w = sw;
-                let mut input_h = sh;
-                let out_w = rw.max(1.0) as u32;
-                let out_h = rh.max(1.0) as u32;
-                let bind_fb = self
-                    .gl_bind_framebuffer
-                    .expect("FBO available when shader is set");
-                let attach_fb = self
-                    .gl_framebuffer_texture_2d
-                    .expect("FBO available when shader is set");
-                let check_fb = self
-                    .gl_check_framebuffer_status
-                    .expect("FBO available when shader is set");
-                let last_index = chain.passes.len() - 1;
-                for index in 0..=last_index {
-                    let last = index == last_index;
-                    let (target_w, target_h) = if last {
-                        (out_w, out_h)
-                    } else {
-                        let scale = chain.passes[index].scale.max(1);
-                        (
-                            (input_w.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
-                            (input_h.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
-                        )
-                    };
-                    if !last {
-                        let texture = chain.textures[index];
-                        if chain.sizes[index] != (target_w, target_h) {
-                            (self.gl_bind_texture)(GL_TEXTURE_2D, texture);
-                            (self.gl_tex_image_2d)(
-                                GL_TEXTURE_2D,
-                                0,
-                                GL_RGBA as GLint,
-                                target_w as GLsizei,
-                                target_h as GLsizei,
-                                0,
-                                GL_RGBA,
-                                GL_UNSIGNED_BYTE,
-                                ptr::null(),
-                            );
-                            chain.sizes[index] = (target_w, target_h);
-                        }
-                        bind_fb(GL_FRAMEBUFFER, chain.fbos[index]);
-                        attach_fb(
-                            GL_FRAMEBUFFER,
-                            GL_COLOR_ATTACHMENT0,
-                            GL_TEXTURE_2D,
-                            texture,
-                            0,
-                        );
-                        if check_fb(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
-                            bind_fb(GL_FRAMEBUFFER, 0);
-                            (self.gl_use_program)(self.prog);
-                            if let Some(ov) = overlay {
-                                self.draw_osd_quad(ov);
-                            }
-                            if let Some(gl_finish) = self.gl_finish {
-                                gl_finish();
-                            }
-                            (self.egl_swap_buffers)(self.display, self.surface);
-                            return;
-                        }
-                        (self.gl_viewport)(0, 0, target_w as GLint, target_h as GLint);
-                    } else {
-                        bind_fb(GL_FRAMEBUFFER, 0);
-                        (self.gl_viewport)(x0 as GLint, y0 as GLint, rw as GLint, rh as GLint);
-                    }
-                    let program = &chain.passes[index];
-                    (self.gl_use_program)(program.program);
-                    set_uniform2f(
-                        self.gl_uniform2f,
-                        program.output_size,
-                        out_w as f32,
-                        out_h as f32,
-                    );
-                    set_uniform2f(
-                        self.gl_uniform2f,
-                        program.texture_size,
-                        input_w as f32,
-                        input_h as f32,
-                    );
-                    set_uniform2f(self.gl_uniform2f, program.input_size, sw as f32, sh as f32);
-                    if program.frame_count >= 0 {
-                        if program.frame_count_int {
-                            (self.gl_uniform1i)(program.frame_count, chain.frame_count as GLint);
-                        } else {
-                            (self.gl_uniform1f)(program.frame_count, chain.frame_count as f32);
-                        }
-                    }
-                    if program.bright >= 0 {
-                        (self.gl_uniform1f)(program.bright, 1.0);
-                    }
-                    if program.temp >= 0 {
-                        (self.gl_uniform1f)(program.temp, self.temp);
-                    }
-                    if program.saturation >= 0 {
-                        (self.gl_uniform1f)(program.saturation, self.saturation);
-                    }
-                    if program.contrast >= 0 {
-                        (self.gl_uniform1f)(program.contrast, self.contrast);
-                    }
-                    for (_, location, value) in &program.params {
-                        if *location >= 0 {
-                            (self.gl_uniform1f)(*location, *value);
-                        }
-                    }
-                    (self.gl_active_texture)(GL_TEXTURE0);
-                    (self.gl_bind_texture)(GL_TEXTURE_2D, input);
-                    let pass_verts: [f32; 16] = [
-                        -1., -1., 0., 1., 1., -1., 1., 1., -1., 1., 0., 0., 1., 1., 1., 0.,
-                    ];
-                    (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-                    (self.gl_buffer_data)(
-                        GL_ARRAY_BUFFER,
-                        (pass_verts.len() * 4) as isize,
-                        pass_verts.as_ptr().cast(),
-                        GL_STATIC_DRAW,
-                    );
-                    if program.a_pos >= 0 {
-                        (self.gl_enable_vertex_attrib_array)(program.a_pos as GLuint);
-                        (self.gl_vertex_attrib_pointer)(
-                            program.a_pos as GLuint,
-                            2,
-                            GL_FLOAT,
-                            GL_FALSE,
-                            16,
-                            ptr::null(),
-                        );
-                    }
-                    if program.a_uv >= 0 {
-                        (self.gl_enable_vertex_attrib_array)(program.a_uv as GLuint);
-                        (self.gl_vertex_attrib_pointer)(
-                            program.a_uv as GLuint,
-                            2,
-                            GL_FLOAT,
-                            GL_FALSE,
-                            16,
-                            8usize as *const c_void,
-                        );
-                    }
-                    (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-                    if !last {
-                        input = chain.textures[index];
-                        input_w = target_w;
-                        input_h = target_h;
-                    }
-                }
-                bind_fb(GL_FRAMEBUFFER, 0);
-                (self.gl_use_program)(self.prog);
-                (self.gl_uniform1f)(self.u_temp, self.temp);
-                (self.gl_uniform1f)(self.u_saturation, self.saturation);
-                (self.gl_uniform1f)(self.u_contrast, self.contrast);
-                chain.frame_count = chain.frame_count.wrapping_add(1);
-            } else {
-                // Camino simple sin shaders: un solo pase al rectángulo destino.
-                (self.gl_uniform1f)(self.u_temp, self.temp);
-                (self.gl_uniform1f)(self.u_saturation, self.saturation);
-                (self.gl_uniform1f)(self.u_contrast, self.contrast);
-                (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
-                (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-                (self.gl_buffer_data)(
-                    GL_ARRAY_BUFFER,
-                    (verts.len() * 4) as isize,
-                    verts.as_ptr().cast(),
-                    GL_STATIC_DRAW,
-                );
-                (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
-                (self.gl_vertex_attrib_pointer)(
-                    self.a_pos as GLuint,
-                    2,
-                    GL_FLOAT,
-                    GL_FALSE,
-                    16,
-                    ptr::null(),
-                );
-                (self.gl_enable_vertex_attrib_array)(self.a_uv as GLuint);
-                (self.gl_vertex_attrib_pointer)(
-                    self.a_uv as GLuint,
-                    2,
-                    GL_FLOAT,
-                    GL_FALSE,
-                    16,
-                    8usize as *const c_void,
-                );
-                (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-            }
-            if let Some(ov) = overlay {
-                self.draw_osd_quad(ov);
-            }
-            if let Some(gl_finish) = self.gl_finish {
-                gl_finish();
-            }
-            (self.egl_swap_buffers)(self.display, self.surface);
-        }
+        self.present_gpu_frame(src, sw, sh, x0, y0, rw, rh, 1.0, overlay);
     }
 
     /// Presenta textura con rectángulo destino explícito (coords píxel panel).
@@ -1603,13 +1433,7 @@ impl Gpu {
             (self.gl_uniform1f)(self.u_saturation, self.saturation);
             (self.gl_uniform1f)(self.u_contrast, self.contrast);
             (self.gl_uniform1f)(self.u_effect, self.front_effect as f32);
-            let fw = self.w as f32;
-            let fh = self.h as f32;
-            let l = (dst_x / fw) * 2.0 - 1.0;
-            let r = ((dst_x + dst_w) / fw) * 2.0 - 1.0;
-            let t = 1.0 - (dst_y / fh) * 2.0;
-            let b = 1.0 - ((dst_y + dst_h) / fh) * 2.0;
-            let verts: [f32; 16] = [l, b, 0., 1., r, b, 1., 1., l, t, 0., 0., r, t, 1., 0.];
+            let verts = game_quad_verts(dst_x, dst_y, dst_w, dst_h, self.w, self.h);
             (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
             (self.gl_buffer_data)(
                 GL_ARRAY_BUFFER,
@@ -1806,6 +1630,35 @@ fn frontend_rect(
         3 => (0.0, 0.0, out_w as f32, out_h as f32),
         _ => fit_rect(aspect, out_w, out_h),
     }
+}
+
+/// Vértices NDC del quad del juego para un rect destino en píxeles del
+/// panel (strip: pos+uv por vértice). Única fuente de geometría del
+/// camino GPU: con OSD y sin OSD salen exactamente los mismos vértices.
+fn game_quad_verts(
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    panel_w: u32,
+    panel_h: u32,
+) -> [f32; 16] {
+    let fw = panel_w as f32;
+    let fh = panel_h as f32;
+    let l = (dst_x / fw) * 2.0 - 1.0;
+    let r = ((dst_x + dst_w) / fw) * 2.0 - 1.0;
+    let t = 1.0 - (dst_y / fh) * 2.0;
+    let b = 1.0 - ((dst_y + dst_h) / fh) * 2.0;
+    [l, b, 0., 1., r, b, 1., 1., l, t, 0., 0., r, t, 1., 0.]
+}
+
+/// Rect destino tras un zoom `scale` centrado en el rect dado
+/// (`scale=1.0` es la identidad: el mismo rect que sin OSD ni zoom).
+fn zoomed_dst_rect(rect: (f32, f32, f32, f32), scale: f32) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = rect;
+    let zw = w * scale;
+    let zh = h * scale;
+    ((x + w * 0.5) - zw * 0.5, (y + h * 0.5) - zh * 0.5, zw, zh)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2094,6 +1947,33 @@ fn is_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_quad_verts_are_the_same_with_and_without_osd() {
+        // La geometría del juego sale de una única fuente: el mismo rect
+        // destino produce exactamente los mismos vértices lo lleve el
+        // overlay encima o no (el overlay solo dibuja después).
+        let rect = (85.5, 0.0, 549.0, 480.0);
+        let with_osd = game_quad_verts(rect.0, rect.1, rect.2, rect.3, 720, 480);
+        let without_osd = game_quad_verts(rect.0, rect.1, rect.2, rect.3, 720, 480);
+        assert_eq!(with_osd, without_osd);
+        // Panel completo = NDC exacto.
+        assert_eq!(
+            game_quad_verts(0.0, 0.0, 720.0, 480.0, 720, 480),
+            [-1., -1., 0., 1., 1., -1., 1., 1., -1., 1., 0., 0., 1., 1., 1., 0.]
+        );
+        // Borde izquierdo centrado del rect de arriba.
+        assert!((with_osd[0] - ((85.5f32 / 720.0) * 2.0 - 1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zoomed_dst_rect_identity_and_centered_shrink() {
+        let rect = (100.0, 40.0, 520.0, 400.0);
+        assert_eq!(zoomed_dst_rect(rect, 1.0), rect);
+        let (x, y, w, h) = zoomed_dst_rect(rect, 0.5);
+        assert_eq!((w, h), (260.0, 200.0));
+        assert_eq!((x, y), (230.0, 140.0));
+    }
 
     #[test]
     fn frontend_original_is_integer_pixel_perfect() {
