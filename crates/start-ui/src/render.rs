@@ -4330,6 +4330,51 @@ fn draw_game_position_counter(
 }
 
 /// Tarjeta contador (`340×44`) con frosted glass; mantiene posición, borde, flechas y texto.
+/// Flecha del contador: relleno tintado sobre su sombra paralela
+/// difuminada (dibujada antes por el llamador). Solo la flecha no
+/// seleccionada lleva contorno de 1 px en gris medio opaco (`#5A6270`)
+/// alrededor de su silueta; la seleccionada va limpia en blanco puro.
+fn draw_counter_arrow(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    icon: &start_gfx::RgbaIcon,
+    tint: Color,
+    outlined: bool,
+) {
+    let outline = Color::rgb(0x5A, 0x62, 0x70);
+    let w = icon.width as i32;
+    let h = icon.height as i32;
+    let fb_w = fb.width() as i32;
+    let fb_h = fb.height() as i32;
+    let alpha_at = |sx: i32, sy: i32| -> u8 {
+        if sx < 0 || sy < 0 || sx >= w || sy >= h {
+            return 0;
+        }
+        icon.rgba[((sy * w + sx) * 4 + 3) as usize]
+    };
+    if outlined {
+        for sy in -1..h + 1 {
+            for sx in -1..w + 1 {
+                if alpha_at(sx, sy) > 0 {
+                    continue;
+                }
+                let touches = (-1..=1).any(|dy| {
+                    (-1..=1).any(|dx| !(dx == 0 && dy == 0) && alpha_at(sx + dx, sy + dy) > 0)
+                });
+                if !touches {
+                    continue;
+                }
+                let (dx, dy) = (x + sx, y + sy);
+                if dx >= 0 && dy >= 0 && dx < fb_w && dy < fb_h {
+                    fb.pixels_mut()[(dy * fb_w + dx) as usize] = outline.0;
+                }
+            }
+        }
+    }
+    draw_rgba_icon(fb, x, y, icon, tint);
+}
+
 fn draw_game_counter_card(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -4401,12 +4446,13 @@ fn draw_game_counter_card(
         up_icon,
         0,
     );
-    draw_rgba_icon(
+    draw_counter_arrow(
         fb,
         left_cx - (up_ink.left + up_ink.right) / 2,
         arrow_y,
         up_icon,
         arrow_color_up,
+        arrow_color_up != theme::BADGE_LABEL,
     );
     draw_icon_drop_shadow(
         fb,
@@ -4415,12 +4461,13 @@ fn draw_game_counter_card(
         down_icon,
         0,
     );
-    draw_rgba_icon(
+    draw_counter_arrow(
         fb,
         right_cx - (down_ink.left + down_ink.right) / 2,
         arrow_y,
         down_icon,
         arrow_color_down,
+        arrow_color_down != theme::BADGE_LABEL,
     );
 }
 
@@ -7800,6 +7847,66 @@ mod tests {
         assert!(
             runs_without.iter().any(|(start, _)| *start == counter_top),
             "counter card top is anchored under the metadata card: {runs_without:?}"
+        );
+    }
+
+    #[test]
+    fn counter_arrows_outline_only_the_unselected_arrow() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let card = game_meta_card_rect(&layout);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        // selected=0 de 3: arriba deshabilitada (llevá contorno), abajo
+        // habilitada/seleccionada (limpia en blanco puro, sin contorno).
+        draw_game_counter_card(&mut fb, &text, card, 0, 3);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        let outline = Color::rgb(0x5A, 0x62, 0x70).0;
+        let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
+        let arrow_y = panel_y + (GAME_POSITION_COUNTER_HEIGHT - BATTERY_ICON_SIZE_PX) / 2;
+        let solid_fill = |icon: &start_gfx::RgbaIcon, icon_x: i32, want: u32| {
+            (0..icon.height as i32).any(|sy| {
+                (0..icon.width as i32).any(|sx| {
+                    icon.rgba[((sy * icon.width as i32 + sx) * 4 + 3) as usize] == 255
+                        && px(icon_x + sx, arrow_y + sy) == want
+                })
+            })
+        };
+
+        // Flecha arriba (no seleccionada): contorno #5A6270 y relleno MUTED.
+        let up = arrow_up_rgba();
+        let up_ink = rgba_alpha_ink(up);
+        let up_cx = card.x + GAME_META_CARD_PAD_X + 6;
+        let up_x = up_cx - (up_ink.left + up_ink.right) / 2;
+        assert_eq!(
+            px(
+                up_x + (up_ink.left + up_ink.right) / 2,
+                arrow_y + up_ink.top - 1
+            ),
+            outline,
+            "unselected arrow must carry the 1px medium-grey outline"
+        );
+        assert!(
+            solid_fill(up, up_x, theme::MUTED.0),
+            "unselected arrow fill stays muted"
+        );
+
+        // Flecha abajo (seleccionada): blanca pura y SIN contorno gris.
+        let down = arrow_down_rgba();
+        let down_ink = rgba_alpha_ink(down);
+        let down_cx = card.x + card.w - GAME_META_CARD_PAD_X - 7;
+        let down_x = down_cx - (down_ink.left + down_ink.right) / 2;
+        assert_ne!(
+            px(
+                down_x + (down_ink.left + down_ink.right) / 2,
+                arrow_y + down_ink.top - 1
+            ),
+            outline,
+            "selected arrow must be clean, without the grey outline"
+        );
+        assert!(
+            solid_fill(down, down_x, Color::WHITE.0),
+            "selected arrow fill stays pure white"
         );
     }
 
