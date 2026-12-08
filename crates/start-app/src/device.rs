@@ -26,6 +26,10 @@ fn boot_splash_enabled(paths: &ResolvedPaths) -> bool {
         .unwrap_or(true)
 }
 
+/// Pasos del zoom de encendido (~230 ms a 60 FPS): el mismo ritmo que la
+/// Fase A de entrada al juego y la Fase B de salida en `start-player`.
+const BOOT_ZOOM_STEPS: u8 = 14;
+
 /// Tamaño de bloque del calentamiento de page-cache: lectura secuencial
 /// con un único buffer reutilizado, sin copias grandes en RAM.
 const BOOT_WARMUP_CHUNK: usize = 64 * 1024;
@@ -242,6 +246,7 @@ pub fn run(
     // Con `boot_splash` activo el primer frame es Splash: se presenta tal
     // cual, sin fade-in ni zoom, para empalmar 1:1 con el bootlogo del
     // hardware (mismo `render_splash_base` que exporta el BMP).
+    let mut cover_arrived_during_zoom = false;
     if session.state.route == Route::Splash {
         if let Some(g) = gpu.as_mut() {
             g.present_framebuffer(
@@ -254,8 +259,10 @@ pub fn run(
             p.present_boot_handoff(&session.fb)?;
         }
     } else if let Some(g) = gpu.as_mut() {
-        // === Zoom suave de encendido: 6 frames VSync ≈100 ms (ease cúbica) ===
-        // sube textura en negro (0.94,0.0), expande 0.94→1.00, termina 1.0.
+        // === Zoom suave de encendido: 14 pasos VSync ≈230 ms (ease) ===
+        // Disparar ya la portada inicial (idempotente tras el draw de
+        // arriba): el worker la decodifica en paralelo al zoom.
+        session.update_cover_cache();
         g.present_framebuffer_zoom(
             session.fb.pixels(),
             session.fb.width(),
@@ -263,8 +270,9 @@ pub fn run(
             0.94,
             0.0,
         );
-        for step in 1..=6u8 {
-            let t = ease((step as f32) / 6.0);
+        for step in 1..=BOOT_ZOOM_STEPS {
+            cover_arrived_during_zoom |= session.cover_cache.poll();
+            let t = ease(step as f32 / BOOT_ZOOM_STEPS as f32);
             let scale = 0.94 + 0.06 * t;
             g.present_framebuffer_zoom(
                 session.fb.pixels(),
@@ -283,6 +291,12 @@ pub fn run(
     } else if let Some(p) = presenter.as_mut() {
         // fallback `present_boot_handoff` solo si `gpu.is_none()`.
         p.present_boot_handoff(&session.fb)?;
+    }
+    if cover_arrived_during_zoom {
+        // La portada llegó durante el zoom: repintar ya con ella (el
+        // frame del zoom llevaba el fb dibujado antes de su llegada).
+        session.draw(Instant::now());
+        present(&mut gpu, &mut presenter, &session.fb)?;
     }
     session.state.dirty = false;
     log::info!("first frame presented directly over the bootlogo");
@@ -676,6 +690,11 @@ pub fn run_install_device(zip: &Path) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_zoom_steps_match_player_transition_rhythm() {
+        assert_eq!(BOOT_ZOOM_STEPS, 14);
+    }
 
     #[test]
     fn warm_file_reads_sequentially_and_honors_cancel() {

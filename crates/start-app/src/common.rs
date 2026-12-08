@@ -461,7 +461,7 @@ impl Session {
         )
     }
 
-    fn update_cover_cache(&mut self) {
+    pub(crate) fn update_cover_cache(&mut self) {
         // Nunca bloquear el frame: incorporar lo que el trabajador ya tenga
         // listo, aunque la selección no haya cambiado desde el frame anterior.
         self.cover_cache.poll();

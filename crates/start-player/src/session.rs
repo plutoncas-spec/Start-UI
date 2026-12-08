@@ -670,6 +670,14 @@ impl Ui {
     }
 }
 
+/// Pasos de la Fase A de entrada (UI a negro): ~230 ms a 60 FPS, el mismo
+/// ritmo que el arranque de Start-UI y la Fase B de salida.
+const ENTRY_UI_EXIT_STEPS: u8 = 14;
+/// Pasos del fundido del juego (Fase B de entrada / Fase A de salida): ~100 ms.
+const GAME_FADE_STEPS: u8 = 6;
+/// Pasos de la Fase B de salida (UI desde negro): iguala entrada y arranque.
+const UI_RETURN_STEPS: u8 = 14;
+
 /// Ejecuta un juego hasta `Quit` o cierre del dispositivo de entrada.
 ///
 /// Recibe `presenter` e `input` prestados para devolver el control a
@@ -684,15 +692,15 @@ pub fn run(
 ) -> PlayerResult<()> {
     let t_boot = Instant::now();
     // === Fase A inmediata (respuesta al pulsar A en 0 ms) ===
-    // La UI se recoge y oscurece en 4 pasos `cubic_out` ANTES de abrir el
+    // La UI se recoge y oscurece en 14 pasos `cubic_out` (~230 ms) ANTES de abrir el
     // core o cargar nada: la interfaz responde al instante y nunca parece
     // congelada durante la carga (en PS1, core+ROM+estado ≈ 1 s). La
     // pantalla queda en negro (brillo 0) mientras la carga síncrona corre
     // oculta tras ella; la Fase B llega al tener el primer frame real.
     if let Some(g) = gpu.as_mut() {
         if let Some(ui_fb) = ui_frame.as_ref() {
-            for step in 1..=4u8 {
-                let t = crate::transition::cubic_out((step as f32) / 4.0);
+            for step in 1..=ENTRY_UI_EXIT_STEPS {
+                let t = crate::transition::cubic_out(step as f32 / ENTRY_UI_EXIT_STEPS as f32);
                 g.present_framebuffer_zoom(
                     ui_fb.pixels(),
                     ui_fb.width(),
@@ -965,13 +973,13 @@ pub fn run(
         // === Entrada, Fase B (el juego entra) ===
         // La Fase A (salida de la UI) ya ocurrió al inicio de `run()`,
         // antes de la carga oculta; aquí solo se expande el primer frame
-        // real, 4 pasos con `cubic_out` (ease-out) desde negro.
+        // real, 6 pasos con `cubic_out` (ease-out) desde negro.
         if has_frame {
             // Fase B: subir textura del juego a GPU en negro (scale 0.92)
-            // y expandirse desde el centro 0.92 -> 1.00, 4 frames.
+            // y expandirse desde el centro 0.92 -> 1.00, 6 frames.
             g.present_with_active_shader_zoom(pixels, fw, fh, aspect, 0.92, 0.0);
-            for step in 1..=4u8 {
-                let t = crate::transition::cubic_out((step as f32) / 4.0);
+            for step in 1..=GAME_FADE_STEPS {
+                let t = crate::transition::cubic_out(step as f32 / GAME_FADE_STEPS as f32);
                 let scale = 0.92 + 0.08 * t;
                 let brightness = t;
                 g.present_with_active_shader_zoom(pixels, fw, fh, aspect, scale, brightness);
@@ -2017,11 +2025,11 @@ pub fn run(
     // Si el atajo Save & Quit ya guardó con éxito, aquí no se serializa ni
     // se escribe por segunda vez (antes: doble escritura de ~4.6 MB en PS1).
     if let Some(g) = gpu.as_mut() {
-        // Fase A (juego o menú in-game recogiéndose hacia el centro 1.00 -> 0.92, 4 frames `cubic_out`).
+        // Fase A (juego o menú in-game recogiéndose hacia el centro 1.00 -> 0.92, 6 frames `cubic_out`).
         if ui.menu {
             // Menú in-game activo: zoom-in + fade sobre `game_frame` CPU.
-            for step in 1..=4u8 {
-                let t = crate::transition::cubic_out((step as f32) / 4.0);
+            for step in 1..=GAME_FADE_STEPS {
+                let t = crate::transition::cubic_out(step as f32 / GAME_FADE_STEPS as f32);
                 let scale = 1.0 - 0.08 * t;
                 let brightness = 1.0 - t;
                 g.present_framebuffer_zoom(
@@ -2037,8 +2045,8 @@ pub fn run(
             let (last_px, lfw, lfh) = RetroCore::video(&core);
             let laspect = RetroCore::geometry(&core).aspect_ratio;
             if !last_px.is_empty() {
-                for step in 1..=4u8 {
-                    let t = crate::transition::cubic_out((step as f32) / 4.0);
+                for step in 1..=GAME_FADE_STEPS {
+                    let t = crate::transition::cubic_out(step as f32 / GAME_FADE_STEPS as f32);
                     let scale = 1.0 - 0.08 * t;
                     let brightness = 1.0 - t;
                     g.present_with_active_shader_zoom(
@@ -2079,10 +2087,10 @@ pub fn run(
     }
 
     if let Some(g) = gpu.as_mut() {
-        // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 4 frames `cubic_out`; último frame 1.0).
+        // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 14 frames `cubic_out`; último frame 1.0).
         if let Some(to_ui) = ui_frame.as_ref() {
-            for step in 1..=4u8 {
-                let t = crate::transition::cubic_out((step as f32) / 4.0);
+            for step in 1..=UI_RETURN_STEPS {
+                let t = crate::transition::cubic_out(step as f32 / UI_RETURN_STEPS as f32);
                 let scale = 1.06 - 0.06 * t;
                 let brightness = t;
                 g.present_framebuffer_zoom(
@@ -3146,6 +3154,16 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
 mod tests {
     use super::*;
     use start_core::hold_reached;
+
+    #[test]
+    fn transition_step_counts_give_uniform_rhythm() {
+        // Arranque y Fase B de salida comparten 14 pasos (~230 ms);
+        // los fundidos del juego (entrada B / salida A), 6 (~100 ms).
+        assert_eq!(ENTRY_UI_EXIT_STEPS, 14);
+        assert_eq!(GAME_FADE_STEPS, 6);
+        assert_eq!(UI_RETURN_STEPS, 14);
+        assert_eq!(UI_RETURN_STEPS, ENTRY_UI_EXIT_STEPS);
+    }
 
     #[test]
     fn exit_save_runs_once_when_save_and_quit_already_saved() {
