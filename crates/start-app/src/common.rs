@@ -946,6 +946,14 @@ impl Session {
     }
 
     fn dispatch_press(&mut self, button: Button, now: Instant) -> Outcome {
+        // Start es no-op reservado en toda la UI: nunca abre ni alterna el
+        // menú principal (eso es exclusivo del botón Menu, atendido en
+        // `handle_input` al soltar) ni actúa en ninguna otra vista. Las
+        // combinaciones in-game con Start viven en `start-player` y no
+        // pasan por aquí.
+        if button == Button::Start {
+            return Outcome::None;
+        }
         // Raíces del carrusel: B no hace nada; el cambio se hace con L1/R1.
         if button == Button::B
             && matches!(
@@ -3177,6 +3185,35 @@ mod tests {
                 .color_temperature,
             55
         );
+    }
+
+    #[test]
+    fn start_button_never_opens_the_menu_but_menu_toggles_it() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        let home = session.state.route;
+
+        // Start no abre el menú (reservado, no-op en toda la UI).
+        assert!(matches!(
+            session.dispatch_press(Button::Start, now),
+            Outcome::None
+        ));
+        assert_eq!(session.state.route, home);
+        assert!(session.state.nav_stack.is_empty());
+
+        // Menu al soltar abre el menú...
+        session.input.push((Button::Menu, true));
+        session.handle_input(now);
+        session.input.push((Button::Menu, false));
+        session.handle_input(now);
+        assert_eq!(session.state.route, Route::Menu);
+
+        // ...y Menu al soltar dentro del menú lo cierra (como B).
+        session.input.push((Button::Menu, true));
+        session.handle_input(now);
+        session.input.push((Button::Menu, false));
+        session.handle_input(now);
+        assert_eq!(session.state.route, home);
     }
 
     #[test]

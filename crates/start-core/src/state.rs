@@ -42,7 +42,7 @@ pub const SPLASH_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 #[serde(rename_all = "lowercase")]
 pub enum Route {
     /// Pantalla inicial de bienvenida; sólo se entra al arrancar en frío con
-    /// `boot_splash` activo y se sale con A/START tras el fundido a negro.
+    /// `boot_splash` activo y se sale con A tras el fundido a negro.
     Splash,
     #[default]
     Systems,
@@ -1120,7 +1120,8 @@ impl AppState {
         self.route == Route::Systems
     }
 
-    /// M puede abrirse solo en Systems, Games, AllGames y RecentGames.
+    /// El menú principal se abre solo con Menu (Start es no-op reservado
+    /// en toda la UI) en Systems, Games, AllGames, Favorites y RecentGames.
     pub fn can_open_menu(&self) -> bool {
         matches!(
             self.route,
@@ -1775,11 +1776,12 @@ impl AppState {
         }
     }
 
-    /// `Splash`: A/START inicia el fundido a negro de 150 ms; la ruta destino
-    /// se aplica en `tick` al completarlo. El resto de botones no hace nada.
+    /// `Splash`: A inicia el fundido a negro de 150 ms; la ruta destino
+    /// se aplica en `tick` al completarlo. El resto de botones no hace
+    /// nada (Start incluido: es no-op reservado en toda la UI).
     fn handle_splash(&mut self, action: Action, now: Instant) -> Effect {
         match action {
-            Action::Confirm | Action::Start => {
+            Action::Confirm => {
                 if self.splash_fade_started_at.is_none() {
                     self.splash_fade_started_at = Some(now);
                     self.dirty = true;
@@ -1813,9 +1815,10 @@ impl AppState {
                 MENU_POWER_OFF => Effect::PowerOff,
                 _ => Effect::None,
             },
-            Action::Back => Effect::Back,
-            // M no hace nada dentro del menú.
-            Action::Menu | Action::Start => Effect::None,
+            // B o Menu cierran el menú volviendo a la pantalla de origen.
+            Action::Back | Action::Menu => Effect::Back,
+            // Start es no-op reservado en toda la UI.
+            Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -1846,13 +1849,16 @@ impl AppState {
                 }
                 Effect::Route(Route::Games)
             }
-            Action::Menu | Action::Start => {
+            Action::Menu => {
                 if self.can_open_menu() {
                     Effect::Route(Route::Menu)
                 } else {
                     Effect::None
                 }
             }
+            // Start es no-op reservado en toda la UI: nunca abre ni
+            // alterna el menú principal (eso es exclusivo de Menu).
+            Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -1885,13 +1891,16 @@ impl AppState {
                 }
             }
             Action::Back => Effect::Back,
-            Action::Menu | Action::Start => {
+            Action::Menu => {
                 if self.can_open_menu() {
                     Effect::Route(Route::Menu)
                 } else {
                     Effect::None
                 }
             }
+            // Start es no-op reservado en toda la UI: nunca abre ni
+            // alterna el menú principal (eso es exclusivo de Menu).
+            Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -1924,13 +1933,16 @@ impl AppState {
                 }
             }
             Action::Back => Effect::Back,
-            Action::Menu | Action::Start => {
+            Action::Menu => {
                 if self.can_open_menu() {
                     Effect::Route(Route::Menu)
                 } else {
                     Effect::None
                 }
             }
+            // Start es no-op reservado en toda la UI: nunca abre ni
+            // alterna el menú principal (eso es exclusivo de Menu).
+            Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -1963,13 +1975,16 @@ impl AppState {
                 }
             }
             Action::Back => Effect::Back,
-            Action::Menu | Action::Start => {
+            Action::Menu => {
                 if self.can_open_menu() {
                     Effect::Route(Route::Menu)
                 } else {
                     Effect::None
                 }
             }
+            // Start es no-op reservado en toda la UI: nunca abre ni
+            // alterna el menú principal (eso es exclusivo de Menu).
+            Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -2002,13 +2017,16 @@ impl AppState {
                 }
             }
             Action::Back => Effect::Back,
-            Action::Menu | Action::Start => {
+            Action::Menu => {
                 if self.can_open_menu() {
                     Effect::Route(Route::Menu)
                 } else {
                     Effect::None
                 }
             }
+            // Start es no-op reservado en toda la UI: nunca abre ni
+            // alterna el menú principal (eso es exclusivo de Menu).
+            Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -2779,16 +2797,57 @@ mod tests {
     }
 
     #[test]
-    fn start_opens_menu_on_systems_screen() {
+    fn start_is_a_no_op_and_only_menu_opens_and_closes_the_menu() {
         let catalog = catalog();
         let now = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
+
+        // Start ya no abre el menú en Systems...
+        assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
+        assert_eq!(state.route, Route::Systems);
+        assert!(state.nav_stack.is_empty());
+
+        // ...ni actúa en ninguna otra vista de la UI.
+        for route in [
+            Route::Splash,
+            Route::Menu,
+            Route::Settings,
+            Route::Systems,
+            Route::Games,
+            Route::AllGames,
+            Route::Favorites,
+            Route::RecentGames,
+            Route::Customize,
+            Route::Wifi,
+            Route::Bluetooth,
+            Route::WifiPassword,
+            Route::WifiInfo,
+            Route::About,
+            Route::Help,
+            Route::Clock,
+        ] {
+            state.route = route;
+            assert_eq!(
+                state.handle(Action::Start, &catalog, now),
+                Effect::None,
+                "{route:?}"
+            );
+            assert_eq!(state.route, route, "{route:?}");
+        }
+        assert!(state.splash_fade_started_at.is_none());
+
+        // Solo el botón Menu abre el menú...
+        state.route = Route::Systems;
+        state.nav_stack.clear();
         assert_eq!(
-            state.handle(Action::Start, &catalog, now),
+            state.handle(Action::Menu, &catalog, now),
             Effect::Route(Route::Menu)
         );
         assert_eq!(state.route, Route::Menu);
         assert_eq!(state.nav_stack.last().unwrap().route, Route::Systems);
+        // ...y Menu (como B) lo cierra volviendo a la pantalla de origen.
+        assert_eq!(state.handle(Action::Menu, &catalog, now), Effect::Back);
+        assert_eq!(state.route, Route::Systems);
     }
 
     #[test]
