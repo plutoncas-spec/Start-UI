@@ -6448,19 +6448,61 @@ fn draw_all_games_screen(
 /// (radio 14) deja 22 px de aire por lado alrededor del icono a 2× (48 px).
 const MENU_CARD_SIZE_PX: i32 = 92;
 /// Tinte de los iconos de tarjetas no seleccionadas: gris perla claro
-/// `#AEB4BE` opaco sobre su sombra difuminada (la seleccionada va en
-/// blanco puro `#FFFFFF`, alfa 255).
-const MENU_ICON_INACTIVE_TINT: Color = Color::rgb(0xAE, 0xB4, 0xBE);
+/// `#B8BEC8` con alfa 235 sobre su sombra difuminada (la seleccionada
+/// va en blanco puro `#FFFFFF`, alfa 255).
+const MENU_ICON_INACTIVE_TINT: Color = Color::rgb(0xB8, 0xBE, 0xC8);
+const MENU_ICON_INACTIVE_ALPHA: u8 = 235;
 
-/// Contorno de 1 px en blanco puro totalmente opaco alrededor de la
-/// tarjeta seleccionada: banda exterior de la SDF del rectángulo
-/// redondeado (`-1 <= sdf < 0`), sin alterar el relleno cristalino.
+/// Como `draw_rgba_icon` pero escalando el alfa del icono por
+/// `alpha_scale` (255 = opaco): tinte translúcido sobre el fondo ya
+/// dibujado (p. ej. el vidrio de las tarjetas del menú).
+fn draw_rgba_icon_with_alpha(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    icon: &start_gfx::RgbaIcon,
+    tint: Color,
+    alpha_scale: u8,
+) {
+    let fb_w = fb.width() as i32;
+    let fb_h = fb.height() as i32;
+    for sy in 0..icon.height as i32 {
+        for sx in 0..icon.width as i32 {
+            let idx = ((sy * icon.width as i32 + sx) * 4 + 3) as usize;
+            let src_a = icon.rgba[idx] as u32;
+            if src_a == 0 {
+                continue;
+            }
+            let a = (src_a * alpha_scale as u32 + 127) / 255;
+            if a == 0 {
+                continue;
+            }
+            let (dx, dy) = (x + sx, y + sy);
+            if dx < 0 || dy < 0 || dx >= fb_w || dy >= fb_h {
+                continue;
+            }
+            let dst = Color(fb.pixels()[(dy * fb_w + dx) as usize]);
+            let blend = |src: u8, dst_c: u8| -> u8 {
+                ((u32::from(src) * a + u32::from(dst_c) * (255 - a) + 127) / 255) as u8
+            };
+            let r = blend(tint.r(), dst.r());
+            let g = blend(tint.g(), dst.g());
+            let b = blend(tint.b(), dst.b());
+            fb.pixels_mut()[(dy * fb_w + dx) as usize] = Color::rgb(r, g, b).0;
+        }
+    }
+}
+
+/// Marco completo de 3 px en blanco puro totalmente opaco alrededor de
+/// la tarjeta seleccionada: banda exterior de la SDF del rectángulo
+/// redondeado (`-3 <= sdf < 0`, tres anillos concéntricos), sin alterar
+/// el relleno cristalino del interior.
 fn draw_selected_card_border(fb: &mut Framebuffer, card: Rect) {
     let fb_w = fb.width() as i32;
     for y in card.y..card.bottom() {
         for x in card.x..card.right() {
             let sdf = rounded_rect_sdf(x, y, card, CARD_CORNER_RADIUS_PX);
-            if sdf < 0.0 && sdf >= -1.0 {
+            if sdf < 0.0 && sdf >= -3.0 {
                 fb.pixels_mut()[(y * fb_w + x) as usize] = Color::WHITE.0;
             }
         }
@@ -6522,7 +6564,14 @@ fn draw_menu_screen(
         if selected {
             draw_rgba_icon(fb, icon_x, icon_y, icon, theme::SELECTED);
         } else {
-            draw_rgba_icon(fb, icon_x, icon_y, icon, MENU_ICON_INACTIVE_TINT);
+            draw_rgba_icon_with_alpha(
+                fb,
+                icon_x,
+                icon_y,
+                icon,
+                MENU_ICON_INACTIVE_TINT,
+                MENU_ICON_INACTIVE_ALPHA,
+            );
         }
     }
 
@@ -10582,11 +10631,19 @@ mod tests {
                 let has_ink =
                     (x..x + 48).any(|sx| (y..y + 48).any(|sy| px(sx, sy) == theme::SELECTED.0));
                 assert!(has_ink, "cell {index} must be a 2x 48x48 pure-white icon");
-                // Contorno blanco puro opaco de 1 px en borde sup/inf.
-                assert_eq!(
-                    px(card_x + 46, card_y),
+                // Marco blanco puro opaco de 3 px en borde sup/inf: las
+                // tres primeras filas son blancas y la cuarta ya es vidrio.
+                for dy in 0..3 {
+                    assert_eq!(
+                        px(card_x + 46, card_y + dy),
+                        Color::WHITE.0,
+                        "selected top border row {dy}"
+                    );
+                }
+                assert_ne!(
+                    px(card_x + 46, card_y + 3),
                     Color::WHITE.0,
-                    "selected top border"
+                    "selected border is exactly 3 px thick"
                 );
                 assert_eq!(
                     px(card_x + 46, card_y + MENU_CARD_SIZE_PX - 1),
@@ -10594,13 +10651,18 @@ mod tests {
                     "selected bottom border"
                 );
             } else {
-                // Gris perla #AEB4BE opaco sobre la tarjeta y su sombra.
-                let has_ink = (x..x + 48)
-                    .any(|sx| (y..y + 48).any(|sy| px(sx, sy) == Color::rgb(0xAE, 0xB4, 0xBE).0));
-                assert!(
-                    has_ink,
-                    "cell {index} must be a 2x 48x48 pearl-grey opaque icon"
-                );
+                // Gris perla #B8BEC8@235 sobre la tarjeta y su sombra:
+                // píxeles azul-grisáceos claros (b > r), nunca blanco puro.
+                let has_ink = (x..x + 48).any(|sx| {
+                    (y..y + 48).any(|sy| {
+                        let c = Color(px(sx, sy));
+                        (140..=185).contains(&c.r())
+                            && (150..=195).contains(&c.g())
+                            && (160..=205).contains(&c.b())
+                            && c.b() > c.r()
+                    })
+                });
+                assert!(has_ink, "cell {index} must be a 2x 48x48 pearl-grey icon");
             }
             assert_ne!(
                 px(card_x + MENU_CARD_SIZE_PX / 2, card_y + 10),
