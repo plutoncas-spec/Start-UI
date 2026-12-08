@@ -342,6 +342,7 @@ impl ApplicationHandler for App {
         let redraw = !self.session.suspended
             && (self.session.state.dirty
                 || self.session.route_transition_pending()
+                || self.session.selection_transition_pending()
                 || self.session.config.ui.always_redraw
                 || osd_active);
         if redraw {
@@ -365,6 +366,10 @@ impl ApplicationHandler for App {
         // El fundido entre rutas debe presentar su frame final limpio
         // justo al cumplirse los 160 ms, sin esperar al timeout.
         if let Some(deadline) = self.session.route_transition_deadline(now) {
+            next = next.min(deadline);
+        }
+        // Igual con el fundido al cambiar de juego seleccionado.
+        if let Some(deadline) = self.session.selection_transition_deadline(now) {
             next = next.min(deadline);
         }
         // Splash: despertar en el próximo borde de parpadeo (500 ms) o al

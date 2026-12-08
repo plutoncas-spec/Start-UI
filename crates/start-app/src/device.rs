@@ -348,14 +348,17 @@ pub fn run(
             Outcome::None => {}
         }
 
-        // Navegación entre rutas: fundido suave de 160 ms compuesto en
-        // `Session::draw` (contenido siempre; título/pie solo si cambian;
-        // fondo y barra de estado, fijos). Se repinta mientras dura.
+        // Navegación entre rutas y cambio de juego: fundidos suaves de
+        // 160 ms compuestos en `Session::draw` (contenido siempre; título,
+        // pie, portada y metadatos solo si cambian; fondo, barra de
+        // estado y vidrio de las tarjetas, fijos). Se repinta mientras
+        // dura cualquiera de los dos.
         // El BaseOS puede repintar el bootlogo tarde durante el arranque.
         // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
         if !session.suspended
             && (session.state.dirty
                 || session.route_transition_pending()
+                || session.selection_transition_pending()
                 || session.config.ui.always_redraw
                 || now < boot_settled_until
                 || session.state.osd.visible(now).is_some())
@@ -366,9 +369,12 @@ pub fn run(
         }
 
         // Con portadas pendientes se sondea el trabajador cada 4 ms para
-        // presentarlas en cuanto llegan; durante un fundido entre rutas
-        // también se repinta a ese ritmo; sin nada pendiente se ahorra CPU.
-        let sleep_ms = if session.cover_cache.has_pending() || session.route_transition_active(now)
+        // presentarlas en cuanto llegan; durante un fundido (de ruta o de
+        // selección de juego) también se repinta a ese ritmo; sin nada
+        // pendiente se ahorra CPU.
+        let sleep_ms = if session.cover_cache.has_pending()
+            || session.route_transition_active(now)
+            || session.selection_transition_active(now)
         {
             4
         } else {
