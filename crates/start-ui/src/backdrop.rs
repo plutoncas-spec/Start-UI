@@ -496,10 +496,15 @@ fn lock_cover_queue(shared: &SharedCoverQueue) -> MutexGuard<'_, CoverWorkQueue>
 ///
 /// La lectura de disco, la decodificación, el reescalado a `300×300` y la
 /// aplicación de `cover_mask.png` ocurren en un hilo trabajador; el hilo
-/// principal nunca se bloquea esperándolas. Mientras una portada no ha
-/// llegado, [`CoverCache::image`] devuelve `None` y la vista dibuja
-/// fondo/sombra sin la carátula. Llamar a [`CoverCache::poll`] una vez por
-/// frame incorpora los resultados ya listos del trabajador.
+/// principal nunca se bloquea esperándolas. La clave de caché es la ruta
+/// real de la ROM (`CoverKey::Rom`), independiente de la pantalla: un
+/// `RAM_HIT` se sirve síncrono en la misma llamada a `select_key`, sin
+/// esperar a un segundo `poll()`. Mientras la portada de la selección
+/// actual sigue en curso (sin entrada aún), [`CoverCache::image`] mantiene
+/// visible la última portada mostrada (hold-last-cover) para no parpadear
+/// al placeholder vacío; solo un miss confirmado (entrada negativa) o la
+/// ausencia de una selección previa devuelven `None`. Llamar a
+/// [`CoverCache::poll`] una vez por frame incorpora los resultados.
 ///
 /// La cola separa prioridad (selección actual) de prefetch (vecinas, FIFO
 /// a baja prioridad) y lleva una generación por selección: al cambiar de
@@ -515,6 +520,10 @@ fn lock_cover_queue(shared: &SharedCoverQueue) -> MutexGuard<'_, CoverWorkQueue>
 /// reemplazadas sin reiniciar.
 pub struct CoverCache {
     current: Option<CoverKey>,
+    /// Última portada efectivamente mostrada (copia retenida): se sirve
+    /// mientras la selección actual no tiene entrada todavía (en curso),
+    /// y se descarta en cuanto la selección actual confirma miss.
+    held_cover: Option<CoverImage>,
     /// Más reciente primero; incluye ausencias (`None`) estables hasta que
     /// el `mtime` de su `.media/` las invalide.
     entries: Vec<(CoverKey, Option<CoverImage>)>,
@@ -554,6 +563,7 @@ impl CoverCache {
     pub fn none() -> Self {
         Self {
             current: None,
+            held_cover: None,
             entries: Vec::new(),
             pending: HashSet::new(),
             generation: 0,
@@ -575,12 +585,18 @@ impl CoverCache {
         self
     }
 
+    /// Portada a dibujar ahora: la de la selección actual si ya llegó
+    /// (RAM hit síncrono, también al cambiar de pantalla porque la clave
+    /// es la ruta de la ROM); si aún está en curso (sin entrada), la
+    /// última mostrada —sin parpadeo al placeholder—; `None` solo con
+    /// miss confirmado de la selección actual o sin selección retenida.
     pub fn image(&self) -> Option<&CoverImage> {
         let current = self.current.as_ref()?;
-        self.entries
-            .iter()
-            .find(|(key, _)| key == current)
-            .and_then(|(_, image)| image.as_ref())
+        match self.entries.iter().find(|(key, _)| key == current) {
+            Some((_, Some(image))) => Some(image),
+            Some((_, None)) => None,
+            None => self.held_cover.as_ref(),
+        }
     }
 
     pub fn clear(&mut self) {
@@ -608,6 +624,17 @@ impl CoverCache {
             self.pending.remove(&key);
             let is_current = self.current.as_ref() == Some(&key);
             let has_image = image.is_some();
+            if is_current {
+                // Hold-last-cover: la selección actual acaba de mostrarse
+                // (se retiene como respaldo de la siguiente en curso) o
+                // acaba de confirmar miss (se descarta lo retenido y se
+                // muestra el placeholder al instante).
+                if has_image {
+                    self.held_cover = image.clone();
+                } else {
+                    self.held_cover = None;
+                }
+            }
             self.insert(key, image);
             if is_current && has_image {
                 self.current_telemetry = telemetry;
@@ -698,6 +725,10 @@ impl CoverCache {
                     .map(|image| (image.width, image.height))
                     .unwrap_or((0, 0));
                 self.touch(&key);
+                // RAM hit síncrono (clave = ruta ROM, da igual la pantalla
+                // de origen): queda retenida como última mostrada en esta
+                // misma llamada, sin esperar a otro `poll()`.
+                self.held_cover = self.entries[pos].1.clone();
                 let mut telemetry = CoverTelemetry::blank(cover_key_name(&key), Instant::now());
                 telemetry.source = "RAM_HIT";
                 telemetry.orig_w = w;
@@ -708,7 +739,10 @@ impl CoverCache {
             Some(_) => {
                 // Ausencia cacheada: estable mientras el `mtime` de su
                 // `.media/` no cambie (`invalidate_changed_media_dirs` la
-                // purga en ese caso). No se borra ni se reintenta.
+                // purga en ese caso). No se borra ni se reintenta, y `image`
+                // devuelve `None` al instante: se descarta lo retenido
+                // para no seguir mostrando la portada del juego anterior.
+                self.held_cover = None;
             }
             None => {
                 self.request_one(key, true);
@@ -2300,17 +2334,97 @@ mod tests {
 
         cache.invalidate_changed_media_dirs(std::slice::from_ref(&rom));
         assert!(
-            cache.image().is_none(),
-            "changed media dir must invalidate the cached cover"
+            cache
+                .entries
+                .iter()
+                .all(|(key, _)| key != &CoverKey::Rom(rom.clone())),
+            "changed media dir must purge the cached entry"
+        );
+        // Hold-last-cover: la entrada purgada aún no tiene reemplazo en
+        // curso, así que la portada anterior sigue visible (sin flash
+        // vacío) hasta que llegue la nueva.
+        assert!(
+            cache.image().is_some(),
+            "held cover stays visible while the replacement loads"
         );
 
         cache.ensure_rom(Some(&rom));
-        poll_until(&mut cache, |cache| cache.image().is_some());
+        poll_until(&mut cache, |cache| {
+            cache
+                .image()
+                .is_some_and(|image| center_rgba(image) == [0, 200, 0, 255])
+        });
         assert_eq!(
             center_rgba(cache.image().unwrap()),
             [0, 200, 0, 255],
             "replaced cover must be reloaded and re-masked"
         );
+    }
+
+    #[test]
+    fn cover_ram_hit_is_synchronous_without_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms: Vec<PathBuf> = ["game0", "game1"]
+            .into_iter()
+            .map(|stem| temp_rom_with_cover(dir.path(), stem))
+            .collect();
+
+        let mut cache = CoverCache::none();
+        cache.ensure_rom(Some(&roms[0]));
+        poll_until(&mut cache, |cache| cache.image().is_some());
+        cache.ensure_rom(Some(&roms[1]));
+        poll_until(&mut cache, |cache| cache.image().is_some());
+
+        // Volver al primero (misma clave por ruta de ROM, otra "pantalla"):
+        // RAM_HIT síncrono en esta misma llamada, sin `poll()` posterior.
+        cache.ensure_rom(Some(&roms[0]));
+        assert_eq!(cache.current, Some(CoverKey::Rom(roms[0].clone())));
+        assert!(
+            cache.image().is_some(),
+            "RAM hit must show in the same frame, with no empty frame"
+        );
+    }
+
+    #[test]
+    fn cover_holds_last_shown_while_in_flight_but_not_on_confirmed_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_cover = temp_rom_with_cover(dir.path(), "game0");
+        let pending = temp_rom_with_cover(dir.path(), "game2");
+        // game1 sin portada: ROM en su carpeta con `.media/` vacía.
+        let bare_dir = dir.path().join("game1");
+        fs::create_dir_all(bare_dir.join(".media")).unwrap();
+        let without_cover = bare_dir.join("game1.rom");
+
+        let mut cache = CoverCache::none();
+        cache.ensure_rom(Some(&with_cover));
+        poll_until(&mut cache, |cache| cache.image().is_some());
+
+        // Pendiente de decodificar (sin entrada aún): se mantiene la
+        // última portada mostrada, sin parpadeo al placeholder vacío.
+        cache.ensure_rom(Some(&pending));
+        assert_eq!(cache.current, Some(CoverKey::Rom(pending.clone())));
+        assert!(
+            cache.image().is_some(),
+            "in-flight cover must hold the last shown cover"
+        );
+
+        // Miss confirmado (entrada negativa): placeholder inmediato y lo
+        // retenido se descarta (no resucita la portada anterior).
+        cache.ensure_rom(Some(&without_cover));
+        poll_until(&mut cache, |cache| {
+            cache
+                .entries
+                .iter()
+                .any(|(key, image)| key == &CoverKey::Rom(without_cover.clone()) && image.is_none())
+        });
+        assert!(
+            cache.image().is_none(),
+            "confirmed miss must show the placeholder at once"
+        );
+
+        // La primera sigue en RAM y se sirve síncrona al volver a ella.
+        cache.ensure_rom(Some(&with_cover));
+        assert!(cache.image().is_some());
     }
 
     #[test]

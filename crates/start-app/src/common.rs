@@ -2742,6 +2742,85 @@ mod tests {
     }
 
     #[test]
+    fn route_change_to_games_shows_cached_cover_in_first_frame() {
+        let (_dir, mut session) = session();
+        let rom_dir = _dir.path().join("Roms/GBA");
+        std::fs::create_dir_all(rom_dir.join(".media")).unwrap();
+        let png = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/pixel icons/save.png"
+        ))
+        .expect("fixture PNG");
+        let mut rom_paths = Vec::new();
+        for stem in ["game0", "game1"] {
+            std::fs::write(rom_dir.join(format!("{stem}.gba")), b"rom").unwrap();
+            std::fs::write(rom_dir.join(".media").join(format!("{stem}.png")), &png).unwrap();
+            rom_paths.push(rom_dir.join(format!("{stem}.gba")));
+        }
+        session.catalog.systems.push(start_core::System {
+            name: "Game Boy Advance".into(),
+            tag: "GBA".into(),
+            dir: std::path::PathBuf::from("gba"),
+            games: rom_paths
+                .iter()
+                .zip(["Alpha", "Beta"])
+                .map(|(path, name)| start_core::Game {
+                    name: name.into(),
+                    path: path.clone(),
+                })
+                .collect(),
+        });
+        session.state.route = Route::Games;
+        session.state.system_sel = 0;
+        session.state.game_sel = 0;
+
+        // Esperar a que la portada del primer juego llegue a la caché RAM.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.cover_cache.image().is_none() && Instant::now() < deadline {
+            session.draw(Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(session.cover_cache.image().is_some(), "cover must load");
+
+        // Games -> AllGames con el mismo juego: hit síncrono por ruta de
+        // ROM, sin ningún fotograma con la portada vacía.
+        session.state.route = Route::AllGames;
+        session.state.allgame_sel = 0;
+        session.draw(Instant::now());
+        assert!(
+            session.cover_cache.image().is_some(),
+            "AllGames first frame must show the cached cover"
+        );
+
+        // Games -> Favorites con el mismo juego: igual.
+        session.state.favorite_games = vec![RecentGame {
+            system_tag: "GBA".into(),
+            rom_path: rom_paths[0].clone(),
+            name: "Alpha".into(),
+            play_seconds: 0,
+            core: None,
+        }];
+        session.state.route = Route::Favorites;
+        session.state.favorite_sel = 0;
+        session.draw(Instant::now());
+        assert!(
+            session.cover_cache.image().is_some(),
+            "Favorites first frame must show the cached cover"
+        );
+
+        // Al cambiar de juego dentro de la lista tampoco hay fotograma
+        // vacío: la portada anterior se retiene mientras la nueva está
+        // en curso, o la nueva ya está decodificada.
+        session.state.route = Route::Games;
+        session.state.game_sel = 1;
+        session.draw(Instant::now());
+        assert!(
+            session.cover_cache.image().is_some(),
+            "game change must not flash an empty cover"
+        );
+    }
+
+    #[test]
     fn power_hold_opens_the_screen_after_1500ms() {
         assert_eq!(POWER_HOLD, Duration::from_millis(1500));
         let (_dir, mut session) = session();
