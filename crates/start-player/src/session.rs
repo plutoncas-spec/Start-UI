@@ -36,12 +36,10 @@ pub fn write_auto_resume(sdcard: &std::path::Path, system: &str, rom: &std::path
         system,
         rom.to_string_lossy()
     );
+    // `atomic_write` ya sincroniza el propio archivo y su directorio:
+    // ningún `libc::sync()` global que vacíe toda la tarjeta aquí.
     if let Err(e) = crate::persist::atomic_write(&path, body.as_bytes()) {
         eprintln!("start-player: auto_resume write failed: {e}");
-    } else {
-        unsafe {
-            libc::sync();
-        }
     }
 }
 
@@ -97,6 +95,14 @@ fn save_before_suspend(
         eprintln!("start-player: suspend save failed: {error}");
     }
     write_auto_resume(sdcard, system, rom);
+}
+
+/// ¿Debe el bloque de salida volver a guardar el resume? Solo si el
+/// atajo `Save & Quit` no lo guardó ya con éxito en este ciclo: sin
+/// esta puerta, Mega Man X4 (PS1) serializaba y escribía dos veces los
+/// mismos ~4.6 MB en la microSD al salir.
+fn exit_needs_final_save(resume_already_saved: bool) -> bool {
+    !resume_already_saved
 }
 use crate::host::{default_dirs, LibretroCore};
 use crate::input::{button_name, ControlValues, Pad, MAPPING_SLOTS, MAX_VOLUME};
@@ -1013,6 +1019,10 @@ pub fn run(
     );
     let mut last_present = Instant::now();
     let mut voluntary_quit = false;
+    // El atajo Save & Quit ya serializó/escribió `.state`+`.sav` en este
+    // ciclo: el bloque de salida no debe repetir esa escritura (ver
+    // `exit_needs_final_save`). Solo se activa con guardado OK.
+    let mut resume_already_saved = false;
 
     'main: loop {
         if TERM_REQUESTED.load(Ordering::Relaxed) {
@@ -1159,6 +1169,7 @@ pub fn run(
                     &launch.system,
                     &mut ff,
                     &mut rewind,
+                    &mut resume_already_saved,
                     now,
                 )?;
                 if pressed && action.is_repeatable() {
@@ -2024,7 +2035,11 @@ pub fn run(
         }
     }
 
-    // === Micro-paso 3: transición GPU VSync 60 FPS, salida === (mantener `gpu` abierto)
+    // === Salida: Fase A (juego a negro) -> guardado único -> Fase B (UI) ===
+    // El guardado entre fases ocurre con la pantalla ya en negro (sin
+    // imagen congelada) y, al terminar la Fase B, la UI responde en 0 ms.
+    // Si el atajo Save & Quit ya guardó con éxito, aquí no se serializa ni
+    // se escribe por segunda vez (antes: doble escritura de ~4.6 MB en PS1).
     if let Some(g) = gpu.as_mut() {
         // Fase A (juego o menú in-game recogiéndose hacia el centro 1.00 -> 0.92, 4 frames `cubic_out`).
         if ui.menu {
@@ -2056,6 +2071,38 @@ pub fn run(
                 }
             }
         }
+    }
+
+    // Guardado único entre fases: `.sav` + `resume.state` con
+    // `sync_data` por archivo (ver `Store::save_sram`/`save_state`).
+    let saved_ok = if exit_needs_final_save(resume_already_saved) {
+        match save_resume(&mut core, &store) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!(
+                    "start-player: final save_resume failed path={}: {e}; keeping auto_resume marker",
+                    store.state_path(0).display()
+                );
+                ui.set_message("Save failed", Instant::now());
+                false
+            }
+        }
+    } else {
+        eprintln!("start-player: resume already saved by Save & Quit; skipping second save");
+        true
+    };
+    if saved_ok {
+        if voluntary_quit {
+            // Sólo se descarta el marcador cuando el guardado fue bueno.
+            clear_auto_resume(&sdcard_root);
+        } else {
+            // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
+            // (`write_auto_resume` ya sincroniza el propio archivo; sin sync global.)
+            write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
+        }
+    }
+
+    if let Some(g) = gpu.as_mut() {
         // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 4 frames `cubic_out`; último frame 1.0).
         if let Some(to_ui) = ui_frame.as_ref() {
             for step in 1..=4u8 {
@@ -2078,29 +2125,6 @@ pub fn run(
         device.resync();
         if let Some(to_ui) = ui_frame.as_ref() {
             let _ = device.present(to_ui);
-        }
-    }
-
-    // Fase 1: sin worker de autosave; guardado final síncrono.
-    match save_resume(&mut core, &store) {
-        Ok(()) => {
-            if voluntary_quit {
-                // Sólo se descarta el marcador cuando el guardado final fue bueno.
-                clear_auto_resume(&sdcard_root);
-            } else {
-                // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
-                write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
-                unsafe {
-                    libc::sync();
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!(
-                "start-player: final save_resume failed path={}: {e}; keeping auto_resume marker",
-                store.state_path(0).display()
-            );
-            ui.set_message("Save failed", Instant::now());
         }
     }
 
@@ -2168,6 +2192,7 @@ fn apply_shortcut(
     system: &str,
     ff: &mut FfState,
     rewind: &mut RewindState,
+    resume_already_saved: &mut bool,
     now: Instant,
 ) -> PlayerResult<bool> {
     if !pressed && action != ShortcutAction::HoldFf && action != ShortcutAction::Rewind {
@@ -2212,8 +2237,13 @@ fn apply_shortcut(
             ui.set_message("Reset", now);
         }
         ShortcutAction::SaveAndQuit => {
-            if let Err(error) = save_resume(core, store) {
-                eprintln!("start-player: Save & Quit failed: {error}");
+            // Único guardado de la salida: si tiene éxito se marca para
+            // que el bloque de salida no serialice ni escriba otra vez
+            // los mismos ~4.6 MB (PS1). Si falla, la bandera queda a
+            // false y el bloque de salida reintentará una vez.
+            match save_resume(core, store) {
+                Ok(()) => *resume_already_saved = true,
+                Err(error) => eprintln!("start-player: Save & Quit failed: {error}"),
             }
             let _ = (sdcard, system);
             return Ok(true);
@@ -3140,6 +3170,16 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
 mod tests {
     use super::*;
     use start_core::hold_reached;
+
+    #[test]
+    fn exit_save_runs_once_when_save_and_quit_already_saved() {
+        // Save & Quit guardó OK en el atajo: la salida no serializa ni
+        // escribe el `.state`+`.sav` por segunda vez.
+        assert!(!exit_needs_final_save(true));
+        // Sin guardado previo (Quit normal, power-off, TERM): la salida
+        // guarda exactamente una vez.
+        assert!(exit_needs_final_save(false));
+    }
 
     #[test]
     fn power_hold_is_one_and_a_half_seconds() {

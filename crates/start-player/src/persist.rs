@@ -120,6 +120,19 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Como [`atomic_write`] pero el flush del archivo es `sync_data`
+/// (solo los datos de **este** archivo, nunca un `sync` global de toda
+/// la tarjeta). Es el que usan el auto-resume `.state` y la SRAM `.sav`:
+/// vaciar toda la SD tras cada guardado congelaba la salida ~1 s.
+pub fn atomic_write_data(path: &Path, data: &[u8]) -> io::Result<()> {
+    match atomic_write_data_once(path, data) {
+        Err(e) if should_retry_write(&e) => {
+            retry_atomic_write(path, data, &e, atomic_write_data_once)
+        }
+        other => other,
+    }
+}
+
 fn tmp_path_for(path: &Path) -> PathBuf {
     let name = path
         .file_name()
@@ -129,6 +142,14 @@ fn tmp_path_for(path: &Path) -> PathBuf {
 }
 
 fn atomic_write_once(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_inner(path, data, false)
+}
+
+fn atomic_write_data_once(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_inner(path, data, true)
+}
+
+fn atomic_write_inner(path: &Path, data: &[u8], data_only: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -136,7 +157,11 @@ fn atomic_write_once(path: &Path, data: &[u8]) -> io::Result<()> {
     {
         let mut file = File::create(&tmp)?;
         file.write_all(data)?;
-        file.sync_all()?;
+        if data_only {
+            file.sync_data()?;
+        } else {
+            file.sync_all()?;
+        }
     }
     if let Err(error) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -507,7 +532,8 @@ impl Store {
     }
 
     pub fn save_sram(&self, data: &[u8]) -> io::Result<()> {
-        atomic_write(&self.sram_path(), data)
+        // Solo `sync_data` de este archivo (ver `atomic_write_data`).
+        atomic_write_data(&self.sram_path(), data)
     }
 
     pub fn load_state(&self, slot: u8) -> Option<Vec<u8>> {
@@ -515,7 +541,8 @@ impl Store {
     }
 
     pub fn save_state(&self, slot: u8, state: &[u8]) -> io::Result<()> {
-        atomic_write(&self.state_path(slot), state)
+        // Solo `sync_data` de este archivo (ver `atomic_write_data`).
+        atomic_write_data(&self.state_path(slot), state)
     }
 
     /// Guarda el estado y una miniatura PNG del último frame limpio del core.
@@ -669,6 +696,23 @@ mod tests {
         let file = root.join("game.state");
         atomic_write(&file, b"old").unwrap();
         atomic_write(&file, b"new").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_data_roundtrips_and_replaces() {
+        let root = temp_root();
+        let file = root.join("game.state");
+        atomic_write_data(&file, b"old").unwrap();
+        atomic_write_data(&file, b"new").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"new");
         assert!(fs::read_dir(&root).unwrap().all(|entry| {
             !entry
