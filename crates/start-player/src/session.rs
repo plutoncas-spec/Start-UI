@@ -677,6 +677,26 @@ pub fn run(
     gpu: &mut Option<crate::gpu::Gpu>,
 ) -> PlayerResult<()> {
     let t_boot = Instant::now();
+    // === Fase A inmediata (respuesta al pulsar A en 0 ms) ===
+    // La UI se recoge y oscurece en 4 pasos `cubic_out` ANTES de abrir el
+    // core o cargar nada: la interfaz responde al instante y nunca parece
+    // congelada durante la carga (en PS1, core+ROM+estado ≈ 1 s). La
+    // pantalla queda en negro (brillo 0) mientras la carga síncrona corre
+    // oculta tras ella; la Fase B llega al tener el primer frame real.
+    if let Some(g) = gpu.as_mut() {
+        if let Some(ui_fb) = ui_frame.as_ref() {
+            for step in 1..=4u8 {
+                let t = crate::transition::cubic_out((step as f32) / 4.0);
+                g.present_framebuffer_zoom(
+                    ui_fb.pixels(),
+                    ui_fb.width(),
+                    ui_fb.height(),
+                    1.0 + 0.06 * t,
+                    1.0 - t,
+                );
+            }
+        }
+    }
     let caps = input
         .as_ref()
         .map(|device| device.caps())
@@ -750,11 +770,10 @@ pub fn run(
     // `apply_controller_devices` antes de `retro_load_game`: cores como
     // FCEUmm dejan los puertos de mando NULL hasta inicializar la máquina.
     let t_core = t0.elapsed();
-    // Preparación síncrona completa antes de animar: la UI de Start-UI
-    // sigue visible en pantalla (sin presents ni negro intermedio) hasta
-    // que el primer frame real del juego está listo. La animación de
-    // entrada (Fases A+B contiguas, `cubic_out`) se presenta justo tras
-    // esta preparación, sin `clear_all_black` entre fases.
+    // Carga síncrona oculta tras la Fase A (pantalla ya en negro por el
+    // zoom de salida): abrir core, ROM, SRAM/estado y shaders sin que la
+    // UI parezca congelada. La Fase B (`cubic_out`) se presenta al tener
+    // el primer frame real listo, más abajo.
     let t0 = Instant::now();
     RetroCore::load(&mut core, &launch.rom)?;
     // Tras `retro_load_game` el core (FCEUmm) ya ejecutó `SET_CORE_OPTIONS_V2` y
@@ -790,9 +809,25 @@ pub fn run(
             Err(e) => eprintln!("start-player: auto-resume sram load failed: {e}"),
         }
     }
-    // Algunos cores necesitan un retro_run inicial para inicializar RAM/VRAM antes de unserialize.
-    run_frame_with_cheats(&mut core, &cheats.cheats, ButtonMask::default());
-    let resumed = load_slot(&mut core, &store, 0);
+    // Sin `run_frame` previo desperdiciado cuando hay save-state que
+    // cargar: el `unserialize` directo tras `retro_load_game` restaura el
+    // estado y el frame posterior genera la imagen real (en PS1 el frame
+    // previo descartado costaba ~100-150 ms). Fallback seguro: si el core
+    // rechaza el estado sin frame previo (algunos necesitan inicializar
+    // RAM/VRAM antes de `unserialize`), se corre un frame y se reintenta
+    // `load_slot` una vez. Sin estado, el frame previo de arranque se
+    // mantiene como hasta ahora.
+    let has_state = store.state_path(0).is_file();
+    let mut resumed = false;
+    if has_state {
+        resumed = load_slot(&mut core, &store, 0);
+        if !resumed {
+            run_frame_with_cheats(&mut core, &cheats.cheats, ButtonMask::default());
+            resumed = load_slot(&mut core, &store, 0);
+        }
+    } else {
+        run_frame_with_cheats(&mut core, &cheats.cheats, ButtonMask::default());
+    }
     // Tras unserialize el buffer de video puede seguir con el frame previo (ej. boot blanco mGBA).
     // Ejecutar siempre un frame para presentar estado real restaurado/arranque real.
     run_frame_with_cheats(&mut core, &cheats.cheats, ButtonMask::default());
@@ -921,24 +956,10 @@ pub fn run(
     let aspect = RetroCore::geometry(&core).aspect_ratio;
     let has_frame = !pixels.is_empty() && fw > 0 && fh > 0;
     if let Some(g) = gpu.as_mut() {
-        // === Entrada: Fase A (UI sale) + Fase B (juego entra) contiguas,
-        // 4 pasos por fase con `cubic_out` (ease-out), sin trabajo
-        // bloqueante ni negro entre medias. Ritmo simétrico a la salida.
-        if let Some(ui_fb) = ui_frame.as_ref() {
-            // Fase A: UI acercándose 1.00 -> 1.06 hacia negro, 4 frames.
-            for step in 1..=4u8 {
-                let t = crate::transition::cubic_out((step as f32) / 4.0);
-                let scale = 1.0 + 0.06 * t;
-                let brightness = 1.0 - t;
-                g.present_framebuffer_zoom(
-                    ui_fb.pixels(),
-                    ui_fb.width(),
-                    ui_fb.height(),
-                    scale,
-                    brightness,
-                );
-            }
-        }
+        // === Entrada, Fase B (el juego entra) ===
+        // La Fase A (salida de la UI) ya ocurrió al inicio de `run()`,
+        // antes de la carga oculta; aquí solo se expande el primer frame
+        // real, 4 pasos con `cubic_out` (ease-out) desde negro.
         if has_frame {
             // Fase B: subir textura del juego a GPU en negro (scale 0.92)
             // y expandirse desde el centro 0.92 -> 1.00, 4 frames.

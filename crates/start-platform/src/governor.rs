@@ -146,20 +146,54 @@ fn apply_policy(mode: CpuMode, dir: &Path) -> io::Result<bool> {
     let max = frequencies.max_freq(mode);
     let min_s = min.to_string();
     let max_s = max.to_string();
-    write_optional(&dir.join("scaling_governor"), mode.governor())?;
+    // Gobernador realmente disponible (el deseado puede no estar
+    // compilado en el kernel de BaseOS: escribirlo devuelve EINVAL, el
+    // `os error 22` que se veía al aplicar Performance). `Performance`
+    // además ya eleva `scaling_min_freq` al máximo en `min_freq`, lo que
+    // compensa el fallback a schedutil/ondemand durante la sesión.
+    let governor = resolve_governor(mode, &available_governors(dir));
+    write_optional(&dir.join("scaling_governor"), &governor)?;
     write_optional(&dir.join("scaling_min_freq"), &min_s)?;
     write_optional(&dir.join("scaling_max_freq"), &max_s)?;
-    verify_policy(mode, dir, min, &max_s)?;
+    verify_policy(mode, &governor, dir, min, &max_s)?;
     Ok(true)
 }
 
-fn verify_policy(mode: CpuMode, dir: &Path, min: u32, max: &str) -> io::Result<()> {
+/// Gobernadores que el kernel acepta en `dir` (`scaling_available_governors`);
+/// vacío si el nodo no existe (se asume el deseado, como hasta ahora).
+fn available_governors(dir: &Path) -> Vec<String> {
+    read_optional(&dir.join("scaling_available_governors"))
+        .ok()
+        .flatten()
+        .map(|text| text.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Gobernador a escribir: el del modo si está disponible; si no, el mejor
+/// disponible según `performance → schedutil → ondemand → interactive`
+/// (y, en última instancia, el primero listado por el kernel).
+fn resolve_governor(mode: CpuMode, available: &[String]) -> String {
+    let desired = mode.governor();
+    if available.is_empty() || available.iter().any(|g| g == desired) {
+        return desired.to_string();
+    }
+    for candidate in ["performance", "schedutil", "ondemand", "interactive"] {
+        if available.iter().any(|g| g == candidate) {
+            return candidate.to_string();
+        }
+    }
+    available
+        .first()
+        .cloned()
+        .unwrap_or_else(|| desired.to_string())
+}
+
+fn verify_policy(mode: CpuMode, governor: &str, dir: &Path, min: u32, max: &str) -> io::Result<()> {
     if let Some(actual) = read_optional(&dir.join("scaling_governor"))? {
-        if actual != mode.governor() {
+        if actual != governor {
             return Err(io::Error::other(format!(
-                "{}: governor is '{actual}', expected '{}'",
-                dir.display(),
-                mode.governor()
+                "{}: governor is '{actual}', expected '{governor}'",
+                dir.display()
             )));
         }
     }
@@ -382,12 +416,88 @@ mod tests {
     }
 
     #[test]
+    fn resolve_governor_falls_back_when_desired_unavailable() {
+        let avail = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        // El deseado manda si está disponible (o no hay lista que consultar).
+        assert_eq!(
+            resolve_governor(CpuMode::Performance, &avail("performance schedutil")),
+            "performance"
+        );
+        assert_eq!(resolve_governor(CpuMode::Performance, &[]), "performance");
+        // Sin `performance` compilado (BaseOS: devuelve EINVAL al escribir):
+        // cadena performance → schedutil → ondemand → interactive.
+        assert_eq!(
+            resolve_governor(CpuMode::Performance, &avail("schedutil ondemand powersave")),
+            "schedutil"
+        );
+        assert_eq!(
+            resolve_governor(CpuMode::Performance, &avail("ondemand conservative")),
+            "ondemand"
+        );
+        assert_eq!(
+            resolve_governor(CpuMode::Performance, &avail("interactive powersave")),
+            "interactive"
+        );
+        assert_eq!(
+            resolve_governor(CpuMode::Auto, &avail("ondemand conservative")),
+            "ondemand"
+        );
+        assert_eq!(
+            resolve_governor(CpuMode::Powersave, &avail("schedutil ondemand")),
+            "schedutil"
+        );
+    }
+
+    #[test]
+    fn policy_without_performance_governor_writes_schedutil_and_raises_min_freq() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("policy0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("scaling_available_frequencies"),
+            "600000 1000000 1500000\n",
+        )
+        .unwrap();
+        // Kernel sin `performance`: el modo Performance cae a schedutil…
+        fs::write(
+            dir.join("scaling_available_governors"),
+            "schedutil ondemand powersave\n",
+        )
+        .unwrap();
+        for name in ["scaling_governor", "scaling_min_freq", "scaling_max_freq"] {
+            fs::write(dir.join(name), "0\n").unwrap();
+        }
+
+        assert!(apply_policy(CpuMode::Performance, &dir).unwrap());
+        assert_eq!(
+            read_optional(&dir.join("scaling_governor"))
+                .unwrap()
+                .unwrap(),
+            "schedutil"
+        );
+        // …pero eleva `scaling_min_freq` al máximo, como haría `performance`.
+        assert_eq!(
+            read_optional(&dir.join("scaling_min_freq"))
+                .unwrap()
+                .unwrap(),
+            "1500000"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_max_freq"))
+                .unwrap()
+                .unwrap(),
+            "1500000"
+        );
+    }
+
+    #[test]
     fn failed_verification_is_reported() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("policy0");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("scaling_governor"), "powersave\n").unwrap();
-        let error = verify_policy(CpuMode::Performance, &dir, 100_000, "200000").unwrap_err();
+        let error = verify_policy(CpuMode::Performance, "performance", &dir, 100_000, "200000")
+            .unwrap_err();
         assert!(error.to_string().contains("expected 'performance'"));
     }
 }
