@@ -6493,18 +6493,33 @@ fn draw_rgba_icon_with_alpha(
     }
 }
 
-/// Marco completo de 3 px en blanco puro totalmente opaco alrededor de
-/// la tarjeta seleccionada: banda exterior de la SDF del rectángulo
-/// redondeado (`-3 <= sdf < 0`, tres anillos concéntricos), sin alterar
-/// el relleno cristalino del interior.
-fn draw_selected_card_border(fb: &mut Framebuffer, card: Rect) {
+/// Recolorea a blanco puro totalmente opaco el anillo cristalino que
+/// `draw_blurred_card_bg` ya dibuja alrededor de la tarjeta seleccionada:
+/// exactamente la misma banda exterior (expandida `CARD_RING_WIDTH_PX`
+/// menos el interior, como `draw_card_crystalline_ring`), sin añadir
+/// ningún marco extra ni cambiar el grosor del contorno habitual.
+fn draw_selected_card_ring(fb: &mut Framebuffer, card: Rect) {
+    let margin = CARD_RING_WIDTH_PX as i32;
     let fb_w = fb.width() as i32;
-    for y in card.y..card.bottom() {
-        for x in card.x..card.right() {
-            let sdf = rounded_rect_sdf(x, y, card, CARD_CORNER_RADIUS_PX);
-            if sdf < 0.0 && sdf >= -3.0 {
-                fb.pixels_mut()[(y * fb_w + x) as usize] = Color::WHITE.0;
+    let fb_h = fb.height() as i32;
+    for y in (card.y - margin)..(card.bottom() + margin) {
+        for x in (card.x - margin)..(card.right() + margin) {
+            if x < 0 || y < 0 || x >= fb_w || y >= fb_h {
+                continue;
             }
+            let sdf = rounded_rect_sdf(x, y, card, CARD_CORNER_RADIUS_PX);
+            let inside = (0.5 - sdf).clamp(0.0, 1.0);
+            let expanded = (0.5 - (sdf - CARD_RING_WIDTH_PX)).clamp(0.0, 1.0);
+            let ring = (expanded - inside).max(0.0);
+            if ring <= 0.0 {
+                continue;
+            }
+            let dst = Color(fb.pixels()[(y * fb_w + x) as usize]);
+            let a = (ring * 255.0).round() as u32;
+            let blend =
+                |dst_c: u8| -> u8 { ((255 * a + u32::from(dst_c) * (255 - a) + 127) / 255) as u8 };
+            fb.pixels_mut()[(y * fb_w + x) as usize] =
+                Color::rgb(blend(dst.r()), blend(dst.g()), blend(dst.b())).0;
         }
     }
 }
@@ -6520,8 +6535,8 @@ const MENU_CARD_DIM_TINT_RGBA: [u8; 4] = [0, 0, 0, 143];
 /// (200 px) hold active actions and that block is centred vertically
 /// between the header and the footer; the reserved rows draw nothing. The
 /// selected card uses the brighter card tint and a full-brightness icon; the
-/// others use a darker tint and a pearl-grey icon; the selected card also
-/// gets an opaque white 1 px border. The selected name sits centred
+/// others use a darker tint and a pearl-grey icon; the selected card's
+/// usual crystalline ring is repainted opaque white. The selected name sits centred
 /// above the grid in 32 px Display type with its cached drop shadow.
 fn draw_menu_screen(
     fb: &mut Framebuffer,
@@ -6554,7 +6569,7 @@ fn draw_menu_screen(
         };
         draw_blurred_card_bg(fb, card, FROSTED_BLUR_RADIUS_REDUCED, tint);
         if selected {
-            draw_selected_card_border(fb, card);
+            draw_selected_card_ring(fb, card);
         }
         let icon_x = card.x + (MENU_CARD_SIZE_PX - icon.width as i32) / 2;
         let icon_y = card.y + (MENU_CARD_SIZE_PX - icon.height as i32) / 2;
@@ -10631,24 +10646,24 @@ mod tests {
                 let has_ink =
                     (x..x + 48).any(|sx| (y..y + 48).any(|sy| px(sx, sy) == theme::SELECTED.0));
                 assert!(has_ink, "cell {index} must be a 2x 48x48 pure-white icon");
-                // Marco blanco puro opaco de 3 px en borde sup/inf: las
-                // tres primeras filas son blancas y la cuarta ya es vidrio.
-                for dy in 0..3 {
+                // El anillo cristalino habitual, recoloreado a blanco
+                // puro opaco: filas exteriores -1/-2 blancas, -3 no.
+                for dy in [-2, -1] {
                     assert_eq!(
                         px(card_x + 46, card_y + dy),
                         Color::WHITE.0,
-                        "selected top border row {dy}"
+                        "selected ring row {dy}"
                     );
                 }
                 assert_ne!(
-                    px(card_x + 46, card_y + 3),
+                    px(card_x + 46, card_y - 3),
                     Color::WHITE.0,
-                    "selected border is exactly 3 px thick"
+                    "selected ring keeps the usual crystalline thickness"
                 );
                 assert_eq!(
-                    px(card_x + 46, card_y + MENU_CARD_SIZE_PX - 1),
+                    px(card_x + 46, card_y + MENU_CARD_SIZE_PX),
                     Color::WHITE.0,
-                    "selected bottom border"
+                    "selected bottom ring"
                 );
             } else {
                 // Gris perla #B8BEC8@235 sobre la tarjeta y su sombra:
