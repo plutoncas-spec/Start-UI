@@ -346,31 +346,43 @@ pub fn run(
         match outcome {
             Outcome::Quit => break,
             Outcome::Suspend => {
-                // Native H700 sleep blocks until KEY_POWER wakes the kernel.
-                // On return the hardware is restored, so we drop the pending
-                // Power release and resume immediately with a ~1 s guard.
+                // Native H700 sleep blocks until KEY_POWER wakes the kernel
+                // (or the RTC wakealarm). `system::suspend` reprograma la
+                // alarma justo antes de `mem` y, si el plazo venció al
+                // despertar, devuelve DeadlineReached sin restaurar nada:
+                // se apaga directo con la pantalla aún apagada.
                 session.mark_suspended();
                 session.program_auto_power_off();
+                let wake_at = session.suspend_alarm;
                 let brightness = session.settings.brightness;
-                if let Err(error) = system::suspend(brightness) {
-                    log::error!("suspend failed: {error}; keeping the UI awake");
-                    session.resume(now);
-                } else {
-                    if let Some(input) = input.as_mut() {
-                        input.drain();
+                match system::suspend(brightness, wake_at) {
+                    Err(error) => {
+                        log::error!("suspend failed: {error}; keeping the UI awake");
+                        session.resume(now);
                     }
-                    let wake_now = Instant::now();
-                    session.resume(wake_now);
-                    if session.auto_power_off_due {
-                        session.auto_power_off_due = false;
-                        log::info!("auto power off: deadline reached during sleep");
+                    Ok(system::SuspendOutcome::DeadlineReached) => {
+                        session.suspend_alarm = None;
+                        log::info!(
+                            "auto power off: RTC deadline reached during sleep; powering off without waking the display"
+                        );
                         run_power_action(
                             &mut session,
                             &mut gpu,
                             &mut presenter,
                             PowerAction::PowerOff,
                         )?;
-                    } else {
+                        // Solo se llega aquí si el apagado falló y la UI se
+                        // restauró dibujada pero aún a oscuras (el guard
+                        // quedó desarmado): devolver display/radios y seguir.
+                        system::restore_after_suspend(brightness);
+                        session.resume(Instant::now());
+                    }
+                    Ok(system::SuspendOutcome::Awake) => {
+                        if let Some(input) = input.as_mut() {
+                            input.drain();
+                        }
+                        let wake_now = Instant::now();
+                        session.resume(wake_now);
                         log::info!("resumed from hardware sleep; Power release ignored for 1s");
                     }
                 }

@@ -1334,49 +1334,29 @@ pub fn run(
                 libc::sync();
             }
             let auto_power_alarm = system::program_auto_power_off(launch.auto_power_off_mins);
-            match system::suspend(ui.status.brightness) {
-                Ok(()) => {
-                    // Si el despertar fue por vencimiento del Auto Power
-                    // Off: no reanudar ni mostrar el juego; sync + apagado.
-                    if auto_power_alarm.is_some_and(|alarm| {
-                        system::auto_power_off_expired(alarm, system::now_epoch())
-                    }) {
-                        eprintln!("start-player: auto power off tras Sleep; apagando");
-                        unsafe {
-                            libc::sync();
+            let mut resume_after_wake = true;
+            match system::suspend(ui.status.brightness, auto_power_alarm) {
+                Ok(system::SuspendOutcome::DeadlineReached) => {
+                    // Despertar por wakealarm con el plazo vencido:
+                    // `suspend` no restauró el display (guard desarmado);
+                    // apagar directo con la pantalla aún apagada.
+                    eprintln!(
+                        "start-player: auto power off tras Sleep; apagando sin despertar display"
+                    );
+                    match system::perform(
+                        start_platform::system::PowerAction::PowerOff,
+                        &sdcard_root,
+                    ) {
+                        Ok(()) => std::process::exit(0),
+                        Err(error) => {
+                            eprintln!(
+                                "start-player: auto power off falló: {error}; restaurando display"
+                            );
+                            system::restore_after_suspend(ui.status.brightness);
                         }
-                        match system::perform(
-                            start_platform::system::PowerAction::PowerOff,
-                            &sdcard_root,
-                        ) {
-                            Ok(()) => std::process::exit(0),
-                            Err(error) => {
-                                eprintln!("start-player: auto power off falló: {error}");
-                            }
-                        }
-                    } else {
-                        system::cancel_wakealarm();
                     }
-                    // `system::suspend` returns only after the H700 hardware
-                    // is restored. Drop the wake release before reading input.
-                    if let Some(device) = input.as_mut() {
-                        device.drain();
-                    }
-                    let wake_now = Instant::now();
-                    ui.suspended = false;
-                    ui.power_down_at_suspend = true;
-                    ui.resume_tick = Some(wake_now);
-                    ui.last_input_at = wake_now;
-                    power_held_since = None;
-                    power_modal_triggered = false;
-                    core.audio_sink().ring().clear();
-                    if let Err(error) = core.start_audio() {
-                        eprintln!("start-player: audio restart after wake failed: {error}");
-                    }
-                    // `gpu` prestado: no se reabre.
-                    eprintln!("start-player: resumed from hardware sleep; Power release ignored");
-                    continue 'main;
                 }
+                Ok(system::SuspendOutcome::Awake) => {}
                 Err(error) => {
                     eprintln!("start-player: suspend failed: {error}; resuming game");
                     ui.resume_tick = Some(now);
@@ -1385,7 +1365,29 @@ pub fn run(
                         eprintln!("start-player: audio restart after failed suspend: {error}");
                     }
                     // `gpu` prestado: no se reabre.
+                    resume_after_wake = false;
                 }
+            }
+            if resume_after_wake {
+                // Awake (o restore tras apagado fallido): descartar el
+                // soltar de Power pendiente antes de leer entrada.
+                if let Some(device) = input.as_mut() {
+                    device.drain();
+                }
+                let wake_now = Instant::now();
+                ui.suspended = false;
+                ui.power_down_at_suspend = true;
+                ui.resume_tick = Some(wake_now);
+                ui.last_input_at = wake_now;
+                power_held_since = None;
+                power_modal_triggered = false;
+                core.audio_sink().ring().clear();
+                if let Err(error) = core.start_audio() {
+                    eprintln!("start-player: audio restart after wake failed: {error}");
+                }
+                // `gpu` prestado: no se reabre.
+                eprintln!("start-player: resumed from hardware sleep; Power release ignored");
+                continue 'main;
             }
         }
 

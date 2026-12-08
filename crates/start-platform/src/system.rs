@@ -63,6 +63,34 @@ pub fn auto_power_off_expired(alarm_secs: i64, now_secs: i64) -> bool {
     now_secs >= alarm_secs.saturating_sub(AUTO_POWER_OFF_MARGIN_SECS)
 }
 
+/// Contenido para limpiar la alarma RTC (`wakealarm`): epoch 0 con salto
+/// de línea, el formato que aceptan los drivers RTC de sysfs.
+pub const WAKEALARM_CLEAR: &str = "0\n";
+
+/// Formato de escritura de `wakealarm`: epoch en segundos + `\n`.
+pub fn format_wakealarm(epoch_secs: i64) -> String {
+    format!("{epoch_secs}\n")
+}
+
+/// Resultado de volver de una suspensión `mem`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspendOutcome {
+    /// Despertar manual (o sin alarma programada): restaurar pantalla/radios.
+    Awake,
+    /// Despertar por `wakealarm` con el plazo ya vencido: **no** restaurar
+    /// el display; el llamador apaga directamente con la pantalla en negro.
+    DeadlineReached,
+}
+
+/// Decide el resultado al despertar según la alarma programada y la hora
+/// actual (mismo margen ±3 s que `auto_power_off_expired`).
+pub fn suspend_outcome_after_wake(deadline: Option<i64>, now_secs: i64) -> SuspendOutcome {
+    match deadline {
+        Some(alarm) if auto_power_off_expired(alarm, now_secs) => SuspendOutcome::DeadlineReached,
+        _ => SuspendOutcome::Awake,
+    }
+}
+
 pub fn now_epoch() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -89,8 +117,8 @@ pub fn program_auto_power_off(mins: u16) -> Option<i64> {
     }
     let now = rtc_since_epoch().unwrap_or_else(now_epoch);
     let alarm = auto_power_deadline(now, mins);
-    let _ = fs::write(WAKEALARM_PATH, "0");
-    if let Err(error) = fs::write(WAKEALARM_PATH, alarm.to_string()) {
+    let _ = fs::write(WAKEALARM_PATH, WAKEALARM_CLEAR);
+    if let Err(error) = fs::write(WAKEALARM_PATH, format_wakealarm(alarm)) {
         log::warn!("cannot program RTC wakealarm: {error}");
     }
     Some(alarm)
@@ -108,7 +136,7 @@ pub fn program_auto_power_off(mins: u16) -> Option<i64> {
 /// Cancela cualquier alarma RTC pendiente (despertar manual antes de tiempo).
 #[cfg(feature = "device")]
 pub fn cancel_wakealarm() {
-    let _ = fs::write(WAKEALARM_PATH, "0");
+    let _ = fs::write(WAKEALARM_PATH, WAKEALARM_CLEAR);
 }
 
 #[cfg(not(feature = "device"))]
@@ -137,17 +165,21 @@ const SUSPEND_RETRY_DELAY: std::time::Duration = std::time::Duration::from_milli
 #[cfg(feature = "device")]
 const SUSPEND_FALSE_NEGATIVE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Suspend to RAM and restore the H700 display/LED/radio state before returning.
+/// Suspend to RAM. `wake_at_epoch` es la alarma RTC de Auto Power Off ya
+/// calculada: se (re)programa en `/sys/class/rtc/rtc0/wakealarm` justo
+/// antes de escribir `"mem"` para que el kernel despierte solo al vencer
+/// el plazo (sin alarma, dormiría indefinidamente hasta pulsar Power).
 ///
-/// On the device build this is a native implementation: no external suspend
-/// script is invoked. The RAII guard restores hardware even if a write fails
-/// or the kernel reports a false-negative wake. The desktop build keeps the
-/// same signature but performs no hardware access.
+/// Al despertar se comprueba el plazo **antes** de restaurar nada: si
+/// venció (`DeadlineReached`), el guard queda desarmado y el display/LED
+/// siguen apagados para apagar directo sin encender la pantalla. Si fue
+/// despertar manual (`Awake`), la alarma se cancela y el guard restaura
+/// display/LED/radios al salir. El escritorio no toca hardware.
 #[cfg(feature = "device")]
-pub fn suspend(brightness: u8) -> io::Result<()> {
+pub fn suspend(brightness: u8, wake_at_epoch: Option<i64>) -> io::Result<SuspendOutcome> {
     // Armed before the first write so an error during preparation still
     // restores blank, LEDs, brightness and radios.
-    let _restore = SuspendGuard::new(brightness);
+    let mut restore = SuspendGuard::new(brightness);
 
     set_raw_brightness(0);
     write_optional(FB_BLANK_PATH, "1");
@@ -158,19 +190,58 @@ pub fn suspend(brightness: u8) -> io::Result<()> {
     write_optional(OS_SLEEP_PATH, "16");
 
     sync_storage();
-    write_suspend_state()?;
+    // Alarma RTC justo antes de mem: limpia primero ("0\n") y programa el
+    // epoch del deadline (leído del RTC del kernel / reloj del sistema).
+    if let Some(epoch) = wake_at_epoch {
+        let _ = fs::write(WAKEALARM_PATH, WAKEALARM_CLEAR);
+        match fs::write(WAKEALARM_PATH, format_wakealarm(epoch)) {
+            Ok(()) => log::info!("H700 suspend: wakealarm programmed for epoch {epoch}"),
+            Err(error) => log::warn!("H700 suspend: cannot program wakealarm: {error}"),
+        }
+    }
+    if let Err(error) = write_suspend_state() {
+        // No llegamos a dormir: la alarma recién programada se cancela.
+        cancel_wakealarm();
+        return Err(error);
+    }
 
-    log::info!("H700 suspend: awake, restoring display and radios");
-    Ok(())
+    let outcome =
+        suspend_outcome_after_wake(wake_at_epoch, rtc_since_epoch().unwrap_or_else(now_epoch));
+    match outcome {
+        SuspendOutcome::DeadlineReached => {
+            // Sin restaurar display/LED/radios: el llamador apaga ya.
+            restore.armed = false;
+            log::info!("H700 suspend: wakealarm deadline reached; staying dark for power-off");
+        }
+        SuspendOutcome::Awake => {
+            // Despertar manual antes del plazo: cancelar la alarma RTC;
+            // el guard restaura el hardware al salir de esta función.
+            cancel_wakealarm();
+            log::info!("H700 suspend: awake, restoring display and radios");
+        }
+    }
+    Ok(outcome)
+    // `restore` cae aquí: restaura solo si sigue armado (Awake o error).
 }
 
 #[cfg(not(feature = "device"))]
-pub fn suspend(brightness: u8) -> io::Result<()> {
+pub fn suspend(brightness: u8, _wake_at_epoch: Option<i64>) -> io::Result<SuspendOutcome> {
     log::warn!(
         "system::suspend is a desktop no-op (brightness={brightness}); no hardware was touched"
     );
-    Ok(())
+    Ok(SuspendOutcome::Awake)
 }
+
+/// Restaura display/LED/radios tras una suspensión cuyo guard quedó
+/// desarmado (deadline RTC con apagado fallido): mismo paso que hace
+/// `SuspendGuard::drop` en el camino normal. No-op en escritorio.
+#[cfg(feature = "device")]
+pub fn restore_after_suspend(brightness: u8) {
+    restore_suspended_hardware(brightness);
+}
+
+#[cfg(not(feature = "device"))]
+pub fn restore_after_suspend(_brightness: u8) {}
 
 #[cfg(feature = "device")]
 struct SuspendGuard {
@@ -188,6 +259,20 @@ impl SuspendGuard {
     }
 }
 
+/// Paso de restauración compartido por el guard RAII y por
+/// `restore_after_suspend` (camino de deadline con apagado fallido).
+#[cfg(feature = "device")]
+fn restore_suspended_hardware(brightness: u8) {
+    write_optional(MCU_PWR_PATH, "1");
+    write_optional(WORK_LED_PATH, "1");
+    write_optional(FB_BLANK_PATH, "0");
+
+    if let Err(error) = restore_brightness(brightness) {
+        log::warn!("cannot restore brightness after suspend: {error}");
+    }
+    restore_radios();
+}
+
 #[cfg(feature = "device")]
 impl Drop for SuspendGuard {
     fn drop(&mut self) {
@@ -195,15 +280,7 @@ impl Drop for SuspendGuard {
             return;
         }
         self.armed = false;
-
-        write_optional(MCU_PWR_PATH, "1");
-        write_optional(WORK_LED_PATH, "1");
-        write_optional(FB_BLANK_PATH, "0");
-
-        if let Err(error) = restore_brightness(self.brightness) {
-            log::warn!("cannot restore brightness after suspend: {error}");
-        }
-        restore_radios();
+        restore_suspended_hardware(self.brightness);
     }
 }
 
@@ -789,6 +866,41 @@ mod tests {
         assert_eq!(program_auto_power_off(0), None);
         let programmed = program_auto_power_off(2).expect("deadline calculado");
         assert!(programmed >= now_epoch() + 119 && programmed <= now_epoch() + 120);
+    }
+
+    #[test]
+    fn wakealarm_formatting_clears_then_programs_epoch() {
+        assert_eq!(WAKEALARM_CLEAR, "0\n");
+        assert_eq!(format_wakealarm(1_700_000_300), "1700000300\n");
+        assert_eq!(format_wakealarm(0), "0\n");
+    }
+
+    #[test]
+    fn wake_by_rtc_deadline_skips_display_restore() {
+        let alarm = 1_700_000_300;
+        // Sin alarma programada o antes del plazo (despertar manual):
+        // comportamiento normal, restaurar display/radios.
+        assert_eq!(
+            suspend_outcome_after_wake(None, alarm + 3600),
+            SuspendOutcome::Awake
+        );
+        assert_eq!(
+            suspend_outcome_after_wake(Some(alarm), alarm - 60),
+            SuspendOutcome::Awake
+        );
+        // Dentro del margen (±3 s) o pasado: no restaurar nada, apagar ya.
+        assert_eq!(
+            suspend_outcome_after_wake(Some(alarm), alarm - 2),
+            SuspendOutcome::DeadlineReached
+        );
+        assert_eq!(
+            suspend_outcome_after_wake(Some(alarm), alarm),
+            SuspendOutcome::DeadlineReached
+        );
+        assert_eq!(
+            suspend_outcome_after_wake(Some(alarm), alarm + 600),
+            SuspendOutcome::DeadlineReached
+        );
     }
 
     #[test]
