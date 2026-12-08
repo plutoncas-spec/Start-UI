@@ -341,7 +341,6 @@ impl ApplicationHandler for App {
         let osd_active = self.session.state.osd.visible(now).is_some();
         let redraw = !self.session.suspended
             && (self.session.state.dirty
-                || self.session.route_transition_pending()
                 || self.session.selection_transition_pending()
                 || self.session.config.ui.always_redraw
                 || osd_active);
@@ -363,12 +362,8 @@ impl ApplicationHandler for App {
         if let Some(until) = self.session.state.pin_indicator_until {
             next = next.min(until);
         }
-        // El fundido entre rutas debe presentar su frame final limpio
-        // justo al cumplirse los 160 ms, sin esperar al timeout.
-        if let Some(deadline) = self.session.route_transition_deadline(now) {
-            next = next.min(deadline);
-        }
-        // Igual con el fundido al cambiar de juego seleccionado.
+        // El fundido al cambiar de juego seleccionado debe presentar su
+        // frame final limpio justo al cumplirse los 160 ms.
         if let Some(deadline) = self.session.selection_transition_deadline(now) {
             next = next.min(deadline);
         }

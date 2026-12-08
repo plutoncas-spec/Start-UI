@@ -132,19 +132,10 @@ pub struct Session {
     synced_consumed: i64,
     /// Flanco anterior del enlace Wi-Fi para disparar SNTP al conectar.
     wifi_was_on: bool,
-    /// Fundido suave entre rutas: último frame completo presentado antes
-    /// del cambio de ruta, instante en que empezó y firmas (título, pie y
-    /// cortina) de la pantalla anterior. El wallpaper y la barra de estado
-    /// nunca se funden; ver `compose_route_transition` en start-ui.
-    route_transition_prev: Option<Vec<u32>>,
-    route_transition_started_at: Option<Instant>,
-    route_transition_prev_title: String,
-    route_transition_prev_footer: String,
-    route_transition_prev_curtain: u8,
-    /// Ruta y firmas del último frame dibujado, para detectar el cambio.
+    /// Ruta del último frame dibujado: el cambio de ruta es instantáneo
+    /// (sin fundido); solo si la ruta no cambió se detecta el cambio de
+    /// juego para el fundido de selección.
     last_drawn_route: Option<Route>,
-    last_drawn_title: String,
-    last_drawn_footer: String,
     /// Fundido suave al cambiar de juego dentro de una pantalla de
     /// juegos: frame anterior e instante de inicio, y clave
     /// `(tag de sistema, ruta ROM)` del último juego dibujado. Solo se
@@ -468,14 +459,7 @@ impl Session {
             wifi_startup_pending: true,
             synced_consumed: 0,
             wifi_was_on: false,
-            route_transition_prev: None,
-            route_transition_started_at: None,
-            route_transition_prev_title: String::new(),
-            route_transition_prev_footer: String::new(),
-            route_transition_prev_curtain: 0,
             last_drawn_route: None,
-            last_drawn_title: String::new(),
-            last_drawn_footer: String::new(),
             selection_transition_prev: None,
             selection_transition_started_at: None,
             last_selected_game_key: None,
@@ -503,8 +487,6 @@ impl Session {
         self.layout = Layout::new(width, height);
         self.backdrops = Backdrops::load(&self.paths.sdcard, width, height);
         // El frame anterior ya no mide lo mismo: sin fundido pendiente.
-        self.route_transition_prev = None;
-        self.route_transition_started_at = None;
         self.selection_transition_prev = None;
         self.selection_transition_started_at = None;
         self.last_drawn_route = None;
@@ -614,50 +596,19 @@ impl Session {
         }
     }
 
-    /// ¿Sigue activo el fundido suave entre rutas en `now`? Los bucles de
-    /// presentación repintan mientras dura, aunque `dirty` sea falso.
-    pub fn route_transition_active(&self, now: Instant) -> bool {
-        match self.route_transition_started_at {
-            Some(started) if self.route_transition_prev.is_some() => {
-                now.saturating_duration_since(started) < start_ui::render::ROUTE_TRANSITION_DURATION
-            }
-            _ => false,
-        }
-    }
-
-    /// Fundido aún sin cerrar: hay frame anterior guardado y el primer
-    /// dibujo posterior a los 160 ms todavía no se ha hecho. Los bucles
-    /// deben repintar mientras tanto (incluido ese frame final limpio);
-    /// en cuanto se dibuja, `draw` limpia el origen y esto pasa a falso.
-    pub fn route_transition_pending(&self) -> bool {
-        self.route_transition_prev.is_some() && self.route_transition_started_at.is_some()
-    }
-
-    /// Instante exacto en que termina el fundido (para despertar el bucle
-    /// y presentar el frame final limpio sin esperar al timeout). Solo
-    /// si aún no ha llegado; un deadline pasado devolvería `None` para
-    /// no girar en vacío (la limpieza la dispara `route_transition_pending`).
-    pub fn route_transition_deadline(&self, now: Instant) -> Option<Instant> {
-        if !self.route_transition_pending() {
-            return None;
-        }
-        self.route_transition_started_at
-            .map(|started| started + start_ui::render::ROUTE_TRANSITION_DURATION)
-            .filter(|deadline| *deadline > now)
-    }
-
     /// ¿Sigue activo el fundido al cambiar de juego en `now`?
     pub fn selection_transition_active(&self, now: Instant) -> bool {
         match self.selection_transition_started_at {
             Some(started) if self.selection_transition_prev.is_some() => {
-                now.saturating_duration_since(started) < start_ui::render::ROUTE_TRANSITION_DURATION
+                now.saturating_duration_since(started)
+                    < start_ui::render::SELECTION_TRANSITION_DURATION
             }
             _ => false,
         }
     }
 
     /// Fundido de selección aún sin cerrar (incluido el frame final
-    /// limpio posterior a los 160 ms, igual que en las rutas).
+    /// limpio posterior a los 160 ms).
     pub fn selection_transition_pending(&self) -> bool {
         self.selection_transition_prev.is_some() && self.selection_transition_started_at.is_some()
     }
@@ -669,7 +620,7 @@ impl Session {
             return None;
         }
         self.selection_transition_started_at
-            .map(|started| started + start_ui::render::ROUTE_TRANSITION_DURATION)
+            .map(|started| started + start_ui::render::SELECTION_TRANSITION_DURATION)
             .filter(|deadline| *deadline > now)
     }
 
@@ -686,38 +637,13 @@ impl Session {
             start_ui::log_cover_present(&telemetry.name, latency);
         }
 
-        // Fundido suave entre rutas: si la ruta cambió desde el último
-        // frame dibujado, se guarda ese frame (aún en `fb`) como origen
-        // del fundido y se recuerda título/pie/cortina anteriores para
-        // animar solo las bandas que cambian. Splash queda fuera: ya
-        // tiene su propio fundido a negro de salida.
-        let current_title = start_ui::render::header_title_signature(&self.state, &self.catalog);
-        let current_footer =
-            start_ui::render::footer_hints_signature(&self.state, &self.catalog, self.select_held);
-        let current_curtain = start_ui::render::curtain_alpha_for_route(self.state.route);
+        // Cambio entre rutas: instantáneo, sin fundido (la pantalla nueva
+        // se presenta tal cual en el mismo fotograma). Solo al cambiar de
+        // juego en la misma pantalla de juegos se guarda el frame anterior
+        // como origen del fundido de selección (portada/título/metadatos/
+        // contador); fondo, vidrio, barra de estado y medallones, fijos.
         let current_game_key = selected_game_key(&self.state, &self.catalog);
         if self.state.power_modal.is_none() {
-            if let Some(previous_route) = self.last_drawn_route {
-                if previous_route != self.state.route {
-                    if previous_route == Route::Splash || self.state.route == Route::Splash {
-                        self.route_transition_prev = None;
-                        self.route_transition_started_at = None;
-                    } else {
-                        self.route_transition_prev = Some(self.fb.pixels().to_vec());
-                        self.route_transition_started_at = Some(now);
-                        self.route_transition_prev_title
-                            .clone_from(&self.last_drawn_title);
-                        self.route_transition_prev_footer
-                            .clone_from(&self.last_drawn_footer);
-                        self.route_transition_prev_curtain =
-                            start_ui::render::curtain_alpha_for_route(previous_route);
-                    }
-                }
-            }
-            // Fundido al cambiar de juego en la misma pantalla de juegos:
-            // si la ruta no cambió pero el juego seleccionado sí, el
-            // frame anterior es el origen y solo se funden portada,
-            // título, interior de metadatos y número del contador.
             if self.last_drawn_route == Some(self.state.route) {
                 if let (Some(previous_key), Some(key)) =
                     (&self.last_selected_game_key, &current_game_key)
@@ -729,8 +655,6 @@ impl Session {
                 }
             }
             self.last_drawn_route = Some(self.state.route);
-            self.last_drawn_title.clone_from(&current_title);
-            self.last_drawn_footer.clone_from(&current_footer);
             self.last_selected_game_key.clone_from(&current_game_key);
         }
 
@@ -793,39 +717,6 @@ impl Session {
         start_ui::render_overlays(&mut self.fb, &self.text, &self.state, &self.layout, now);
         self.apply_color_grade();
 
-        // Fundido entre rutas: se compone lo último, ya con overlays y
-        // grado de color aplicados a ambos frames. El contenido central
-        // se funde siempre; el título izquierdo y los medallones solo si
-        // cambiaron (o si cambió la cortina tras ellos). Wallpaper y
-        // barra de estado superior quedan intactos en todo momento.
-        if let Some(previous) = self.route_transition_prev.take() {
-            let progress = self
-                .route_transition_started_at
-                .and_then(|started| start_ui::render::route_transition_progress(started, now));
-            match progress {
-                Some(progress) => {
-                    let animate_title = self.route_transition_prev_title != current_title
-                        || self.route_transition_prev_curtain != current_curtain;
-                    let animate_footer = self.route_transition_prev_footer != current_footer
-                        || self.route_transition_prev_curtain != current_curtain;
-                    start_ui::render::compose_route_transition(
-                        &previous,
-                        &mut self.fb,
-                        &self.text,
-                        &self.state,
-                        &self.layout,
-                        progress,
-                        animate_title,
-                        animate_footer,
-                    );
-                    self.route_transition_prev = Some(previous);
-                }
-                None => {
-                    self.route_transition_started_at = None;
-                }
-            }
-        }
-
         // Fundido al cambiar de juego: mismo instante de composición
         // (tras overlays y grado). Solo se funden portada, título del
         // juego, interior de metadatos y número del contador; fondo,
@@ -834,7 +725,7 @@ impl Session {
         if let Some(previous) = self.selection_transition_prev.take() {
             let progress = self
                 .selection_transition_started_at
-                .and_then(|started| start_ui::render::route_transition_progress(started, now));
+                .and_then(|started| start_ui::render::selection_transition_progress(started, now));
             match progress {
                 Some(progress) => {
                     start_ui::render::compose_game_selection_transition(
@@ -2921,70 +2812,6 @@ mod tests {
     }
 
     #[test]
-    fn route_change_starts_a_160ms_transition_and_clears_it() {
-        let (_dir, mut session) = session();
-        let t0 = Instant::now();
-        // Primer frame: no hay anterior, ningún fundido.
-        session.draw(t0);
-        assert!(!session.route_transition_active(t0));
-        assert!(!session.route_transition_pending());
-        assert!(session.route_transition_prev.is_none());
-        assert_eq!(session.last_drawn_route, Some(Route::Systems));
-
-        // Cambio de ruta: el fundido arranca desde el frame de Systems.
-        session.state.route = Route::Menu;
-        let t1 = t0 + Duration::from_millis(16);
-        session.draw(t1);
-        assert!(session.route_transition_active(t1));
-        assert!(session.route_transition_pending());
-        assert!(session.route_transition_active(t1 + Duration::from_millis(80)));
-        assert_eq!(
-            session.route_transition_deadline(t1),
-            Some(t1 + Duration::from_millis(160))
-        );
-        assert_eq!(session.route_transition_prev_title, "Systems");
-        assert_eq!(session.last_drawn_route, Some(Route::Menu));
-
-        // A los 160 ms exactos el fundido ya no está activo, pero queda
-        // pendiente el frame final limpio hasta que se dibuja; un
-        // deadline ya pasado no debe repetirse (bucle en vacío).
-        let t_end = t1 + Duration::from_millis(160);
-        assert!(!session.route_transition_active(t_end));
-        assert!(session.route_transition_pending());
-        assert_eq!(session.route_transition_deadline(t_end), None);
-        session.draw(t_end);
-        assert!(!session.route_transition_pending());
-        assert!(session.route_transition_prev.is_none());
-        assert!(session.route_transition_started_at.is_none());
-    }
-
-    #[test]
-    fn settings_to_wifi_keeps_the_settings_header_title() {
-        let (_dir, mut session) = session();
-        let t0 = Instant::now();
-        session.state.route = Route::Settings;
-        session.state.settings_return = Route::Settings;
-        session.draw(t0);
-
-        session.state.route = Route::Wifi;
-        let t1 = t0 + Duration::from_millis(16);
-        session.draw(t1);
-        assert!(session.route_transition_active(t1));
-        // La cabecera visible es SETTINGS en ambas rutas: no se anima.
-        assert_eq!(session.route_transition_prev_title, "SETTINGS");
-        assert_eq!(
-            start_ui::render::header_title_signature(&session.state, &session.catalog),
-            "SETTINGS"
-        );
-        // Ambas son subpantallas con la misma cortina (176): el fondo
-        // tampoco cambia de opacidad entre ellas.
-        assert_eq!(
-            session.route_transition_prev_curtain,
-            start_ui::render::curtain_alpha_for_route(Route::Wifi)
-        );
-    }
-
-    #[test]
     fn game_selection_change_starts_transition_inside_games() {
         let (_dir, mut session) = session();
         session.catalog.systems.push(start_core::System {
@@ -3008,7 +2835,6 @@ mod tests {
         let t0 = Instant::now();
         session.draw(t0);
         assert!(!session.selection_transition_pending());
-        assert!(!session.route_transition_pending());
         assert_eq!(
             session.last_selected_game_key,
             Some(("GBA".into(), std::path::PathBuf::from("alpha.gba")))
@@ -3020,10 +2846,6 @@ mod tests {
         session.draw(t1);
         assert!(session.selection_transition_active(t1));
         assert!(session.selection_transition_pending());
-        assert!(
-            !session.route_transition_pending(),
-            "misma ruta: sin fundido de ruta"
-        );
         assert_eq!(
             session.selection_transition_deadline(t1),
             Some(t1 + Duration::from_millis(160))
@@ -3041,8 +2863,8 @@ mod tests {
         session.state.route = Route::Systems;
         let t2 = t_end + Duration::from_millis(16);
         session.draw(t2);
-        assert!(session.route_transition_pending());
         assert!(!session.selection_transition_pending());
+        assert_eq!(session.last_drawn_route, Some(Route::Systems));
     }
 
     #[test]

@@ -559,135 +559,33 @@ pub fn render(
     // screens) so the transient OSD is never composited twice.
 }
 
-/// Duración del fundido suave entre rutas de Start-UI: 160 ms, dentro del
-/// rango 150–180 ms pedido y con la misma curva ease-out cúbica que las
+/// Duración del fundido suave al cambiar de juego/portada dentro de las
+/// vistas de juegos: 160 ms con curva ease-out cúbica, la misma que las
 /// transiciones de apertura/cierre de juego (`start-player::transition`).
-pub const ROUTE_TRANSITION_DURATION: Duration = Duration::from_millis(160);
+/// El cambio entre rutas/pantallas es instantáneo: no hay fundido de ruta.
+pub const SELECTION_TRANSITION_DURATION: Duration = Duration::from_millis(160);
 
 /// Curva ease-out cúbica `1 - (1 - t)^3`, la de las transiciones de juego.
-pub fn route_transition_ease_out(t: f32) -> f32 {
+pub fn selection_transition_ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
     1.0 - inv * inv * inv
 }
 
 /// Progreso ya curvado (`0..=1`) del fundido en `now`; `None` si terminó.
-pub fn route_transition_progress(started_at: Instant, now: Instant) -> Option<f32> {
+pub fn selection_transition_progress(started_at: Instant, now: Instant) -> Option<f32> {
     let elapsed = now.saturating_duration_since(started_at);
-    if elapsed >= ROUTE_TRANSITION_DURATION {
+    if elapsed >= SELECTION_TRANSITION_DURATION {
         return None;
     }
-    Some(route_transition_ease_out(
-        elapsed.as_secs_f32() / ROUTE_TRANSITION_DURATION.as_secs_f32(),
+    Some(selection_transition_ease_out(
+        elapsed.as_secs_f32() / SELECTION_TRANSITION_DURATION.as_secs_f32(),
     ))
 }
 
-/// Alfa de la cortina oscura que lleva cada ruta sobre el fondo (0 si la
-/// vista va a pleno fondo, como el menú principal o el carrusel).
-pub fn curtain_alpha_for_route(route: Route) -> u8 {
-    if is_menu_subscreen_route(route) {
-        MENU_CURTAIN_ALPHA
-    } else {
-        0
-    }
-}
-
-/// Texto visible a la izquierda de la cabecera, tal como lo dibuja
-/// `draw_header` (etiqueta del carrusel o título de la vista). Sirve para
-/// decidir si el título cambió entre la pantalla anterior y la nueva.
-pub fn header_title_signature(state: &AppState, catalog: &Catalog) -> String {
-    if AppState::is_carousel_route(state.route) {
-        carousel_tab_label(state.route).to_string()
-    } else {
-        header_title(state, catalog).to_string()
-    }
-}
-
-/// Conjunto de medallones inferiores visibles (clave + etiqueta, en el
-/// orden de dibujo), incluida la casilla `L | R SWITCH` del carrusel cuando
-/// se muestra. Sirve para decidir si el pie cambió entre pantallas.
-pub fn footer_hints_signature(state: &AppState, catalog: &Catalog, select_held: bool) -> String {
-    let mut buf = [Hint {
-        key: "",
-        action: "",
-    }; 5];
-    let hints = footer_hints(state, catalog, select_held, &mut buf);
-    let mut signature = String::new();
-    for hint in hints {
-        signature.push_str(hint.key);
-        signature.push(':');
-        signature.push_str(hint.action);
-        signature.push(';');
-    }
-    if is_carousel_root(state.route) && (select_held || state.pinned_route.is_none()) {
-        signature.push_str("LR:SWITCH;");
-    }
-    signature
-}
-
-/// Mezcla `prev` sobre el frame recién dibujado en `fb` con peso
-/// `progress` (ya curvado, `0..=1`) solo en las bandas que cambian:
-///
-/// - el contenido central (entre cabecera y pie) se funde siempre;
-/// - la banda del título izquierdo solo si `animate_title` (el título
-///   cambió o cambió la cortina tras él);
-/// - la banda del pie solo si `animate_footer` (los medallones cambiaron
-///   o cambió la cortina tras ellos).
-///
-/// El wallpaper de fondo y la barra de estado superior derecha nunca se
-/// tocan: quedan tal cual los dibujó la pantalla nueva (opacos, fijos).
-/// Al mezclar el contenido, la cortina oscura de submenú se interpola
-/// suavemente sobre el fondo cuando su alfa cambia entre rutas.
-pub fn compose_route_transition(
-    prev: &[u32],
-    fb: &mut Framebuffer,
-    text: &TextRenderer,
-    state: &AppState,
-    layout: &Layout,
-    progress: f32,
-    animate_title: bool,
-    animate_footer: bool,
-) {
-    let w = fb.width() as i32;
-    let h = fb.height() as i32;
-    if w <= 0 || h <= 0 || prev.len() != (w * h) as usize {
-        return;
-    }
-    let alpha = (progress.clamp(0.0, 1.0) * 255.0).round() as u32;
-    if alpha >= 255 {
-        return;
-    }
-
-    let header_bottom = layout.header.bottom().clamp(0, h);
-    let footer_top = layout.footer.y.clamp(header_bottom, h);
-    // Contenido central: fundido siempre.
-    blend_route_transition_rect(
-        prev,
-        fb,
-        Rect::new(0, header_bottom, w, footer_top - header_bottom),
-        alpha,
-    );
-    if animate_title {
-        // Solo la zona izquierda de la cabecera; la barra de estado de la
-        // derecha (desde `status_left_x`) queda siempre intacta.
-        let title_right = status_left_x(
-            text,
-            layout.width,
-            &state.status,
-            state.clock,
-            state.battery_percentage,
-        )
-        .clamp(0, w);
-        blend_route_transition_rect(prev, fb, Rect::new(0, 0, title_right, header_bottom), alpha);
-    }
-    if animate_footer {
-        blend_route_transition_rect(prev, fb, Rect::new(0, footer_top, w, h - footer_top), alpha);
-    }
-}
-
 /// Fundido suave al cambiar de juego seleccionado dentro de una pantalla
-/// de juegos (`Games`/`AllGames`/`Favorites`/`RecentGames`), misma
-/// duración y curva que el fundido entre rutas. Mezcla el frame anterior
+/// de juegos (`Games`/`AllGames`/`Favorites`/`RecentGames`), 160 ms con
+/// curva ease-out cúbica. Mezcla el frame anterior
 /// solo en los elementos que cambian con el cursor (`↑`/`↓`/`L`/`R`):
 ///
 /// - la franja del título del juego bajo la cabecera,
@@ -781,7 +679,7 @@ pub fn compose_game_selection_transition(
         text_h + 20,
     );
 
-    blend_route_transition_rects(
+    blend_transition_rects(
         prev,
         fb,
         &[title_rect, cover_rect, meta_interior, counter_rect],
@@ -791,7 +689,7 @@ pub fn compose_game_selection_transition(
 
 /// Mezcla `prev` sobre `fb` dentro de la unión de `rects` (recortada al
 /// lienzo) con el peso `alpha`; cada píxel se mezcla una sola vez.
-fn blend_route_transition_rects(prev: &[u32], fb: &mut Framebuffer, rects: &[Rect], alpha: u32) {
+fn blend_transition_rects(prev: &[u32], fb: &mut Framebuffer, rects: &[Rect], alpha: u32) {
     let w = fb.width() as i32;
     let h = fb.height() as i32;
     let (Some(x0), Some(y0)) = (
@@ -825,32 +723,6 @@ fn blend_route_transition_rects(prev: &[u32], fb: &mut Framebuffer, rects: &[Rec
             {
                 continue;
             }
-            let index = row + x as usize;
-            let from = prev[index];
-            let to = pixels[index];
-            let channel = |shift: u32| -> u32 {
-                ((((from >> shift) & 0xFF) * ia + ((to >> shift) & 0xFF) * alpha + 127) / 255)
-                    << shift
-            };
-            pixels[index] = channel(16) | channel(8) | channel(0);
-        }
-    }
-}
-
-/// Mezcla `prev` sobre `fb` dentro de `rect` (recortado al lienzo) con el
-/// peso `alpha` (0 = frame anterior, 255 = frame nuevo).
-fn blend_route_transition_rect(prev: &[u32], fb: &mut Framebuffer, rect: Rect, alpha: u32) {
-    let w = fb.width() as i32;
-    let h = fb.height() as i32;
-    let x0 = rect.x.clamp(0, w);
-    let x1 = rect.right().clamp(x0, w);
-    let y0 = rect.y.clamp(0, h);
-    let y1 = rect.bottom().clamp(y0, h);
-    let ia = 255 - alpha;
-    let pixels = fb.pixels_mut();
-    for y in y0..y1 {
-        let row = (y * w) as usize;
-        for x in x0..x1 {
             let index = row + x as usize;
             let from = prev[index];
             let to = pixels[index];
@@ -8990,102 +8862,22 @@ mod tests {
     }
 
     #[test]
-    fn route_transition_progress_uses_ease_out_over_160ms() {
+    fn selection_transition_progress_uses_ease_out_over_160ms() {
         let start = Instant::now();
-        assert_eq!(route_transition_progress(start, start), Some(0.0));
+        assert_eq!(selection_transition_progress(start, start), Some(0.0));
         // Mitad del tiempo (80/160 ms): ease-out cúbica ya al 87,5 %.
-        let mid = route_transition_progress(start, start + Duration::from_millis(80)).unwrap();
+        let mid = selection_transition_progress(start, start + Duration::from_millis(80)).unwrap();
         assert!((mid - 0.875).abs() < 0.001, "mid progress {mid}");
         assert!(mid < 1.0);
-        assert!(route_transition_progress(start, start + Duration::from_millis(159)).is_some());
+        assert!(selection_transition_progress(start, start + Duration::from_millis(159)).is_some());
         assert_eq!(
-            route_transition_progress(start, start + ROUTE_TRANSITION_DURATION),
+            selection_transition_progress(start, start + SELECTION_TRANSITION_DURATION),
             None
         );
         assert_eq!(
-            route_transition_progress(start, start + Duration::from_secs(1)),
+            selection_transition_progress(start, start + Duration::from_secs(1)),
             None
         );
-    }
-
-    #[test]
-    fn route_transition_blends_only_the_changing_bands() {
-        let text = TextRenderer::embedded().unwrap();
-        let layout = Layout::new(720, 480);
-        let state = AppState::new(PlatformSnapshot::default());
-        let prev_color = Color::rgb(255, 0, 0);
-        let next_color = Color::rgb(0, 0, 255);
-        let prev: Vec<u32> = vec![prev_color.0; 720 * 480];
-        let px = |fb: &Framebuffer, x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
-        let content_y = layout.header.bottom() + 10;
-
-        // Sin cambiar título ni pie: solo se funde el contenido central;
-        // cabecera (título y estado) y pie quedan intactos.
-        let mut fb = Framebuffer::new(720, 480);
-        fb.clear(next_color);
-        compose_route_transition(&prev, &mut fb, &text, &state, &layout, 0.5, false, false);
-        let content = px(&fb, 360, content_y);
-        assert_ne!(content, prev_color.0, "content must be blended");
-        assert_ne!(content, next_color.0, "content must still be in transit");
-        assert_eq!(px(&fb, 20, 10), next_color.0, "fixed title band");
-        assert_eq!(px(&fb, 700, 10), next_color.0, "status bar never fades");
-        assert_eq!(px(&fb, 360, 479), next_color.0, "fixed footer band");
-
-        // Animando título y pie: ambas bandas se funden, pero la barra de
-        // estado de la derecha sigue intacta.
-        let mut fb = Framebuffer::new(720, 480);
-        fb.clear(next_color);
-        compose_route_transition(&prev, &mut fb, &text, &state, &layout, 0.5, true, true);
-        assert_ne!(px(&fb, 20, 10), next_color.0, "changed title blends");
-        assert_ne!(px(&fb, 360, 479), next_color.0, "changed footer blends");
-        assert_eq!(
-            px(&fb, 700, 10),
-            next_color.0,
-            "status bar stays opaque and fixed"
-        );
-
-        // Al completar el progreso, el frame es íntegramente el nuevo.
-        let mut fb = Framebuffer::new(720, 480);
-        fb.clear(next_color);
-        compose_route_transition(&prev, &mut fb, &text, &state, &layout, 1.0, true, true);
-        assert_eq!(px(&fb, 360, content_y), next_color.0);
-        assert_eq!(px(&fb, 20, 10), next_color.0);
-        assert_eq!(px(&fb, 360, 479), next_color.0);
-    }
-
-    #[test]
-    fn header_and_footer_signatures_detect_only_real_changes() {
-        let catalog = Catalog::default();
-        let mut state = AppState::new(PlatformSnapshot::default());
-
-        state.route = Route::Settings;
-        state.settings_return = Route::Settings;
-        let settings_title = header_title_signature(&state, &catalog);
-        let settings_footer = footer_hints_signature(&state, &catalog, false);
-
-        // Settings -> Wi-Fi (abierta desde Settings): el título izquierdo
-        // sigue siendo SETTINGS; los medallones sí cambian (X SCAN).
-        state.route = Route::Wifi;
-        assert_eq!(header_title_signature(&state, &catalog), settings_title);
-        assert_ne!(
-            footer_hints_signature(&state, &catalog, false),
-            settings_footer
-        );
-
-        // Settings y Customize comparten exactamente los mismos medallones
-        // (B BACK + A SELECT), pero el título sí cambia.
-        state.route = Route::Customize;
-        assert_eq!(
-            footer_hints_signature(&state, &catalog, false),
-            settings_footer
-        );
-        assert_ne!(header_title_signature(&state, &catalog), settings_title);
-
-        // Cortina: menú y carrusel a pleno fondo; subpantallas oscurecidas.
-        assert_eq!(curtain_alpha_for_route(Route::Menu), 0);
-        assert_eq!(curtain_alpha_for_route(Route::Systems), 0);
-        assert_eq!(curtain_alpha_for_route(Route::Settings), MENU_CURTAIN_ALPHA);
-        assert_eq!(curtain_alpha_for_route(Route::Wifi), MENU_CURTAIN_ALPHA);
     }
 
     #[test]
