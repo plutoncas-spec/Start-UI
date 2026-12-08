@@ -348,12 +348,14 @@ pub fn run(
             Outcome::None => {}
         }
 
-        // Navegación entre vistas (Route): sin animación; el render normal
-        // presenta el cambio de forma instantánea. Systems↔Games/Settings/submenús.
+        // Navegación entre rutas: fundido suave de 160 ms compuesto en
+        // `Session::draw` (contenido siempre; título/pie solo si cambian;
+        // fondo y barra de estado, fijos). Se repinta mientras dura.
         // El BaseOS puede repintar el bootlogo tarde durante el arranque.
         // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
         if !session.suspended
             && (session.state.dirty
+                || session.route_transition_pending()
                 || session.config.ui.always_redraw
                 || now < boot_settled_until
                 || session.state.osd.visible(now).is_some())
@@ -364,8 +366,10 @@ pub fn run(
         }
 
         // Con portadas pendientes se sondea el trabajador cada 4 ms para
-        // presentarlas en cuanto llegan; sin pendientes se ahorra CPU.
-        let sleep_ms = if session.cover_cache.has_pending() {
+        // presentarlas en cuanto llegan; durante un fundido entre rutas
+        // también se repinta a ese ritmo; sin nada pendiente se ahorra CPU.
+        let sleep_ms = if session.cover_cache.has_pending() || session.route_transition_active(now)
+        {
             4
         } else {
             10
