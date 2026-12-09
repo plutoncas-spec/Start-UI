@@ -574,7 +574,7 @@ const SPLASH_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/anbernic
 /// pantallas de instalación/bootloader temprano.
 const STARTUI_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/start-ui.png");
 /// Sprite pixel-art `START` blanco (`366×96`) del prompt de Splash; se
-/// escala exactamente a la mitad (`183×48`) con nearest-neighbor.
+/// escala con divisor entero exacto 3 a `122×32` con nearest-neighbor.
 const SPLASH_START_SPRITE_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/startw.png");
 /// Fondo a pantalla completa de la instalación (`720×480`, opaco).
 const INSTALL_BACKGROUND_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/install-bg.png");
@@ -605,10 +605,13 @@ pub const SPLASH_LABEL_COLOR: Color = Color::rgb(0xB8, 0xB0, 0xC8);
 pub const SPLASH_ACCENT_COLOR: Color = Color::rgb(0xAF, 0x5F, 0xFF);
 /// Tinte exacto del sprite `START` de Splash (`#864DFF`).
 pub const SPLASH_START_SPRITE_COLOR: Color = Color::rgb(134, 77, 255);
-/// Ancho del sprite `START` escalado a la mitad (366 → 183).
-pub const SPLASH_START_SPRITE_WIDTH_PX: i32 = 183;
-/// Alto del sprite `START` escalado a la mitad (96 → 48; proporción 366:96 intacta).
-pub const SPLASH_START_SPRITE_HEIGHT_PX: i32 = 48;
+/// Ancho del sprite `START` escalado con divisor entero exacto 3 (366 → 122).
+pub const SPLASH_START_SPRITE_WIDTH_PX: i32 = 122;
+/// Alto del sprite `START` con divisor entero exacto 3 (96 → 32; proporción 366:96 intacta).
+pub const SPLASH_START_SPRITE_HEIGHT_PX: i32 = 32;
+/// Separación horizontal exacta entre `"PRESS"` y el sprite, y entre el
+/// sprite y `"TO PLAY"` (ancho de un espacio tipográfico de la fuente).
+pub const SPLASH_START_SPRITE_GAP_PX: i32 = 16;
 /// X de la esquina superior izquierda.
 pub const SPLASH_LEFT_X_PX: i32 = 24;
 /// Y de la primera línea de ambas esquinas superiores.
@@ -862,10 +865,11 @@ pub fn render_splash_base(fb: &mut Framebuffer, text: &TextRenderer) {
     }
 }
 
-/// Sprite `START` de Splash: `startw.png` nativo (`366×96`) escalado a
-/// la mitad exacta (`183×48`, proporción intacta) con
-/// `FilterType::Nearest` y tintado a [`SPLASH_START_SPRITE_COLOR`]
-/// conservando el canal alfa de origen. Decodificado una sola vez.
+/// Sprite `START` de Splash: `startw.png` nativo (`366×96`) escalado con
+/// divisor entero exacto 3 a `122×32` (proporción intacta, altura igual
+/// a la de las palabras del prompt) con `FilterType::Nearest` y tintado
+/// a [`SPLASH_START_SPRITE_COLOR`] conservando el canal alfa de origen.
+/// Decodificado una sola vez.
 fn splash_start_sprite() -> &'static CoverImage {
     static SPRITE: OnceLock<CoverImage> = OnceLock::new();
     SPRITE.get_or_init(|| {
@@ -944,27 +948,116 @@ fn draw_splash_start_sprite(fb: &mut Framebuffer, x: i32, y: i32, blink_alpha: u
     }
 }
 
+/// Bounds verticales `(offset_y, altura)` de la tinta visible del sprite
+/// ya escalado, relativos a su caja; mismo convenio que [`ink_bounds`].
+fn splash_start_sprite_ink_bounds() -> (i32, i32) {
+    let sprite = splash_start_sprite();
+    if sprite.width == 0 || sprite.height == 0 {
+        return (0, SPLASH_START_SPRITE_HEIGHT_PX);
+    }
+    let src_w = sprite.width as usize;
+    let mut top = i32::MAX;
+    let mut bottom = i32::MIN;
+    for y in 0..sprite.height as i32 {
+        for x in 0..sprite.width as i32 {
+            if sprite.rgba[((y as usize * src_w) + x as usize) * 4 + 3] > 0 {
+                top = top.min(y);
+                bottom = bottom.max(y);
+            }
+        }
+    }
+    if top == i32::MAX {
+        (0, sprite.height as i32)
+    } else {
+        (top, bottom - top + 1)
+    }
+}
+
+/// Geometría del prompt `PRESS [START] TO PLAY`: conjunto centrado en
+/// pantalla, gaps idénticos a ambos lados del sprite y sprite alineado
+/// por su tinta con el centro óptico de las mayúsculas del texto.
+struct SplashPressLayout {
+    press_x: i32,
+    sprite_x: i32,
+    play_x: i32,
+    text_y: i32,
+    sprite_y: i32,
+}
+
+fn splash_press_layout(text: &TextRenderer, fb_w: i32) -> SplashPressLayout {
+    let press_w = text.measure(TextStyle::Title, "PRESS");
+    let play_w = text.measure(TextStyle::Title, "TO PLAY");
+    let total_w = press_w
+        + SPLASH_START_SPRITE_GAP_PX
+        + SPLASH_START_SPRITE_WIDTH_PX
+        + SPLASH_START_SPRITE_GAP_PX
+        + play_w;
+    let press_x = (fb_w - total_w) / 2;
+    let sprite_x = press_x + press_w + SPLASH_START_SPRITE_GAP_PX;
+    let play_x = sprite_x + SPLASH_START_SPRITE_WIDTH_PX + SPLASH_START_SPRITE_GAP_PX;
+    let text_y = SPLASH_PRESS_Y_PX;
+    // Centro óptico (doble, sin redondeos intermedios) de la tinta real
+    // de las mayúsculas, y de la tinta del sprite ya escalado.
+    let (text_offset, text_h) = ink_bounds_parts(text, TextStyle::Title, &["PRESS", "TO PLAY"]);
+    let text_center2 = 2 * (text_y + text_offset) + text_h - 1;
+    let (sprite_offset, sprite_h) = splash_start_sprite_ink_bounds();
+    let sprite_center2 = 2 * sprite_offset + sprite_h - 1;
+    let sprite_y = (text_center2 - sprite_center2).div_euclid(2);
+    SplashPressLayout {
+        press_x,
+        sprite_x,
+        play_x,
+        text_y,
+        sprite_y,
+    }
+}
+
 /// Prompt de Splash a 24 px enteros: `PRESS` y `TO PLAY` en texto blanco
 /// con su sombra, y el segmento central `START` sustituido por el sprite
-/// pixel-art tintado `#864DFF`, centrado en la misma línea (su caja de
-/// 48 px se centra sobre la altura de línea de 24 px) y con el mismo
-/// parpadeo por alfa. La línea completa queda centrada en pantalla.
+/// pixel-art tintado `#864DFF` a `122×32` (misma altura visual que las
+/// palabras), con un gap idéntico a ambos lados, el conjunto centrado en
+/// pantalla y el sprite alineado por tinta con las mayúsculas. El
+/// parpadeo sigue siendo por alfa (255 visible / 0 oculto).
 fn draw_splash_press_start(fb: &mut Framebuffer, text: &TextRenderer, blink_alpha: u8) {
     if blink_alpha == 0 {
         return;
     }
-    let y = SPLASH_PRESS_Y_PX;
-    let press_w = text.measure(TextStyle::Title, "PRESS ");
-    let play_w = text.measure(TextStyle::Title, " TO PLAY");
-    let total_w = press_w + SPLASH_START_SPRITE_WIDTH_PX + play_w;
-    let mut x = fb.width() as i32 / 2 - total_w / 2;
-    draw_text_shadow(fb, text, x, y, TextStyle::Title, "PRESS ", None);
-    x = text.draw(fb, TextStyle::Title, x, y, "PRESS ", Color::WHITE);
-    let sprite_y = y + (text.line_height(TextStyle::Title) - SPLASH_START_SPRITE_HEIGHT_PX) / 2;
-    draw_splash_start_sprite(fb, x, sprite_y, blink_alpha);
-    x += SPLASH_START_SPRITE_WIDTH_PX;
-    draw_text_shadow(fb, text, x, y, TextStyle::Title, " TO PLAY", None);
-    text.draw(fb, TextStyle::Title, x, y, " TO PLAY", Color::WHITE);
+    let layout = splash_press_layout(text, fb.width() as i32);
+    draw_text_shadow(
+        fb,
+        text,
+        layout.press_x,
+        layout.text_y,
+        TextStyle::Title,
+        "PRESS",
+        None,
+    );
+    text.draw(
+        fb,
+        TextStyle::Title,
+        layout.press_x,
+        layout.text_y,
+        "PRESS",
+        Color::WHITE,
+    );
+    draw_splash_start_sprite(fb, layout.sprite_x, layout.sprite_y, blink_alpha);
+    draw_text_shadow(
+        fb,
+        text,
+        layout.play_x,
+        layout.text_y,
+        TextStyle::Title,
+        "TO PLAY",
+        None,
+    );
+    text.draw(
+        fb,
+        TextStyle::Title,
+        layout.play_x,
+        layout.text_y,
+        "TO PLAY",
+        Color::WHITE,
+    );
 }
 
 /// Oscurece el lienzo hacia negro puro según `fraction` (0..=1) del fundido.
@@ -12394,8 +12487,11 @@ mod tests {
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.enter_splash(t0);
 
-        // Sprite escalado exacto a la mitad (proporción 366:96 intacta)
+        // Sprite escalado ÷3 exacto (122x32, proporción 366:96 intacta)
         // y tintado sólido a #864DFF donde el origen tiene alfa.
+        assert_eq!(SPLASH_START_SPRITE_WIDTH_PX, 122);
+        assert_eq!(SPLASH_START_SPRITE_HEIGHT_PX, 32);
+        assert_eq!(SPLASH_START_SPRITE_GAP_PX, 16);
         let sprite = splash_start_sprite();
         assert_eq!(
             (sprite.width as i32, sprite.height as i32),
@@ -12416,6 +12512,35 @@ mod tests {
                         )
             }),
             "every visible sprite pixel must be tinted #864DFF"
+        );
+
+        // Layout: gaps simétricos exactos, conjunto centrado en 720 px y
+        // sprite alineado por tinta con el centro óptico de las mayúsculas.
+        let splash_text = splash_text_renderer().unwrap_or(&text);
+        let layout = splash_press_layout(splash_text, 720);
+        let press_w = splash_text.measure(TextStyle::Title, "PRESS");
+        let play_w = splash_text.measure(TextStyle::Title, "TO PLAY");
+        assert_eq!(
+            layout.sprite_x - (layout.press_x + press_w),
+            SPLASH_START_SPRITE_GAP_PX
+        );
+        assert_eq!(
+            layout.play_x - (layout.sprite_x + SPLASH_START_SPRITE_WIDTH_PX),
+            SPLASH_START_SPRITE_GAP_PX
+        );
+        assert_eq!(
+            layout.press_x,
+            720 - (layout.play_x + play_w),
+            "el conjunto queda centrado horizontalmente"
+        );
+        let (text_offset, text_h) =
+            ink_bounds_parts(splash_text, TextStyle::Title, &["PRESS", "TO PLAY"]);
+        let text_center2 = 2 * (layout.text_y + text_offset) + text_h - 1;
+        let (sprite_offset, sprite_h) = splash_start_sprite_ink_bounds();
+        let sprite_center2 = 2 * (layout.sprite_y + sprite_offset) + sprite_h - 1;
+        assert!(
+            (text_center2 - sprite_center2).abs() <= 1,
+            "el sprite centra su tinta con las mayúsculas: {text_center2} vs {sprite_center2}"
         );
 
         let mut visible = Framebuffer::new(720, 480);
