@@ -22,7 +22,7 @@ pub use hal::{
 };
 
 #[cfg(feature = "device")]
-pub use hal::LinuxHal;
+pub use hal::{apply_brightness_now, LinuxHal};
 
 /// Errors from a window, framebuffer or input backend.
 #[derive(Debug, thiserror::Error)]

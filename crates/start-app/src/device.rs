@@ -8,13 +8,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use start_core::{Catalog, Config, ResolvedPaths, Route, UserSettings};
+use start_core::{Catalog, Config, ResolvedPaths, Route, UserSettings, DEFAULT_BRIGHTNESS};
 use start_gfx::{Color, Framebuffer, TextRenderer};
 use start_platform::device::{EvdevInput, FbdevPresenter};
 use start_platform::system::{self, PowerAction};
 use start_platform::LinuxHal;
 
 use crate::common::{LaunchRequest, Outcome, Session};
+
+/// Aplica el brillo guardado (o el defecto equilibrado en una instalación
+/// nueva) antes de pintar nada: baja de inmediato el brillo alto con el
+/// que arranca el bootloader, para que ni el splash temprano deslumbre.
+fn apply_saved_brightness_early(paths: &ResolvedPaths) {
+    let level = UserSettings::load(&paths.userdata)
+        .or_else(|| UserSettings::from_nextui(&paths.userdata))
+        .map(|settings| settings.brightness)
+        .unwrap_or(DEFAULT_BRIGHTNESS);
+    if let Err(error) = start_platform::apply_brightness_now(level) {
+        log::warn!("cannot apply saved brightness before first frame: {error}");
+    }
+}
 
 /// Lee `boot_splash` sin cargar nada más: es el único ajuste que hace falta
 /// para decidir el pintado inmediato al abrir el vídeo. Sin archivo válido
@@ -164,6 +177,7 @@ pub fn present_early_boot_splash(paths: &ResolvedPaths) -> Option<FbdevPresenter
             return None;
         }
     };
+    apply_saved_brightness_early(paths);
     if boot_splash_enabled(paths) {
         if let Err(error) = present_splash_base_fbdev(&mut presenter) {
             log::warn!("cannot present the early splash: {error}");
@@ -194,6 +208,8 @@ pub fn run(
     // Así nunca hay un frame negro entre el bootlogo y Splash: la cadena es
     // bootlogo → base por fbdev → base por GPU → Splash completo de sesión.
     let boot_splash = boot_splash_enabled(&paths);
+    // Idempotente y barato (un ioctl): cubre el camino sin splash temprano.
+    apply_saved_brightness_early(&paths);
     let mut presenter = Some(match early_presenter {
         Some(presenter) => presenter,
         None => {

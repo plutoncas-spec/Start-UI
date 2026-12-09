@@ -158,44 +158,13 @@ impl LinuxHal {
         let Some(path) = self.backlight.as_deref() else {
             return self.set_disp_brightness(level);
         };
-        let max_path = path
-            .parent()
-            .map(|parent| parent.join("max_brightness"))
-            .unwrap_or_else(|| PathBuf::from("/sys/class/backlight/max_brightness"));
-        let max = read_u32(&max_path).unwrap_or(255).max(1);
-        let raw = sysfs_brightness(level, max);
-        fs::write(path, raw.to_string()).map_err(|source| HalError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+        write_sysfs_brightness(path, level)
     }
 
     /// H700 has no sysfs backlight; NextUI writes the raw value through the
     /// `DISP_LCD_SET_BRIGHTNESS` ioctl instead.
     fn set_disp_brightness(&self, level: u8) -> Result<(), HalError> {
-        let raw = brightness_table(level);
-        let path = CString::new(DISP_DEVICE).unwrap();
-        // SAFETY: `path` is a valid NUL-terminated string and the fd is closed
-        // before returning.
-        unsafe {
-            let fd = libc::open(path.as_ptr(), libc::O_RDWR);
-            if fd < 0 {
-                return Err(HalError::Io {
-                    path: PathBuf::from(DISP_DEVICE),
-                    source: std::io::Error::last_os_error(),
-                });
-            }
-            let mut param: [libc::c_ulong; 4] = [0, raw as libc::c_ulong, 0, 0];
-            let result = libc::ioctl(fd, DISP_LCD_SET_BRIGHTNESS, param.as_mut_ptr());
-            libc::close(fd);
-            if result < 0 {
-                return Err(HalError::Device(format!(
-                    "DISP_LCD_SET_BRIGHTNESS failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
-        Ok(())
+        write_disp_brightness(level)
     }
 
     /// Estado real del radio: rfkill y enlace manda; el socket de control sólo
@@ -1317,6 +1286,59 @@ fn set_timesyncd_ntp(root: &Path, on: bool) -> io::Result<bool> {
     fs::write(&temporary, body)?;
     fs::rename(&temporary, &path)?;
     Ok(true)
+}
+
+/// Escribe `level` (0..10) en un nodo sysfs de backlight conocido.
+fn write_sysfs_brightness(path: &Path, level: u8) -> Result<(), HalError> {
+    let max_path = path
+        .parent()
+        .map(|parent| parent.join("max_brightness"))
+        .unwrap_or_else(|| PathBuf::from("/sys/class/backlight/max_brightness"));
+    let max = read_u32(&max_path).unwrap_or(255).max(1);
+    let raw = sysfs_brightness(level, max);
+    fs::write(path, raw.to_string()).map_err(|source| HalError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Escribe `level` (0..10) vía el ioctl `DISP_LCD_SET_BRIGHTNESS` de
+/// `/dev/disp` (ruta H700 sin sysfs).
+fn write_disp_brightness(level: u8) -> Result<(), HalError> {
+    let raw = brightness_table(level);
+    let path = CString::new(DISP_DEVICE).unwrap();
+    // SAFETY: `path` is a valid NUL-terminated string and the fd is closed
+    // before returning.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_RDWR);
+        if fd < 0 {
+            return Err(HalError::Io {
+                path: PathBuf::from(DISP_DEVICE),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        let mut param: [libc::c_ulong; 4] = [0, raw as libc::c_ulong, 0, 0];
+        let result = libc::ioctl(fd, DISP_LCD_SET_BRIGHTNESS, param.as_mut_ptr());
+        libc::close(fd);
+        if result < 0 {
+            return Err(HalError::Device(format!(
+                "DISP_LCD_SET_BRIGHTNESS failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Aplica un nivel de brillo (0..10) de inmediato, sin construir el HAL
+/// completo: para bajar el brillo del bootloader antes del primer
+/// fotograma (splash temprano en dispositivo).
+pub fn apply_brightness_now(level: u8) -> Result<(), HalError> {
+    let level = level.min(10);
+    match discover_backlight() {
+        Some(path) => write_sysfs_brightness(&path, level),
+        None => write_disp_brightness(level),
+    }
 }
 
 fn discover_backlight() -> Option<PathBuf> {

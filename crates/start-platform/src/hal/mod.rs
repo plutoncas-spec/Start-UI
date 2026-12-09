@@ -21,7 +21,7 @@ pub use mock::MockHal;
 pub use audio_ctl::{set_system_volume, system_volume};
 
 #[cfg(feature = "device")]
-pub use linux::LinuxHal;
+pub use linux::{apply_brightness_now, LinuxHal};
 
 /// Latest Wi-Fi state published by the native monitor/worker. `snapshot()` is
 /// an atomic load, so the 1 Hz UI refresh never probes rfkill, netlink or the

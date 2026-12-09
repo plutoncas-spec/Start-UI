@@ -12,7 +12,8 @@ use start_core::{
     move_selection, timezone_by_name, timezone_by_offset, utc_minutes, Action, AppState,
     BatteryPercentage, Button, Catalog, ClockAdjustment, ClockSettings, ClockVisibility, Config,
     Effect, Navigation, OsdKind, PowerChoice, Repeat, ResolvedPaths, Route, ScreenTimeout,
-    UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, CONTRAST_MAX, SATURATION_MAX, VOLUME_MAX,
+    UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, CONTRAST_MAX, DEFAULT_BRIGHTNESS,
+    SATURATION_MAX, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
@@ -277,10 +278,16 @@ impl Session {
             state.status.color_temperature = settings.color_temperature;
             settings
         } else {
+            // Instalación nueva sin ajustes: brillo inicial equilibrado
+            // (nivel 5), aplicado al hardware antes del primer fotograma
+            // en vez de heredar el nivel alto del bootloader.
+            if let Err(error) = hal.set_brightness(DEFAULT_BRIGHTNESS) {
+                log::warn!("cannot apply default brightness: {error}");
+            }
             UserSettings {
                 wifi: state.status.wifi.unwrap_or(false),
                 bluetooth: state.status.bluetooth.unwrap_or(false),
-                brightness: state.status.brightness,
+                brightness: DEFAULT_BRIGHTNESS,
                 volume: state.status.volume,
                 color_temperature: state.status.color_temperature,
                 tz_offset: state.status.tz_offset,
@@ -2707,6 +2714,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("Wi-Fi worker did not finish");
+    }
+
+    #[test]
+    fn fresh_install_defaults_to_balanced_brightness() {
+        let (_dir, session) = session();
+        assert_eq!(session.settings.brightness, DEFAULT_BRIGHTNESS);
+        assert_eq!(DEFAULT_BRIGHTNESS, 5);
     }
 
     #[test]

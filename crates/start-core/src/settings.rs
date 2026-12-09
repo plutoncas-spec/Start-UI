@@ -13,6 +13,10 @@ use crate::status::PlatformSnapshot;
 use crate::timezone::{timezone_by_name, timezone_by_offset, timezone_offset_at, Timezone};
 
 pub const BRIGHTNESS_MAX: u8 = 10;
+/// Brillo inicial equilibrado para instalaciones nuevas (sin archivo de
+/// configuración): nivel 5 (`55/200` en `/dev/disp`), cómodo a la vista
+/// en el primer arranque sin deslumbrar.
+pub const DEFAULT_BRIGHTNESS: u8 = 5;
 pub const VOLUME_MAX: u8 = 20;
 /// Soft colour grade: 0 = warm, 50 = neutral, 100 = cool.
 pub const COLOR_TEMPERATURE_MAX: u8 = 100;
@@ -248,7 +252,7 @@ impl Default for UserSettings {
         Self {
             wifi: false,
             bluetooth: false,
-            brightness: 7,
+            brightness: DEFAULT_BRIGHTNESS,
             volume: 12,
             color_temperature: COLOR_TEMPERATURE_NEUTRAL,
             tz_offset: 0,
@@ -600,6 +604,12 @@ fn numeric_setting(text: &str, key: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_brightness_is_balanced_level_5() {
+        assert_eq!(DEFAULT_BRIGHTNESS, 5);
+        assert_eq!(UserSettings::default().brightness, DEFAULT_BRIGHTNESS);
+    }
 
     #[test]
     fn settings_round_trip_and_clamp() {
