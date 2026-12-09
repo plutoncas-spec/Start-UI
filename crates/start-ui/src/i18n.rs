@@ -44,11 +44,11 @@ pub const fn empty_state_texts(lang: UiLang) -> EmptyStateTexts {
     match lang {
         UiLang::En => EmptyStateTexts {
             title: "No games found",
-            instruction: "Add your ROMs to /Roms/<system> on the SD card, then press Menu -> Power -> Restart",
+            instruction: "Power off, insert the SD card into your PC, copy ROMs to /Roms/<system>, and power back on",
         },
         UiLang::Es => EmptyStateTexts {
             title: "No se encontraron juegos",
-            instruction: "Agrega tus juegos en /Roms/<sistema> en la SD y pulsa Menu -> Apagar -> Reiniciar",
+            instruction: "Apaga la consola, inserta la SD en tu PC, copia tus ROMs en /Roms/<sistema> y enciende",
         },
     }
 }
@@ -61,11 +61,15 @@ mod tests {
     fn empty_state_texts_are_localized() {
         let en = empty_state_texts(UiLang::En);
         assert_eq!(en.title, "No games found");
-        assert!(en.instruction.contains("/Roms/<system>"));
-        assert!(en.instruction.contains("Menu -> Power -> Restart"));
+        assert_eq!(
+            en.instruction,
+            "Power off, insert the SD card into your PC, copy ROMs to /Roms/<system>, and power back on"
+        );
         let es = empty_state_texts(UiLang::Es);
         assert_eq!(es.title, "No se encontraron juegos");
-        assert!(es.instruction.contains("/Roms/<sistema>"));
-        assert!(es.instruction.contains("Menu -> Apagar -> Reiniciar"));
+        assert_eq!(
+            es.instruction,
+            "Apaga la consola, inserta la SD en tu PC, copia tus ROMs en /Roms/<sistema> y enciende"
+        );
     }
 }

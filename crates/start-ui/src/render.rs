@@ -3895,10 +3895,10 @@ fn wrap_empty_instruction(text: &TextRenderer, msg: &str, max_w: i32) -> Vec<Str
     lines
 }
 
-/// Color de la indicación secundaria del estado vacío: blanco luminoso
-/// `rgb(245, 245, 250)`, legible sobre el vidrio traslúcido, con su
-/// sombra difuminada detrás (ver [`draw_empty_games_card`]).
-pub const EMPTY_STATE_INSTRUCTION_COLOR: Color = Color::rgb(245, 245, 250);
+/// Color de la indicación secundaria del estado vacío: blanco limpio
+/// `#F5F7FA`, legible sobre el vidrio traslúcido, con su sombra
+/// difuminada detrás (ver [`draw_empty_games_card`]).
+pub const EMPTY_STATE_INSTRUCTION_COLOR: Color = Color::rgb(0xF5, 0xF7, 0xFA);
 
 /// Tarjeta central de estado vacío (sin juegos en la SD): mismo marco
 /// exterior traslúcido de vidrio que la portada y las tarjetas de juego
@@ -7596,7 +7596,7 @@ mod tests {
             .filter(|&&px| px == theme::SELECTED.0)
             .count();
         assert!(whites > 100, "icono + título en blanco: {whites}");
-        assert_eq!(EMPTY_STATE_INSTRUCTION_COLOR, Color::rgb(245, 245, 250));
+        assert_eq!(EMPTY_STATE_INSTRUCTION_COLOR, Color::rgb(0xF5, 0xF7, 0xFA));
         let bright = card_fb
             .pixels()
             .iter()
