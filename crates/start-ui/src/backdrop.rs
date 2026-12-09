@@ -722,6 +722,60 @@ impl CoverCache {
         self.select_key(rom.map(|path| CoverKey::Rom(path.to_path_buf())));
     }
 
+    /// Resuelve la portada de `rom` de forma **síncrona** en el hilo
+    /// llamante (mismo `process_cover_key` que usa el trabajador), dejándola
+    /// lista en RAM antes del primer frame — igual que el fondo, que se
+    /// carga síncronamente en `Session::new`. Pensado solo para la portada
+    /// inicial y para la selección destino al salir del splash: la
+    /// navegación habitual sigue siendo asíncrona (`ensure_rom`).
+    ///
+    /// Si la clave ya está en RAM (imagen o miss estable) delega en
+    /// `select_key` y retorna al instante. En caso contrario asegura el
+    /// trabajador/escritor, actualiza `current`/generación como
+    /// `select_key`, decodifica aquí mismo, inserta el resultado, retiene
+    /// la imagen (o descarta lo retenido si es miss) y encola la escritura
+    /// a disco por el canal acotado si hay payload.
+    pub fn prime_sync(&mut self, rom: Option<&Path>) {
+        let Some(key) = rom.map(|path| CoverKey::Rom(path.to_path_buf())) else {
+            self.select_key(None);
+            return;
+        };
+        self.poll();
+        if self.entries.iter().any(|(k, _)| k == &key) {
+            self.select_key(Some(key));
+            return;
+        }
+        self.spawn_worker();
+        let changed = self.current.as_ref() != Some(&key);
+        self.current = Some(key.clone());
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+            self.current_telemetry = None;
+            *self.presented_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            self.invalidate_queued(self.generation);
+        }
+        let now = Instant::now();
+        let (image, mut telemetry, write_payload) =
+            process_cover_key(&key, now, now, self.disk_cache_dir.as_deref());
+        telemetry.finished_at = Instant::now();
+        self.pending.remove(&key);
+        let has_image = image.is_some();
+        self.held_cover = image.clone();
+        self.insert(key.clone(), image);
+        if has_image {
+            self.current_telemetry = Some(telemetry);
+        }
+        if let Some((path, write_image)) = write_payload {
+            if let Some(tx) = &self.write_tx {
+                let _ = tx.try_send(CoverWriteJob {
+                    key: CoverKey::Cover(path.clone()),
+                    path,
+                    image: write_image,
+                });
+            }
+        }
+    }
+
     /// Precarga portadas vecinas en segundo plano, en el orden dado y con
     /// prioridad baja **de inmediato** (sin esperar a que termine la
     /// selección actual): la cola con generaciones descarta lo obsoleto

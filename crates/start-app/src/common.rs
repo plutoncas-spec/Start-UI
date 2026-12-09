@@ -385,7 +385,34 @@ impl Session {
         } else {
             paths.userdata.join("cover_cache")
         };
-        let cover_cache = CoverCache::none().with_disk_cache_dir(cover_cache_dir);
+        let mut cover_cache = CoverCache::none().with_disk_cache_dir(cover_cache_dir);
+        // Portada inicial síncrona (como el fondo): si la ruta restaurada
+        // es de juegos, se resuelve aquí en RAM y el frame 0 ya la lleva,
+        // sin depender del trabajador ni de `has_pending()`.
+        if matches!(
+            state.route,
+            Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
+        ) {
+            let prime_rom = match state.route {
+                Route::Games => catalog
+                    .games(state.system_sel)
+                    .get(state.game_sel)
+                    .map(|game| game.path.clone()),
+                Route::AllGames => catalog
+                    .all_game(state.allgame_sel)
+                    .map(|(_, game)| game.path.clone()),
+                Route::Favorites => state
+                    .favorite_games
+                    .get(state.favorite_sel)
+                    .map(|game| game.rom_path.clone()),
+                Route::RecentGames => state
+                    .recent_games
+                    .get(state.recent_sel)
+                    .map(|game| game.rom_path.clone()),
+                _ => None,
+            };
+            cover_cache.prime_sync(prime_rom.as_deref());
+        }
         let cover_lookup_key = None;
         // Foto inicial ya persistida/restaurada: el debounce de `tick` solo
         // escribe cuando la posición visible cambie de verdad.
@@ -1214,7 +1241,22 @@ impl Session {
     }
 
     pub fn tick(&mut self, now: Instant) {
+        let prev_route = self.state.route;
         self.state.tick(now);
+        // Salida del splash hacia una ruta de juegos: resolver la portada
+        // destino de forma síncrona para que el primer frame tras el
+        // fundido ya la lleve (sin depender del trabajador).
+        if prev_route == Route::Splash
+            && matches!(
+                self.state.route,
+                Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
+            )
+        {
+            if let Some(item) = self.selected_carousel_game() {
+                let rom_path = item.rom_path.clone();
+                self.cover_cache.prime_sync(Some(&rom_path));
+            }
+        }
         // Partidas guardadas: detección ligera SOLO al cambiar de juego
         // seleccionado (una lectura de directorio cacheada, jamás por frame).
         {
