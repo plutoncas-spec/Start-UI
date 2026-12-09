@@ -332,6 +332,15 @@ fn fceumm_input_hidden_key(key: &str) -> bool {
     FCEUMM_INPUT_HIDDEN.contains(&key)
 }
 
+/// Claves sueltas de fceumm ocultas sin forzar (default del core
+/// intacto): el estado de RAM al encender puede dejar glitches en
+/// juegos que asumen RAM limpia, sin beneficio para el usuario.
+const FCEUMM_HIDDEN_EXTRA: [&str; 1] = ["fceumm_ramstate"];
+
+fn fceumm_hidden_extra_key(key: &str) -> bool {
+    FCEUMM_HIDDEN_EXTRA.contains(&key)
+}
+
 fn audio_hidden_key(key: &str) -> bool {
     AUDIO_HIDDEN_KEYS.contains(&key)
         || AUDIO_HIDDEN_PREFIXES
@@ -375,7 +384,7 @@ impl CoreOptionTable {
         self.curate_fceumm_audio_labels();
         self.curate_fceumm_input();
         for option in &mut self.options {
-            if audio_hidden_key(&option.key) {
+            if audio_hidden_key(&option.key) || fceumm_hidden_extra_key(&option.key) {
                 option.hidden = true;
             }
         }
@@ -547,6 +556,7 @@ impl CoreOptionTable {
             || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
             || audio_hidden_key(key)
             || fceumm_input_hidden_key(key)
+            || fceumm_hidden_extra_key(key)
         {
             return self.options.iter().any(|option| option.key == key);
         }
@@ -1671,5 +1681,58 @@ mod tests {
         assert!(table.set_display("fceumm_show_crosshair", true));
         let input = visible_rows(table.options(), table.categories(), Some("input"));
         assert_eq!(input.len(), 2);
+    }
+    #[test]
+    fn fceumm_ramstate_hidden_while_other_hacks_stay_visible() {
+        let opt = |key: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![CoreCategory {
+            key: "hacks".into(),
+            desc: "Emulation Hacks".into(),
+        }];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt("fceumm_overclocking", "hacks", &["1x", "2x-VBlank"], "1x"),
+                opt(
+                    "fceumm_ramstate",
+                    "hacks",
+                    &["default", "raw", "random"],
+                    "default",
+                ),
+                opt(
+                    "fceumm_nospritelimit",
+                    "",
+                    &["disabled", "enabled"],
+                    "disabled",
+                ),
+            ],
+            Some(categories),
+        );
+
+        // Ramstate oculta y sin forzar (default del core intacto).
+        assert_eq!(table.get("fceumm_ramstate"), Some("default"));
+        let hacks = visible_rows(table.options(), table.categories(), Some("hacks"));
+        let hacks: Vec<&str> = hacks.iter().map(|row| row.key.as_str()).collect();
+        assert_eq!(hacks, ["fceumm_overclocking"]);
+        // El callback del core no la resucita.
+        assert!(table.set_display("fceumm_ramstate", true));
+        let hacks = visible_rows(table.options(), table.categories(), Some("hacks"));
+        assert!(!hacks.iter().any(|row| row.key == "fceumm_ramstate"));
+        // Y sigue visible en raíz el límite de sprites (sin cambios).
+        let root = visible_rows(table.options(), table.categories(), None);
+        assert!(root.iter().any(|row| row.key == "fceumm_nospritelimit"));
     }
 }
