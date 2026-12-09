@@ -203,12 +203,45 @@ pub fn next_value(option: &CoreOption, delta: i32) -> Option<&str> {
 /// Estado puro de las variables del core. El host de libretro sólo traduce
 /// estas tablas a punteros C estables; toda la lógica (defaults, overrides,
 /// visibilidad y señal de actualización) vive aquí y se prueba sin ABI.
+/// Claves `gambatte_*` visibles en `Settings -> Emulator`, con la
+/// etiqueta limpia que ve el usuario. Cualquier otra clave `gambatte_*`
+/// queda oculta (ruido técnico o ya fijada abajo).
+const GAMBATTE_VISIBLE: [(&str, &str); 4] = [
+    ("gambatte_gb_colorization", "GB Colorization"),
+    ("gambatte_gb_internal_palette", "Internal Palette"),
+    ("gambatte_gbc_color_correction", "Color Correction"),
+    ("gambatte_mix_frames", "Interframe Blending"),
+];
+
+/// Valores seguros forzados para gambatte: ganan siempre al TOML
+/// guardado y no se pueden cambiar desde el menú (también ocultas).
+const GAMBATTE_FORCED: [(&str, &str); 8] = [
+    ("gambatte_gb_hwmode", "Auto"),
+    ("gambatte_gb_bootloader", "enabled"),
+    ("gambatte_gbc_color_correction_mode", "accurate"),
+    ("gambatte_dark_filter_level", "0"),
+    ("gambatte_gbc_frontlight_position", "central"),
+    ("gambatte_log", "disabled"),
+    ("gambatte_up_down_allowed", "enabled"),
+    ("gambatte_show_gb_link_settings", "disabled"),
+];
+
+fn gambatte_visible_label(key: &str) -> Option<&'static str> {
+    GAMBATTE_VISIBLE
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, label)| *label)
+}
+
 #[derive(Debug, Default)]
 pub struct CoreOptionTable {
     options: Vec<CoreOption>,
     categories: Vec<CoreCategory>,
     values: BTreeMap<String, String>,
     saved: BTreeMap<String, String>,
+    /// Valores forzados por curaduría (clave → valor seguro): se
+    /// reaplican tras cada siembra, por encima de lo guardado.
+    forced: BTreeMap<String, String>,
     dirty: bool,
 }
 
@@ -223,12 +256,45 @@ impl CoreOptionTable {
             self.categories = categories;
         }
         self.options = options;
+        self.curate_gambatte();
         self.reseed();
         self.dirty = true;
     }
 
+    /// Curaduría de gambatte (GB/GBC): renombra las 4 opciones visibles,
+    /// oculta el resto de claves `gambatte_*` y registra los valores
+    /// forzados seguros. No toca ninguna otra clave de otros cores.
+    fn curate_gambatte(&mut self) {
+        self.forced.clear();
+        for option in &mut self.options {
+            if !option.key.starts_with("gambatte_") {
+                continue;
+            }
+            match gambatte_visible_label(&option.key) {
+                Some(label) => option.label = label.to_owned(),
+                None => option.hidden = true,
+            }
+            if let Some((_, safe)) = GAMBATTE_FORCED
+                .iter()
+                .find(|(candidate, _)| *candidate == option.key)
+            {
+                if option.is_valid(safe) {
+                    self.forced.insert(option.key.clone(), safe.to_string());
+                }
+            }
+        }
+    }
+
     fn reseed(&mut self) {
         seed_defaults(&mut self.options, &self.saved);
+        // Lo forzado por curaduría gana siempre a lo guardado en TOML.
+        for option in &mut self.options {
+            if let Some(safe) = self.forced.get(&option.key) {
+                if option.is_valid(safe) {
+                    option.current_value = safe.clone();
+                }
+            }
+        }
         self.values = self
             .options
             .iter()
@@ -251,6 +317,9 @@ impl CoreOptionTable {
     }
 
     pub fn set(&mut self, key: &str, value: &str) -> bool {
+        if self.forced.contains_key(key) {
+            return false;
+        }
         let Some(option) = self.options.iter_mut().find(|o| o.key == key) else {
             return false;
         };
@@ -264,6 +333,11 @@ impl CoreOptionTable {
     }
 
     pub fn set_display(&mut self, key: &str, visible: bool) -> bool {
+        // La curaduría gambatte manda sobre el callback de visibilidad
+        // del core: lo no visible nunca reaparece por esa vía.
+        if key.starts_with("gambatte_") && gambatte_visible_label(key).is_none() {
+            return self.options.iter().any(|option| option.key == key);
+        }
         match self.options.iter_mut().find(|o| o.key == key) {
             Some(option) => {
                 option.hidden = !visible;
@@ -590,5 +664,214 @@ mod tests {
             String::new(),
         );
         assert_eq!(next_value(&empty, 1), None);
+    }
+
+    fn gambatte_fixture() -> Vec<CoreOption> {
+        let opt = |key: &str, label: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                label.into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        vec![
+            // Las 4 visibles (etiquetas crudas del core, a renombrar).
+            opt(
+                "gambatte_gb_colorization",
+                "GB Colorization (core)",
+                &["disabled", "GBC", "SGB", "internal"],
+                "GBC",
+            ),
+            opt(
+                "gambatte_gb_internal_palette",
+                "Internal Palette (core)",
+                &["DMG Green", "GBC Blue"],
+                "DMG Green",
+            ),
+            opt(
+                "gambatte_gbc_color_correction",
+                "GBC Color Correction (core)",
+                &["disabled", "GBC only", "always"],
+                "disabled",
+            ),
+            opt(
+                "gambatte_mix_frames",
+                "Mix Frames (core)",
+                &["disabled", "mixing"],
+                "disabled",
+            ),
+            // Forzadas (defaults declarados inseguros a propósito).
+            opt(
+                "gambatte_gb_hwmode",
+                "HW Mode",
+                &["Auto", "GB", "GBC"],
+                "GB",
+            ),
+            opt(
+                "gambatte_gb_bootloader",
+                "Bootloader",
+                &["disabled", "enabled"],
+                "disabled",
+            ),
+            opt(
+                "gambatte_gbc_color_correction_mode",
+                "Correction Mode",
+                &["accurate", "fast"],
+                "fast",
+            ),
+            opt(
+                "gambatte_dark_filter_level",
+                "Dark Filter",
+                &["0", "1", "5"],
+                "5",
+            ),
+            opt(
+                "gambatte_gbc_frontlight_position",
+                "Frontlight",
+                &["central", "top"],
+                "top",
+            ),
+            opt("gambatte_log", "Log", &["disabled", "info"], "info"),
+            opt(
+                "gambatte_up_down_allowed",
+                "Up+Down",
+                &["disabled", "enabled"],
+                "disabled",
+            ),
+            opt(
+                "gambatte_show_gb_link_settings",
+                "Link",
+                &["disabled", "enabled"],
+                "enabled",
+            ),
+            // Ruido oculto sin forzar (conservan su default del core).
+            opt(
+                "gambatte_audio_resampler",
+                "Resampler",
+                &["cosine", "sinc"],
+                "sinc",
+            ),
+            opt(
+                "gambatte_gb_palette_twb64_1",
+                "TWB64 1",
+                &["off", "on"],
+                "off",
+            ),
+            opt("gambatte_rumble_level", "Rumble", &["0", "10"], "0"),
+            opt("gambatte_turbo_period", "Turbo", &["1", "2"], "1"),
+            opt("gambatte_future_key", "Future", &["a", "b"], "a"),
+            // Otro core: la curaduría no debe tocarlo.
+            opt(
+                "mgba_color_correction",
+                "Color Correction",
+                &["OFF", "Auto"],
+                "OFF",
+            ),
+        ]
+    }
+
+    #[test]
+    fn gambatte_curation_shows_only_the_four_clean_options() {
+        let mut table = CoreOptionTable::default();
+        table.declare(gambatte_fixture(), None);
+
+        let rows = visible_rows(table.options(), table.categories(), None);
+        let visible: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                ("gambatte_gb_colorization", "GB Colorization"),
+                ("gambatte_gb_internal_palette", "Internal Palette"),
+                ("gambatte_gbc_color_correction", "Color Correction"),
+                ("gambatte_mix_frames", "Interframe Blending"),
+                ("mgba_color_correction", "Color Correction"),
+            ]
+        );
+    }
+
+    #[test]
+    fn gambatte_forced_values_win_over_saved_toml() {
+        let mut table = CoreOptionTable::default();
+        table.declare(gambatte_fixture(), None);
+        // Un TOML antiguo con valores inseguros guardados.
+        let saved: BTreeMap<String, String> = [
+            ("gambatte_gb_hwmode", "GB"),
+            ("gambatte_gb_bootloader", "disabled"),
+            ("gambatte_gbc_color_correction_mode", "fast"),
+            ("gambatte_dark_filter_level", "5"),
+            ("gambatte_gbc_frontlight_position", "top"),
+            ("gambatte_log", "info"),
+            ("gambatte_up_down_allowed", "disabled"),
+            ("gambatte_show_gb_link_settings", "enabled"),
+            ("gambatte_gb_colorization", "internal"),
+            ("gambatte_audio_resampler", "cosine"),
+        ]
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        table.apply_saved(&saved);
+
+        assert_eq!(table.get("gambatte_gb_hwmode"), Some("Auto"));
+        assert_eq!(table.get("gambatte_gb_bootloader"), Some("enabled"));
+        assert_eq!(
+            table.get("gambatte_gbc_color_correction_mode"),
+            Some("accurate")
+        );
+        assert_eq!(table.get("gambatte_dark_filter_level"), Some("0"));
+        assert_eq!(
+            table.get("gambatte_gbc_frontlight_position"),
+            Some("central")
+        );
+        assert_eq!(table.get("gambatte_log"), Some("disabled"));
+        assert_eq!(table.get("gambatte_up_down_allowed"), Some("enabled"));
+        assert_eq!(
+            table.get("gambatte_show_gb_link_settings"),
+            Some("disabled")
+        );
+        // Las visibles sí respetan lo guardado; el ruido conserva su
+        // default/saved pero sigue oculto y no cambiable si es forzado.
+        assert_eq!(table.get("gambatte_gb_colorization"), Some("internal"));
+        assert_eq!(table.get("gambatte_audio_resampler"), Some("cosine"));
+        assert!(!table.set("gambatte_gb_hwmode", "GB"));
+        assert_eq!(table.get("gambatte_gb_hwmode"), Some("Auto"));
+        // Restore defaults tampoco rompe lo forzado.
+        table.restore_defaults();
+        assert_eq!(table.get("gambatte_dark_filter_level"), Some("0"));
+        assert_eq!(table.get("gambatte_gb_hwmode"), Some("Auto"));
+    }
+
+    #[test]
+    fn gambatte_hidden_keys_stay_hidden_against_core_display_callback() {
+        let mut table = CoreOptionTable::default();
+        table.declare(gambatte_fixture(), None);
+        // El core intenta mostrar una opción curada oculta: se ignora.
+        assert!(table.set_display("gambatte_audio_resampler", true));
+        assert!(table.set_display("gambatte_future_key", true));
+        let rows = visible_rows(table.options(), table.categories(), None);
+        assert!(!rows
+            .iter()
+            .any(|row| row.key == "gambatte_audio_resampler" || row.key == "gambatte_future_key"));
+        // Las visibles sí obedecen al callback (p. ej. la paleta interna
+        // solo con colorization=internal, como declara el core).
+        assert!(table.set_display("gambatte_gb_internal_palette", false));
+        let rows = visible_rows(table.options(), table.categories(), None);
+        assert!(!rows
+            .iter()
+            .any(|row| row.key == "gambatte_gb_internal_palette"));
+        assert!(table.set_display("gambatte_gb_internal_palette", true));
+        let rows = visible_rows(table.options(), table.categories(), None);
+        assert!(rows
+            .iter()
+            .any(|row| row.key == "gambatte_gb_internal_palette"));
     }
 }
