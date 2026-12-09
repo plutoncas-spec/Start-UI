@@ -3257,12 +3257,15 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
     // dejaba la píldora fuera del buffer y la extracción salía negra.
     let count = (w * h) as usize;
     let mut rgba = Vec::with_capacity(count * 4);
+    // Sin fondo: el vidrio esmerilado (blur+tinte+anillo) lo dibuja la
+    // GPU sobre el juego real justo antes de esta textura; incluirlo
+    // aquí duplicaría el tinte oscuro al componer.
     let mut fb_black = Framebuffer::new(layout.width as u32, layout.height as u32);
     fb_black.clear(Color::BLACK);
-    start_ui::draw_osd(&mut fb_black, layout, kind, value);
+    start_ui::osd::draw_osd_content(&mut fb_black, layout, kind, value);
     let mut fb_white = Framebuffer::new(layout.width as u32, layout.height as u32);
     fb_white.clear(Color(0xFFFFFF));
-    start_ui::draw_osd(&mut fb_white, layout, kind, value);
+    start_ui::osd::draw_osd_content(&mut fb_white, layout, kind, value);
     let black_full = fb_black.pixels();
     let white_full = fb_white.pixels();
     let stride = layout.width as usize;
@@ -3332,12 +3335,20 @@ mod tests {
             center.0 > 0 || center.1 > 0 || center.2 > 0,
             "pill center must have visible color: {center:?}"
         );
-        // El anillo exterior traslúcido de la portada (3 px) entra en el
-        // overlay: la fila superior del margen es blanca translúcida.
+        // Sin fondo en la extracción: el anillo y el tinte del cristal
+        // los pone el pase de vidrio GPU sobre el juego. En la textura
+        // solo quedan sombra de tarjeta (alfa ≤120) + icono + barra:
+        // ni la fila del anillo ni el interior sin icono/barra pueden
+        // traer el tinte del fondo (eso duplicaría al componer).
         let ring = px(ov.w / 2, 1);
         assert!(
-            ring.3 > 0 && ring.0 > 100 && ring.1 > 100 && ring.2 > 100,
-            "cover ring must be present in the overlay: {ring:?}"
+            ring.3 < 128,
+            "ring must come from the blur pass, not the texture: {ring:?}"
+        );
+        let inside_bg = px(6, ov.h / 2);
+        assert!(
+            inside_bg.3 < 128,
+            "pill background must not be baked into the extracted overlay: {inside_bg:?}"
         );
         // Esquinas exteriores (fuera de la tarjeta redondeada): alpha < 255.
         for (cx, cy) in [(0, 0), (ov.w - 1, 0), (0, ov.h - 1), (ov.w - 1, ov.h - 1)] {

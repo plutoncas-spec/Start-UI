@@ -110,8 +110,8 @@ const HINT_CELLS: i32 = 4;
 /// `LR` medallion: continuous pill, same height/fill/outline as `KEY_BADGE`.
 /// `L` and `R` each sit in a full `BADGE_DIAMETER` cell with symmetric air.
 const LR_PAIR_WIDTH: i32 = 2 * BADGE_DIAMETER;
-/// Fixed `SWITCH` label drawn left of the dynamic hints.
-const LR_SWITCH_LABEL: &str = "SWITCH";
+/// Fixed `TAB` label drawn left of the dynamic hints.
+const LR_SWITCH_LABEL: &str = "TAB";
 /// RGBA exacto del fondo de la barra inferior de medallones del Menú In-Game:
 /// `Color::BLACK` con alfa 204. El rectángulo del OSD usa el mismo valor.
 pub(crate) const IN_GAME_BAR_BG_ALPHA: u8 = 204;
@@ -3768,7 +3768,7 @@ fn draw_footer(
 
 /// Footer estricto de 4 casillas para las vistas raíz del carrusel.
 ///
-/// La casilla 0 es el medallón doble `L | R` + `SWITCH`; las casillas 1..3
+/// La casilla 0 es el medallón doble `L | R` + `TAB`; las casillas 1..3
 /// empaquetan las pistas dinámicas desde la derecha (A, B, X, Y, M). Nunca se
 /// crea una quinta casilla. En Capa 1 el `L | R` se oculta con pantalla fijada;
 /// en Capa 2 (Select) vuelve a mostrarse siempre.
@@ -3793,7 +3793,7 @@ fn draw_carousel_footer(
         }
     }
 
-    // Casillas dinámicas 3, 2 y 1 (la 0 queda para `L | R SWITCH`).
+    // Casillas dinámicas 3, 2 y 1 (la 0 queda para `L | R TAB`).
     let mut slot = HINT_CELLS - 1;
     for hint in active.into_iter().flatten() {
         if slot <= 0 {
@@ -3817,7 +3817,7 @@ fn draw_carousel_footer(
     }
 }
 
-/// Las 4 vistas raíz del carrusel muestran `L R SWITCH` fijo.
+/// Las 4 vistas raíz del carrusel muestran `L R TAB` fijo.
 fn is_carousel_root(route: Route) -> bool {
     matches!(
         route,
@@ -3879,7 +3879,7 @@ fn draw_hint_in_cell(
     } else {
         BADGE_DIAMETER
     };
-    // `L | R SWITCH` usa exactamente el mismo espaciado que los medallones
+    // `L | R TAB` usa exactamente el mismo espaciado que los medallones
     // individuales: el hueco depende del badge, no del tipo de pista.
     let gap = HINT_KEY_ACTION_GAP;
     // Todas las etiquetas de medallón se dibujan en MAYÚSCULAS, igual que
@@ -4398,7 +4398,7 @@ const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
 /// el anterior 128: el fondo atraviesa claramente el cristal) + velo claro 38.
 const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 98];
 const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
-const CARD_CORNER_RADIUS_PX: f32 = 14.0;
+pub(crate) const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
 #[derive(Clone, PartialEq, Eq)]
 struct FrostedCacheKey {
@@ -4465,7 +4465,7 @@ thread_local! {
 
 /// Sombra paralela difuminada de una tarjeta, cacheada por `(w, h, radius)`:
 /// silueta SDF suavizada del rectángulo redondeado, difuminada una sola vez.
-fn draw_card_drop_shadow(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
+pub(crate) fn draw_card_drop_shadow(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
     let margin = CARD_SHADOW_MARGIN_PX;
     CARD_SHADOW_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -10201,7 +10201,7 @@ mod tests {
         // (`MENU`/`LAUNCH`) usan `Body` a 16 px vía `HINT_LABEL_STYLE`.
         // Todas las demás etiquetas de medallón —en cualquier pantalla y
         // en capa 1 o 2 (`FAV`, `QUIT`, `BACK`, `PIN`, `UNPIN`, `SELECT`,
-        // `SWITCH`, …)— salen del mismo `draw_hint_in_cell`, así que la
+        // `TAB`, …)— salen del mismo `draw_hint_in_cell`, así que la
         // tinta de cada etiqueta debe medir exactamente lo mismo que la
         // referencia, sin variantes reducidas.
         let text = TextRenderer::embedded().unwrap();
@@ -10433,7 +10433,7 @@ mod tests {
         );
         assert!(
             !hints.iter().any(|hint| hint.key == "LR"),
-            "LR SWITCH is removed from the dynamic flow"
+            "LR TAB is removed from the dynamic flow"
         );
 
         let mut fb = Framebuffer::new(720, 480);
@@ -10442,14 +10442,14 @@ mod tests {
 
         let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
         let white = Color::rgb(255, 255, 255).0;
-        // `L R SWITCH` fijo a la izquierda en `x = HINT_SIDE_MARGIN`.
+        // `L R TAB` fijo a la izquierda en `x = HINT_SIDE_MARGIN`.
         let lr_white = (HINT_SIDE_MARGIN..HINT_SIDE_MARGIN + LR_PAIR_WIDTH).any(|xx| {
             (badge_y..badge_y + BADGE_DIAMETER)
                 .any(|yy| fb.pixels()[(yy * 720 + xx) as usize] == white)
         });
         assert!(lr_white, "L R pill fixed at left margin");
         assert!(is_carousel_root(state.route), "Systems is a carousel root");
-        // `SWITCH` completo, sin truncar a `SW...`.
+        // `TAB` completo, sin truncar.
         assert!(text.measure(TextStyle::Body, LR_SWITCH_LABEL) > 0);
 
         let max_label_w = hint_cell_width_for(3, &layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
@@ -10477,7 +10477,7 @@ mod tests {
         assert!(
             text.measure(TextStyle::Body, LR_SWITCH_LABEL)
                 <= hint_cell_width_for(0, &layout) - LR_PAIR_WIDTH - HINT_KEY_ACTION_GAP,
-            "the full SWITCH label must fit inside cell 0"
+            "the full TAB label must fit inside cell 0"
         );
         let cell_has_white = |fb: &Framebuffer, slot: i32| {
             let x = hint_cell_x(slot, &layout);
