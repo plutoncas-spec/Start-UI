@@ -1261,6 +1261,97 @@ fn apply_cover_mask(rgba: &mut [u8], mask_alpha: &[u8]) {
     }
 }
 
+/// Base de la portada genérica para juegos sin carátula en disco
+/// (`300x300`, ya a tamaño de portada real).
+const GENERIC_COVER_PNG: &[u8] = include_bytes!("../../../assets/portada.png");
+/// Icono pixel-art compuesto sobre la base genérica (24x24 nativo).
+const GENERIC_COVER_ICON_PNG: &[u8] = include_bytes!("../../../assets/pixel icons/image.png");
+/// Tinte del icono de la portada genérica (`#864DFF`), igual que el
+/// resaltado `START` del splash.
+pub(crate) const GENERIC_COVER_ICON_COLOR: (u8, u8, u8) = (134, 77, 255);
+/// Y (dentro de los 300 px) del borde superior del icono compuesto:
+/// mitad inferior, justo debajo del logo `START` de la base.
+pub(crate) const GENERIC_COVER_ICON_Y_PX: usize = 168;
+/// Lado del icono ya escalado 2x (24 nativo -> 48).
+const GENERIC_COVER_ICON_SIZE_PX: u32 = 48;
+
+/// Portada genérica compuesta una sola vez (`OnceLock`, coste 0 al
+/// dibujar): base `portada.png` a 300x300 con la misma máscara de
+/// esquinas redondeadas que las portadas reales, e icono `image.png`
+/// escalado 2x nearest-neighbor, tintado a [`GENERIC_COVER_ICON_COLOR`]
+/// conservando su alfa y compuesto centrado en `y ≈ 168`.
+pub(crate) fn generic_cover() -> &'static CoverImage {
+    static GENERIC: OnceLock<CoverImage> = OnceLock::new();
+    GENERIC.get_or_init(|| {
+        let decoded = image::load_from_memory_with_format(GENERIC_COVER_PNG, ImageFormat::Png).ok();
+        let Some(base) = decoded else {
+            return CoverImage {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            };
+        };
+        let base = if base.width() == COVER_SIZE_PX && base.height() == COVER_SIZE_PX {
+            base
+        } else {
+            base.resize_exact(
+                COVER_SIZE_PX,
+                COVER_SIZE_PX,
+                image::imageops::FilterType::Nearest,
+            )
+        };
+        let mut rgba = base.into_rgba8().into_raw();
+        let size = COVER_SIZE_PX as usize;
+        if let Ok(icon_img) =
+            image::load_from_memory_with_format(GENERIC_COVER_ICON_PNG, ImageFormat::Png)
+        {
+            let icon = icon_img
+                .resize_exact(
+                    GENERIC_COVER_ICON_SIZE_PX,
+                    GENERIC_COVER_ICON_SIZE_PX,
+                    image::imageops::FilterType::Nearest,
+                )
+                .into_rgba8();
+            let icon_raw = icon.as_raw();
+            let icon_w = GENERIC_COVER_ICON_SIZE_PX as usize;
+            let x0 = (size - icon_w) / 2;
+            let y0 = GENERIC_COVER_ICON_Y_PX;
+            for iy in 0..icon_w {
+                for ix in 0..icon_w {
+                    let src = (iy * icon_w + ix) * 4;
+                    let alpha = u32::from(icon_raw[src + 3]);
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let dst = ((y0 + iy) * size + (x0 + ix)) * 4;
+                    let inv = 255 - alpha;
+                    let tint_rgb = [
+                        GENERIC_COVER_ICON_COLOR.0,
+                        GENERIC_COVER_ICON_COLOR.1,
+                        GENERIC_COVER_ICON_COLOR.2,
+                    ];
+                    for ch in 0..3 {
+                        let tint = u32::from(tint_rgb[ch]);
+                        let dst_c = u32::from(rgba[dst + ch]);
+                        rgba[dst + ch] = ((tint * alpha + dst_c * inv + 127) / 255) as u8;
+                    }
+                    let dst_a = u32::from(rgba[dst + 3]);
+                    rgba[dst + 3] = (alpha + (dst_a * inv + 127) / 255) as u8;
+                }
+            }
+        }
+        let mask = cover_mask_alpha();
+        if mask.len() == size * size {
+            apply_cover_mask(&mut rgba, mask);
+        }
+        CoverImage {
+            width: COVER_SIZE_PX,
+            height: COVER_SIZE_PX,
+            rgba,
+        }
+    })
+}
+
 /// Tamaño de la textura de sombra suave alrededor de la portada.
 pub(crate) const COVER_SHADOW_SIZE_PX: u32 = 320;
 const COVER_SHADOW_MARGIN_PX: usize = 10;
@@ -2057,6 +2148,39 @@ mod tests {
             fb.pixels()[0],
             Color::rgb(9, 8, 12).0,
             "the main menu reuses the same wallpaper undimmed"
+        );
+    }
+
+    #[test]
+    fn generic_cover_is_masked_300x300_with_tinted_icon() {
+        let cover = generic_cover();
+        assert_eq!((cover.width, cover.height), (COVER_SIZE_PX, COVER_SIZE_PX));
+        let px = |x: usize, y: usize| {
+            let i = (y * COVER_SIZE_PX as usize + x) * 4;
+            (
+                cover.rgba[i],
+                cover.rgba[i + 1],
+                cover.rgba[i + 2],
+                cover.rgba[i + 3],
+            )
+        };
+        // Máscara de portada real: esquinas transparentes, centro opaco.
+        assert_eq!(px(0, 0).3, 0, "corner must be masked out");
+        assert_eq!(px(150, 150).3, 255, "centre must stay opaque");
+        // Icono 2x centrado en y=168: su píxel central tintado #864DFF.
+        let icon_x = (COVER_SIZE_PX as usize - GENERIC_COVER_ICON_SIZE_PX as usize) / 2;
+        let center = px(icon_x + 24, GENERIC_COVER_ICON_Y_PX + 24);
+        assert_eq!(
+            center,
+            (
+                GENERIC_COVER_ICON_COLOR.0,
+                GENERIC_COVER_ICON_COLOR.1,
+                GENERIC_COVER_ICON_COLOR.2,
+                255
+            ),
+            "icon centre must be tinted #864DFF at ({}, {})",
+            icon_x + 24,
+            GENERIC_COVER_ICON_Y_PX + 24
         );
     }
 

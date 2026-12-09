@@ -5416,6 +5416,21 @@ fn draw_cover_with_shadow(fb: &mut Framebuffer, cover: &CoverImage, rect: Rect) 
     fb.blit_rgba(ring_x, ring_y, ring.width, ring.height, &ring.rgba);
 }
 
+/// Portada a dibujar: la real si llegó; en su ausencia (miss confirmado
+/// o sin carátula en disco) la genérica compuesta, con la misma sombra y
+/// marco traslúcido. Con `allow_generic=false` (lista vacía) no se inventa
+/// ninguna portada.
+fn shown_cover(
+    cover: Option<&crate::backdrop::CoverImage>,
+    allow_generic: bool,
+) -> Option<&crate::backdrop::CoverImage> {
+    if cover.is_some() || !allow_generic {
+        cover
+    } else {
+        Some(crate::backdrop::generic_cover())
+    }
+}
+
 fn draw_favorites_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -5440,9 +5455,10 @@ fn draw_favorites_screen(
         return;
     }
 
+    let shown = shown_cover(cover, true);
     let cover_rect =
-        cover.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
-    if let (Some(img), Some(rect)) = (cover, cover_rect) {
+        shown.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
+    if let (Some(img), Some(rect)) = (shown, cover_rect) {
         draw_cover_with_shadow(fb, img, rect);
     }
 
@@ -5493,9 +5509,10 @@ fn draw_recent_screen(
         return;
     }
 
+    let shown = shown_cover(cover, true);
     let cover_rect =
-        cover.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
-    if let (Some(img), Some(rect)) = (cover, cover_rect) {
+        shown.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
+    if let (Some(img), Some(rect)) = (shown, cover_rect) {
         draw_cover_with_shadow(fb, img, rect);
     }
 
@@ -6837,9 +6854,10 @@ fn draw_games_screen(
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let list_y = game_list_content_top(layout, text);
     let games = catalog.games(state.system_sel);
+    let shown = shown_cover(cover, !games.is_empty());
     let cover_rect =
-        cover.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
-    if let (Some(img), Some(r)) = (cover, cover_rect) {
+        shown.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
+    if let (Some(img), Some(r)) = (shown, cover_rect) {
         draw_cover_with_shadow(fb, img, r);
     }
 
@@ -6908,9 +6926,10 @@ fn draw_all_games_screen(
         draw_empty_games_card(fb, text, layout);
         return;
     }
+    let shown = shown_cover(cover, true);
     let cover_rect =
-        cover.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
-    if let (Some(img), Some(r)) = (cover, cover_rect) {
+        shown.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
+    if let (Some(img), Some(r)) = (shown, cover_rect) {
         draw_cover_with_shadow(fb, img, r);
     }
 
@@ -7538,6 +7557,31 @@ mod tests {
                 .any(|y| fb.pixels()[(y * 720 + x) as usize] != Color::BLACK.0)
         });
         assert!(!has_ink, "no count or badge may share the title cell");
+    }
+
+    #[test]
+    fn games_screen_without_cover_draws_generic_placeholder() {
+        // Sin carátula en disco (`cover = None`): se dibuja la genérica
+        // compuesta (base + icono 2x tintado) con sombra y marco.
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Games;
+        let layout = Layout::new(720, 480);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+
+        let rect = game_cover_rect(&layout, &text, 300, 300);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        // Centro del icono compuesto (126+24, 168+24) dentro de la portada.
+        assert_eq!(
+            px(rect.x + 150, rect.y + 192),
+            Color::rgb(134, 77, 255).0,
+            "generic placeholder icon must be tinted #864DFF"
+        );
+        // Y la base genérica llena el rectángulo (no el fondo pelado).
+        assert_ne!(px(rect.x + 150, rect.y + 40), Color::BLACK.0);
     }
 
     #[test]
