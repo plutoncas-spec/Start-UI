@@ -1341,9 +1341,11 @@ fn sysfs_brightness(level: u8, max: u32) -> u32 {
     ((level.min(10) as u32 * max + 5) / 10).min(max)
 }
 
-/// Same curve as NextUI H700 `scaleBrightness` (0..10 -> raw 3..51).
+/// Curva progresiva equilibrada para `/dev/disp` (0..10 -> raw 3..200):
+/// ~4x el máximo anterior de NextUI (51) sin llegar al límite del panel
+/// (255), para cuidar batería y panel en el nivel más alto.
 fn brightness_table(level: u8) -> u32 {
-    const TABLE: [u32; 11] = [3, 4, 6, 9, 13, 18, 24, 30, 37, 44, 51];
+    const TABLE: [u32; 11] = [3, 7, 12, 22, 36, 55, 77, 103, 132, 165, 200];
     TABLE[(level as usize).min(TABLE.len() - 1)]
 }
 
@@ -1418,11 +1420,11 @@ mod tests {
     }
 
     #[test]
-    fn brightness_curves_match_nextui() {
+    fn brightness_table_reaches_balanced_200() {
         assert_eq!(brightness_table(0), 3);
-        assert_eq!(brightness_table(4), 13);
-        assert_eq!(brightness_table(10), 51);
-        assert_eq!(brightness_table(99), 51);
+        assert_eq!(brightness_table(4), 36);
+        assert_eq!(brightness_table(10), 200);
+        assert_eq!(brightness_table(99), 200);
         assert_eq!(sysfs_brightness(0, 255), 0);
         assert_eq!(sysfs_brightness(10, 255), 255);
         assert_eq!(sysfs_brightness(5, 100), 50);
