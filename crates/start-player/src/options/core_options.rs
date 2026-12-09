@@ -258,11 +258,41 @@ const MGBA_FORCED: [(&str, &str); 3] = [
     ("mgba_gb_model", "Autodetect"),
 ];
 
-/// Valores sembrados por defecto para mgba cuando el usuario no ha
-/// guardado override: Mix en interframe blending suaviza las
-/// transparencias de GBA sin estela. Se prueba cada candidato contra
-/// la lista real del core (`mix`/`Mix` según declare el .so).
-const MGBA_SEEDED_DEFAULTS: [(&str, &[&str]); 1] = [("mgba_interframe_blending", &["mix", "Mix"])];
+/// Valores sembrados por defecto cuando el usuario no ha guardado
+/// override: Mix en interframe blending de mgba suaviza las
+/// transparencias de GBA sin estela; enabled en el límite de sprites
+/// de NES quita el parpadeo de serie. Se prueba cada candidato contra
+/// la lista real del core (`mix`/`Mix`, `enabled`/`Enabled`).
+const SEEDED_DEFAULTS: [(&str, &[&str]); 2] = [
+    ("mgba_interframe_blending", &["mix", "Mix"]),
+    ("fceumm_nospritelimit", &["enabled", "Enabled"]),
+];
+
+/// Claves `fceumm_*` visibles en `Settings -> Emulator`, con la etiqueta
+/// limpia que ve el usuario. Todas se promueven a la raíz (sin
+/// categoría). Cualquier otra clave `fceumm_*` queda oculta.
+const FCEUMM_VISIBLE: [(&str, &str); 4] = [
+    ("fceumm_palette", "Palette"),
+    ("fceumm_nospritelimit", "Remove Sprite Limit"),
+    ("fceumm_overscan_h", "Overscan Horizontal"),
+    ("fceumm_overscan_v", "Overscan Vertical"),
+];
+
+/// Valores seguros forzados para fceumm: ganan siempre al TOML
+/// guardado y no se pueden cambiar desde el menú (también ocultas).
+/// El overclocking prueba candidatos (`disabled`/`1x`/`none`, el
+/// primero válido de la lista del core).
+const FCEUMM_FORCED: [(&str, &[&str]); 2] = [
+    ("fceumm_overclocking", &["disabled", "1x", "none"]),
+    ("fceumm_region", &["Auto"]),
+];
+
+fn fceumm_visible_label(key: &str) -> Option<&'static str> {
+    FCEUMM_VISIBLE
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, label)| *label)
+}
 
 /// Opciones de audio problemáticas/redundantes de otros cores: se
 /// ocultan siempre (sin forzar valor; manda el default seguro del
@@ -327,6 +357,7 @@ impl CoreOptionTable {
         self.forced.clear();
         self.curate_gambatte();
         self.curate_mgba();
+        self.curate_fceumm();
         for option in &mut self.options {
             if audio_hidden_key(&option.key) {
                 option.hidden = true;
@@ -405,10 +436,41 @@ impl CoreOptionTable {
         }
     }
 
+    /// Curaduría de fceumm (NES): las 4 visibles se promueven a la raíz
+    /// sin categoría (fuera de Video), se registran los valores
+    /// forzados seguros y el resto de claves `fceumm_*` queda oculto.
+    /// No toca ninguna otra clave de otros cores.
+    fn curate_fceumm(&mut self) {
+        for option in &mut self.options {
+            if !option.key.starts_with("fceumm_") {
+                continue;
+            }
+            match fceumm_visible_label(&option.key) {
+                Some(label) => {
+                    option.label = label.to_owned();
+                    option.category_key.clear();
+                    option.category_desc.clear();
+                }
+                None => option.hidden = true,
+            }
+            if let Some((_, candidates)) = FCEUMM_FORCED
+                .iter()
+                .find(|(candidate, _)| *candidate == option.key)
+            {
+                if let Some(value) = candidates
+                    .iter()
+                    .find(|candidate| option.is_valid(candidate))
+                {
+                    self.forced.insert(option.key.clone(), value.to_string());
+                }
+            }
+        }
+    }
+
     fn reseed(&mut self) {
         seed_defaults(&mut self.options, &self.saved);
         // Siembra por defecto sin override guardado (p. ej. Mix en mgba).
-        for (key, candidates) in MGBA_SEEDED_DEFAULTS {
+        for (key, candidates) in SEEDED_DEFAULTS {
             if self.saved.contains_key(key) {
                 continue;
             }
@@ -467,10 +529,12 @@ impl CoreOptionTable {
     }
 
     pub fn set_display(&mut self, key: &str, visible: bool) -> bool {
-        // La curaduría (gambatte/mgba/audio) manda sobre el callback de
-        // visibilidad del core: lo no visible nunca reaparece por esa vía.
+        // La curaduría (gambatte/mgba/fceumm/audio) manda sobre el
+        // callback de visibilidad del core: lo no visible nunca
+        // reaparece por esa vía.
         if (key.starts_with("gambatte_") && gambatte_visible_label(key).is_none())
             || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
+            || (key.starts_with("fceumm_") && fceumm_visible_label(key).is_none())
             || audio_hidden_key(key)
         {
             return self.options.iter().any(|option| option.key == key);
@@ -1446,5 +1510,239 @@ mod tests {
             root.is_empty(),
             "empty Audio category must not appear: {root:?}"
         );
+    }
+    fn fceumm_fixture() -> (Vec<CoreOption>, Vec<CoreCategory>) {
+        let opt = |key: &str, label: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                label.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![
+            CoreCategory {
+                key: "video".into(),
+                desc: "Video".into(),
+            },
+            CoreCategory {
+                key: "audio".into(),
+                desc: "Audio".into(),
+            },
+            CoreCategory {
+                key: "input".into(),
+                desc: "Input".into(),
+            },
+            CoreCategory {
+                key: "system".into(),
+                desc: "System".into(),
+            },
+            CoreCategory {
+                key: "hacks".into(),
+                desc: "Emulation Hacks".into(),
+            },
+        ];
+        let options = vec![
+            opt(
+                "fceumm_palette",
+                "Palette (core)",
+                "video",
+                &["default", "nes-classic-fbx"],
+                "default",
+            ),
+            opt(
+                "fceumm_nospritelimit",
+                "No Sprite Limit (core)",
+                "video",
+                &["disabled", "enabled"],
+                "disabled",
+            ),
+            opt(
+                "fceumm_overscan_h",
+                "Overscan H (core)",
+                "video",
+                &["0", "8"],
+                "0",
+            ),
+            opt(
+                "fceumm_overscan_v",
+                "Overscan V (core)",
+                "video",
+                &["0", "8"],
+                "0",
+            ),
+            opt(
+                "fceumm_overclocking",
+                "Overclocking",
+                "hacks",
+                &["1x", "2x-VBlank"],
+                "2x-VBlank",
+            ),
+            opt(
+                "fceumm_region",
+                "Region",
+                "system",
+                &["Auto", "System: PAL"],
+                "System: PAL",
+            ),
+            opt("fceumm_apu_1", "APU 1", "audio", &["on", "off"], "on"),
+            opt(
+                "fceumm_sndvolume",
+                "Sound Volume",
+                "audio",
+                &["0", "100"],
+                "100",
+            ),
+            opt(
+                "fceumm_removetrianglenoise",
+                "Triangle Noise",
+                "audio",
+                &["off", "on"],
+                "off",
+            ),
+            opt(
+                "fceumm_zapper_mode",
+                "Zapper",
+                "input",
+                &["none", "mouse"],
+                "none",
+            ),
+            opt(
+                "fceumm_turbo_enable",
+                "Turbo",
+                "input",
+                &["off", "Player 1"],
+                "off",
+            ),
+            opt(
+                "fceumm_aspect",
+                "Aspect",
+                "video",
+                &["8:7 PAR", "4:3"],
+                "8:7 PAR",
+            ),
+            opt(
+                "fceumm_overscan_h_left",
+                "Overscan L",
+                "video",
+                &["0", "8"],
+                "0",
+            ),
+            opt(
+                "fceumm_ramstate",
+                "RAM State",
+                "system",
+                &["default", "raw"],
+                "default",
+            ),
+            opt("fceumm_hdpacks", "HD Packs", "video", &["off", "on"], "off"),
+            opt(
+                "fceumm_dipswitch_1",
+                "Dipswitch 1",
+                "system",
+                &["off", "on"],
+                "off",
+            ),
+            opt("fceumm_future_key", "Future", "system", &["a", "b"], "a"),
+        ];
+        (options, categories)
+    }
+
+    #[test]
+    fn fceumm_curation_root_shows_only_four_options_no_subfolders() {
+        let (options, categories) = fceumm_fixture();
+        let mut table = CoreOptionTable::default();
+        table.declare(options, Some(categories));
+
+        let rows = visible_rows(table.options(), table.categories(), None);
+        let visible: Vec<(OptionRowKind, &str, &str)> = rows
+            .iter()
+            .map(|row| (row.kind, row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                (OptionRowKind::Value, "fceumm_palette", "Palette"),
+                (
+                    OptionRowKind::Value,
+                    "fceumm_nospritelimit",
+                    "Remove Sprite Limit"
+                ),
+                (
+                    OptionRowKind::Value,
+                    "fceumm_overscan_h",
+                    "Overscan Horizontal"
+                ),
+                (
+                    OptionRowKind::Value,
+                    "fceumm_overscan_v",
+                    "Overscan Vertical"
+                ),
+            ]
+        );
+        // Sin subcarpetas vacías (Audio/Input/System/Hacks/Video) en raíz.
+        assert!(rows.iter().all(|row| row.kind == OptionRowKind::Value));
+        // Remove Sprite Limit arranca sembrado en enabled (sin override).
+        assert_eq!(table.get("fceumm_nospritelimit"), Some("enabled"));
+    }
+
+    #[test]
+    fn fceumm_forced_values_win_and_hidden_stays_hidden() {
+        let (options, categories) = fceumm_fixture();
+        let mut table = CoreOptionTable::default();
+        table.declare(options, Some(categories));
+        let saved: BTreeMap<String, String> = [
+            ("fceumm_overclocking", "2x-VBlank"),
+            ("fceumm_region", "System: PAL"),
+            ("fceumm_nospritelimit", "disabled"),
+        ]
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        table.apply_saved(&saved);
+
+        // Forzadas seguras pese al TOML.
+        assert_eq!(table.get("fceumm_overclocking"), Some("1x"));
+        assert_eq!(table.get("fceumm_region"), Some("Auto"));
+        assert!(!table.set("fceumm_overclocking", "2x-VBlank"));
+        // La siembra cede ante un override guardado explícito.
+        assert_eq!(table.get("fceumm_nospritelimit"), Some("disabled"));
+        // Ocultas en todas las vistas, ni el callback las resucita.
+        assert!(table.set_display("fceumm_zapper_mode", true));
+        assert!(table.set_display("fceumm_apu_1", true));
+        for category in [
+            None,
+            Some("video"),
+            Some("audio"),
+            Some("input"),
+            Some("system"),
+        ] {
+            let rows = visible_rows(table.options(), table.categories(), category);
+            for hidden in [
+                "fceumm_apu_1",
+                "fceumm_sndvolume",
+                "fceumm_removetrianglenoise",
+                "fceumm_zapper_mode",
+                "fceumm_turbo_enable",
+                "fceumm_aspect",
+                "fceumm_ramstate",
+                "fceumm_hdpacks",
+                "fceumm_dipswitch_1",
+                "fceumm_future_key",
+                "fceumm_overclocking",
+                "fceumm_region",
+            ] {
+                assert!(
+                    !rows.iter().any(|row| row.key == hidden),
+                    "{hidden} must stay hidden (category {category:?})"
+                );
+            }
+        }
     }
 }
