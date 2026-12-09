@@ -1129,8 +1129,9 @@ impl Session {
         {
             return self.launch_request(now, true);
         }
-        // X queda libre (sin acción) en las vistas de juegos, con o sin
-        // Select: ningún hint ni manejador lo usa ahí.
+        // X pelado queda libre (sin acción) en las vistas de juegos; con
+        // Select solo agrega favoritos fuera de Favorites (bloque anterior,
+        // que ya retornó) y dentro de Favorites sigue siendo inerte.
         if button == Button::X
             && matches!(
                 self.state.route,
@@ -4402,6 +4403,52 @@ mod tests {
         assert_eq!(
             session.state.active_toast(now + Duration::from_secs(1)),
             Some(expected)
+        );
+    }
+
+    #[test]
+    fn y_alone_is_noop_and_select_x_adds_in_games_and_recent_games() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        let mut catalog = Catalog::default();
+        catalog.systems.push(start_core::System {
+            name: "Nintendo (NES)".into(),
+            tag: "NES".into(),
+            dir: PathBuf::from("Nintendo (NES)"),
+            games: vec![start_core::Game {
+                name: "Game".into(),
+                path: PathBuf::from("/roms/NES/Game.rom"),
+            }],
+        });
+        session.catalog = catalog;
+
+        // Games: capa 1 sin Select deja `Y`/`X` libres; `Select + X` agrega.
+        session.state.route = Route::Games;
+        session.dispatch_press(Button::Y, now);
+        assert!(session.state.favorite_games.is_empty(), "Y solo no agrega");
+        session.dispatch_press(Button::X, now);
+        assert!(session.state.favorite_games.is_empty(), "X solo no agrega");
+        session.select_held = true;
+        session.dispatch_press(Button::X, now);
+        assert_eq!(session.state.favorite_games.len(), 1);
+        session.select_held = false;
+        session.state.favorite_games.clear();
+
+        // RecentGames: misma regla; `Y` solo tampoco quita un favorito ya hecho.
+        session.state.route = Route::RecentGames;
+        session.state.recent_games.push(test_recent("recent"));
+        session.state.recent_sel = 0;
+        session.dispatch_press(Button::Y, now);
+        assert!(session.state.favorite_games.is_empty(), "Y solo no agrega");
+        session.select_held = true;
+        session.dispatch_press(Button::X, now);
+        assert_eq!(session.state.favorite_games.len(), 1);
+        session.select_held = false;
+        session.dispatch_press(Button::Y, now);
+        assert_eq!(
+            session.state.favorite_games.len(),
+            1,
+            "Y solo nunca elimina fuera de Favorites"
         );
     }
 

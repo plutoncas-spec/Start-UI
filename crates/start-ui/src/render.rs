@@ -87,8 +87,12 @@ const GAME_META_LIST_LEFT_PAD: i32 = 22;
 const GAME_META_ICON_SIZE_PX: i32 = 24;
 /// Gris del divisor vertical central del medallón doble `L | R`.
 const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
-/// Estilo único de las etiquetas de los medallones inferiores
-/// (16 px, contorno de 1 px).
+/// Estilo único de las etiquetas de acción de todos los medallones
+/// inferiores: el mismo de las etiquetas principales de `M`/`A`
+/// (`MENU`/`LAUNCH`), 16 px con contorno de 1 px. Lo usan capa 1 y
+/// capa 2 de todas las pantallas (`Fav`, `Quit`, `Back`, `Pin`,
+/// `Unpin`, `Select`, …) sin variantes reducidas: así lo garantiza el
+/// test `every_medallion_label_uses_the_m_and_a_label_style`.
 const HINT_LABEL_STYLE: TextStyle = TextStyle::Body;
 /// Estilo de las 4 etiquetas de la tarjeta superior de juegos: 24 px
 /// (`Title` directo; 24 px es múltiplo exacto 3× de la rejilla nativa
@@ -10135,6 +10139,113 @@ mod tests {
     }
 
     #[test]
+    fn every_medallion_label_uses_the_m_and_a_label_style() {
+        // Referencia: las etiquetas principales de los medallones `M`/`A`
+        // (`MENU`/`LAUNCH`) usan `Body` a 16 px vía `HINT_LABEL_STYLE`.
+        // Todas las demás etiquetas de medallón —en cualquier pantalla y
+        // en capa 1 o 2 (`Fav`, `Quit`, `Back`, `Pin`, `Unpin`, `Select`,
+        // `Switch`, …)— salen del mismo `draw_hint_in_cell`, así que la
+        // tinta de cada etiqueta debe medir exactamente lo mismo que la
+        // referencia, sin variantes reducidas.
+        let text = TextRenderer::embedded().unwrap();
+        assert_eq!(HINT_LABEL_STYLE, TextStyle::Body);
+        assert_eq!(text.line_height(HINT_LABEL_STYLE), 16);
+
+        let layout = Layout::new(720, 480);
+        let ink_height = |hint: Hint| {
+            let slot = if hint.key == "LR" { 0 } else { HINT_CELLS - 1 };
+            let badge_w = if hint.key == "LR" {
+                LR_PAIR_WIDTH
+            } else {
+                BADGE_DIAMETER
+            };
+            let label_x = hint_cell_x(slot, &layout) + badge_w + HINT_KEY_ACTION_GAP;
+            let max_w = (hint_cell_width_for(slot, &layout) - badge_w - HINT_KEY_ACTION_GAP).max(0);
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            draw_hint_in_cell(&mut fb, &text, hint, slot, &layout);
+            let mut top = i32::MAX;
+            let mut bottom = i32::MIN;
+            for y in 0..layout.height {
+                for x in label_x..(label_x + max_w).min(layout.width) {
+                    if fb.pixels()[(y * layout.width + x) as usize] == theme::BADGE_LABEL.0 {
+                        top = top.min(y);
+                        bottom = bottom.max(y);
+                    }
+                }
+            }
+            assert!(bottom >= top, "{} must draw its label", hint.action);
+            bottom - top + 1
+        };
+
+        let reference = ink_height(Hint {
+            key: "M",
+            action: "MENU",
+        });
+        assert_eq!(
+            reference,
+            ink_height(Hint {
+                key: "A",
+                action: "LAUNCH"
+            })
+        );
+
+        // Etiquetas reales de cada ruta, en capa 1 y en capa 2.
+        let catalog = catalog_with_system("Game Boy Advance");
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.favorite_games.push(recent_game("favorite"));
+        state.recent_games.push(recent_game("recent"));
+        let mut seen: Vec<Hint> = Vec::new();
+        for route in [
+            Route::Systems,
+            Route::Games,
+            Route::AllGames,
+            Route::Favorites,
+            Route::RecentGames,
+            Route::Menu,
+            Route::Settings,
+            Route::Customize,
+            Route::Wifi,
+            Route::Bluetooth,
+            Route::WifiPassword,
+            Route::WifiInfo,
+            Route::About,
+            Route::Help,
+            Route::Clock,
+        ] {
+            state.route = route;
+            for select_held in [false, true] {
+                let mut buf = [Hint {
+                    key: "",
+                    action: "",
+                }; 5];
+                for hint in footer_hints(&state, &catalog, select_held, &mut buf) {
+                    if !seen.contains(hint) {
+                        seen.push(*hint);
+                    }
+                }
+            }
+        }
+        seen.push(Hint {
+            key: "LR",
+            action: LR_SWITCH_LABEL,
+        });
+        seen.push(Hint {
+            key: "Y",
+            action: "UNPIN",
+        });
+        for hint in &seen {
+            assert_eq!(
+                ink_height(*hint),
+                reference,
+                "{} ({}) label ink must match the M/A labels",
+                hint.action,
+                hint.key
+            );
+        }
+    }
+
+    #[test]
     fn hint_badge_never_moves_when_its_label_changes() {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
@@ -10427,6 +10538,19 @@ mod tests {
                 Hint {
                     key: "A",
                     action: "LAUNCH"
+                },
+            ]
+        );
+        assert_eq!(
+            footer_hints(&state, &catalog, true, &mut buf),
+            &[
+                Hint {
+                    key: "Y",
+                    action: "PIN"
+                },
+                Hint {
+                    key: "X",
+                    action: "Fav"
                 },
             ]
         );
