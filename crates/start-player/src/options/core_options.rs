@@ -330,9 +330,12 @@ impl CoreOptionTable {
             match mgba_visible_label(&option.key) {
                 Some(label) => {
                     option.label = label.to_owned();
-                    // Solar Sensor sale de su subcategoría del core
-                    // (System/Input) a la raíz de Emulator.
-                    if option.key == "mgba_solar_sensor_level" {
+                    // Solar Sensor y Skip BIOS salen de su subcategoría
+                    // del core (System/Input) a la raíz de Emulator.
+                    if matches!(
+                        option.key.as_str(),
+                        "mgba_solar_sensor_level" | "mgba_skip_bios"
+                    ) {
                         option.category_key.clear();
                         option.category_desc.clear();
                     }
@@ -1117,11 +1120,13 @@ mod tests {
                     "mgba_solar_sensor_level",
                     "Solar Sensor"
                 ),
+                (OptionRowKind::Value, "mgba_skip_bios", "Skip BIOS"),
                 (OptionRowKind::Category, "audio", "Audio"),
                 (OptionRowKind::Category, "performance", "Performance"),
-                (OptionRowKind::Category, "system", "System"),
             ]
         );
+        // Sin carpeta System residual: Skip BIOS ascendió a la raíz.
+        assert!(!visible.iter().any(|&(_, key, _)| key == "system"));
     }
 
     #[test]
@@ -1158,14 +1163,15 @@ mod tests {
             ]
         );
 
-        // En System solo queda Skip BIOS visible (categoría del core);
-        // use_bios sigue oculta sin forzar.
+        // Skip BIOS ascendió a la raíz: la categoría System queda
+        // vacía tras la curaduría y no aparece en la raíz.
         let system = visible_rows(table.options(), table.categories(), Some("system"));
-        let system: Vec<(&str, &str)> = system
+        assert!(system.is_empty());
+        let root = visible_rows(table.options(), table.categories(), None);
+        assert!(!root.iter().any(|row| row.key == "system"));
+        assert!(root
             .iter()
-            .map(|row| (row.key.as_str(), row.label.as_str()))
-            .collect();
-        assert_eq!(system, [("mgba_skip_bios", "Skip BIOS")]);
+            .any(|row| row.key == "mgba_skip_bios" && row.kind == OptionRowKind::Value));
     }
 
     #[test]
