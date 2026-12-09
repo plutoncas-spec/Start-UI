@@ -3895,6 +3895,11 @@ fn wrap_empty_instruction(text: &TextRenderer, msg: &str, max_w: i32) -> Vec<Str
     lines
 }
 
+/// Color de la indicación secundaria del estado vacío: blanco luminoso
+/// `rgb(245, 245, 250)`, legible sobre el vidrio traslúcido, con su
+/// sombra difuminada detrás (ver [`draw_empty_games_card`]).
+pub const EMPTY_STATE_INSTRUCTION_COLOR: Color = Color::rgb(245, 245, 250);
+
 /// Tarjeta central de estado vacío (sin juegos en la SD): mismo marco
 /// exterior traslúcido de vidrio que la portada y las tarjetas de juego
 /// (3 px, alfa 62), icono de mando, título localizado e instrucción para
@@ -3947,7 +3952,18 @@ fn draw_empty_games_card(fb: &mut Framebuffer, text: &TextRenderer, layout: &Lay
     );
     y += text.line_height(TextStyle::Title) + 12;
     for line in &lines {
-        text.draw_centered(fb, TextStyle::Body, center_x, y, line, theme::MUTED);
+        // Indicación secundaria en blanco luminoso con sombra difuminada
+        // sutil detrás, para contraste sobre el fondo traslúcido.
+        let x = center_x - text.measure(TextStyle::Body, line) / 2;
+        draw_text_shadow(fb, text, x, y, TextStyle::Body, line, Some(card));
+        text.draw_plain(
+            fb,
+            TextStyle::Body,
+            x,
+            y,
+            line,
+            EMPTY_STATE_INSTRUCTION_COLOR,
+        );
         y += line_h;
     }
     card
@@ -7580,6 +7596,16 @@ mod tests {
             .filter(|&&px| px == theme::SELECTED.0)
             .count();
         assert!(whites > 100, "icono + título en blanco: {whites}");
+        assert_eq!(EMPTY_STATE_INSTRUCTION_COLOR, Color::rgb(245, 245, 250));
+        let bright = card_fb
+            .pixels()
+            .iter()
+            .filter(|&&px| px == EMPTY_STATE_INSTRUCTION_COLOR.0)
+            .count();
+        assert!(
+            bright > 50,
+            "indicación secundaria en blanco luminoso: {bright}"
+        );
 
         // systems = []: render completo sin panic y Menu abre normal.
         let catalog = Catalog::default();
