@@ -96,6 +96,21 @@ impl TextStyle {
             TextStyle::Metadata => 9,
         }
     }
+
+    fn from_index(index: usize) -> Self {
+        match index {
+            0 => TextStyle::Small,
+            1 => TextStyle::Body,
+            2 => TextStyle::Title,
+            3 => TextStyle::Display,
+            4 => TextStyle::Counter,
+            5 => TextStyle::Badge,
+            6 => TextStyle::List,
+            7 => TextStyle::MenuList,
+            8 => TextStyle::Power,
+            _ => TextStyle::Metadata,
+        }
+    }
 }
 
 /// Bounding box of the visible pixels of one glyph, relative to the `(x, y)`
@@ -208,6 +223,20 @@ fn downscale_crisp(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: 
 }
 
 impl Atlas {
+    /// Atlas vacío para estilos no construidos por
+    /// [`TextRenderer::from_bytes_styles`]: sin glifos (medida 0) pero con
+    /// la altura de línea nominal del estilo.
+    fn empty(px: f32) -> Self {
+        Self {
+            pixels: Vec::new(),
+            gray_pixels: None,
+            outline_pixels: Vec::new(),
+            glyphs: [Glyph::default(); GLYPH_COUNT],
+            ascent: (px * 0.8) as i32,
+            line_height: px as i32,
+        }
+    }
+
     fn build(font: &Font, px: f32, spacing: f32, keep_gray: bool, crisp20: bool) -> Self {
         let line = font.horizontal_line_metrics(px);
         let ascent = line
@@ -390,24 +419,46 @@ pub struct TextRenderer {
 
 impl TextRenderer {
     pub fn from_bytes(data: &[u8]) -> Result<Self, TextError> {
+        Self::from_bytes_styles(
+            data,
+            &[
+                TextStyle::Small,
+                TextStyle::Body,
+                TextStyle::Title,
+                TextStyle::Display,
+                TextStyle::Counter,
+                TextStyle::Badge,
+                TextStyle::List,
+                TextStyle::MenuList,
+                TextStyle::Power,
+                TextStyle::Metadata,
+            ],
+        )
+    }
+
+    /// Como [`Self::from_bytes`] pero rasterizando **solo** los estilos
+    /// indicados: el resto queda como atlas vacío (medida 0) y no se
+    /// construyen las máscaras Badge salvo que `Badge` esté incluido.
+    /// Pensado para el splash, que solo usa Small/Body/Title: ahorra
+    /// ~70 % del tiempo de rasterización sin alterar sus píxeles.
+    pub fn from_bytes_styles(data: &[u8], styles: &[TextStyle]) -> Result<Self, TextError> {
         let font = Font::from_bytes(data, FontSettings::default()).map_err(TextError::Font)?;
-        let atlases = [
-            Atlas::build(&font, SIZES[0].0, SIZES[0].1, false, false),
-            Atlas::build(&font, SIZES[1].0, SIZES[1].1, false, false),
-            Atlas::build(&font, SIZES[2].0, SIZES[2].1, false, false),
-            Atlas::build(&font, SIZES[3].0, SIZES[3].1, false, false),
-            Atlas::build(&font, SIZES[4].0, SIZES[4].1, false, false),
-            Atlas::build(&font, SIZES[5].0, SIZES[5].1, true, false), // Badge: gray subpixel
-            Atlas::build(&font, SIZES[6].0, SIZES[6].1, false, false), // List
-            Atlas::build(&font, SIZES[7].0, SIZES[7].1, false, false), // MenuList
-            Atlas::build(&font, SIZES[8].0, SIZES[8].1, false, false), // Power: 32 px (4x)
-            Atlas::build(&font, SIZES[9].0, SIZES[9].1, false, true), // Metadata: crisp 20 px
-        ];
+        let atlases = std::array::from_fn(|index| {
+            let style = TextStyle::from_index(index);
+            if !styles.contains(&style) {
+                return Atlas::empty(SIZES[index].0);
+            }
+            let keep_gray = style == TextStyle::Badge; // Badge: gray subpixel
+            let crisp20 = style == TextStyle::Metadata; // Metadata: crisp 20 px
+            Atlas::build(&font, SIZES[index].0, SIZES[index].1, keep_gray, crisp20)
+        });
         let mut r = Self {
             atlases,
             badge_masks: Vec::new(),
         };
-        r.build_badge_masks();
+        if styles.contains(&TextStyle::Badge) {
+            r.build_badge_masks();
+        }
         Ok(r)
     }
 
@@ -1070,6 +1121,27 @@ mod tests {
         assert!(text.measure(TextStyle::Body, "Start-UI") > 20);
         assert!(text.line_height(TextStyle::Title) >= 20);
         assert_eq!(text.measure(TextStyle::Body, ""), 0);
+    }
+
+    #[test]
+    fn from_bytes_styles_only_builds_requested_styles() {
+        let text = TextRenderer::from_bytes_styles(
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/fonts/Press Start 2P.ttf"
+            )),
+            &[TextStyle::Small, TextStyle::Body, TextStyle::Title],
+        )
+        .unwrap();
+        // Estilos construidos: métricas reales.
+        assert_eq!(text.line_height(TextStyle::Small), 8);
+        assert_eq!(text.line_height(TextStyle::Body), 16);
+        assert!(text.measure(TextStyle::Title, "M") > 0);
+        assert!(text.badge_masks.is_empty(), "sin Badge no hay máscaras");
+        // Estilos no construidos: atlas vacío (medida 0).
+        assert_eq!(text.measure(TextStyle::Display, "M"), 0);
+        assert_eq!(text.measure(TextStyle::Power, "M"), 0);
+        assert_eq!(text.measure(TextStyle::Metadata, "M"), 0);
     }
 
     #[test]

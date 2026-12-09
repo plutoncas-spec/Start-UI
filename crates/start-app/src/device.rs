@@ -213,6 +213,7 @@ pub fn run(
     text: TextRenderer,
     backend: &'static str,
     early_presenter: Option<FbdevPresenter>,
+    timings: crate::BootTimings,
 ) -> Result<(), Box<dyn Error>> {
     // Primera operación: brillo guardado (defecto 5) vía `/dev/disp`,
     // antes de gobernador, fbdev o GPU (idempotente si ya vino del splash
@@ -246,7 +247,9 @@ pub fn run(
     // Motor gráfico unificado: abrir EGL/GLESv2 una sola vez y prestarlo a
     // start-player; FbdevPresenter se conserva como fallback. `gpu.is_some()`
     // usa `(g.w, g.h)`; si `gpu.is_none()`, dimensiones de FbdevPresenter.
+    let gpu_started = Instant::now();
     let mut gpu = start_player::gpu::Gpu::open().ok();
+    let gpu_ms = gpu_started.elapsed().as_millis() as u64;
     if boot_splash {
         if let Some(g) = gpu.as_mut() {
             let mut fb = Framebuffer::new(g.w.max(1), g.h.max(1));
@@ -255,6 +258,7 @@ pub fn run(
         }
     }
 
+    let session_started = Instant::now();
     let mut session = Session::new(
         config,
         paths,
@@ -263,6 +267,7 @@ pub fn run(
         Box::new(LinuxHal::new()),
         backend,
     );
+    let session_ms = session_started.elapsed().as_millis() as u64;
     session.apply_startup_screen();
     {
         let (w, h) = if let Some(g) = gpu.as_ref() {
@@ -347,6 +352,15 @@ pub fn run(
     }
     session.state.dirty = false;
     log::info!("first frame presented directly over the bootlogo");
+    log::info!(
+        "boot_timing splash_ms={} font_ms={} catalog_ms={} gpu_ms={} session_ms={} total_to_first_frame_ms={}",
+        timings.splash_ms,
+        timings.font_ms,
+        timings.catalog_ms,
+        gpu_ms,
+        session_ms,
+        crate::boot_start().elapsed().as_millis()
+    );
     // Cadencia de presentación para el gating de asentamiento (abajo).
     let mut last_present = Instant::now();
 

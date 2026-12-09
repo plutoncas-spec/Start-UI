@@ -718,8 +718,18 @@ fn splash_logo_shadow() -> &'static CoverImage {
 /// frame en pantalla sea idéntico al BMP exportado píxel a píxel.
 pub fn splash_text_renderer() -> Option<&'static TextRenderer> {
     static TEXT: OnceLock<Option<TextRenderer>> = OnceLock::new();
-    TEXT.get_or_init(|| TextRenderer::start_font().ok())
-        .as_ref()
+    // Solo Small/Body/Title: son los que dibujan la base y el prompt del
+    // splash. Rasterizar los 10 estilos (y las máscaras Badge) costaba
+    // ~70 % del tiempo de esta fuente, dos veces por arranque (splash +
+    // fuente de sesión), sin alterar ningún píxel visible.
+    TEXT.get_or_init(|| {
+        TextRenderer::from_bytes_styles(
+            include_bytes!("../../../assets/fonts/Start.ttf"),
+            &[TextStyle::Small, TextStyle::Body, TextStyle::Title],
+        )
+        .ok()
+    })
+    .as_ref()
 }
 
 /// Copia el fondo del hardware 1:1 sobre el lienzo (recortando si no mide

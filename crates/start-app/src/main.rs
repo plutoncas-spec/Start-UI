@@ -22,6 +22,23 @@ use start_platform::LinuxHal;
 
 type AppResult = Result<(), Box<dyn Error>>;
 
+/// Instante de proceso para la telemetría de arranque (`boot_timing`).
+static BOOT_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+pub(crate) fn boot_start() -> Instant {
+    *BOOT_START.get_or_init(Instant::now)
+}
+
+/// Tiempos por fase medidos en `main` (ms), para la línea `boot_timing`
+/// que emite `device::run` junto al primer fotograma.
+#[cfg(feature = "device")]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BootTimings {
+    pub splash_ms: u64,
+    pub font_ms: u64,
+    pub catalog_ms: u64,
+}
+
 fn main() {
     // `udhcpc -s <this binary>` re-execs us with `bound`/`renew`/`deconfig`
     // and exports the lease in the environment. Dispatch before touching the
@@ -37,6 +54,7 @@ fn main() {
 }
 
 fn run() -> AppResult {
+    let _ = boot_start();
     match args::parse_from(std::env::args().skip(1))? {
         Command::Help => {
             print!("{}", args::help());
@@ -81,20 +99,45 @@ fn run_with(parsed: Args) -> AppResult {
     // ningún frame negro intermedio. El presenter abierto se reutiliza en
     // `device::run`. No aplica a sondas ni a capturas, que no muestran UI.
     #[cfg(feature = "device")]
-    let early_presenter = if parsed.device && parsed.probe.is_none() && parsed.screenshot.is_none()
-    {
-        device::present_early_boot_splash(&paths)
-    } else {
-        None
-    };
-
-    let text = load_text(&config)?;
+    let (early_presenter, splash_ms) =
+        if parsed.device && parsed.probe.is_none() && parsed.screenshot.is_none() {
+            let started = Instant::now();
+            let presenter = device::present_early_boot_splash(&paths);
+            (presenter, started.elapsed().as_millis() as u64)
+        } else {
+            (None, 0)
+        };
+    #[cfg(not(feature = "device"))]
+    let splash_ms = 0u64;
 
     if let Some(probe) = parsed.probe {
         return run_probe(probe, parsed.device);
     }
 
-    let catalog = load_catalog(&config, &paths, parsed.demo);
+    // Fuente de sesión y escaneo de catálogo en paralelo (tras el splash
+    // temprano ya en pantalla): ambos son trabajo independiente y el
+    // mayor de los dos dejaba de sumar en serie. Se miden por separado
+    // para la telemetría `boot_timing`.
+    let (text, catalog, font_ms, catalog_ms) = std::thread::scope(
+        |scope| -> Result<(TextRenderer, Catalog, u64, u64), Box<dyn Error>> {
+            let font_thread = scope.spawn(|| {
+                let started = Instant::now();
+                // El error viaja como String: `Box<dyn Error>` no es Send.
+                let result = load_text(&config).map_err(|error| error.to_string());
+                (result, started.elapsed().as_millis() as u64)
+            });
+            let catalog_started = Instant::now();
+            let catalog = load_catalog(&config, &paths, parsed.demo);
+            let catalog_ms = catalog_started.elapsed().as_millis() as u64;
+            let (text_result, font_ms) = font_thread
+                .join()
+                .map_err(|_| -> Box<dyn Error> { "font thread panicked".into() })?;
+            let text = text_result.map_err(|error| -> Box<dyn Error> { error.into() })?;
+            Ok((text, catalog, font_ms, catalog_ms))
+        },
+    )?;
+    // En desktop estas marcas solo alimentan la telemetría de device.
+    let _ = (splash_ms, font_ms, catalog_ms);
     log::info!(
         "catalog: {} systems, {} games (demo={})",
         catalog.systems.len(),
@@ -123,7 +166,19 @@ fn run_with(parsed: Args) -> AppResult {
 
     #[cfg(feature = "device")]
     if parsed.device {
-        return device::run(config, paths, catalog, text, backend, early_presenter);
+        return device::run(
+            config,
+            paths,
+            catalog,
+            text,
+            backend,
+            early_presenter,
+            BootTimings {
+                splash_ms,
+                font_ms,
+                catalog_ms,
+            },
+        );
     }
 
     #[cfg(feature = "desktop")]
