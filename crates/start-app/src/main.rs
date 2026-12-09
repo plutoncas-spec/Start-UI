@@ -64,6 +64,13 @@ fn run_with(parsed: Args) -> AppResult {
     if parsed.preview_install {
         return Err("--preview-install requires a desktop build without --device".into());
     }
+    #[cfg(feature = "desktop")]
+    if parsed.preview_splash && !parsed.device {
+        return desktop::run_splash_preview(parsed.scale);
+    }
+    if parsed.preview_splash {
+        return Err("--preview-splash requires a desktop build without --device".into());
+    }
 
     let config = load_config(&parsed)?;
     let paths = config.resolved();

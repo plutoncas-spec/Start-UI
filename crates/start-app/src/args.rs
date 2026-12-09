@@ -20,6 +20,8 @@ pub struct Args {
     pub sim_state: Option<PathBuf>,
     /// Vista previa de escritorio de la pantalla de instalación.
     pub preview_install: bool,
+    /// Vista previa de escritorio de la pantalla de arranque (Splash).
+    pub preview_splash: bool,
 }
 
 impl Default for Args {
@@ -33,6 +35,7 @@ impl Default for Args {
             scale: 1,
             sim_state: None,
             preview_install: false,
+            preview_splash: false,
         }
     }
 }
@@ -105,6 +108,7 @@ where
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
             "--preview-install" => parsed.preview_install = true,
+            "--preview-splash" => parsed.preview_splash = true,
             other => return Err(format!("unknown argument `{other}` (try --help)")),
         }
     }
@@ -129,6 +133,7 @@ OPTIONS:
         --probe hal          Print a platform snapshot and exit
         --install <ZIP>      Install/update from a StartUI.zip and exit
         --preview-install    Preview the install screen on desktop (Esc/Q closes)
+        --preview-splash     Preview the splash screen on desktop (Esc/Q closes)
         --splash-text <TXT>  Show a static splash message and wait
         --device             Use the fbdev/evdev backend (device builds)
     -h, --help               Show this help
@@ -188,6 +193,18 @@ mod tests {
         }
         match parse(&["--preview-install", "--scale", "2"]).unwrap() {
             Command::Run(args) => assert!(args.preview_install && args.scale == 2),
+            _ => panic!("expected run"),
+        }
+    }
+
+    #[test]
+    fn parses_preview_splash() {
+        match parse(&["--preview-splash"]).unwrap() {
+            Command::Run(args) => assert!(args.preview_splash),
+            _ => panic!("expected run"),
+        }
+        match parse(&["--preview-splash", "--scale", "2"]).unwrap() {
+            Command::Run(args) => assert!(args.preview_splash && args.scale == 2),
             _ => panic!("expected run"),
         }
     }

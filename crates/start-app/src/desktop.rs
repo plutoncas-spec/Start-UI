@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gilrs::Gilrs;
-use start_core::{Catalog, Config, ResolvedPaths};
+use start_core::{Action, AppState, Catalog, Config, PlatformSnapshot, ResolvedPaths};
 use start_gfx::{Framebuffer, TextRenderer};
 use start_platform::desktop::{map_key, poll_gamepad, DesktopPresenter, GamepadState};
 use start_platform::MockHal;
@@ -502,6 +502,137 @@ impl ApplicationHandler for InstallPreviewApp {
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(16),
         ));
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}
+
+struct SplashPreviewApp {
+    window: Option<Rc<Window>>,
+    presenter: Option<DesktopPresenter>,
+    text: TextRenderer,
+    state: AppState,
+    framebuffer: Framebuffer,
+    scale: u32,
+}
+
+/// `--preview-splash`: ventana de escritorio con la misma
+/// `draw_splash_screen` del dispositivo. El prompt parpadea con su ritmo
+/// real; Enter/Z dispara el fundido y la preview vuelve a Splash en
+/// bucle. Esc/Q (o cerrar la ventana) salen.
+pub fn run_splash_preview(scale: u32) -> Result<(), Box<dyn Error>> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut state = AppState::new(PlatformSnapshot::mock());
+    state.enter_splash(Instant::now());
+    let mut app = SplashPreviewApp {
+        window: None,
+        presenter: None,
+        text: TextRenderer::embedded()?,
+        state,
+        framebuffer: Framebuffer::new(720, 480),
+        scale: scale.clamp(1, 2),
+    };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+impl ApplicationHandler for SplashPreviewApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attributes = Window::default_attributes()
+            .with_title("Start-UI Splash Preview (720x480)")
+            .with_inner_size(PhysicalSize::new(720 * self.scale, 480 * self.scale))
+            .with_resizable(false);
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Rc::new(window),
+            Err(error) => {
+                log::error!("cannot create splash preview window: {error}");
+                event_loop.exit();
+                return;
+            }
+        };
+        match DesktopPresenter::new(window.clone()) {
+            Ok(mut presenter) => {
+                presenter.set_scale(self.scale);
+                self.presenter = Some(presenter);
+                self.window = Some(window.clone());
+                window.request_redraw();
+            }
+            Err(error) => {
+                log::error!("cannot create splash preview presenter: {error}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.repeat || event.state != ElementState::Pressed {
+                    return;
+                }
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match code {
+                        winit::keyboard::KeyCode::Escape | winit::keyboard::KeyCode::KeyQ => {
+                            event_loop.exit()
+                        }
+                        winit::keyboard::KeyCode::Enter | winit::keyboard::KeyCode::KeyZ => {
+                            let catalog = Catalog::default();
+                            self.state.handle(Action::Confirm, &catalog, Instant::now());
+                        }
+                        winit::keyboard::KeyCode::F2 => {
+                            self.scale = if self.scale == 1 { 2 } else { 1 };
+                            if let Some(window) = &self.window {
+                                let _ = window.request_inner_size(PhysicalSize::new(
+                                    720 * self.scale,
+                                    480 * self.scale,
+                                ));
+                                window.request_redraw();
+                            }
+                            if let Some(presenter) = &mut self.presenter {
+                                presenter.set_scale(self.scale);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(presenter) = &mut self.presenter {
+                    start_ui::draw_splash_screen(
+                        &mut self.framebuffer,
+                        &self.text,
+                        &self.state,
+                        Instant::now(),
+                    );
+                    if let Err(error) = presenter.present(&self.framebuffer) {
+                        log::error!("splash preview present failed: {error}");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        self.state.tick(now);
+        // Al completar el fundido la preview vuelve a Splash para poder
+        // inspeccionar el parpadeo en bucle.
+        if self.state.route != start_core::Route::Splash {
+            self.state.enter_splash(now);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(16)));
         if let Some(window) = &self.window {
             window.request_redraw();
         }

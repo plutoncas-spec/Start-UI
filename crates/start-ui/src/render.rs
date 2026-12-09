@@ -573,6 +573,9 @@ const SPLASH_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/anbernic
 /// Logo propio `START-UI` (START morado, `-` gris, UI blanco) de las
 /// pantallas de instalación/bootloader temprano.
 const STARTUI_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/start-ui.png");
+/// Sprite pixel-art `START` blanco (`366×96`) del prompt de Splash; se
+/// escala exactamente a la mitad (`183×48`) con nearest-neighbor.
+const SPLASH_START_SPRITE_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/startw.png");
 /// Fondo a pantalla completa de la instalación (`720×480`, opaco).
 const INSTALL_BACKGROUND_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/install-bg.png");
 /// Logo pixel-art de la instalación en su tamaño nativo (`128×64`); se
@@ -600,6 +603,12 @@ pub const SPLASH_HEIGHT_PX: i32 = 480;
 pub const SPLASH_LABEL_COLOR: Color = Color::rgb(0xB8, 0xB0, 0xC8);
 /// Resalte `START` de la capa interactiva: púrpura/lavanda `#AF5FFF`.
 pub const SPLASH_ACCENT_COLOR: Color = Color::rgb(0xAF, 0x5F, 0xFF);
+/// Tinte exacto del sprite `START` de Splash (`#864DFF`).
+pub const SPLASH_START_SPRITE_COLOR: Color = Color::rgb(134, 77, 255);
+/// Ancho del sprite `START` escalado a la mitad (366 → 183).
+pub const SPLASH_START_SPRITE_WIDTH_PX: i32 = 183;
+/// Alto del sprite `START` escalado a la mitad (96 → 48; proporción 366:96 intacta).
+pub const SPLASH_START_SPRITE_HEIGHT_PX: i32 = 48;
 /// X de la esquina superior izquierda.
 pub const SPLASH_LEFT_X_PX: i32 = 24;
 /// Y de la primera línea de ambas esquinas superiores.
@@ -853,21 +862,109 @@ pub fn render_splash_base(fb: &mut Framebuffer, text: &TextRenderer) {
     }
 }
 
-/// `PRESS START TO PLAY` a 24 px enteros: una sola sombra para la frase
-/// completa y tres segmentos de color encima (`START` en púrpura).
-fn draw_splash_press_start(fb: &mut Framebuffer, text: &TextRenderer) {
-    let full = "PRESS START TO PLAY";
-    let total_w = text.measure(TextStyle::Title, full);
-    let mut x = fb.width() as i32 / 2 - total_w / 2;
-    let y = SPLASH_PRESS_Y_PX;
-    draw_text_shadow(fb, text, x, y, TextStyle::Title, full, None);
-    for (label, color) in [
-        ("PRESS ", Color::WHITE),
-        ("START", SPLASH_ACCENT_COLOR),
-        (" TO PLAY", Color::WHITE),
-    ] {
-        x = text.draw(fb, TextStyle::Title, x, y, label, color);
+/// Sprite `START` de Splash: `startw.png` nativo (`366×96`) escalado a
+/// la mitad exacta (`183×48`, proporción intacta) con
+/// `FilterType::Nearest` y tintado a [`SPLASH_START_SPRITE_COLOR`]
+/// conservando el canal alfa de origen. Decodificado una sola vez.
+fn splash_start_sprite() -> &'static CoverImage {
+    static SPRITE: OnceLock<CoverImage> = OnceLock::new();
+    SPRITE.get_or_init(|| {
+        let Ok(decoded) =
+            image::load_from_memory_with_format(SPLASH_START_SPRITE_PNG, image::ImageFormat::Png)
+        else {
+            return CoverImage {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            };
+        };
+        let mut rgba = image::imageops::resize(
+            &decoded,
+            SPLASH_START_SPRITE_WIDTH_PX as u32,
+            SPLASH_START_SPRITE_HEIGHT_PX as u32,
+            image::imageops::FilterType::Nearest,
+        )
+        .into_raw();
+        for pixel in rgba.chunks_exact_mut(4) {
+            if pixel[3] > 0 {
+                pixel[0] = SPLASH_START_SPRITE_COLOR.r();
+                pixel[1] = SPLASH_START_SPRITE_COLOR.g();
+                pixel[2] = SPLASH_START_SPRITE_COLOR.b();
+            }
+        }
+        CoverImage {
+            width: SPLASH_START_SPRITE_WIDTH_PX as u32,
+            height: SPLASH_START_SPRITE_HEIGHT_PX as u32,
+            rgba,
+        }
+    })
+}
+
+/// Dibuja el sprite `START` tintado multiplicando su alfa original por
+/// la opacidad de parpadeo (`255` visible, `0` oculto en Splash).
+fn draw_splash_start_sprite(fb: &mut Framebuffer, x: i32, y: i32, blink_alpha: u8) {
+    if blink_alpha == 0 {
+        return;
     }
+    let sprite = splash_start_sprite();
+    if sprite.width == 0 || sprite.height == 0 {
+        return;
+    }
+    let fb_w = fb.width() as i32;
+    let fb_h = fb.height() as i32;
+    let src_w = sprite.width as i32;
+    for dy in 0..sprite.height as i32 {
+        let dest_y = y + dy;
+        if dest_y < 0 || dest_y >= fb_h {
+            continue;
+        }
+        for dx in 0..src_w {
+            let dest_x = x + dx;
+            if dest_x < 0 || dest_x >= fb_w {
+                continue;
+            }
+            let src_idx = ((dy * src_w + dx) * 4) as usize;
+            let src_alpha = u32::from(sprite.rgba[src_idx + 3]);
+            let alpha = src_alpha * u32::from(blink_alpha) / 255;
+            if alpha == 0 {
+                continue;
+            }
+            let dst_idx = (dest_y * fb_w + dest_x) as usize;
+            let dst = Color(fb.pixels()[dst_idx]);
+            let blend = |src: u8, dst_c: u8| -> u8 {
+                ((u32::from(src) * alpha + u32::from(dst_c) * (255 - alpha) + 127) / 255) as u8
+            };
+            fb.pixels_mut()[dst_idx] = Color::rgb(
+                blend(sprite.rgba[src_idx], dst.r()),
+                blend(sprite.rgba[src_idx + 1], dst.g()),
+                blend(sprite.rgba[src_idx + 2], dst.b()),
+            )
+            .0;
+        }
+    }
+}
+
+/// Prompt de Splash a 24 px enteros: `PRESS` y `TO PLAY` en texto blanco
+/// con su sombra, y el segmento central `START` sustituido por el sprite
+/// pixel-art tintado `#864DFF`, centrado en la misma línea (su caja de
+/// 48 px se centra sobre la altura de línea de 24 px) y con el mismo
+/// parpadeo por alfa. La línea completa queda centrada en pantalla.
+fn draw_splash_press_start(fb: &mut Framebuffer, text: &TextRenderer, blink_alpha: u8) {
+    if blink_alpha == 0 {
+        return;
+    }
+    let y = SPLASH_PRESS_Y_PX;
+    let press_w = text.measure(TextStyle::Title, "PRESS ");
+    let play_w = text.measure(TextStyle::Title, " TO PLAY");
+    let total_w = press_w + SPLASH_START_SPRITE_WIDTH_PX + play_w;
+    let mut x = fb.width() as i32 / 2 - total_w / 2;
+    draw_text_shadow(fb, text, x, y, TextStyle::Title, "PRESS ", None);
+    x = text.draw(fb, TextStyle::Title, x, y, "PRESS ", Color::WHITE);
+    let sprite_y = y + (text.line_height(TextStyle::Title) - SPLASH_START_SPRITE_HEIGHT_PX) / 2;
+    draw_splash_start_sprite(fb, x, sprite_y, blink_alpha);
+    x += SPLASH_START_SPRITE_WIDTH_PX;
+    draw_text_shadow(fb, text, x, y, TextStyle::Title, " TO PLAY", None);
+    text.draw(fb, TextStyle::Title, x, y, " TO PLAY", Color::WHITE);
 }
 
 /// Oscurece el lienzo hacia negro puro según `fraction` (0..=1) del fundido.
@@ -897,8 +994,13 @@ pub fn draw_splash_screen(
 ) {
     let splash_text = splash_text_renderer().unwrap_or(text);
     render_splash_base(fb, splash_text);
-    if state.splash_press_visible(now) {
-        draw_splash_press_start(fb, splash_text);
+    let blink_alpha = if state.splash_press_visible(now) {
+        255
+    } else {
+        0
+    };
+    if blink_alpha > 0 {
+        draw_splash_press_start(fb, splash_text, blink_alpha);
     }
     if let Some(fraction) = state.splash_fade_fraction(now) {
         darken_towards_black(fb, fraction);
@@ -12292,18 +12394,51 @@ mod tests {
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.enter_splash(t0);
 
+        // Sprite escalado exacto a la mitad (proporción 366:96 intacta)
+        // y tintado sólido a #864DFF donde el origen tiene alfa.
+        let sprite = splash_start_sprite();
+        assert_eq!(
+            (sprite.width as i32, sprite.height as i32),
+            (SPLASH_START_SPRITE_WIDTH_PX, SPLASH_START_SPRITE_HEIGHT_PX)
+        );
+        assert_eq!(
+            SPLASH_START_SPRITE_WIDTH_PX * 96,
+            SPLASH_START_SPRITE_HEIGHT_PX * 366
+        );
+        assert!(
+            sprite.rgba.chunks_exact(4).all(|px| {
+                px[3] == 0
+                    || (px[0], px[1], px[2])
+                        == (
+                            SPLASH_START_SPRITE_COLOR.r(),
+                            SPLASH_START_SPRITE_COLOR.g(),
+                            SPLASH_START_SPRITE_COLOR.b(),
+                        )
+            }),
+            "every visible sprite pixel must be tinted #864DFF"
+        );
+
         let mut visible = Framebuffer::new(720, 480);
         draw_splash_screen(&mut visible, &text, &state, t0);
+        let sprite_pixels = visible
+            .pixels()
+            .iter()
+            .filter(|&&px| px == SPLASH_START_SPRITE_COLOR.0)
+            .count();
         assert!(
-            visible.pixels().contains(&SPLASH_ACCENT_COLOR.0),
-            "START debe verse en púrpura durante la fase visible"
+            sprite_pixels > 1000,
+            "START sprite debe verse tintado durante la fase visible: {sprite_pixels}"
+        );
+        assert!(
+            !visible.pixels().contains(&SPLASH_ACCENT_COLOR.0),
+            "el texto START antiguo ya no se dibuja en Splash"
         );
 
         let mut hidden = Framebuffer::new(720, 480);
         draw_splash_screen(&mut hidden, &text, &state, t0 + Duration::from_millis(600));
         assert!(
-            !hidden.pixels().contains(&SPLASH_ACCENT_COLOR.0),
-            "a los 600 ms la capa interactiva está oculta"
+            !hidden.pixels().contains(&SPLASH_START_SPRITE_COLOR.0),
+            "a los 600 ms la capa interactiva está oculta (alfa 0)"
         );
 
         let fade_at = t0 + Duration::from_millis(2000);
