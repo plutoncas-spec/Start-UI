@@ -6,6 +6,11 @@ const WORK_WINDOW: usize = 32;
 
 pub struct Pacer {
     last_return: Option<Instant>,
+    /// Periodo nominal del core (p. ej. 20 ms en PAL 50 Hz): el
+    /// aprendizaje nunca puede derivar más allá de ±2 % de este valor,
+    /// para que el grid de vsync del panel (60 Hz) no acelere juegos
+    /// sub-60 Hz hacia la cadencia del panel.
+    nominal_period: Duration,
     period: Duration,
     work: Duration,
     works: [Duration; WORK_WINDOW],
@@ -25,6 +30,7 @@ impl Pacer {
     pub fn new(nominal_period: Duration) -> Self {
         Pacer {
             last_return: None,
+            nominal_period,
             period: nominal_period,
             work: Duration::from_millis(4),
             works: [Duration::from_millis(4); WORK_WINDOW],
@@ -37,10 +43,20 @@ impl Pacer {
 
     pub fn fixed(period: Duration) -> Self {
         Pacer {
+            nominal_period: period,
             period,
             learns: false,
             ..Default::default()
         }
+    }
+
+    /// Actualiza el periodo nominal (el core cambió de fps en vivo,
+    /// p. ej. autodetección de región) y re-acota el periodo aprendido.
+    pub fn set_nominal_period(&mut self, nominal: Duration) {
+        self.nominal_period = nominal;
+        let lo = nominal.mul_f64(0.98);
+        let hi = nominal.mul_f64(1.02);
+        self.period = self.period.clamp(lo, hi);
     }
 
     #[allow(dead_code)]
@@ -128,7 +144,11 @@ impl Pacer {
                 && seen > Duration::from_millis(12)
                 && seen < Duration::from_millis(22)
             {
-                self.period = self.period.mul_f64(0.95) + seen.mul_f64(0.05);
+                // Aprendizaje EMA acotado a ±2 % del nominal: un core
+                // PAL de 50 Hz jamás deriva a los 16,67 ms del panel.
+                let lo = self.nominal_period.mul_f64(0.98);
+                let hi = self.nominal_period.mul_f64(1.02);
+                self.period = (self.period.mul_f64(0.95) + seen.mul_f64(0.05)).clamp(lo, hi);
             }
         }
         self.works[self.next] = work;
@@ -136,5 +156,64 @@ impl Pacer {
         self.work = self.works.iter().copied().max().unwrap_or(work);
         self.last_return = Some(now);
         missed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pal_pacer_never_drifts_to_panel_vsync() {
+        // Core PAL 50 Hz (20 ms) con swaps bloqueados al grid de 60 Hz.
+        let mut pacer = Pacer::new(Duration::from_millis(20));
+        for _ in 0..600 {
+            pacer.swapped_after(
+                Duration::from_millis(4),
+                true,
+                Duration::from_micros(16_667),
+            );
+        }
+        let period = pacer.period();
+        assert!(
+            period >= Duration::from_millis(20).mul_f64(0.98),
+            "PAL period must stay >= 19.6ms, got {period:?}"
+        );
+        assert!(
+            period <= Duration::from_millis(20).mul_f64(1.02),
+            "PAL period must stay <= 20.4ms, got {period:?}"
+        );
+    }
+
+    #[test]
+    fn ntsc_pacer_couples_smoothly_to_panel_vsync() {
+        // Core NTSC 60,09 Hz (≈16,64 ms): el aprendizaje sí puede
+        // llegar al vsync de 16,67 ms dentro del clamp ±2 %.
+        let nominal = Duration::from_secs_f64(1.0 / 60.09);
+        let mut pacer = Pacer::new(nominal);
+        for _ in 0..600 {
+            pacer.swapped_after(
+                Duration::from_millis(4),
+                true,
+                Duration::from_micros(16_667),
+            );
+        }
+        let period = pacer.period();
+        assert!(
+            period >= nominal.mul_f64(0.98) && period <= nominal.mul_f64(1.02),
+            "NTSC period must stay within ±2% of nominal, got {period:?} vs {nominal:?}"
+        );
+        assert!(
+            (period.as_secs_f64() - 1.0 / 60.0).abs() < 0.0005,
+            "NTSC period should settle near panel 16.67ms, got {period:?}"
+        );
+    }
+
+    #[test]
+    fn set_nominal_period_reclamps_learned_period() {
+        let mut pacer = Pacer::new(Duration::from_micros(16_667));
+        pacer.period = Duration::from_millis(17);
+        pacer.set_nominal_period(Duration::from_millis(20));
+        assert_eq!(pacer.period, Duration::from_millis(20).mul_f64(0.98));
     }
 }

@@ -1062,12 +1062,12 @@ pub fn run(
     }
 
     let av = core.av_info();
-    let nominal_period = if av.fps.is_finite() && av.fps > 1.0 {
+    let mut nominal_period = if av.fps.is_finite() && av.fps > 1.0 {
         Duration::from_secs_f64(1.0 / av.fps)
     } else {
         Duration::from_micros(16_667)
     };
-    let nominal_secs = nominal_period.as_secs_f64().max(0.001);
+    let mut nominal_secs = nominal_period.as_secs_f64().max(0.001);
     // En H700 fbdev+Mali, eglSwapInterval(1) puede ser no-op/triple-buffer.
     // Usamos Pacer adaptativo estilo slot: aprende periodo real 12..22ms (EMA 95/5).
     let mut pacer = crate::pacer::Pacer::new(nominal_period);
@@ -2035,6 +2035,23 @@ pub fn run(
             let dt_ns = t1.duration_since(prev).as_nanos().max(1) as f64;
             frametime_ms = dt_ns / 1.0e6;
             fps = 1.0e9 / dt_ns;
+            // Re-sincronización en vivo: si el core actualizó su fps
+            // (autodetección de región tras el arranque, SET_SYSTEM_AV_INFO),
+            // el nominal sigue al core y el Pacer se re-acota a él.
+            let av_now = core.av_info();
+            if av_now.fps.is_finite() && av_now.fps > 1.0 {
+                let new_nominal = Duration::from_secs_f64(1.0 / av_now.fps);
+                if (new_nominal.as_secs_f64() / nominal_period.as_secs_f64() - 1.0).abs() > 0.005 {
+                    nominal_period = new_nominal;
+                    nominal_secs = new_nominal.as_secs_f64().max(0.001);
+                    pacer.set_nominal_period(new_nominal);
+                    eprintln!(
+                        "start-player: timing resync fps={:.4} nominal={:.3}ms",
+                        av_now.fps,
+                        nominal_secs * 1000.0
+                    );
+                }
+            }
             let dt_scale = (pacer.period().as_secs_f64() / nominal_secs).clamp(0.98, 1.02);
             if !ff.active() || ff.audio {
                 core.pump_audio(pad.volume(), dt_scale);

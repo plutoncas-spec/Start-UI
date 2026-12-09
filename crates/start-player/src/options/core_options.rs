@@ -264,6 +264,27 @@ const MGBA_FORCED: [(&str, &str); 3] = [
 /// la lista real del core (`mix`/`Mix` según declare el .so).
 const MGBA_SEEDED_DEFAULTS: [(&str, &[&str]); 1] = [("mgba_interframe_blending", &["mix", "Mix"])];
 
+/// Claves `snes9x_*` visibles en `Settings -> Emulator`, con la etiqueta
+/// limpia que ve el usuario. Las tres se promueven a la raíz (sin
+/// categoría). Cualquier otra clave `snes9x_*` queda oculta.
+const SNES9X_VISIBLE: [(&str, &str); 3] = [
+    ("snes9x_overscan", "Overscan Trim"),
+    ("snes9x_reduce_sprite_flicker", "Reduce Sprite Flicker"),
+    ("snes9x_blargg", "Blargg NTSC Filter"),
+];
+
+/// Valores seguros forzados para snes9x: estado de la región siempre
+/// autodetectado por el core (forzar NTSC/PAL a mano desincroniza la
+/// velocidad). Se prueba cada candidato contra la lista del core.
+const SNES9X_FORCED: [(&str, &[&str]); 1] = [("snes9x_region", &["Auto", "auto"])];
+
+fn snes9x_visible_label(key: &str) -> Option<&'static str> {
+    SNES9X_VISIBLE
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, label)| *label)
+}
+
 /// Opciones de audio problemáticas/redundantes de otros cores: se
 /// ocultan siempre (sin forzar valor; manda el default seguro del
 /// core) para que ni el menú ni un TOML antiguo puedan activar
@@ -392,6 +413,7 @@ impl CoreOptionTable {
         self.curate_mgba();
         self.curate_fceumm_audio_labels();
         self.curate_fceumm_input();
+        self.curate_snes9x();
         for option in &mut self.options {
             if audio_hidden_key(&option.key)
                 || fceumm_hidden_extra_key(&option.key)
@@ -500,6 +522,36 @@ impl CoreOptionTable {
         }
     }
 
+    /// Curaduría de snes9x (SNES): las 3 visibles se promueven a la
+    /// raíz sin categoría, se registra la región forzada a Auto y el
+    /// resto de claves `snes9x_*` queda oculto sin forzar valores.
+    fn curate_snes9x(&mut self) {
+        for option in &mut self.options {
+            if !option.key.starts_with("snes9x_") {
+                continue;
+            }
+            match snes9x_visible_label(&option.key) {
+                Some(label) => {
+                    option.label = label.to_owned();
+                    option.category_key.clear();
+                    option.category_desc.clear();
+                }
+                None => option.hidden = true,
+            }
+            if let Some((_, candidates)) = SNES9X_FORCED
+                .iter()
+                .find(|(candidate, _)| *candidate == option.key)
+            {
+                if let Some(value) = candidates
+                    .iter()
+                    .find(|candidate| option.is_valid(candidate))
+                {
+                    self.forced.insert(option.key.clone(), value.to_string());
+                }
+            }
+        }
+    }
+
     fn reseed(&mut self) {
         seed_defaults(&mut self.options, &self.saved);
         // Siembra por defecto sin override guardado (p. ej. Mix en mgba).
@@ -562,10 +614,11 @@ impl CoreOptionTable {
     }
 
     pub fn set_display(&mut self, key: &str, visible: bool) -> bool {
-        // La curaduría (gambatte/mgba/audio) manda sobre el callback de
+        // La curaduría (gambatte/mgba/snes9x/audio) manda sobre el callback de
         // visibilidad del core: lo no visible nunca reaparece por esa vía.
         if (key.starts_with("gambatte_") && gambatte_visible_label(key).is_none())
             || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
+            || (key.starts_with("snes9x_") && snes9x_visible_label(key).is_none())
             || audio_hidden_key(key)
             || fceumm_input_hidden_key(key)
             || fceumm_hidden_extra_key(key)
@@ -1842,5 +1895,180 @@ mod tests {
         visible_rows(table.options(), table.categories(), Some("video"))
             .iter()
             .any(|row| row.key == "fceumm_palette")
+    }
+    #[test]
+    fn snes9x_curation_root_and_forced_region() {
+        let opt = |key: &str, label: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                label.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![
+            CoreCategory {
+                key: "video".into(),
+                desc: "Video".into(),
+            },
+            CoreCategory {
+                key: "hacks".into(),
+                desc: "Emulation Hacks".into(),
+            },
+        ];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt(
+                    "snes9x_overscan",
+                    "Overscan (core)",
+                    "video",
+                    &["0", "8"],
+                    "0",
+                ),
+                opt(
+                    "snes9x_reduce_sprite_flicker",
+                    "Reduce Sprite Flicker (core)",
+                    "hacks",
+                    &["off", "on"],
+                    "off",
+                ),
+                opt(
+                    "snes9x_blargg",
+                    "Blargg NTSC Filter (core)",
+                    "video",
+                    &["off", "on"],
+                    "off",
+                ),
+                opt(
+                    "snes9x_region",
+                    "Region",
+                    "system",
+                    &["Auto", "System: NTSC", "System: PAL"],
+                    "System: PAL",
+                ),
+                opt(
+                    "snes9x_superfx_overclock",
+                    "SuperFX Overclock",
+                    "hacks",
+                    &["off", "on"],
+                    "off",
+                ),
+                opt(
+                    "snes9x_overclock_cycles",
+                    "Overclock Cycles",
+                    "hacks",
+                    &["100", "200"],
+                    "100",
+                ),
+                opt(
+                    "snes9x_lightgun_mode",
+                    "Lightgun",
+                    "input",
+                    &["none", "justifier"],
+                    "none",
+                ),
+                opt(
+                    "snes9x_superscope_crosshair",
+                    "Superscope Crosshair",
+                    "input",
+                    &["off", "on"],
+                    "off",
+                ),
+                opt(
+                    "snes9x_aspect",
+                    "Aspect",
+                    "video",
+                    &["8:7 PAR", "4:3"],
+                    "8:7 PAR",
+                ),
+                opt(
+                    "snes9x_hires_blend",
+                    "Hires Blend",
+                    "video",
+                    &["off", "on"],
+                    "on",
+                ),
+                opt(
+                    "snes9x_mode7_hires",
+                    "Mode7 Hires",
+                    "video",
+                    &["off", "on"],
+                    "off",
+                ),
+                opt(
+                    "snes9x_show_advanced_av_settings",
+                    "Show Advanced",
+                    "",
+                    &["false", "true"],
+                    "false",
+                ),
+                opt("snes9x_layer_1", "Layer 1", "video", &["on", "off"], "on"),
+            ],
+            Some(categories),
+        );
+
+        // Raíz: solo las 3 visibles promovidas, sin categorías residuales.
+        let rows = visible_rows(table.options(), table.categories(), None);
+        let visible: Vec<(OptionRowKind, &str, &str)> = rows
+            .iter()
+            .map(|row| (row.kind, row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                (OptionRowKind::Value, "snes9x_overscan", "Overscan Trim"),
+                (
+                    OptionRowKind::Value,
+                    "snes9x_reduce_sprite_flicker",
+                    "Reduce Sprite Flicker"
+                ),
+                (OptionRowKind::Value, "snes9x_blargg", "Blargg NTSC Filter"),
+            ]
+        );
+        // Región forzada a Auto pese al default declarado PAL.
+        assert_eq!(table.get("snes9x_region"), Some("Auto"));
+        // Sin forzar el resto: defaults del core intactos.
+        assert_eq!(table.get("snes9x_superfx_overclock"), Some("off"));
+        assert_eq!(table.get("snes9x_layer_1"), Some("on"));
+
+        // Un TOML previo no puede romper lo forzado ni resucitar ocultas.
+        let saved: BTreeMap<String, String> = [
+            ("snes9x_region", "System: PAL"),
+            ("snes9x_superfx_overclock", "on"),
+        ]
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        table.apply_saved(&saved);
+        assert_eq!(table.get("snes9x_region"), Some("Auto"));
+        assert!(!table.set("snes9x_region", "System: PAL"));
+        assert!(table.set_display("snes9x_lightgun_mode", true));
+        for category in [None, Some("video"), Some("hacks")] {
+            let rows = visible_rows(table.options(), table.categories(), category);
+            for hidden in [
+                "snes9x_region",
+                "snes9x_superfx_overclock",
+                "snes9x_overclock_cycles",
+                "snes9x_lightgun_mode",
+                "snes9x_superscope_crosshair",
+                "snes9x_aspect",
+                "snes9x_hires_blend",
+                "snes9x_mode7_hires",
+                "snes9x_show_advanced_av_settings",
+                "snes9x_layer_1",
+            ] {
+                assert!(
+                    !rows.iter().any(|row| row.key == hidden),
+                    "{hidden} must stay hidden (category {category:?})"
+                );
+            }
+        }
     }
 }
