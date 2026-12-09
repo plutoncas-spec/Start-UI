@@ -273,7 +273,7 @@ impl FbdevPresenter {
         self.wait_vsync();
         self.write_page(framebuffer, width, height, visible);
         if self.double {
-            self.write_page(framebuffer, width, height, 1 - visible);
+            self.write_page(framebuffer, width, height, 1usize.saturating_sub(visible));
         }
         let pan_ok = self.pan(visible);
         self.blank(false);

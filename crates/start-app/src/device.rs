@@ -197,6 +197,28 @@ pub fn present_early_boot_splash(paths: &ResolvedPaths) -> Option<FbdevPresenter
     Some(presenter)
 }
 
+/// Espera acotada a la portada inicial tras el primer `draw` de sesión
+/// (que ya la encola vía `update_cover_cache`): sondea cada 2 ms hasta
+/// que el trabajador entrega resultado (imagen o miss confirmado) o se
+/// agota `timeout`. Devuelve `true` si llegó algo nuevo que repintar.
+/// Acotada para no retrasar el arranque si la SD va lenta: agotado el
+/// plazo se sigue con el comportamiento anterior (sin portada aún).
+fn wait_for_initial_cover(session: &mut Session, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut arrived = false;
+    while session.cover_cache.has_pending() {
+        if session.cover_cache.poll() {
+            arrived = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    arrived
+}
+
 pub fn run(
     config: Config,
     paths: ResolvedPaths,
@@ -272,6 +294,15 @@ pub fn run(
     let first = Instant::now();
     let boot_settled_until = first + Duration::from_millis(1200);
     session.draw(first);
+    // Portada inicial sin parpadeo: el primer `draw` de arriba la encoló
+    // pero se pintó sin ella (el fondo, en cambio, ya venía síncrono de
+    // `Session::new`). Esperamos acotadamente a que llegue y repintamos
+    // una vez ANTES del zoom, para que ningún frame se presente sin
+    // portada, igual que el fondo. Si llega tarde, el `poll()` por paso
+    // del zoom y el redibujado posterior siguen cubriendo el caso.
+    if wait_for_initial_cover(&mut session, Duration::from_millis(300)) {
+        session.draw(Instant::now());
+    }
     // Con `boot_splash` activo el primer frame es Splash: se presenta tal
     // cual, sin fade-in ni zoom, para empalmar 1:1 con el bootlogo del
     // hardware (mismo `render_splash_base` que exporta el BMP).
@@ -792,5 +823,63 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(false));
         boot_warmup_body(cancel, sdcard, Some(("PS".into(), rom)));
+    }
+    #[test]
+    fn initial_cover_is_ready_before_first_presented_frame() {
+        // Regresión del parpadeo de arranque: tras el primer `draw` (que
+        // encola la portada), la espera acotada debe entregar la imagen
+        // para que el frame presentado por el zoom ya la lleve.
+        let dir = tempfile::tempdir().unwrap();
+        let sdcard = dir.path().join("sdcard");
+        let rom_dir = sdcard.join("Roms/GBA");
+        std::fs::create_dir_all(rom_dir.join(".media")).unwrap();
+        let png = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/pixel icons/save.png"
+        ))
+        .expect("fixture PNG");
+        std::fs::write(rom_dir.join("game0.gba"), b"rom").unwrap();
+        std::fs::write(rom_dir.join(".media/game0.png"), &png).unwrap();
+
+        let mut config = Config::default();
+        config.paths.sdcard = sdcard.clone();
+        config.paths.userdata = dir.path().join("userdata");
+        let paths = config.resolved();
+        let mut catalog = Catalog::default();
+        catalog.systems.push(start_core::System {
+            name: "Game Boy Advance".into(),
+            tag: "GBA".into(),
+            dir: PathBuf::from("gba"),
+            games: vec![start_core::Game {
+                name: "Game".into(),
+                path: rom_dir.join("game0.gba"),
+            }],
+        });
+        let mut session = Session::new(
+            config,
+            paths,
+            catalog,
+            TextRenderer::embedded().unwrap(),
+            Box::new(start_platform::MockHal::new()),
+            "device (test)",
+        );
+        session.state.route = Route::Games;
+        session.state.system_sel = 0;
+        session.state.game_sel = 0;
+
+        // Primer frame de sesión: encola la portada (worker en segundo plano).
+        session.draw(Instant::now());
+        let arrived = wait_for_initial_cover(&mut session, Duration::from_millis(300));
+        if arrived {
+            session.draw(Instant::now());
+        }
+        assert!(
+            arrived || session.cover_cache.image().is_some(),
+            "la portada inicial debe llegar dentro de la espera acotada"
+        );
+        assert!(
+            session.cover_cache.image().is_some(),
+            "el primer frame presentado ya lleva la portada (sin parpadeo)"
+        );
     }
 }

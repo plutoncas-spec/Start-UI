@@ -113,6 +113,7 @@ impl Backdrops {
 /// (`.media/bg.png` incluido). Si `Wallpapers` no tiene imágenes, se
 /// buscan en `<sdcard>/assets/images/bg`.
 pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
+    #[allow(unused_mut)]
     let mut paths = list_general_backgrounds_sdcard(sdcard);
     // Modo escritorio (no `device`): sin extras en la SD, usar los del
     // repo en `<CARGO_MANIFEST_DIR>/../../assets/images/bg` (sin `bg.png`).
