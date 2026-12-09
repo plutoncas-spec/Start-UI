@@ -16,6 +16,27 @@ use std::time::{Instant, SystemTime};
 use image::ImageFormat;
 use start_gfx::{Color, Framebuffer};
 
+/// Fondo predeterminado integrado (`assets/images/bg/bg.png`): se usa
+/// como respaldo embebido cuando la SD aún no tiene fondos personalizados
+/// (primer arranque tras instalar), en vez de un fondo liso vacío.
+pub const DEFAULT_WALLPAPER_PNG: &[u8] = include_bytes!("../../../assets/images/bg/bg.png");
+
+/// Siembra el fondo predeterminado en `<sdcard>/Wallpapers/bg.png` cuando
+/// aún no existe (nunca sobrescribe uno del usuario). Sin raíz SD montada
+/// es un no-op. La usan el instalador en dispositivo y el arranque.
+pub fn ensure_default_wallpaper(sdcard: &Path) -> std::io::Result<()> {
+    if !sdcard.is_dir() {
+        return Ok(());
+    }
+    let dir = sdcard.join("Wallpapers");
+    fs::create_dir_all(&dir)?;
+    let dest = dir.join("bg.png");
+    if !dest.exists() {
+        fs::write(&dest, DEFAULT_WALLPAPER_PNG)?;
+    }
+    Ok(())
+}
+
 /// One pre-scaled `0x00RRGGBB` wallpaper for the whole UI.
 pub struct Backdrops {
     width: usize,
@@ -52,12 +73,19 @@ impl Backdrops {
         let width = width.max(1) as usize;
         let height = height.max(1) as usize;
 
-        let general = chosen_general_background(sdcard, selected_name).and_then(|path| {
-            log::info!("loading wallpaper: {}", path.display());
-            decode(&path).map(|image| {
-                let scaled = scale_nearest(&image.pixels, image.width, image.height, width, height);
-                to_frame(&scaled, width, height)
+        let decoded = chosen_general_background(sdcard, selected_name)
+            .and_then(|path| {
+                log::info!("loading wallpaper: {}", path.display());
+                decode(&path)
             })
+            // Sin fondos en la SD: respaldo embebido predeterminado.
+            .or_else(|| {
+                log::info!("no wallpaper on SD; using embedded default bg.png");
+                decode_default_wallpaper()
+            });
+        let general = decoded.map(|image| {
+            let scaled = scale_nearest(&image.pixels, image.width, image.height, width, height);
+            to_frame(&scaled, width, height)
         });
 
         let backdrops = Self {
@@ -196,6 +224,20 @@ pub fn find_general_background(sdcard: &Path) -> Option<PathBuf> {
         .collect();
     pngs.sort();
     pngs.into_iter().next()
+}
+
+/// Decodifica el fondo predeterminado embebido (`bg/bg.png`).
+fn decode_default_wallpaper() -> Option<Decoded> {
+    let image =
+        image::load_from_memory_with_format(DEFAULT_WALLPAPER_PNG, ImageFormat::Png).ok()?;
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let raw = image.into_rgba8().into_raw();
+    Some(Decoded {
+        pixels: raw,
+        width,
+        height,
+    })
 }
 
 fn decode(path: &Path) -> Option<Decoded> {
@@ -1819,8 +1861,6 @@ mod tests {
     use super::*;
     use crate::{render, Layout};
 
-    const WALLPAPER: &[u8] = include_bytes!("../../../assets/images/bg.png");
-
     fn catalog() -> Catalog {
         let mut catalog = Catalog::default();
         catalog.systems.push(System {
@@ -1837,7 +1877,7 @@ mod tests {
 
     fn write_wallpaper(sdcard: &Path) {
         fs::create_dir_all(sdcard.join(".media")).unwrap();
-        fs::write(sdcard.join(".media/bg.png"), WALLPAPER).unwrap();
+        fs::write(sdcard.join(".media/bg.png"), DEFAULT_WALLPAPER_PNG).unwrap();
     }
 
     fn frame(catalog: &Catalog, state: &AppState, backdrops: &Backdrops) -> Framebuffer {
@@ -1888,12 +1928,34 @@ mod tests {
     }
 
     #[test]
-    fn missing_wallpaper_is_solid_black() {
+    fn missing_wallpaper_uses_embedded_default() {
         let dir = tempfile::tempdir().unwrap();
         let backdrops = Backdrops::load(dir.path(), 720, 480);
         let mut fb = Framebuffer::new(720, 480);
         backdrops.draw(&mut fb);
-        assert!(fb.pixels().iter().all(|px| *px == Color::BLACK.0));
+        // Sin fondos en la SD manda el predeterminado embebido escalado,
+        // no un fondo liso negro (su píxel superior izquierdo es (9,8,12)).
+        assert_eq!(fb.pixels()[0], Color::rgb(9, 8, 12).0);
+        assert!(!fb.pixels().iter().all(|px| *px == Color::BLACK.0));
+    }
+
+    #[test]
+    fn ensure_default_wallpaper_seeds_wallpapers_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdcard = dir.path().join("sdcard");
+        fs::create_dir_all(&sdcard).unwrap();
+        ensure_default_wallpaper(&sdcard).unwrap();
+        let dest = sdcard.join("Wallpapers/bg.png");
+        assert_eq!(fs::read(&dest).unwrap(), DEFAULT_WALLPAPER_PNG);
+        fs::write(&dest, b"USER").unwrap();
+        ensure_default_wallpaper(&sdcard).unwrap();
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"USER",
+            "nunca sobrescribe el del usuario"
+        );
+        // Sin raíz montada: no-op sin error.
+        ensure_default_wallpaper(&dir.path().join("ausente")).unwrap();
     }
 
     #[test]

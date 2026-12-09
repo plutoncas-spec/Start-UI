@@ -111,6 +111,9 @@ for folder in \
     "Saves" "States" "Bios" "Cheats" "Wallpapers" "logs"; do
     mkdir -p "$REL/$folder"
 done
+# Fondo predeterminado en la carpeta estándar de fondos desde el primer
+# arranque (el instalador en dispositivo lo siembra igual si falta).
+install -m 0644 "$ROOT/assets/images/bg/bg.png" "$REL/Wallpapers/bg.png"
 cat > "$REL/README.txt" <<'EOF_README'
 Start-UI para Anbernic RG34XX (BaseOS 1.4.0)
 =============================================

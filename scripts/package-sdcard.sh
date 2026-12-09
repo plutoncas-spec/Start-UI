@@ -86,7 +86,7 @@ install -m 0755 "$BIN" "$DIST/.system/h700/bin/start-ui"
 
 # NextUI/MinUI general wallpaper. User-owned images are restored below, so a
 # repackage never overwrites a custom wallpaper.
-install -m 0644 "$ROOT/assets/images/bg.png" "$DIST/.media/bg.png"
+install -m 0644 "$ROOT/assets/images/bg/bg.png" "$DIST/.media/bg.png"
 
 # FAT32-safe copies: no symlinks from the NextUI build tree. lib/ is filled
 # below only with libraries that start-ui or the six cores actually link.

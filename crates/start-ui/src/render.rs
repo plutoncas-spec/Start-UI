@@ -4032,6 +4032,22 @@ fn draw_systems_screen(
 /// La fila activa lleva el foco (blanco puro y sombra interior de 1 px); las
 /// demás quedan en gris. Arriba/Abajo cambian de fila e Izquierda/Derecha/A el valor.
 
+/// Contador limpio del fondo activo para `Customize` (`01 / NN`, dos
+/// dígitos): sin nombre de archivo. Sin lista en disco, el fondo
+/// predeterminado embebido cuenta como el único (`01 / 01`).
+fn wallpaper_counter(state: &AppState) -> String {
+    let total = state.available_wallpapers.len();
+    if total == 0 {
+        return "01 / 01".to_string();
+    }
+    let index = state
+        .wallpaper
+        .as_deref()
+        .and_then(|name| state.available_wallpapers.iter().position(|n| n == name))
+        .unwrap_or(0);
+    format!("{:02} / {:02}", index + 1, total)
+}
+
 fn draw_customize_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -4044,14 +4060,7 @@ fn draw_customize_screen(
     let rect_h = ListLayout::STRIP_BASE_HEIGHT;
     let rows_count = CUSTOMIZE_ROWS as i32;
     let top = ListLayout::block_base_top(rows_count as usize);
-    let wallpaper_label = if state.available_wallpapers.is_empty() {
-        "Default".to_string()
-    } else {
-        state
-            .wallpaper
-            .clone()
-            .unwrap_or_else(|| "Default".to_string())
-    };
+    let wallpaper_label = wallpaper_counter(state);
     let rows = [
         ("Background", wallpaper_label.as_str()),
         ("Battery Percentage", state.battery_percentage.label()),
@@ -11159,7 +11168,7 @@ mod tests {
         // Columna uniforme: el borde derecho sale de la fila más larga de
         // las seis, igual que en la pantalla real.
         let all_rows: [(&str, String); 6] = [
-            ("Background", "Default".to_string()),
+            ("Background", wallpaper_counter(&state)),
             (
                 "Battery Percentage",
                 state.battery_percentage.label().to_string(),
