@@ -1113,11 +1113,12 @@ impl AppState {
     /// `self.wallpaper`: si la selección actual no está en la lista, vuelve a
     /// `None`; si la lista queda vacía, `wallpaper` también pasa a `None`.
     pub fn set_available_wallpapers(&mut self, names: Vec<String>) {
-        // Dedupe por nombre normalizado (minúsculas): dos rutas con el
-        // mismo nombre harían ambiguo el contador `01 / NN`.
+        // Dedupe por nombre normalizado (minúsculas) y fuera `bg.png`:
+        // es siempre el slot Default embebido, nunca un fondo extra.
         let mut seen = std::collections::HashSet::new();
         self.available_wallpapers = names
             .into_iter()
+            .filter(|name| !name.eq_ignore_ascii_case("bg.png"))
             .filter(|name| seen.insert(name.to_lowercase()))
             .collect();
         if self.available_wallpapers.is_empty() {
@@ -2098,30 +2099,27 @@ impl AppState {
         }
     }
 
-    /// Cicla `wallpaper` por `available_wallpapers` (`direction` +1 adelante,
-    /// -1 atrás). Si la lista está vacía, `wallpaper` queda en `None`.
+    /// Cicla sobre la lista unificada `[Default, ...extras]`: el slot 0
+    /// (Default embebido) se representa con `wallpaper = None` y los
+    /// extras son `available_wallpapers` en orden. Ambos sentidos
+    /// envuelven en bucle modular simétrico (`rem_euclid`).
     fn cycle_wallpaper(&mut self, direction: i32) {
-        if self.available_wallpapers.is_empty() {
-            self.wallpaper = None;
-            return;
-        }
-        let count = self.available_wallpapers.len() as i32;
-        let current = self
-            .wallpaper
-            .as_ref()
-            .and_then(|name| self.available_wallpapers.iter().position(|n| n == name))
-            .map(|index| index as i32);
-        let next = match current {
-            Some(index) => (index + direction).rem_euclid(count),
-            None => {
-                if direction < 0 {
-                    count - 1
-                } else {
-                    0
-                }
-            }
+        let count = self.available_wallpapers.len() as i32 + 1;
+        let current = match self.wallpaper.as_deref() {
+            None => 0,
+            Some(name) => self
+                .available_wallpapers
+                .iter()
+                .position(|n| n == name)
+                .map(|index| index as i32 + 1)
+                .unwrap_or(0),
         };
-        self.wallpaper = Some(self.available_wallpapers[next as usize].clone());
+        let next = (current + direction).rem_euclid(count);
+        self.wallpaper = if next == 0 {
+            None
+        } else {
+            Some(self.available_wallpapers[(next - 1) as usize].clone())
+        };
     }
 
     fn handle_wifi(&mut self, action: Action) -> Effect {
@@ -3176,11 +3174,12 @@ mod tests {
             state.handle(Action::Right, &catalog, now),
             Effect::Wallpaper(Some("c.png".into()))
         );
-        // Cicla con wrap-around.
+        // Cicla con wrap-around sobre [Default, a, b, c].
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
-            Effect::Wallpaper(Some("a.png".into()))
+            Effect::Wallpaper(None)
         );
+        assert_eq!(state.wallpaper, None);
         assert_eq!(
             state.handle(Action::Left, &catalog, now),
             Effect::Wallpaper(Some("c.png".into()))
@@ -3194,29 +3193,29 @@ mod tests {
         let mut state = AppState::new(PlatformSnapshot::mock());
         state.route = Route::Customize;
         state.customize_sel = 0;
-        // Duplicados por nombre normalizado no cuentan como fondo extra.
+        // `bg.png` en disco nunca cuenta: la lista unificada es
+        // [Default (slot 0), other.png] -> total 02.
         state.set_available_wallpapers(vec!["bg.png".into(), "BG.PNG".into(), "other.png".into()]);
-        assert_eq!(state.available_wallpapers, ["bg.png", "other.png"]);
+        assert_eq!(state.available_wallpapers, ["other.png"]);
 
-        state.wallpaper = Some("bg.png".into());
-        // ← desde el índice 0 vuelve al último (1 en una lista de 2).
+        // Desde Default (01): ← pasa al último (02) y → vuelve a Default.
+        assert_eq!(state.wallpaper, None);
         assert_eq!(
             state.handle(Action::Left, &catalog, now),
             Effect::Wallpaper(Some("other.png".into()))
         );
-        // → desde el índice 1 vuelve al primero (0), sin tope.
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
-            Effect::Wallpaper(Some("bg.png".into()))
+            Effect::Wallpaper(None)
         );
-        // Y al revés: → avanza y ← retrocede en bucle.
+        // Y al revés: → avanza a 02 y ← vuelve a 01, sin topes.
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
             Effect::Wallpaper(Some("other.png".into()))
         );
         assert_eq!(
             state.handle(Action::Left, &catalog, now),
-            Effect::Wallpaper(Some("bg.png".into()))
+            Effect::Wallpaper(None)
         );
     }
 

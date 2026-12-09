@@ -84,9 +84,15 @@ mkdir -p "$DIST/.system/h700/bin" \
 install -m 0755 "$BIN" "$DIST/.system/h700/bin/start-ui"
 # minarch.elf and governor.sh are gone: the Rust binary owns both jobs.
 
-# NextUI/MinUI general wallpaper. User-owned images are restored below, so a
-# repackage never overwrites a custom wallpaper.
-install -m 0644 "$ROOT/assets/images/bg/bg.png" "$DIST/.media/bg.png"
+# Extra wallpapers from the repo (e.g. bg2.png) into Wallpapers/, only if
+# absent. `bg.png` is NOT copied: it is the embedded Default in the binary
+# (slot 0 of the unified list), copying it would duplicate the counter.
+for f in "$ROOT"/assets/images/bg/*.png "$ROOT"/assets/images/bg/*.jpg "$ROOT"/assets/images/bg/*.jpeg; do
+    [ -f "$f" ] || continue
+    [ "$(basename "$f")" = "bg.png" ] && continue
+    dest="$DIST/Wallpapers/$(basename "$f")"
+    [ -e "$dest" ] || install -m 0644 "$f" "$dest"
+done
 
 # FAT32-safe copies: no symlinks from the NextUI build tree. lib/ is filled
 # below only with libraries that start-ui or the six cores actually link.

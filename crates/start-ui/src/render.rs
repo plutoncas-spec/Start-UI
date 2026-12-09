@@ -4033,18 +4033,20 @@ fn draw_systems_screen(
 /// demás quedan en gris. Arriba/Abajo cambian de fila e Izquierda/Derecha/A el valor.
 
 /// Contador limpio del fondo activo para `Customize` (`01 / NN`, dos
-/// dígitos): sin nombre de archivo. Sin lista en disco, el fondo
-/// predeterminado embebido cuenta como el único (`01 / 01`).
+/// dígitos): sin nombre de archivo. La lista unificada es
+/// `[Default (embebido, slot 0), ...extras]`, así que el total es
+/// `extras + 1` (01 si no hay extras) y el Default cuenta como `01`.
 fn wallpaper_counter(state: &AppState) -> String {
-    let total = state.available_wallpapers.len();
-    if total == 0 {
-        return "01 / 01".to_string();
-    }
-    let index = state
-        .wallpaper
-        .as_deref()
-        .and_then(|name| state.available_wallpapers.iter().position(|n| n == name))
-        .unwrap_or(0);
+    let total = state.available_wallpapers.len() + 1;
+    let index = match state.wallpaper.as_deref() {
+        None => 0,
+        Some(name) => state
+            .available_wallpapers
+            .iter()
+            .position(|n| n == name)
+            .map(|i| i + 1)
+            .unwrap_or(0),
+    };
     format!("{:02} / {:02}", index + 1, total)
 }
 
@@ -11558,13 +11560,15 @@ mod tests {
         // Integración sobre un fondo de color: las subpantallas lo atenúan
         // con la cortina; el menú principal y el carrusel lo dejan intacto.
         let dir = tempfile::tempdir().unwrap();
-        let media = dir.path().join(".media");
-        std::fs::create_dir_all(&media).unwrap();
+        let wallpapers = dir.path().join("Wallpapers");
+        std::fs::create_dir_all(&wallpapers).unwrap();
         let bg = Color::rgb(200, 100, 50);
         image::RgbaImage::from_pixel(720, 480, image::Rgba([200, 100, 50, 255]))
-            .save(media.join("bg.png"))
+            .save(wallpapers.join("custom.png"))
             .unwrap();
-        let backdrops = Backdrops::load(dir.path(), 720, 480);
+        // Fondo extra elegido por nombre; `bg.png` en disco sería el
+        // Default embebido y se ignoraría por diseño.
+        let backdrops = Backdrops::load_with_choice(dir.path(), Some("custom.png"), 720, 480);
         let text = TextRenderer::embedded().unwrap();
         let catalog = Catalog::default();
         let layout = Layout::new(720, 480);

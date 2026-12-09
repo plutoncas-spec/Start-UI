@@ -670,11 +670,6 @@ fn run_install_locked(
     if let Err(error) = start_core::ensure_base_folders(sdcard) {
         install_log(sdcard, &format!("install: carpetas base: {error}"));
     }
-    // Fondo predeterminado en Wallpapers/ si aún no existe (embebido en
-    // el binario; nunca sobrescribe el del usuario).
-    if let Err(error) = start_ui::backdrop::ensure_default_wallpaper(sdcard) {
-        install_log(sdcard, &format!("install: fondo por defecto: {error}"));
-    }
     progress("Extracting files...", 0);
     let staging = sdcard.join(STAGING_DIR);
     let _ = fs::remove_dir_all(&staging);
@@ -864,10 +859,9 @@ mod tests {
         for folder in start_core::BASE_SD_FOLDERS {
             assert!(sdcard.join(folder).is_dir(), "{folder} creado al instalar");
         }
-        assert_eq!(
-            fs::read(sdcard.join("Wallpapers/bg.png")).unwrap(),
-            start_ui::backdrop::DEFAULT_WALLPAPER_PNG,
-            "fondo predeterminado sembrado al instalar"
+        assert!(
+            !sdcard.join("Wallpapers/bg.png").exists(),
+            "el Default va embebido: no se copia bg.png a la carpeta de fondos"
         );
         assert!(!zip_path.exists(), "zip borrado tras instalar");
         assert!(!sdcard.join(".system.new").exists(), "staging limpio");

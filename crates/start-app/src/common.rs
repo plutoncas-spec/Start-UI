@@ -226,9 +226,6 @@ impl Session {
         if let Err(error) = start_core::ensure_base_folders(&paths.sdcard) {
             log::warn!("cannot create base SD folders: {error}");
         }
-        if let Err(error) = start_ui::backdrop::ensure_default_wallpaper(&paths.sdcard) {
-            log::warn!("cannot seed default wallpaper: {error}");
-        }
         // Restore our own settings when present, otherwise migrate the H700
         // values once. With neither file, leave the hardware exactly as booted.
         let mut state = AppState::new(hal.snapshot());
@@ -352,8 +349,9 @@ impl Session {
             settings.boot_splash,
             settings.game_led,
         );
-        // Fondos PNG disponibles: `<sdcard>/Wallpapers` o, en escritorio si no
-        // hay, `<sdcard>/assets/images/bg`; `.media/bg.png` va antepuesto.
+        // Fondos extra disponibles (sin `bg.png`: es el Default embebido,
+        // slot 0 de la lista unificada): `<sdcard>/Wallpapers` o, en
+        // escritorio si no hay, `<sdcard>/assets/images/bg`.
         let wallpaper_names = list_general_backgrounds(&paths.sdcard)
             .iter()
             .filter_map(|path| {

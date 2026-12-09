@@ -21,22 +21,6 @@ use start_gfx::{Color, Framebuffer};
 /// (primer arranque tras instalar), en vez de un fondo liso vacío.
 pub const DEFAULT_WALLPAPER_PNG: &[u8] = include_bytes!("../../../assets/images/bg/bg.png");
 
-/// Siembra el fondo predeterminado en `<sdcard>/Wallpapers/bg.png` cuando
-/// aún no existe (nunca sobrescribe uno del usuario). Sin raíz SD montada
-/// es un no-op. La usan el instalador en dispositivo y el arranque.
-pub fn ensure_default_wallpaper(sdcard: &Path) -> std::io::Result<()> {
-    if !sdcard.is_dir() {
-        return Ok(());
-    }
-    let dir = sdcard.join("Wallpapers");
-    fs::create_dir_all(&dir)?;
-    let dest = dir.join("bg.png");
-    if !dest.exists() {
-        fs::write(&dest, DEFAULT_WALLPAPER_PNG)?;
-    }
-    Ok(())
-}
-
 /// One pre-scaled `0x00RRGGBB` wallpaper for the whole UI.
 pub struct Backdrops {
     width: usize,
@@ -122,40 +106,53 @@ impl Backdrops {
     }
 }
 
-/// Todas las imágenes (`.png`/`.jpg`/`.jpeg`) de `<sdcard>/Wallpapers`,
-/// ordenadas por nombre de archivo y deduplicadas por nombre normalizado
-/// (en minúsculas): `.media/bg.png` va antepuesto solo si no hay ya un
-/// `bg.png` en disco, para no duplicar el mismo fondo en la lista. La
-/// extensión no distingue mayúsculas.
-///
-/// Soporte dual de carpeta: si `<sdcard>/Wallpapers` no tiene imágenes pero
-/// `<sdcard>/assets/images/bg` sí las tiene, se incluyen también esas
-/// (RG34XX prioriza `Wallpapers` y `.media/bg.png`; escritorio usa
-/// `assets/images/bg`).
+/// Fondos extra de la SD: imágenes (`.png`/`.jpg`/`.jpeg`) de
+/// `<sdcard>/Wallpapers` ordenadas por nombre y deduplicadas, **sin**
+/// ningún `bg.png`: ese nombre es siempre el fondo predeterminado
+/// embebido (slot 0 de la lista unificada en la UI), viva o no en disco
+/// (`.media/bg.png` incluido). Si `Wallpapers` no tiene imágenes, se
+/// buscan en `<sdcard>/assets/images/bg`.
 pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
-    let mut pngs = list_general_backgrounds_sdcard(sdcard);
-    // Modo escritorio (no `device`): si `<sdcard>/Wallpapers` está vacío, añadir
-    // SIEMPRE los `.png` del repo en `<CARGO_MANIFEST_DIR>/../../assets/images/bg`.
+    let mut paths = list_general_backgrounds_sdcard(sdcard);
+    // Modo escritorio (no `device`): sin extras en la SD, usar los del
+    // repo en `<CARGO_MANIFEST_DIR>/../../assets/images/bg` (sin `bg.png`).
     #[cfg(not(feature = "device"))]
     {
-        let sdcard_has_wallpapers = !scan_images(&sdcard.join("Wallpapers")).is_empty();
-        if !sdcard_has_wallpapers {
+        if paths.is_empty() {
             let repo_bg =
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/images/bg");
-            for path in scan_images(&repo_bg) {
-                if !pngs.contains(&path) {
-                    pngs.push(path);
-                }
-            }
-            pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            paths = scan_images(&repo_bg)
+                .into_iter()
+                .filter(|path| !is_default_wallpaper_name(path))
+                .collect();
+            paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         }
     }
-    dedupe_by_name(pngs)
+    dedupe_by_name(paths)
+}
+
+/// `true` para el nombre del fondo predeterminado embebido (`bg.png`),
+/// que nunca cuenta como fondo extra aunque exista en disco.
+fn is_default_wallpaper_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("bg.png"))
+}
+
+/// Variante sin fallback al repo: solo extras de `<sdcard>`.
+fn list_general_backgrounds_sdcard(sdcard: &Path) -> Vec<PathBuf> {
+    let mut paths = scan_images(&sdcard.join("Wallpapers"));
+    if paths.is_empty() {
+        // `Wallpapers` vacío: extras en `<sdcard>/assets/images/bg`.
+        paths = scan_images(&sdcard.join("assets").join("images").join("bg"));
+    }
+    paths.retain(|path| !is_default_wallpaper_name(path));
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    dedupe_by_name(paths)
 }
 
 /// Deduplica por nombre de archivo normalizado (minúsculas), conservando
-/// la primera aparición: `.media/bg.png` y `Wallpapers/bg.png` son el
-/// mismo fondo a efectos del contador `01 / NN`.
+/// la primera aparición.
 fn dedupe_by_name(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(paths.len());
@@ -169,23 +166,6 @@ fn dedupe_by_name(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-/// Variante sin fallback al repo: solo `<sdcard>` (`Wallpapers`, `assets/images/bg`, `.media`).
-fn list_general_backgrounds_sdcard(sdcard: &Path) -> Vec<PathBuf> {
-    let mut pngs: Vec<PathBuf> = Vec::new();
-    let media = sdcard.join(".media").join("bg.png");
-    if media.is_file() {
-        pngs.push(media);
-    }
-    let mut wallpapers = scan_images(&sdcard.join("Wallpapers"));
-    if wallpapers.is_empty() {
-        // `Wallpapers` vacío: fondos en `<sdcard>/assets/images/bg`.
-        wallpapers = scan_images(&sdcard.join("assets").join("images").join("bg"));
-    }
-    wallpapers.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    pngs.extend(wallpapers);
-    dedupe_by_name(pngs)
 }
 
 /// Imágenes `.png`/`.jpg`/`.jpeg` (case-insensitive) directamente dentro
@@ -210,21 +190,18 @@ fn scan_images(dir: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// Fondo elegido: el archivo cuyo nombre coincide con `selected_name` dentro de
-/// [`list_general_backgrounds`]; si `selected_name` es `None` o ya no existe en
-/// disco, fallback a [`find_general_background`].
+/// Fondo elegido: `None` (o el nombre legado `bg.png`) es el
+/// predeterminado embebido; cualquier otro nombre se busca entre los
+/// fondos extra de [`list_general_backgrounds`]. Sin coincidencia vuelve
+/// `None` y el llamador usa el embebido.
 fn chosen_general_background(sdcard: &Path, selected_name: Option<&str>) -> Option<PathBuf> {
-    if let Some(name) = selected_name {
-        let list = list_general_backgrounds(sdcard);
-        if let Some(found) = list
-            .iter()
-            .find(|path| path.file_name().and_then(|n| n.to_str()) == Some(name))
-        {
-            return Some(found.clone());
-        }
+    let name = selected_name?;
+    if name.eq_ignore_ascii_case("bg.png") {
+        return None;
     }
-    find_general_background(sdcard)
-        .or_else(|| list_general_backgrounds_sdcard(sdcard).into_iter().next())
+    list_general_backgrounds(sdcard)
+        .into_iter()
+        .find(|path| path.file_name().and_then(|n| n.to_str()) == Some(name))
 }
 
 /// `<sdcard>/.media/bg.png`, then `Wallpapers/bg.png`, then the first PNG in
@@ -1949,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn background_list_dedupes_media_and_wallpapers_bg() {
+    fn background_list_excludes_default_bg_png_everywhere() {
         let dir = tempfile::tempdir().unwrap();
         let sdcard = dir.path();
         let wallpapers = sdcard.join("Wallpapers");
@@ -1959,16 +1936,14 @@ mod tests {
         fs::create_dir_all(sdcard.join(".media")).unwrap();
         fs::write(sdcard.join(".media/bg.png"), b"").unwrap();
 
+        // bg.png (disco o .media) nunca es un fondo extra: es el slot
+        // Default embebido de la lista unificada.
         let list = list_general_backgrounds_sdcard(sdcard);
         let names: Vec<String> = list
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(
-            names,
-            ["bg.png", "other.png"],
-            "sin duplicar bg.png: {list:?}"
-        );
+        assert_eq!(names, ["other.png"], "solo extras: {list:?}");
     }
 
     #[test]
@@ -1997,25 +1972,6 @@ mod tests {
         // no un fondo liso negro (su píxel superior izquierdo es (9,8,12)).
         assert_eq!(fb.pixels()[0], Color::rgb(9, 8, 12).0);
         assert!(!fb.pixels().iter().all(|px| *px == Color::BLACK.0));
-    }
-
-    #[test]
-    fn ensure_default_wallpaper_seeds_wallpapers_without_overwriting() {
-        let dir = tempfile::tempdir().unwrap();
-        let sdcard = dir.path().join("sdcard");
-        fs::create_dir_all(&sdcard).unwrap();
-        ensure_default_wallpaper(&sdcard).unwrap();
-        let dest = sdcard.join("Wallpapers/bg.png");
-        assert_eq!(fs::read(&dest).unwrap(), DEFAULT_WALLPAPER_PNG);
-        fs::write(&dest, b"USER").unwrap();
-        ensure_default_wallpaper(&sdcard).unwrap();
-        assert_eq!(
-            fs::read(&dest).unwrap(),
-            b"USER",
-            "nunca sobrescribe el del usuario"
-        );
-        // Sin raíz montada: no-op sin error.
-        ensure_default_wallpaper(&dir.path().join("ausente")).unwrap();
     }
 
     #[test]

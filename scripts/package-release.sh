@@ -111,9 +111,14 @@ for folder in \
     "Saves" "States" "Bios" "Cheats" "Wallpapers" "logs"; do
     mkdir -p "$REL/$folder"
 done
-# Fondo predeterminado en la carpeta estándar de fondos desde el primer
-# arranque (el instalador en dispositivo lo siembra igual si falta).
-install -m 0644 "$ROOT/assets/images/bg/bg.png" "$REL/Wallpapers/bg.png"
+# Fondos extra del repo (p. ej. bg2.png) en la carpeta de fondos del
+# paquete. `bg.png` NO se copia: es el Default embebido en el binario
+# (slot 0 de la lista), copiarlo duplicaría el conteo en Customize.
+for f in "$ROOT"/assets/images/bg/*.png "$ROOT"/assets/images/bg/*.jpg "$ROOT"/assets/images/bg/*.jpeg; do
+    [ -f "$f" ] || continue
+    [ "$(basename "$f")" = "bg.png" ] && continue
+    install -m 0644 "$f" "$REL/Wallpapers/$(basename "$f")"
+done
 cat > "$REL/README.txt" <<'EOF_README'
 Start-UI para Anbernic RG34XX (BaseOS 1.4.0)
 =============================================
