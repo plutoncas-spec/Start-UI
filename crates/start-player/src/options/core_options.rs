@@ -429,6 +429,19 @@ fn pcsx_video_hidden_key(key: &str) -> bool {
     PCSX_VIDEO_HIDDEN.contains(&key)
 }
 
+/// Claves de System de pcsx_rearmed siempre ocultas sin forzar: mandan
+/// los defaults seguros del core (readahead/threading del dynarec).
+const PCSX_SYSTEM_HIDDEN: [&str; 2] = ["pcsx_rearmed_cd_readahead", "pcsx_rearmed_drc_thread"];
+
+/// Valores seguros forzados para pcsx_rearmed (System): el dynarec
+/// siempre encendido —desactivarlo deja PS1 a ~5 FPS en H700—. Se
+/// prueba cada candidato contra la lista declarada por el core.
+const PCSX_FORCED: [(&str, &[&str]); 1] = [("pcsx_rearmed_drc", &["enabled", "on", "ON"])];
+
+fn pcsx_system_hidden_key(key: &str) -> bool {
+    PCSX_SYSTEM_HIDDEN.contains(&key) || key == "pcsx_rearmed_drc"
+}
+
 /// ¿Es una opción de pcsx_rearmed declarada bajo la categoría `Input`
 /// del core? Toda esa categoría se oculta (tipos de pad, negcon,
 /// ajustes de guncon, sensibilidad, vibración…); sin forzar valores.
@@ -507,6 +520,7 @@ impl CoreOptionTable {
         self.curate_fceumm_input();
         self.curate_snes9x();
         self.curate_pcsx_video();
+        self.curate_pcsx_system();
         for option in &mut self.options {
             if audio_hidden_key(&option.key)
                 || fceumm_hidden_extra_key(&option.key)
@@ -667,6 +681,31 @@ impl CoreOptionTable {
         }
     }
 
+    /// System de pcsx_rearmed: dynarec forzado encendido y oculto;
+    /// cd_readahead/drc_thread ocultos sin forzar. El resto de System
+    /// (CPU clock, memory cards, BIOS…) no se toca en esta curaduría.
+    fn curate_pcsx_system(&mut self) {
+        for option in &mut self.options {
+            if !option.key.starts_with("pcsx_rearmed_") {
+                continue;
+            }
+            if pcsx_system_hidden_key(&option.key) {
+                option.hidden = true;
+            }
+            if let Some((_, candidates)) = PCSX_FORCED
+                .iter()
+                .find(|(candidate, _)| *candidate == option.key)
+            {
+                if let Some(value) = candidates
+                    .iter()
+                    .find(|candidate| option.is_valid(candidate))
+                {
+                    self.forced.insert(option.key.clone(), value.to_string());
+                }
+            }
+        }
+    }
+
     fn reseed(&mut self) {
         seed_defaults(&mut self.options, &self.saved);
         // Siembra por defecto sin override guardado (p. ej. Mix en mgba).
@@ -735,6 +774,7 @@ impl CoreOptionTable {
             || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
             || (key.starts_with("snes9x_") && snes9x_visible_label(key).is_none())
             || pcsx_video_hidden_key(key)
+            || pcsx_system_hidden_key(key)
             || audio_hidden_key(key)
             || fceumm_input_hidden_key(key)
             || fceumm_hidden_extra_key(key)
@@ -2527,5 +2567,73 @@ mod tests {
         assert!(table.set_display("pcsx_rearmed_spu_reverb", true));
         let audio = visible_rows(table.options(), table.categories(), Some("audio"));
         assert!(audio.is_empty());
+    }
+    #[test]
+    fn pcsx_drc_forced_on_and_readahead_thread_hidden() {
+        let opt = |key: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                "system".into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![CoreCategory {
+            key: "system".into(),
+            desc: "System".into(),
+        }];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt("pcsx_rearmed_drc", &["disabled", "enabled"], "disabled"),
+                opt("pcsx_rearmed_cd_readahead", &["off", "on"], "on"),
+                opt("pcsx_rearmed_drc_thread", &["off", "on"], "off"),
+                opt("pcsx_rearmed_psxclock", &["100%"], "100%"),
+                opt("pcsx_rearmed_memcard2", &["off", "libretro"], "off"),
+            ],
+            Some(categories),
+        );
+        // Forzado desde la declaración (default declarado inseguros).
+        assert_eq!(table.get("pcsx_rearmed_drc"), Some("enabled"));
+        assert!(!table.set("pcsx_rearmed_drc", "disabled"));
+
+        // Un TOML previo no puede apagar el dynarec.
+        let saved: BTreeMap<String, String> =
+            [("pcsx_rearmed_drc".to_string(), "disabled".to_string())]
+                .into_iter()
+                .collect();
+        table.apply_saved(&saved);
+        assert_eq!(table.get("pcsx_rearmed_drc"), Some("enabled"));
+        // Sin forzar readahead/thread: defaults del core intactos.
+        assert_eq!(table.get("pcsx_rearmed_cd_readahead"), Some("on"));
+        assert_eq!(table.get("pcsx_rearmed_drc_thread"), Some("off"));
+
+        for category in [None, Some("system")] {
+            let rows = visible_rows(table.options(), table.categories(), category);
+            for hidden in [
+                "pcsx_rearmed_drc",
+                "pcsx_rearmed_cd_readahead",
+                "pcsx_rearmed_drc_thread",
+            ] {
+                assert!(
+                    !rows.iter().any(|row| row.key == hidden),
+                    "{hidden} must stay hidden (category {category:?})"
+                );
+            }
+        }
+        // El resto de System sigue visible e intacto.
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert!(system.iter().any(|row| row.key == "pcsx_rearmed_psxclock"));
+        assert!(system.iter().any(|row| row.key == "pcsx_rearmed_memcard2"));
+        // El callback del core no resucita el dynarec oculto.
+        assert!(table.set_display("pcsx_rearmed_drc", true));
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert!(!system.iter().any(|row| row.key == "pcsx_rearmed_drc"));
     }
 }
