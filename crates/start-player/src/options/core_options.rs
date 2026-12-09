@@ -281,7 +281,11 @@ const SNES9X_FORCED: [(&str, &[&str]); 1] = [("snes9x_region", &["Auto", "auto"]
 /// etiqueta limpia que ve el usuario. Las cuatro se promueven a la
 /// raíz (sin categoría). Cualquier otra clave `picodrive_*` queda
 /// oculta (salvo las forzadas de abajo, también ocultas).
-const PICODRIVE_VISIBLE: [(&str, &str); 4] = [
+const PICODRIVE_VISIBLE: [(&str, &str); 5] = [
+    // En este build la clave real del filtro LCD es `picodrive_ggghost`
+    // (verificado en el .so); se acepta también el alias `lcdfilter`
+    // por robustez entre builds.
+    ("picodrive_ggghost", "LCD Ghosting Filter"),
     ("picodrive_lcdfilter", "LCD Ghosting Filter"),
     ("picodrive_lowpass_range", "Low-Pass Filter %"),
     ("picodrive_sprlim", "No Sprite Limit"),
@@ -2729,7 +2733,7 @@ mod tests {
         let mut table = CoreOptionTable::default();
         table.declare(
             vec![
-                opt("picodrive_lcdfilter", "video", &["off", "on"], "off"),
+                opt("picodrive_ggghost", "video", &["off", "on"], "off"),
                 opt("picodrive_lowpass_range", "audio", &["0", "50"], "0"),
                 opt("picodrive_sprlim", "video", &["off", "on"], "off"),
                 opt("picodrive_overclk68k", "system", &["100%", "200%"], "100%"),
@@ -2785,7 +2789,7 @@ mod tests {
             [
                 (
                     OptionRowKind::Value,
-                    "picodrive_lcdfilter",
+                    "picodrive_ggghost",
                     "LCD Ghosting Filter"
                 ),
                 (
