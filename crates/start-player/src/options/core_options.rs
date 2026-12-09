@@ -301,6 +301,37 @@ const FCEUMM_AUDIO_VISIBLE: [(&str, &str); 3] = [
     ("fceumm_sndvolume", "Master Volume"),
 ];
 
+/// Únicas opciones de entrada de fceumm visibles en la categoría
+/// `Input` del core, con su etiqueta limpia. El resto del bloque de
+/// entrada (Zapper, Arkanoid, ratón, crosshair, `up_down_allowed`)
+/// queda oculto sin forzar valores: mandan los defaults del core.
+const FCEUMM_INPUT_VISIBLE: [(&str, &str); 2] = [
+    ("fceumm_turbo_enable", "Turbo Enable"),
+    ("fceumm_turbo_delay", "Turbo Delay"),
+];
+
+const FCEUMM_INPUT_HIDDEN: [&str; 8] = [
+    "fceumm_zapper_mode",
+    "fceumm_zapper_tolerance",
+    "fceumm_zapper_sensor",
+    "fceumm_zapper_trigger",
+    "fceumm_arkanoid_mode",
+    "fceumm_mouse_sensitivity",
+    "fceumm_show_crosshair",
+    "fceumm_up_down_allowed",
+];
+
+fn fceumm_input_visible_label(key: &str) -> Option<&'static str> {
+    FCEUMM_INPUT_VISIBLE
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, label)| *label)
+}
+
+fn fceumm_input_hidden_key(key: &str) -> bool {
+    FCEUMM_INPUT_HIDDEN.contains(&key)
+}
+
 fn audio_hidden_key(key: &str) -> bool {
     AUDIO_HIDDEN_KEYS.contains(&key)
         || AUDIO_HIDDEN_PREFIXES
@@ -342,6 +373,7 @@ impl CoreOptionTable {
         self.curate_gambatte();
         self.curate_mgba();
         self.curate_fceumm_audio_labels();
+        self.curate_fceumm_input();
         for option in &mut self.options {
             if audio_hidden_key(&option.key) {
                 option.hidden = true;
@@ -434,6 +466,19 @@ impl CoreOptionTable {
         }
     }
 
+    /// Input de NES solo deja Turbo visible (etiquetas limpias); el
+    /// resto de dispositivos de entrada queda oculto sin forzar.
+    fn curate_fceumm_input(&mut self) {
+        for option in &mut self.options {
+            if let Some(label) = fceumm_input_visible_label(&option.key) {
+                option.label = label.to_string();
+            }
+            if fceumm_input_hidden_key(&option.key) {
+                option.hidden = true;
+            }
+        }
+    }
+
     fn reseed(&mut self) {
         seed_defaults(&mut self.options, &self.saved);
         // Siembra por defecto sin override guardado (p. ej. Mix en mgba).
@@ -501,6 +546,7 @@ impl CoreOptionTable {
         if (key.starts_with("gambatte_") && gambatte_visible_label(key).is_none())
             || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
             || audio_hidden_key(key)
+            || fceumm_input_hidden_key(key)
         {
             return self.options.iter().any(|option| option.key == key);
         }
@@ -1559,5 +1605,71 @@ mod tests {
         assert!(table.set_display("fceumm_apu_1", true));
         let audio = visible_rows(table.options(), table.categories(), Some("audio"));
         assert!(!audio.iter().any(|row| row.key == "fceumm_apu_1"));
+    }
+    #[test]
+    fn fceumm_input_category_shows_only_turbo_options() {
+        let opt = |key: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                "input".into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![CoreCategory {
+            key: "input".into(),
+            desc: "Input".into(),
+        }];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt("fceumm_turbo_enable", &["off", "Player 1", "Both"], "off"),
+                opt("fceumm_turbo_delay", &["1", "2"], "1"),
+                opt(
+                    "fceumm_zapper_mode",
+                    &["none", "mouse", "touchscreen"],
+                    "mouse",
+                ),
+                opt("fceumm_zapper_tolerance", &["0", "2"], "0"),
+                opt("fceumm_zapper_sensor", &["off", "on"], "off"),
+                opt("fceumm_zapper_trigger", &["off", "on"], "off"),
+                opt("fceumm_arkanoid_mode", &["off", "abs_mouse"], "off"),
+                opt("fceumm_mouse_sensitivity", &["1", "2"], "1"),
+                opt("fceumm_show_crosshair", &["off", "on"], "off"),
+                opt(
+                    "fceumm_up_down_allowed",
+                    &["disabled", "enabled"],
+                    "disabled",
+                ),
+            ],
+            Some(categories),
+        );
+
+        let input = visible_rows(table.options(), table.categories(), Some("input"));
+        let input: Vec<(&str, &str)> = input
+            .iter()
+            .map(|row| (row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            input,
+            [
+                ("fceumm_turbo_enable", "Turbo Enable"),
+                ("fceumm_turbo_delay", "Turbo Delay"),
+            ]
+        );
+        // Sin forzar: los defaults declarados por el core se conservan.
+        assert_eq!(table.get("fceumm_zapper_mode"), Some("mouse"));
+        assert_eq!(table.get("fceumm_turbo_enable"), Some("off"));
+        // El callback del core no resucita las ocultas de entrada.
+        assert!(table.set_display("fceumm_zapper_mode", true));
+        assert!(table.set_display("fceumm_show_crosshair", true));
+        let input = visible_rows(table.options(), table.categories(), Some("input"));
+        assert_eq!(input.len(), 2);
     }
 }
