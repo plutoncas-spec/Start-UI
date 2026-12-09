@@ -376,7 +376,7 @@ fn fceumm_system_category_option(option: &CoreOption) -> bool {
 /// promueven a la raíz (sin categoría) para no dejar la carpeta
 /// técnica `GPU Plugin` a la vista. El resto de vídeo/GPU (abajo)
 /// queda oculto sin forzar valores.
-const PCSX_VIDEO_VISIBLE: [(&str, &str); 4] = [
+const PCSX_VIDEO_VISIBLE: [(&str, &str); 3] = [
     (
         "pcsx_rearmed_neon_enhancement_enable",
         "Enhanced Resolution",
@@ -385,7 +385,6 @@ const PCSX_VIDEO_VISIBLE: [(&str, &str); 4] = [
         "pcsx_rearmed_neon_enhancement_no_main",
         "Enhanced Res. Speed Hack",
     ),
-    ("pcsx_rearmed_dithering", "Dithering Pattern"),
     (
         "pcsx_rearmed_neon_interlace_enable_v2",
         "Show Interlaced Video",
@@ -394,7 +393,8 @@ const PCSX_VIDEO_VISIBLE: [(&str, &str); 4] = [
 
 /// Opciones de vídeo/GPU de pcsx_rearmed siempre ocultas (sin forzar:
 /// mandan los defaults seguros del core).
-const PCSX_VIDEO_HIDDEN: [&str; 21] = [
+const PCSX_VIDEO_HIDDEN: [&str; 22] = [
+    "pcsx_rearmed_dithering",
     "pcsx_rearmed_rgb32_output",
     "pcsx_rearmed_scale_hires",
     "pcsx_rearmed_neon_enhancement_tex_adj_v2",
@@ -2242,7 +2242,7 @@ mod tests {
         }
     }
     #[test]
-    fn pcsx_video_curation_shows_only_four_options_at_root() {
+    fn pcsx_video_curation_shows_only_three_options_at_root() {
         let opt = |key: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -2301,6 +2301,12 @@ mod tests {
                     "gpu_neon",
                     &["off", "on"],
                     "off",
+                ),
+                opt(
+                    "pcsx_rearmed_dithering",
+                    "video",
+                    &["off", "on", "force"],
+                    "on",
                 ),
                 opt("pcsx_rearmed_rgb32_output", "video", &["off", "on"], "off"),
                 opt("pcsx_rearmed_alt_flip", "video", &["off", "on"], "off"),
@@ -2367,11 +2373,6 @@ mod tests {
                 ),
                 (
                     OptionRowKind::Value,
-                    "pcsx_rearmed_dithering",
-                    "Dithering Pattern"
-                ),
-                (
-                    OptionRowKind::Value,
                     "pcsx_rearmed_neon_interlace_enable_v2",
                     "Show Interlaced Video"
                 ),
@@ -2384,6 +2385,8 @@ mod tests {
             .any(|row| row.key == "gpu_neon" || row.key == "video" || row.key == "compat_hack"));
         // Ocultas sin forzar: defaults del core intactos.
         assert_eq!(table.get("pcsx_rearmed_rgb32_output"), Some("off"));
+        // Dithering oculto sin forzar: conserva el default declarado.
+        assert_eq!(table.get("pcsx_rearmed_dithering"), Some("on"));
         assert_eq!(table.get("pcsx_rearmed_frameskip"), Some("off"));
         assert_eq!(table.get("pcsx_rearmed_psxclock"), Some("100%"));
         // El callback del core no resucita las ocultas de vídeo/GPU.
@@ -2392,6 +2395,7 @@ mod tests {
         for category in [None, Some("gpu_neon"), Some("video")] {
             let rows = visible_rows(table.options(), table.categories(), category);
             for hidden in [
+                "pcsx_rearmed_dithering",
                 "pcsx_rearmed_rgb32_output",
                 "pcsx_rearmed_alt_flip",
                 "pcsx_rearmed_frameskip",
