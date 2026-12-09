@@ -33,7 +33,7 @@ log = "0.4"
 env_logger = "0.11"
 libc = "0.2"
 fontdue = "0.9"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 winit = "0.30"
 softbuffer = "0.4"
 gilrs = "0.11"

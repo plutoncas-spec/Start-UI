@@ -122,12 +122,14 @@ impl Backdrops {
     }
 }
 
-/// Todos los PNG de `<sdcard>/Wallpapers`, ordenados alfabéticamente por
-/// nombre de archivo; si existe `<sdcard>/.media/bg.png` y no está ya en la
-/// lista, va antepuesto. La extensión `.png` no distingue mayúsculas.
+/// Todas las imágenes (`.png`/`.jpg`/`.jpeg`) de `<sdcard>/Wallpapers`,
+/// ordenadas por nombre de archivo y deduplicadas por nombre normalizado
+/// (en minúsculas): `.media/bg.png` va antepuesto solo si no hay ya un
+/// `bg.png` en disco, para no duplicar el mismo fondo en la lista. La
+/// extensión no distingue mayúsculas.
 ///
-/// Soporte dual de carpeta: si `<sdcard>/Wallpapers` no tiene `.png` pero
-/// `<sdcard>/assets/images/bg` sí los tiene, se incluyen también esos `.png`
+/// Soporte dual de carpeta: si `<sdcard>/Wallpapers` no tiene imágenes pero
+/// `<sdcard>/assets/images/bg` sí las tiene, se incluyen también esas
 /// (RG34XX prioriza `Wallpapers` y `.media/bg.png`; escritorio usa
 /// `assets/images/bg`).
 pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
@@ -136,11 +138,11 @@ pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
     // SIEMPRE los `.png` del repo en `<CARGO_MANIFEST_DIR>/../../assets/images/bg`.
     #[cfg(not(feature = "device"))]
     {
-        let sdcard_has_wallpapers = !scan_pngs(&sdcard.join("Wallpapers")).is_empty();
+        let sdcard_has_wallpapers = !scan_images(&sdcard.join("Wallpapers")).is_empty();
         if !sdcard_has_wallpapers {
             let repo_bg =
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/images/bg");
-            for path in scan_pngs(&repo_bg) {
+            for path in scan_images(&repo_bg) {
                 if !pngs.contains(&path) {
                     pngs.push(path);
                 }
@@ -148,26 +150,47 @@ pub fn list_general_backgrounds(sdcard: &Path) -> Vec<PathBuf> {
             pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         }
     }
-    pngs
+    dedupe_by_name(pngs)
+}
+
+/// Deduplica por nombre de archivo normalizado (minúsculas), conservando
+/// la primera aparición: `.media/bg.png` y `Wallpapers/bg.png` son el
+/// mismo fondo a efectos del contador `01 / NN`.
+fn dedupe_by_name(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let key = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if seen.insert(key) {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// Variante sin fallback al repo: solo `<sdcard>` (`Wallpapers`, `assets/images/bg`, `.media`).
 fn list_general_backgrounds_sdcard(sdcard: &Path) -> Vec<PathBuf> {
-    let mut pngs = scan_pngs(&sdcard.join("Wallpapers"));
-    if pngs.is_empty() {
-        // `<sdcard>/Wallpapers` vacío: fondos en `<sdcard>/assets/images/bg`.
-        pngs = scan_pngs(&sdcard.join("assets").join("images").join("bg"));
-    }
-    pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let mut pngs: Vec<PathBuf> = Vec::new();
     let media = sdcard.join(".media").join("bg.png");
-    if media.is_file() && !pngs.contains(&media) {
-        pngs.insert(0, media);
+    if media.is_file() {
+        pngs.push(media);
     }
-    pngs
+    let mut wallpapers = scan_images(&sdcard.join("Wallpapers"));
+    if wallpapers.is_empty() {
+        // `Wallpapers` vacío: fondos en `<sdcard>/assets/images/bg`.
+        wallpapers = scan_images(&sdcard.join("assets").join("images").join("bg"));
+    }
+    wallpapers.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    pngs.extend(wallpapers);
+    dedupe_by_name(pngs)
 }
 
-/// `.png` (case-insensitive) directamente dentro de `dir`, sin ordenar.
-fn scan_pngs(dir: &Path) -> Vec<PathBuf> {
+/// Imágenes `.png`/`.jpg`/`.jpeg` (case-insensitive) directamente dentro
+/// de `dir`, sin ordenar.
+fn scan_images(dir: &Path) -> Vec<PathBuf> {
     match fs::read_dir(dir) {
         Ok(read_dir) => read_dir
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -176,7 +199,11 @@ fn scan_pngs(dir: &Path) -> Vec<PathBuf> {
                     && path
                         .extension()
                         .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("png")
+                                || ext.eq_ignore_ascii_case("jpg")
+                                || ext.eq_ignore_ascii_case("jpeg")
+                        })
             })
             .collect(),
         Err(_) => Vec::new(),
@@ -211,17 +238,7 @@ pub fn find_general_background(sdcard: &Path) -> Option<PathBuf> {
     if wallpaper.is_file() {
         return Some(wallpaper);
     }
-    let mut pngs: Vec<PathBuf> = fs::read_dir(sdcard.join("Wallpapers"))
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-        })
-        .collect();
+    let mut pngs = scan_images(&sdcard.join("Wallpapers"));
     pngs.sort();
     pngs.into_iter().next()
 }
@@ -241,8 +258,12 @@ fn decode_default_wallpaper() -> Option<Decoded> {
 }
 
 fn decode(path: &Path) -> Option<Decoded> {
-    let file = fs::File::open(path).ok()?;
-    let image = image::load(BufReader::new(file), ImageFormat::Png).ok()?;
+    let image = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
     let width = image.width() as usize;
     let height = image.height() as usize;
     let raw = image.into_rgba8().into_raw();
@@ -1925,6 +1946,45 @@ mod tests {
             find_general_background(sdcard),
             Some(sdcard.join(".media/bg.png").to_path_buf())
         );
+    }
+
+    #[test]
+    fn background_list_dedupes_media_and_wallpapers_bg() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdcard = dir.path();
+        let wallpapers = sdcard.join("Wallpapers");
+        fs::create_dir_all(&wallpapers).unwrap();
+        fs::write(wallpapers.join("bg.png"), b"").unwrap();
+        fs::write(wallpapers.join("other.png"), b"").unwrap();
+        fs::create_dir_all(sdcard.join(".media")).unwrap();
+        fs::write(sdcard.join(".media/bg.png"), b"").unwrap();
+
+        let list = list_general_backgrounds_sdcard(sdcard);
+        let names: Vec<String> = list
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["bg.png", "other.png"],
+            "sin duplicar bg.png: {list:?}"
+        );
+    }
+
+    #[test]
+    fn background_scan_accepts_jpg_and_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallpapers = dir.path().join("Wallpapers");
+        fs::create_dir_all(&wallpapers).unwrap();
+        for name in ["a.jpg", "b.jpeg", "c.png", "d.txt"] {
+            fs::write(wallpapers.join(name), b"").unwrap();
+        }
+        let mut names: Vec<String> = scan_images(&wallpapers)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.jpg", "b.jpeg", "c.png"]);
     }
 
     #[test]

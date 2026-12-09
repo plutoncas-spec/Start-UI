@@ -1113,7 +1113,13 @@ impl AppState {
     /// `self.wallpaper`: si la selección actual no está en la lista, vuelve a
     /// `None`; si la lista queda vacía, `wallpaper` también pasa a `None`.
     pub fn set_available_wallpapers(&mut self, names: Vec<String>) {
-        self.available_wallpapers = names;
+        // Dedupe por nombre normalizado (minúsculas): dos rutas con el
+        // mismo nombre harían ambiguo el contador `01 / NN`.
+        let mut seen = std::collections::HashSet::new();
+        self.available_wallpapers = names
+            .into_iter()
+            .filter(|name| seen.insert(name.to_lowercase()))
+            .collect();
         if self.available_wallpapers.is_empty() {
             self.wallpaper = None;
         } else if let Some(current) = self.wallpaper.as_ref() {
@@ -3178,6 +3184,39 @@ mod tests {
         assert_eq!(
             state.handle(Action::Left, &catalog, now),
             Effect::Wallpaper(Some("c.png".into()))
+        );
+    }
+
+    #[test]
+    fn customize_wallpaper_wraps_symmetrically_with_two_backgrounds() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::Customize;
+        state.customize_sel = 0;
+        // Duplicados por nombre normalizado no cuentan como fondo extra.
+        state.set_available_wallpapers(vec!["bg.png".into(), "BG.PNG".into(), "other.png".into()]);
+        assert_eq!(state.available_wallpapers, ["bg.png", "other.png"]);
+
+        state.wallpaper = Some("bg.png".into());
+        // ← desde el índice 0 vuelve al último (1 en una lista de 2).
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::Wallpaper(Some("other.png".into()))
+        );
+        // → desde el índice 1 vuelve al primero (0), sin tope.
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Wallpaper(Some("bg.png".into()))
+        );
+        // Y al revés: → avanza y ← retrocede en bucle.
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Wallpaper(Some("other.png".into()))
+        );
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::Wallpaper(Some("bg.png".into()))
         );
     }
 
