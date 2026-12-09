@@ -1930,8 +1930,11 @@ fn render_options(
             _ => text.measure(style, value) + left_arrow_w + arrow_w + 2 * arrow_gap,
         }
     };
+    // El ancho se calcula sobre TODAS las filas (no solo la ventana
+    // visible): la columna es estable al hacer scroll y ninguna fila
+    // llega a truncarse por aparecer más tarde en la ventana.
     let mut needed = 0;
-    for index in start..end {
+    for index in 0..rows {
         let label = view.labels.get(index).copied().unwrap_or("");
         let value = view.values.get(index).copied().unwrap_or("");
         let kind = view
@@ -2029,7 +2032,15 @@ fn render_options(
                             style,
                             right,
                             value_y,
-                            (right - left) / 2,
+                            // Presupuesto real del texto: la columna ya
+                            // reservó `row_value_width` completo para el
+                            // valor (la mitad de la columna lo truncaba
+                            // con `...` pese a haber espacio de sobra).
+                            // Solo si el valor solo supera la columna
+                            // entera se recorta, ya dentro de la caja.
+                            text.measure(style, value).min(
+                                (right - left - left_arrow_w - arrow_w - 2 * arrow_gap).max(0),
+                            ),
                             value,
                             selected,
                             color,
@@ -2214,13 +2225,11 @@ fn render_controls(
         .controls_selected
         .saturating_sub(visible.saturating_sub(1));
     let top = ListLayout::block_base_top(visible);
-    // Columna centrada uniforme para las filas visibles (528 px, o más
+    // Columna centrada uniforme para todas las filas (528 px, o más
     // ancha solo si alguna etiqueta + valor no cupiera).
     let needed = menu
         .controls
         .iter()
-        .skip(start)
-        .take(visible)
         .map(|(label, mapped)| {
             let value = if menu.capturing && *label != "Reset Defaults" {
                 "Press button..."
@@ -4220,7 +4229,10 @@ fn draw_customize_screen(
             style,
             right_x,
             value_y,
-            (right_x - left_x) / 2,
+            // Presupuesto real del valor, recortado solo si el valor
+            // solo supera la columna (nunca a la mitad arbitraria).
+            text.measure(style, value)
+                .min((right_x - left_x - 56).max(0)),
             value,
             focused,
             color,
@@ -11278,6 +11290,133 @@ mod tests {
         assert!(
             !in_game_badge_is_x(&fb, &text, &layout),
             "deleted slot hides X"
+        );
+    }
+
+    #[test]
+    fn options_column_widens_and_long_value_renders_without_ellipsis() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let style = TextStyle::Body;
+        let labels = ["Interframe Blending"];
+        let values = ["Interframe Blending"];
+        let kinds = [InGameOptionRowKind::Value];
+        let view = InGameOptionsView {
+            screen: "Frontend",
+            labels: &labels,
+            values: &values,
+            selected: 0,
+            detail: "",
+            confirmation: None,
+            kinds: &kinds,
+            now: Instant::now(),
+            marquee_started: None,
+        };
+        let mut menu = in_game_menu("Game", "GBA", 2);
+        menu.settings_mode = true;
+        menu.options = Some(&view);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        render_in_game(&mut fb, &text, &menu, &layout);
+
+        // Geometría esperada: columna dinámica sobre todas las filas.
+        let arrow_w = rgba_alpha_ink(arrow_right_rgba()).width() + 2 * TEXT_OUTLINE_PX;
+        let left_arrow_w = rgba_alpha_ink(arrow_left_rgba()).width() + 2 * TEXT_OUTLINE_PX;
+        let arrow_gap = 4 * selector_scale(&text, style);
+        let value_total = text.measure(style, values[0]) + left_arrow_w + arrow_w + 2 * arrow_gap;
+        let needed = text.measure(style, labels[0]) + 20 + value_total;
+        let (column_left, column_right) = Layout::centered_column_edges(layout.width, needed);
+        assert!(
+            column_right - column_left > 528,
+            "column must widen past the 528 default for long rows: {column_left}..{column_right}"
+        );
+
+        let top = ListLayout::block_base_top(1);
+        let base_rect = Rect::new(
+            column_left,
+            top,
+            column_right - column_left,
+            ListLayout::STRIP_BASE_HEIGHT,
+        );
+        let strip_rect = selection_strip_rect(base_rect);
+        let value_y = centered_text_y(&text, style, values[0], strip_rect);
+
+        // Referencia: el mismo valor con su presupuesto real completo.
+        let mut reference = Framebuffer::new(720, 480);
+        reference.clear(Color::BLACK);
+        draw_selection_strip(&mut reference, base_rect);
+        draw_adjustable_value(
+            &mut reference,
+            &text,
+            style,
+            column_right,
+            value_y,
+            text.measure(style, values[0]),
+            values[0],
+            true,
+            theme::SELECTED,
+        );
+        // La región del valor debe coincidir píxel a píxel: sin `...`
+        // aunque el valor (304 px) supere la mitad de la columna.
+        let vx0 = column_right - value_total;
+        for y in strip_rect.y..strip_rect.bottom() {
+            for x in vx0..(column_right + 14).min(layout.width) {
+                assert_eq!(
+                    fb.pixels()[(y * 720 + x) as usize],
+                    reference.pixels()[(y * 720 + x) as usize],
+                    "value pixel {x},{y} differs (truncated?)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn options_column_caps_at_safe_margins_with_extreme_strings() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let labels = ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"];
+        let values = ["BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"];
+        let kinds = [InGameOptionRowKind::Value];
+        let view = InGameOptionsView {
+            screen: "Frontend",
+            labels: &labels,
+            values: &values,
+            selected: 0,
+            detail: "",
+            confirmation: None,
+            kinds: &kinds,
+            now: Instant::now(),
+            marquee_started: None,
+        };
+        let mut menu = in_game_menu("Game", "GBA", 2);
+        menu.settings_mode = true;
+        menu.options = Some(&view);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        render_in_game(&mut fb, &text, &menu, &layout);
+
+        // Columna capada a 672 px (márgenes 24) + pad de franja 14:
+        // la franja seleccionada no sale de 10..710 ni trunca el valor
+        // más allá de lo que el cap dicta (la etiqueta cede primero).
+        let top = ListLayout::block_base_top(1);
+        let white = Color::WHITE.0;
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        for y in top - 4..top + 40 {
+            for x in 0..layout.width {
+                if fb.pixels()[(y * 720 + x) as usize] == white {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert!(
+            min_x >= 10 && max_x <= 710,
+            "strip must stay within safe margins, got {min_x}..{max_x}"
+        );
+        assert!(
+            max_x - min_x >= 660,
+            "strip must use (within AA tolerance) the full capped column, got {min_x}..{max_x}"
         );
     }
 
