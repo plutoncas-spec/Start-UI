@@ -370,6 +370,64 @@ fn fceumm_system_category_option(option: &CoreOption) -> bool {
             || option.category_desc.eq_ignore_ascii_case("system"))
 }
 
+/// Claves `pcsx_rearmed_*` de vídeo/GPU visibles en `Settings ->
+/// Emulator`, con la etiqueta limpia que ve el usuario. Las cuatro se
+/// promueven a la raíz (sin categoría) para no dejar la carpeta
+/// técnica `GPU Plugin` a la vista. El resto de vídeo/GPU (abajo)
+/// queda oculto sin forzar valores.
+const PCSX_VIDEO_VISIBLE: [(&str, &str); 4] = [
+    (
+        "pcsx_rearmed_neon_enhancement_enable",
+        "Enhanced Resolution",
+    ),
+    (
+        "pcsx_rearmed_neon_enhancement_no_main",
+        "Enhanced Res. Speed Hack",
+    ),
+    ("pcsx_rearmed_dithering", "Dithering Pattern"),
+    (
+        "pcsx_rearmed_neon_interlace_enable_v2",
+        "Show Interlaced Video",
+    ),
+];
+
+/// Opciones de vídeo/GPU de pcsx_rearmed siempre ocultas (sin forzar:
+/// mandan los defaults seguros del core).
+const PCSX_VIDEO_HIDDEN: [&str; 21] = [
+    "pcsx_rearmed_rgb32_output",
+    "pcsx_rearmed_scale_hires",
+    "pcsx_rearmed_neon_enhancement_tex_adj_v2",
+    "pcsx_rearmed_gpu_slow_llists",
+    "pcsx_rearmed_gpu_thread_rendering",
+    "pcsx_rearmed_alt_flip",
+    "pcsx_rearmed_screen_centering",
+    "pcsx_rearmed_screen_centering_x",
+    "pcsx_rearmed_screen_centering_y",
+    "pcsx_rearmed_screen_centering_h_adj",
+    "pcsx_rearmed_show_overscan",
+    "pcsx_rearmed_display_fps_v2",
+    "pcsx_rearmed_display_internal_fps",
+    "pcsx_rearmed_display_info",
+    "pcsx_rearmed_frameskip",
+    "pcsx_rearmed_frameskip_type",
+    "pcsx_rearmed_frameskip_threshold",
+    "pcsx_rearmed_frameskip_interval",
+    "pcsx_rearmed_fractional_framerate",
+    "pcsx_rearmed_show_gpu_peops_settings",
+    "pcsx_rearmed_show_gpu_unai_settings",
+];
+
+fn pcsx_video_visible_label(key: &str) -> Option<&'static str> {
+    PCSX_VIDEO_VISIBLE
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, label)| *label)
+}
+
+fn pcsx_video_hidden_key(key: &str) -> bool {
+    PCSX_VIDEO_HIDDEN.contains(&key)
+}
+
 fn audio_hidden_key(key: &str) -> bool {
     AUDIO_HIDDEN_KEYS.contains(&key)
         || AUDIO_HIDDEN_PREFIXES
@@ -413,6 +471,7 @@ impl CoreOptionTable {
         self.curate_fceumm_audio_labels();
         self.curate_fceumm_input();
         self.curate_snes9x();
+        self.curate_pcsx_video();
         for option in &mut self.options {
             if audio_hidden_key(&option.key)
                 || fceumm_hidden_extra_key(&option.key)
@@ -551,6 +610,25 @@ impl CoreOptionTable {
         }
     }
 
+    /// Video/GPU de pcsx_rearmed: las 4 visibles se renombran y se
+    /// promueven a la raíz sin categoría; el resto de claves de
+    /// vídeo/GPU de la lista queda oculto sin forzar valores. System,
+    /// Input, Compatibility Fixes y Audio no se tocan aquí.
+    fn curate_pcsx_video(&mut self) {
+        for option in &mut self.options {
+            if !option.key.starts_with("pcsx_rearmed_") {
+                continue;
+            }
+            if let Some(label) = pcsx_video_visible_label(&option.key) {
+                option.label = label.to_owned();
+                option.category_key.clear();
+                option.category_desc.clear();
+            } else if pcsx_video_hidden_key(&option.key) {
+                option.hidden = true;
+            }
+        }
+    }
+
     fn reseed(&mut self) {
         seed_defaults(&mut self.options, &self.saved);
         // Siembra por defecto sin override guardado (p. ej. Mix en mgba).
@@ -618,6 +696,7 @@ impl CoreOptionTable {
         if (key.starts_with("gambatte_") && gambatte_visible_label(key).is_none())
             || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
             || (key.starts_with("snes9x_") && snes9x_visible_label(key).is_none())
+            || pcsx_video_hidden_key(key)
             || audio_hidden_key(key)
             || fceumm_input_hidden_key(key)
             || fceumm_hidden_extra_key(key)
@@ -2071,5 +2150,180 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn pcsx_video_curation_shows_only_four_options_at_root() {
+        let opt = |key: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![
+            CoreCategory {
+                key: "gpu_neon".into(),
+                desc: "GPU Plugin".into(),
+            },
+            CoreCategory {
+                key: "video".into(),
+                desc: "Video".into(),
+            },
+            CoreCategory {
+                key: "system".into(),
+                desc: "System".into(),
+            },
+            CoreCategory {
+                key: "compat_hack".into(),
+                desc: "Compatibility Fixes".into(),
+            },
+        ];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt(
+                    "pcsx_rearmed_neon_enhancement_enable",
+                    "gpu_neon",
+                    &["off", "on"],
+                    "off",
+                ),
+                opt(
+                    "pcsx_rearmed_neon_enhancement_no_main",
+                    "gpu_neon",
+                    &["off", "on"],
+                    "off",
+                ),
+                opt(
+                    "pcsx_rearmed_dithering",
+                    "video",
+                    &["off", "on", "force"],
+                    "on",
+                ),
+                opt(
+                    "pcsx_rearmed_neon_interlace_enable_v2",
+                    "gpu_neon",
+                    &["off", "on"],
+                    "off",
+                ),
+                opt("pcsx_rearmed_rgb32_output", "video", &["off", "on"], "off"),
+                opt("pcsx_rearmed_alt_flip", "video", &["off", "on"], "off"),
+                opt("pcsx_rearmed_frameskip", "video", &["off", "auto"], "off"),
+                opt(
+                    "pcsx_rearmed_frameskip_type",
+                    "video",
+                    &["auto", "fixed_interval"],
+                    "auto",
+                ),
+                opt(
+                    "pcsx_rearmed_screen_centering",
+                    "video",
+                    &["auto", "manual"],
+                    "auto",
+                ),
+                opt(
+                    "pcsx_rearmed_show_gpu_peops_settings",
+                    "gpu_neon",
+                    &["false", "true"],
+                    "false",
+                ),
+                opt(
+                    "pcsx_rearmed_gpu_thread_rendering",
+                    "gpu_neon",
+                    &["off", "on"],
+                    "off",
+                ),
+                opt(
+                    "pcsx_rearmed_fractional_framerate",
+                    "video",
+                    &["off", "on"],
+                    "off",
+                ),
+                // System y Compat intactas (fuera de esta curaduría).
+                opt("pcsx_rearmed_psxclock", "system", &["100%"], "100%"),
+                opt(
+                    "pcsx_rearmed_nostalls",
+                    "compat_hack",
+                    &["off", "on"],
+                    "off",
+                ),
+            ],
+            Some(categories),
+        );
+
+        let rows = visible_rows(table.options(), table.categories(), None);
+        let visible: Vec<(OptionRowKind, &str, &str)> = rows
+            .iter()
+            .map(|row| (row.kind, row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                (
+                    OptionRowKind::Value,
+                    "pcsx_rearmed_neon_enhancement_enable",
+                    "Enhanced Resolution"
+                ),
+                (
+                    OptionRowKind::Value,
+                    "pcsx_rearmed_neon_enhancement_no_main",
+                    "Enhanced Res. Speed Hack"
+                ),
+                (
+                    OptionRowKind::Value,
+                    "pcsx_rearmed_dithering",
+                    "Dithering Pattern"
+                ),
+                (
+                    OptionRowKind::Value,
+                    "pcsx_rearmed_neon_interlace_enable_v2",
+                    "Show Interlaced Video"
+                ),
+                (OptionRowKind::Category, "system", "System"),
+                (
+                    OptionRowKind::Category,
+                    "compat_hack",
+                    "Compatibility Fixes"
+                ),
+            ]
+        );
+        // Sin carpeta GPU Plugin ni Video residuales en la raíz.
+        assert!(!rows
+            .iter()
+            .any(|row| row.key == "gpu_neon" || row.key == "video"));
+        // Ocultas sin forzar: defaults del core intactos.
+        assert_eq!(table.get("pcsx_rearmed_rgb32_output"), Some("off"));
+        assert_eq!(table.get("pcsx_rearmed_frameskip"), Some("off"));
+        assert_eq!(table.get("pcsx_rearmed_psxclock"), Some("100%"));
+        // El callback del core no resucita las ocultas de vídeo/GPU.
+        assert!(table.set_display("pcsx_rearmed_gpu_thread_rendering", true));
+        assert!(table.set_display("pcsx_rearmed_show_gpu_peops_settings", true));
+        for category in [None, Some("gpu_neon"), Some("video")] {
+            let rows = visible_rows(table.options(), table.categories(), category);
+            for hidden in [
+                "pcsx_rearmed_rgb32_output",
+                "pcsx_rearmed_alt_flip",
+                "pcsx_rearmed_frameskip",
+                "pcsx_rearmed_screen_centering",
+                "pcsx_rearmed_gpu_thread_rendering",
+                "pcsx_rearmed_show_gpu_peops_settings",
+            ] {
+                assert!(
+                    !rows.iter().any(|row| row.key == hidden),
+                    "{hidden} must stay hidden (category {category:?})"
+                );
+            }
+        }
+        // System/Compat siguen visibles en sus categorías.
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert!(system.iter().any(|row| row.key == "pcsx_rearmed_psxclock"));
+        let compat = visible_rows(table.options(), table.categories(), Some("compat_hack"));
+        assert!(compat.iter().any(|row| row.key == "pcsx_rearmed_nostalls"));
     }
 }
