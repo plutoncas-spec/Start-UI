@@ -264,6 +264,36 @@ const MGBA_FORCED: [(&str, &str); 3] = [
 /// la lista real del core (`mix`/`Mix` según declare el .so).
 const MGBA_SEEDED_DEFAULTS: [(&str, &[&str]); 1] = [("mgba_interframe_blending", &["mix", "Mix"])];
 
+/// Opciones de audio problemáticas/redundantes de otros cores: se
+/// ocultan siempre (sin forzar valor; manda el default seguro del
+/// core) para que ni el menú ni un TOML antiguo puedan activar
+/// resamplers pesados, reverb, SPU asíncrona o canales mudos.
+/// Las de mgba no están aquí a propósito (curaduría propia, visibles).
+const AUDIO_HIDDEN_KEYS: [&str; 11] = [
+    "snes9x_audio_interpolation",
+    "snes9x_msu1_enhanced_audio",
+    "fceumm_advance_sound_options",
+    "fceumm_show_adv_sound_options",
+    "picodrive_audio_filter",
+    "picodrive_fm_filter",
+    "picodrive_sound_rate",
+    "pcsx_rearmed_spu_interpolation",
+    "pcsx_rearmed_spu_reverb",
+    "pcsx_rearmed_spu_thread",
+    "pcsx_rearmed_nocdaudio",
+];
+
+/// Prefijos de claves de audio a ocultar siempre (canales/volúmenes
+/// por canal de SNES y todo el bloque `fceumm_snd*` de NES).
+const AUDIO_HIDDEN_PREFIXES: [&str; 2] = ["snes9x_sndchan_", "fceumm_snd"];
+
+fn audio_hidden_key(key: &str) -> bool {
+    AUDIO_HIDDEN_KEYS.contains(&key)
+        || AUDIO_HIDDEN_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
 fn mgba_visible_label(key: &str) -> Option<&'static str> {
     MGBA_VISIBLE
         .iter()
@@ -297,6 +327,11 @@ impl CoreOptionTable {
         self.forced.clear();
         self.curate_gambatte();
         self.curate_mgba();
+        for option in &mut self.options {
+            if audio_hidden_key(&option.key) {
+                option.hidden = true;
+            }
+        }
         self.reseed();
         self.dirty = true;
     }
@@ -319,6 +354,17 @@ impl CoreOptionTable {
             {
                 if option.is_valid(safe) {
                     self.forced.insert(option.key.clone(), safe.to_string());
+                }
+            }
+            // Resampler siempre Cosine (el Sinc del core cuesta CPU en
+            // H700 y puede entrecortar): se fuerza al candidato válido.
+            if option.key == "gambatte_audio_resampler" {
+                for candidate in ["Cosine", "cosine"] {
+                    if option.is_valid(candidate) {
+                        self.forced
+                            .insert(option.key.clone(), candidate.to_string());
+                        break;
+                    }
                 }
             }
         }
@@ -421,10 +467,11 @@ impl CoreOptionTable {
     }
 
     pub fn set_display(&mut self, key: &str, visible: bool) -> bool {
-        // La curaduría (gambatte/mgba) manda sobre el callback de
+        // La curaduría (gambatte/mgba/audio) manda sobre el callback de
         // visibilidad del core: lo no visible nunca reaparece por esa vía.
         if (key.starts_with("gambatte_") && gambatte_visible_label(key).is_none())
             || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
+            || audio_hidden_key(key)
         {
             return self.options.iter().any(|option| option.key == key);
         }
@@ -904,7 +951,7 @@ mod tests {
             ("gambatte_up_down_allowed", "disabled"),
             ("gambatte_show_gb_link_settings", "enabled"),
             ("gambatte_gb_colorization", "internal"),
-            ("gambatte_audio_resampler", "cosine"),
+            ("gambatte_audio_resampler", "sinc"),
         ]
         .iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -1262,5 +1309,142 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn audio_curation_hides_problematic_options_from_other_cores() {
+        let opt = |key: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![CoreCategory {
+            key: "audio".into(),
+            desc: "Audio".into(),
+        }];
+        let options = vec![
+            opt(
+                "snes9x_audio_interpolation",
+                "audio",
+                &["none", "sinc"],
+                "sinc",
+            ),
+            opt(
+                "snes9x_msu1_enhanced_audio",
+                "audio",
+                &["disabled", "enabled"],
+                "enabled",
+            ),
+            opt("snes9x_sndchan_volume_1", "", &["0", "100"], "100"),
+            opt("snes9x_sndchan_1", "", &["on", "off"], "on"),
+            opt("fceumm_sndvolume", "audio", &["0", "100"], "80"),
+            opt("fceumm_sndlowpass", "audio", &["off", "on"], "on"),
+            opt(
+                "fceumm_show_adv_sound_options",
+                "audio",
+                &["false", "true"],
+                "false",
+            ),
+            opt(
+                "fceumm_advance_sound_options",
+                "audio",
+                &["false", "true"],
+                "false",
+            ),
+            opt("picodrive_audio_filter", "audio", &["off", "on"], "on"),
+            opt("picodrive_fm_filter", "audio", &["off", "on"], "on"),
+            opt(
+                "picodrive_sound_rate",
+                "audio",
+                &["22050", "44100"],
+                "44100",
+            ),
+            opt(
+                "pcsx_rearmed_spu_interpolation",
+                "audio",
+                &["linear", "cubic"],
+                "linear",
+            ),
+            opt("pcsx_rearmed_spu_reverb", "audio", &["off", "on"], "off"),
+            opt("pcsx_rearmed_spu_thread", "audio", &["off", "on"], "on"),
+            opt("pcsx_rearmed_nocdaudio", "audio", &["off", "on"], "off"),
+            // Las seguras de mgba deben seguir visibles en su categoría.
+            opt(
+                "mgba_audio_low_pass_filter",
+                "audio",
+                &["disabled", "enabled"],
+                "disabled",
+            ),
+            opt("mgba_audio_low_pass_range", "audio", &["0", "50"], "0"),
+        ];
+        let mut table = CoreOptionTable::default();
+        table.declare(options, Some(categories));
+
+        let audio = visible_rows(table.options(), table.categories(), Some("audio"));
+        let audio_keys: Vec<&str> = audio.iter().map(|row| row.key.as_str()).collect();
+        assert_eq!(
+            audio_keys,
+            ["mgba_audio_low_pass_filter", "mgba_audio_low_pass_range"]
+        );
+        // Sin defaults forzados en estos cores: el valor declarado manda.
+        assert_eq!(table.get("picodrive_sound_rate"), Some("44100"));
+        assert_eq!(table.get("snes9x_audio_interpolation"), Some("sinc"));
+        // Ni la raíz ni la categoría resucitan ocultas, ni por callback.
+        assert!(table.set_display("pcsx_rearmed_spu_thread", true));
+        assert!(table.set_display("snes9x_sndchan_volume_1", true));
+        let root = visible_rows(table.options(), table.categories(), None);
+        assert!(root
+            .iter()
+            .any(|row| row.key == "audio" && row.kind == OptionRowKind::Category));
+        for row in &root {
+            assert!(
+                !audio_hidden_key(&row.key),
+                "hidden audio key leaked into root: {}",
+                row.key
+            );
+        }
+    }
+
+    #[test]
+    fn audio_curation_without_mgba_leaves_no_empty_audio_category() {
+        let opt = |key: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                "audio".into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![CoreCategory {
+            key: "audio".into(),
+            desc: "Audio".into(),
+        }];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt("snes9x_audio_interpolation", &["none", "sinc"], "none"),
+                opt("picodrive_sound_rate", &["22050", "44100"], "44100"),
+            ],
+            Some(categories),
+        );
+        let root = visible_rows(table.options(), table.categories(), None);
+        assert!(
+            root.is_empty(),
+            "empty Audio category must not appear: {root:?}"
+        );
     }
 }
