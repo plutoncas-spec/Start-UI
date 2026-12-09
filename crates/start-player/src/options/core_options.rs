@@ -237,10 +237,11 @@ fn gambatte_visible_label(key: &str) -> Option<&'static str> {
 /// limpia que ve el usuario: las 3 primeras sin categoría (raíz) y el
 /// resto en sus categorías V2 `Audio`/`Performance` del core. Cualquier
 /// otra clave `mgba_*` queda oculta.
-const MGBA_VISIBLE: [(&str, &str); 9] = [
+const MGBA_VISIBLE: [(&str, &str); 10] = [
     ("mgba_color_correction", "Color Correction"),
     ("mgba_interframe_blending", "Interframe Blending"),
     ("mgba_solar_sensor_level", "Solar Sensor"),
+    ("mgba_skip_bios", "Skip BIOS"),
     ("mgba_audio_low_pass_filter", "Audio Low-Pass Filter"),
     ("mgba_audio_low_pass_range", "Low-Pass Filter Range"),
     ("mgba_frameskip", "Frameskip"),
@@ -1118,6 +1119,7 @@ mod tests {
                 ),
                 (OptionRowKind::Category, "audio", "Audio"),
                 (OptionRowKind::Category, "performance", "Performance"),
+                (OptionRowKind::Category, "system", "System"),
             ]
         );
     }
@@ -1156,11 +1158,14 @@ mod tests {
             ]
         );
 
-        // La categoría System queda vacía tras la curaduría: no aparece.
+        // En System solo queda Skip BIOS visible (categoría del core);
+        // use_bios sigue oculta sin forzar.
         let system = visible_rows(table.options(), table.categories(), Some("system"));
-        assert!(system.is_empty());
-        let root = visible_rows(table.options(), table.categories(), None);
-        assert!(!root.iter().any(|row| row.key == "system"));
+        let system: Vec<(&str, &str)> = system
+            .iter()
+            .map(|row| (row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(system, [("mgba_skip_bios", "Skip BIOS")]);
     }
 
     #[test]
@@ -1189,6 +1194,10 @@ mod tests {
         assert_eq!(table.get("mgba_gb_colors"), Some("SGB 1-A"));
         // Solar Sensor: visible en raíz y sin forzar (default del core intacto).
         assert_eq!(table.get("mgba_solar_sensor_level"), Some("5"));
+        // Skip BIOS: visible y libre (sin forzar): el usuario lo alterna.
+        assert_eq!(table.get("mgba_skip_bios"), Some("enabled"));
+        assert!(table.set("mgba_skip_bios", "disabled"));
+        assert_eq!(table.get("mgba_skip_bios"), Some("disabled"));
         assert_eq!(table.get("mgba_color_correction"), Some("Auto"));
         assert!(!table.set("mgba_sgb_borders", "ON"));
         assert_eq!(table.get("mgba_sgb_borders"), Some("OFF"));
@@ -1199,7 +1208,6 @@ mod tests {
             let rows = visible_rows(table.options(), table.categories(), category);
             for hidden in [
                 "mgba_use_bios",
-                "mgba_skip_bios",
                 "mgba_gb_colors",
                 "mgba_allow_opposing_directions",
                 "mgba_future_key",
