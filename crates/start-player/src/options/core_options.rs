@@ -233,6 +233,37 @@ fn gambatte_visible_label(key: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
+/// Claves `mgba_*` visibles en `Settings -> Emulator`, con la etiqueta
+/// limpia que ve el usuario: las 3 primeras sin categoría (raíz) y el
+/// resto en sus categorías V2 `Audio`/`Performance` del core. Cualquier
+/// otra clave `mgba_*` queda oculta.
+const MGBA_VISIBLE: [(&str, &str); 9] = [
+    ("mgba_color_correction", "Color Correction"),
+    ("mgba_interframe_blending", "Interframe Blending"),
+    ("mgba_solar_sensor_level", "Solar Sensor"),
+    ("mgba_audio_low_pass_filter", "Audio Low-Pass Filter"),
+    ("mgba_audio_low_pass_range", "Low-Pass Filter Range"),
+    ("mgba_frameskip", "Frameskip"),
+    ("mgba_frameskip_threshold", "Frameskip Threshold"),
+    ("mgba_frameskip_interval", "Frameskip Interval"),
+    ("mgba_idle_optimization", "Idle Loop Removal"),
+];
+
+/// Valores seguros forzados para mgba: ganan siempre al TOML guardado
+/// y no se pueden cambiar desde el menú (también ocultas).
+const MGBA_FORCED: [(&str, &str); 3] = [
+    ("mgba_sgb_borders", "OFF"),
+    ("mgba_force_gbp", "OFF"),
+    ("mgba_gb_model", "Autodetect"),
+];
+
+fn mgba_visible_label(key: &str) -> Option<&'static str> {
+    MGBA_VISIBLE
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, label)| *label)
+}
+
 #[derive(Debug, Default)]
 pub struct CoreOptionTable {
     options: Vec<CoreOption>,
@@ -256,7 +287,9 @@ impl CoreOptionTable {
             self.categories = categories;
         }
         self.options = options;
+        self.forced.clear();
         self.curate_gambatte();
+        self.curate_mgba();
         self.reseed();
         self.dirty = true;
     }
@@ -265,7 +298,6 @@ impl CoreOptionTable {
     /// oculta el resto de claves `gambatte_*` y registra los valores
     /// forzados seguros. No toca ninguna otra clave de otros cores.
     fn curate_gambatte(&mut self) {
-        self.forced.clear();
         for option in &mut self.options {
             if !option.key.starts_with("gambatte_") {
                 continue;
@@ -275,6 +307,30 @@ impl CoreOptionTable {
                 None => option.hidden = true,
             }
             if let Some((_, safe)) = GAMBATTE_FORCED
+                .iter()
+                .find(|(candidate, _)| *candidate == option.key)
+            {
+                if option.is_valid(safe) {
+                    self.forced.insert(option.key.clone(), safe.to_string());
+                }
+            }
+        }
+    }
+
+    /// Curaduría de mgba (GBA): renombra las opciones visibles (raíz y
+    /// categorías Audio/Performance tal como las declara el core),
+    /// oculta el resto de claves `mgba_*` y registra los valores
+    /// forzados seguros. No toca ninguna otra clave de otros cores.
+    fn curate_mgba(&mut self) {
+        for option in &mut self.options {
+            if !option.key.starts_with("mgba_") {
+                continue;
+            }
+            match mgba_visible_label(&option.key) {
+                Some(label) => option.label = label.to_owned(),
+                None => option.hidden = true,
+            }
+            if let Some((_, safe)) = MGBA_FORCED
                 .iter()
                 .find(|(candidate, _)| *candidate == option.key)
             {
@@ -333,9 +389,11 @@ impl CoreOptionTable {
     }
 
     pub fn set_display(&mut self, key: &str, visible: bool) -> bool {
-        // La curaduría gambatte manda sobre el callback de visibilidad
-        // del core: lo no visible nunca reaparece por esa vía.
-        if key.starts_with("gambatte_") && gambatte_visible_label(key).is_none() {
+        // La curaduría (gambatte/mgba) manda sobre el callback de
+        // visibilidad del core: lo no visible nunca reaparece por esa vía.
+        if (key.starts_with("gambatte_") && gambatte_visible_label(key).is_none())
+            || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
+        {
             return self.options.iter().any(|option| option.key == key);
         }
         match self.options.iter_mut().find(|o| o.key == key) {
@@ -873,5 +931,275 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.key == "gambatte_gb_internal_palette"));
+    }
+    fn mgba_fixture() -> (Vec<CoreOption>, Vec<CoreCategory>) {
+        let opt = |key: &str, label: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                label.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![
+            CoreCategory {
+                key: "audio".into(),
+                desc: "Audio".into(),
+            },
+            CoreCategory {
+                key: "performance".into(),
+                desc: "Performance".into(),
+            },
+            CoreCategory {
+                key: "system".into(),
+                desc: "System".into(),
+            },
+        ];
+        let options = vec![
+            opt(
+                "mgba_color_correction",
+                "Color Correction (core)",
+                "",
+                &["OFF", "Auto"],
+                "OFF",
+            ),
+            opt(
+                "mgba_interframe_blending",
+                "Interframe Blending (core)",
+                "",
+                &["OFF", "Mix"],
+                "OFF",
+            ),
+            opt(
+                "mgba_solar_sensor_level",
+                "Solar Sensor (core)",
+                "",
+                &["0", "5", "10"],
+                "5",
+            ),
+            opt(
+                "mgba_audio_low_pass_filter",
+                "Audio Low Pass Filter (core)",
+                "audio",
+                &["disabled", "enabled"],
+                "disabled",
+            ),
+            opt(
+                "mgba_audio_low_pass_range",
+                "Low Pass Range (core)",
+                "audio",
+                &["0", "50"],
+                "0",
+            ),
+            opt(
+                "mgba_frameskip",
+                "Frameskip (core)",
+                "performance",
+                &["auto", "0", "1"],
+                "0",
+            ),
+            opt(
+                "mgba_frameskip_threshold",
+                "Frameskip Threshold (core)",
+                "performance",
+                &["0", "10"],
+                "0",
+            ),
+            opt(
+                "mgba_frameskip_interval",
+                "Frameskip Interval (core)",
+                "performance",
+                &["0", "5"],
+                "0",
+            ),
+            opt(
+                "mgba_idle_optimization",
+                "Idle Optimization (core)",
+                "performance",
+                &["disabled", "enabled"],
+                "enabled",
+            ),
+            opt(
+                "mgba_sgb_borders",
+                "SGB Borders",
+                "system",
+                &["OFF", "ON"],
+                "ON",
+            ),
+            opt(
+                "mgba_force_gbp",
+                "Force GBP",
+                "system",
+                &["OFF", "ON"],
+                "ON",
+            ),
+            opt(
+                "mgba_gb_model",
+                "GB Model",
+                "system",
+                &["Autodetect", "Game Boy"],
+                "Game Boy",
+            ),
+            opt(
+                "mgba_use_bios",
+                "Use BIOS",
+                "system",
+                &["disabled", "enabled"],
+                "disabled",
+            ),
+            opt(
+                "mgba_skip_bios",
+                "Skip BIOS",
+                "system",
+                &["disabled", "enabled"],
+                "enabled",
+            ),
+            opt(
+                "mgba_gb_colors",
+                "GB Colors",
+                "system",
+                &["Auto", "SGB 1-A"],
+                "Auto",
+            ),
+            opt(
+                "mgba_allow_opposing_directions",
+                "Opposing Directions",
+                "",
+                &["disabled", "enabled"],
+                "disabled",
+            ),
+            opt("mgba_future_key", "Future", "", &["a", "b"], "a"),
+        ];
+        (options, categories)
+    }
+
+    #[test]
+    fn mgba_curation_root_shows_three_options_and_two_categories() {
+        let (options, categories) = mgba_fixture();
+        let mut table = CoreOptionTable::default();
+        table.declare(options, Some(categories));
+
+        let rows = visible_rows(table.options(), table.categories(), None);
+        let visible: Vec<(OptionRowKind, &str, &str)> = rows
+            .iter()
+            .map(|row| (row.kind, row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                (
+                    OptionRowKind::Value,
+                    "mgba_color_correction",
+                    "Color Correction"
+                ),
+                (
+                    OptionRowKind::Value,
+                    "mgba_interframe_blending",
+                    "Interframe Blending"
+                ),
+                (
+                    OptionRowKind::Value,
+                    "mgba_solar_sensor_level",
+                    "Solar Sensor"
+                ),
+                (OptionRowKind::Category, "audio", "Audio"),
+                (OptionRowKind::Category, "performance", "Performance"),
+            ]
+        );
+    }
+
+    #[test]
+    fn mgba_curation_category_rows_have_clean_labels() {
+        let (options, categories) = mgba_fixture();
+        let mut table = CoreOptionTable::default();
+        table.declare(options, Some(categories));
+
+        let audio = visible_rows(table.options(), table.categories(), Some("audio"));
+        let audio: Vec<(&str, &str)> = audio
+            .iter()
+            .map(|row| (row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            audio,
+            [
+                ("mgba_audio_low_pass_filter", "Audio Low-Pass Filter"),
+                ("mgba_audio_low_pass_range", "Low-Pass Filter Range"),
+            ]
+        );
+
+        let performance = visible_rows(table.options(), table.categories(), Some("performance"));
+        let performance: Vec<(&str, &str)> = performance
+            .iter()
+            .map(|row| (row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            performance,
+            [
+                ("mgba_frameskip", "Frameskip"),
+                ("mgba_frameskip_threshold", "Frameskip Threshold"),
+                ("mgba_frameskip_interval", "Frameskip Interval"),
+                ("mgba_idle_optimization", "Idle Loop Removal"),
+            ]
+        );
+
+        // La categoría System queda vacía tras la curaduría: no aparece.
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert!(system.is_empty());
+        let root = visible_rows(table.options(), table.categories(), None);
+        assert!(!root.iter().any(|row| row.key == "system"));
+    }
+
+    #[test]
+    fn mgba_forced_values_win_over_saved_toml_and_hidden_stays_hidden() {
+        let (options, categories) = mgba_fixture();
+        let mut table = CoreOptionTable::default();
+        table.declare(options, Some(categories));
+        let saved: BTreeMap<String, String> = [
+            ("mgba_sgb_borders", "ON"),
+            ("mgba_force_gbp", "ON"),
+            ("mgba_gb_model", "Game Boy"),
+            ("mgba_use_bios", "enabled"),
+            ("mgba_gb_colors", "SGB 1-A"),
+            ("mgba_color_correction", "Auto"),
+        ]
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        table.apply_saved(&saved);
+
+        assert_eq!(table.get("mgba_sgb_borders"), Some("OFF"));
+        assert_eq!(table.get("mgba_force_gbp"), Some("OFF"));
+        assert_eq!(table.get("mgba_gb_model"), Some("Autodetect"));
+        // No forzadas: el guardado se respeta, pero siguen ocultas.
+        assert_eq!(table.get("mgba_use_bios"), Some("enabled"));
+        assert_eq!(table.get("mgba_gb_colors"), Some("SGB 1-A"));
+        assert_eq!(table.get("mgba_color_correction"), Some("Auto"));
+        assert!(!table.set("mgba_sgb_borders", "ON"));
+        assert_eq!(table.get("mgba_sgb_borders"), Some("OFF"));
+        // El callback de visibilidad del core no resucita ocultas.
+        assert!(table.set_display("mgba_use_bios", true));
+        assert!(table.set_display("mgba_future_key", true));
+        for category in [None, Some("audio"), Some("performance"), Some("system")] {
+            let rows = visible_rows(table.options(), table.categories(), category);
+            for hidden in [
+                "mgba_use_bios",
+                "mgba_skip_bios",
+                "mgba_gb_colors",
+                "mgba_allow_opposing_directions",
+                "mgba_future_key",
+                "mgba_sgb_borders",
+            ] {
+                assert!(
+                    !rows.iter().any(|row| row.key == hidden),
+                    "{hidden} must stay hidden (category {category:?})"
+                );
+            }
+        }
     }
 }
