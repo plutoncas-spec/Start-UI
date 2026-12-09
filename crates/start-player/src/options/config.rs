@@ -15,7 +15,7 @@ use crate::combo::ShortcutValues;
 use crate::input::ControlValues;
 
 use super::cht::CheatState;
-use super::navigation::FrontendValues;
+use super::navigation::{is_portable_tag, FrontendValues};
 use super::shader_preset::ShaderState;
 
 pub const OPTIONS_DIR: &str = "options";
@@ -97,16 +97,15 @@ pub struct OptionsConfig {
 }
 
 impl OptionsConfig {
-    /// Defaults sembrados cuando no existe archivo para el `tag`: efecto
-    /// LCD de portátil en GB/GBC/GBA (`Grid` en GBA, `Simpletex` en
-    /// GB/GBC) y `None` en sistemas de sobremesa. Un archivo guardado por
-    /// el usuario siempre manda sobre esta siembra (ver `load`).
+    /// Defaults sembrados cuando no existe archivo para el `tag`: `Grid`
+    /// en las tres portátiles (GB/GBC/GBA) y `None` en sistemas de
+    /// sobremesa. Un archivo guardado por el usuario siempre manda sobre
+    /// esta siembra (ver `load`); el usuario puede cambiar entre los
+    /// cuatro modos al gusto.
     pub fn defaults_for(tag: &str) -> Self {
         let mut config = Self::defaults();
-        config.frontend.screen_effect = if tag.eq_ignore_ascii_case("GBA") {
+        config.frontend.screen_effect = if is_portable_tag(tag) {
             1 // Grid
-        } else if tag.eq_ignore_ascii_case("GB") || tag.eq_ignore_ascii_case("GBC") {
-            4 // Simpletex
         } else {
             0 // None
         };
@@ -145,11 +144,14 @@ impl OptionsConfig {
     /// se ignora sin borrarlo, para no destruir la configuración del usuario.
     pub fn load(userdata: &Path, tag: &str, core: &str, game_stem: &str) -> (Self, ConfigSource) {
         let game = Self::game_path(userdata, tag, core, game_stem);
-        if let Some(config) = read_config(&game) {
+        if let Some(mut config) = read_config(&game) {
+            // TOMLs antiguos con modos eliminados (>=4) ⇒ Grid seguro.
+            config.frontend.sanitize_screen_effect();
             return (config, ConfigSource::Game);
         }
         let console = Self::console_path(userdata, tag, core);
-        if let Some(config) = read_config(&console) {
+        if let Some(mut config) = read_config(&console) {
+            config.frontend.sanitize_screen_effect();
             return (config, ConfigSource::Console);
         }
         (Self::defaults_for(tag), ConfigSource::Defaults)
@@ -268,8 +270,8 @@ mod tests {
     #[test]
     fn defaults_for_seeds_the_lcd_effect_per_system() {
         assert_eq!(OptionsConfig::defaults_for("GBA").frontend.screen_effect, 1);
-        assert_eq!(OptionsConfig::defaults_for("GB").frontend.screen_effect, 4);
-        assert_eq!(OptionsConfig::defaults_for("GBC").frontend.screen_effect, 4);
+        assert_eq!(OptionsConfig::defaults_for("GB").frontend.screen_effect, 1);
+        assert_eq!(OptionsConfig::defaults_for("GBC").frontend.screen_effect, 1);
         assert_eq!(OptionsConfig::defaults_for("gba").frontend.screen_effect, 1);
         assert_eq!(OptionsConfig::defaults_for("NES").frontend.screen_effect, 0);
         assert_eq!(
@@ -289,7 +291,7 @@ mod tests {
 
         let (loaded, source) = OptionsConfig::load(userdata, "GBC", "gambatte", "Tetris");
         assert_eq!(source, ConfigSource::Defaults);
-        assert_eq!(loaded.frontend.screen_effect, 4);
+        assert_eq!(loaded.frontend.screen_effect, 1);
 
         // Una configuración guardada (aunque sea None) manda sobre la siembra.
         let mut saved = OptionsConfig::defaults();
@@ -300,6 +302,22 @@ mod tests {
         let (loaded, source) = OptionsConfig::load(userdata, "GBC", "gambatte", "Tetris");
         assert_eq!(source, ConfigSource::Console);
         assert_eq!(loaded.frontend.screen_effect, 0);
+    }
+
+    #[test]
+    fn load_clamps_removed_effect_modes_to_grid() {
+        let root = tempfile::tempdir().unwrap();
+        let userdata = root.path();
+        // TOML antiguo con un modo ya eliminado (p. ej. 5 = Shimmerless).
+        let mut saved = OptionsConfig::defaults();
+        saved.frontend.screen_effect = 5;
+        saved
+            .save_atomic(&OptionsConfig::console_path(userdata, "GB", "gambatte"))
+            .unwrap();
+        let (loaded, source) = OptionsConfig::load(userdata, "GB", "gambatte", "Tetris");
+        assert_eq!(source, ConfigSource::Console);
+        assert_eq!(loaded.frontend.screen_effect, 1);
+        assert_eq!(loaded.frontend.label(2), "Grid");
     }
 
     #[test]

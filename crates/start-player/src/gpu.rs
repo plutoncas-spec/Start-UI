@@ -44,8 +44,6 @@ const GL_FLOAT: GLenum = 0x1406;
 const GL_FALSE: u8 = 0;
 const GL_TEXTURE_2D: GLenum = 0x0DE1;
 const GL_TEXTURE0: GLenum = 0x84C0;
-const GL_TEXTURE1: GLenum = 0x84C1;
-const GL_REPEAT: GLint = 0x2901;
 const GL_RGBA: GLenum = 0x1908;
 const GL_UNSIGNED_BYTE: GLenum = 0x1401;
 const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
@@ -75,51 +73,12 @@ const GL_SRC_ALPHA: GLenum = 0x0302;
 const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 /// Límite de textura intermedia en el Mali del H700.
 const MAX_SHADER_TEXTURE: u32 = 2048;
-/// Modos de `Frontend > Screen Effect` (0=None … 6=LCD Grid).
-pub const MAX_SCREEN_EFFECT: u8 = 6;
-/// Lado de la textura procedural de papel del modo Simpletex.
-pub const PAPER_SIZE: usize = 256;
+/// Modos de `Frontend > Screen Effect` (0=None, 1=Grid, 2=LCD3x, 3=Dot).
+pub const MAX_SCREEN_EFFECT: u8 = 3;
 
-/// Ancla un modo de efecto de pantalla al rango soportado `0..=6`.
+/// Ancla un modo de efecto de pantalla al rango soportado `0..=3`.
 pub fn clamp_screen_effect(effect: u8) -> u8 {
     effect.min(MAX_SCREEN_EFFECT)
-}
-
-/// Textura procedural de papel gris 256×256 en RGBA (grano aleatorio
-/// determinista suavizado con un blur radial 1). Sin assets externos:
-/// el modo Simpletex solo necesita un grano fino y repetible.
-pub fn procedural_paper_rgba() -> Vec<u8> {
-    let side = PAPER_SIZE;
-    let mut state: u32 = 0x2545_F491;
-    let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        state
-    };
-    let mut gray = vec![0u8; side * side];
-    for px in gray.iter_mut() {
-        *px = 208 + (next() % 48) as u8;
-    }
-    let src = gray.clone();
-    for y in 0..side as i32 {
-        for x in 0..side as i32 {
-            let mut sum = 0u32;
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let xx = (x + dx).clamp(0, side as i32 - 1) as usize;
-                    let yy = (y + dy).clamp(0, side as i32 - 1) as usize;
-                    sum += u32::from(src[yy * side + xx]);
-                }
-            }
-            gray[y as usize * side + x as usize] = (sum / 9) as u8;
-        }
-    }
-    let mut rgba = Vec::with_capacity(side * side * 4);
-    for g in &gray {
-        rgba.extend_from_slice(&[*g, *g, *g, 255]);
-    }
-    rgba
 }
 
 /// Overlay RGBA en coordenadas del panel, recortado a su rectángulo.
@@ -190,7 +149,6 @@ pub struct Gpu {
     a_pos: GLint,
     a_uv: GLint,
     u_tex: GLint,
-    u_paper: GLint,
     u_effect: GLint,
     u_src_size: GLint,
     u_dst_size: GLint,
@@ -199,8 +157,6 @@ pub struct Gpu {
     u_saturation: GLint,
     u_contrast: GLint,
     u_bright: GLint,
-    /// Textura procedural de papel gris (256×256) para el modo Simpletex.
-    paper_tex: GLuint,
     /// 1.0 solo durante `draw_osd_quad`: el shader emite el alfa de la textura.
     u_osd_alpha: GLint,
     /// -1.0 = warm, 0.0 = neutral, 1.0 = cool.
@@ -211,8 +167,8 @@ pub struct Gpu {
     contrast: f32,
     /// Modo de escalado elegido en `Frontend` (1 = Aspect, el histórico).
     front_scaling: u8,
-    /// Screen Effect: 0 None, 1 Grid, 2 LCD3x, 3 Dot, 4 Simpletex,
-    /// 5 Shimmerless, 6 LCD Grid (ver `clamp_screen_effect`).
+    /// Screen Effect: 0 None, 1 Grid, 2 LCD3x, 3 Dot
+    /// (ver `clamp_screen_effect`).
     front_effect: u8,
     vbo: GLuint,
     /// `None` = camino histórico exacto, sin coste extra por frame.
@@ -565,38 +521,13 @@ impl Gpu {
                 zero_tex.as_ptr().cast(),
             );
 
-            // Papel procedural para Simpletex, en la unidad 1 (REPEAT).
-            let mut paper_tex = 0u32;
-            gl_gen_textures(1, &mut paper_tex);
-            gl_active_texture(GL_TEXTURE1);
-            gl_bind_texture(GL_TEXTURE_2D, paper_tex);
-            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-            let paper_rgba = procedural_paper_rgba();
-            gl_tex_image_2d(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA as GLint,
-                PAPER_SIZE as GLsizei,
-                PAPER_SIZE as GLsizei,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                paper_rgba.as_ptr().cast(),
-            );
-            gl_active_texture(GL_TEXTURE0);
-
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
             // FS base: grado de color + modos LCD de `Screen Effect`
-            // (0 None, 1 Grid, 2 LCD3x, 3 Dot, 4 Simpletex, 5 Shimmerless,
-            // 6 LCD Grid). Grid/Shimmerless/LCD Grid se reimplementan desde
+            // (0 None, 1 Grid, 2 LCD3x, 3 Dot). Grid se reimplementa desde
             // su matemática; LCD3x/Dot siguen la fórmula pública clásica.
             let fs_src = b"precision mediump float;\n\
 varying vec2 vUv;\n\
 uniform sampler2D uTex;\n\
-uniform sampler2D uPaper;\n\
 uniform float uEffect;\n\
 uniform float uTemp;\n\
 uniform float uSaturation;\n\
@@ -606,9 +537,7 @@ uniform float uOsdAlpha;\n\
 uniform vec2 uSrcSize;\n\
 uniform vec2 uDstSize;\n\
 uniform vec2 uDstOrigin;\n\
-vec3 sampleRgb(vec2 uv){ return texture2D(uTex, uv).bgr; }\n\
 vec2 gridBand(vec2 x){ return floor(x)/3.0 + min(fract(x), vec2(1.0/3.0)); }\n\
-vec3 lcdRamp(vec3 x){ vec3 u=fract(x+0.5)-0.5; return u-2.0*u*abs(u); }\n\
 float dotW(vec2 f, vec2 o, float bloom){ return exp(-4.0*length(f-(o+vec2(0.5)))*bloom); }\n\
 void main(){\n\
 vec4 c=texture2D(uTex,vUv);\n\
@@ -632,38 +561,6 @@ float mid=dotW(f,vec2(0.0),bloom);\n\
 float sum=0.0;\n\
 for(int j=-1;j<=1;j++){ for(int i=-1;i<=1;i++){ sum+=dotW(f,vec2(float(i),float(j)),bloom); } }\n\
 rgb=mix(rgb,mix(1.2*rgb*mid,rgb*sum,0.85),0.85);\n\
-}else if(mode==4){\n\
-rgb=pow(max(rgb,vec3(0.0)),vec3(1.06));\n\
-float lum=dot(rgb,vec3(0.2126,0.7152,0.0722));\n\
-vec2 d=abs(f-0.5);\n\
-float border=smoothstep(0.30,0.5,max(d.x,d.y));\n\
-rgb*=1.0-0.22*border*lum;\n\
-float paper=texture2D(uPaper,(floor(gl_FragCoord.xy-uDstOrigin)+0.5)/256.0).r;\n\
-rgb=mix(rgb,rgb*paper,0.25+0.55*lum);\n\
-}else if(mode>=5){\n\
-vec2 p=srcPx;\n\
-vec2 b=floor(p+hp);\n\
-vec2 lo=clamp(b-0.5,vec2(0.5),uSrcSize-0.5);\n\
-vec2 hi=clamp(b+0.5,vec2(0.5),uSrcSize-0.5);\n\
-vec3 c00=sampleRgb(vec2(lo.x,lo.y)/uSrcSize);\n\
-vec3 c10=sampleRgb(vec2(hi.x,lo.y)/uSrcSize);\n\
-vec3 c01=sampleRgb(vec2(lo.x,hi.y)/uSrcSize);\n\
-vec3 c11=sampleRgb(vec2(hi.x,hi.y)/uSrcSize);\n\
-if(mode==5){\n\
-vec2 t=clamp((p+hp-b)/(2.0*hp),0.0,1.0);\n\
-rgb=mix(mix(c00,c10,t.x),mix(c01,c11,t.x),t.y);\n\
-}else{\n\
-vec2 l0=min(p-hp,b)-b+1.0;\n\
-vec2 r0=max(p-hp,b)-b;\n\
-vec2 r1=p+hp-b;\n\
-vec3 centres=vec3(0.1666667,0.5,0.8333333);\n\
-vec3 wl=vec3(1.0-l0.x)+0.9*(lcdRamp(-centres)-lcdRamp(l0.x-centres));\n\
-vec3 wr=vec3(r1.x-r0.x)+0.9*(lcdRamp(r1.x-centres)-lcdRamp(r0.x-centres));\n\
-float wt=(1.0-l0.y)-0.35*lcdRamp(vec3(l0.y)-0.5).x;\n\
-float wb=(r1.y-r0.y)+0.35*(lcdRamp(vec3(r1.y)-0.5).x-lcdRamp(vec3(r0.y)-0.5).x);\n\
-vec3 lit=(c00*c00*wl+c10*c10*wr)*wt+(c01*c01*wl+c11*c11*wr)*wb;\n\
-rgb=sqrt(clamp(lit/max(4.0*hp.x*hp.y,0.0001),0.0,1.0));\n\
-}\n\
 }\n\
 float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*warm-0.12*cool,1.0-0.05*abs(uTemp),1.0-0.18*warm+0.15*cool);rgb=rgb*max(tint,vec3(0.0));float luma=dot(rgb,vec3(0.2126,0.7152,0.0722));rgb=mix(vec3(luma),rgb,1.0+uSaturation);rgb=(rgb-0.5)*(1.0+uContrast)+0.5;gl_FragColor=vec4(clamp(rgb*uBright,0.0,1.0),mix(1.0,c.a,clamp(uOsdAlpha,0.0,1.0)));}\0";
             let prog = make_prog(
@@ -689,7 +586,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             let u_contrast_name = b"uContrast\0";
             let u_effect_name = b"uEffect\0";
             let u_osd_alpha_name = b"uOsdAlpha\0";
-            let u_paper_name = b"uPaper\0";
             let u_src_size_name = b"uSrcSize\0";
             let u_dst_size_name = b"uDstSize\0";
             let u_dst_origin_name = b"uDstOrigin\0";
@@ -703,7 +599,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             let u_contrast = gl_get_uniform_location(prog, u_contrast_name.as_ptr().cast());
             let u_effect = gl_get_uniform_location(prog, u_effect_name.as_ptr().cast());
             let u_osd_alpha = gl_get_uniform_location(prog, u_osd_alpha_name.as_ptr().cast());
-            let u_paper = gl_get_uniform_location(prog, u_paper_name.as_ptr().cast());
             let u_src_size = gl_get_uniform_location(prog, u_src_size_name.as_ptr().cast());
             let u_dst_size = gl_get_uniform_location(prog, u_dst_size_name.as_ptr().cast());
             let u_dst_origin = gl_get_uniform_location(prog, u_dst_origin_name.as_ptr().cast());
@@ -732,7 +627,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 UV_ATTRIB_OFFSET as *const c_void,
             );
             gl_uniform1i(u_tex, 0);
-            gl_uniform1i(u_paper, 1);
             gl_uniform2f(u_src_size, 1.0, 1.0);
             gl_uniform2f(u_dst_size, 1.0, 1.0);
             gl_uniform2f(u_dst_origin, 0.0, 0.0);
@@ -767,12 +661,10 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 a_pos,
                 a_uv,
                 u_tex,
-                u_paper,
                 u_effect,
                 u_src_size,
                 u_dst_size,
                 u_dst_origin,
-                paper_tex,
                 u_temp,
                 u_saturation,
                 u_contrast,
@@ -881,8 +773,8 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
 
     /// Sube los uniforms de `Screen Effect` para un rect destino dado:
     /// tamaño de la textura fuente, tamaño en píxeles del rect y su
-    /// origen en coordenadas GL (y desde abajo), para la textura de
-    /// papel. Debe llamarse con el programa base activo.
+    /// origen en coordenadas GL (y desde abajo). Debe llamarse con el
+    /// programa base activo.
     #[allow(clippy::too_many_arguments)]
     fn set_effect_uniforms(
         &mut self,
@@ -899,9 +791,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             (self.gl_uniform2f)(self.u_src_size, (sw.max(1)) as f32, (sh.max(1)) as f32);
             (self.gl_uniform2f)(self.u_dst_size, dst_w.max(1.0), dst_h.max(1.0));
             (self.gl_uniform2f)(self.u_dst_origin, dst_x, self.h as f32 - (dst_y + dst_h));
-            (self.gl_active_texture)(GL_TEXTURE1);
-            (self.gl_bind_texture)(GL_TEXTURE_2D, self.paper_tex);
-            (self.gl_active_texture)(GL_TEXTURE0);
         }
     }
 
@@ -1755,7 +1644,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
         unsafe {
             (self.gl_delete_textures)(1, &self.tex);
             (self.gl_delete_textures)(1, &self.osd_tex);
-            (self.gl_delete_textures)(1, &self.paper_tex);
             (self.gl_delete_buffers)(1, &self.vbo);
             (self.egl_make_current)(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             (self.egl_terminate)(self.display);
@@ -2168,24 +2056,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn screen_effect_modes_clamp_to_the_seven_lcd_modes() {
-        assert_eq!(MAX_SCREEN_EFFECT, 6);
-        for mode in 0..=6u8 {
+    fn screen_effect_modes_clamp_to_the_four_lcd_modes() {
+        assert_eq!(MAX_SCREEN_EFFECT, 3);
+        for mode in 0..=3u8 {
             assert_eq!(clamp_screen_effect(mode), mode);
         }
-        assert_eq!(clamp_screen_effect(7), 6);
-        assert_eq!(clamp_screen_effect(u8::MAX), 6);
-    }
-
-    #[test]
-    fn procedural_paper_is_opaque_gray_and_deterministic() {
-        let rgba = procedural_paper_rgba();
-        assert_eq!(rgba.len(), PAPER_SIZE * PAPER_SIZE * 4);
-        assert!(rgba
-            .chunks_exact(4)
-            .all(|px| px[0] == px[1] && px[1] == px[2] && px[3] == 255));
-        assert!(rgba.iter().step_by(4).all(|g| (190..=255).contains(g)));
-        assert_eq!(rgba, procedural_paper_rgba());
+        assert_eq!(clamp_screen_effect(4), 3);
+        assert_eq!(clamp_screen_effect(u8::MAX), 3);
     }
 
     #[test]

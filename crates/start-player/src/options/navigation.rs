@@ -90,15 +90,7 @@ pub const FRONTEND_LABELS: FrontendLabels = [
     // (valores crudos).
     &["Original", "Aspect", "Cropped", "Fullscreen"],
     &["Sharp", "Smooth"],
-    &[
-        "None",
-        "Grid",
-        "LCD3x",
-        "Dot",
-        "Simpletex",
-        "Shimmerless",
-        "LCD Grid",
-    ],
+    &["None", "Grid", "LCD3x", "Dot"],
     &["Off", "2x", "3x", "4x", "6x", "8x"],
     &["Off", "On"],
     &["Auto", "Performance", "Power Save"],
@@ -321,10 +313,22 @@ impl FrontendValues {
     /// Modo de efecto realmente aplicado para `tag`: el guardado en
     /// sistemas portátiles y `0` (`None`) en el resto.
     pub fn effective_effect(&self, tag: &str) -> u8 {
-        if is_portable_tag(tag) {
-            self.screen_effect.min(6)
-        } else {
-            0
+        if !is_portable_tag(tag) {
+            return 0;
+        }
+        // Valores `>=4` de configs antiguas (modos eliminados) caen a
+        // `Grid` (1) en vez de romperse: el resto pasa tal cual 0..=3.
+        match self.screen_effect {
+            0..=3 => self.screen_effect,
+            _ => 1,
+        }
+    }
+
+    /// Sanea el índice de efecto cargado de un TOML antiguo: los modos
+    /// eliminados (`>=4`) se mapean a `Grid` (1).
+    pub fn sanitize_screen_effect(&mut self) {
+        if self.screen_effect > 3 {
+            self.screen_effect = 1;
         }
     }
 
@@ -340,7 +344,17 @@ impl FrontendValues {
         ];
         FRONTEND_LABELS
             .get(index)
-            .and_then(|labels| labels.get(values.get(index).copied().unwrap_or(0)))
+            .and_then(|labels| {
+                let raw = values.get(index).copied().unwrap_or(0);
+                // Fila de efecto: índices de modos eliminados (>=4) se
+                // muestran como `Grid`, igual que `effective_effect`.
+                let idx = if index == 2 && raw > 3 {
+                    1
+                } else {
+                    raw.min(labels.len().saturating_sub(1))
+                };
+                labels.get(idx)
+            })
             .copied()
             .unwrap_or("")
     }
@@ -606,29 +620,25 @@ cpu_speed=1
     }
 
     #[test]
-    fn screen_effect_labels_cover_the_seven_lcd_modes() {
-        assert_eq!(
-            FRONTEND_LABELS[2],
-            [
-                "None",
-                "Grid",
-                "LCD3x",
-                "Dot",
-                "Simpletex",
-                "Shimmerless",
-                "LCD Grid"
-            ]
-        );
+    fn screen_effect_labels_cover_the_four_lcd_modes() {
+        assert_eq!(FRONTEND_LABELS[2], ["None", "Grid", "LCD3x", "Dot"]);
         let mut values = FrontendValues::default();
         for (index, label) in FRONTEND_LABELS[2].iter().enumerate() {
             values.set(2, index);
             assert_eq!(values.label(2), *label);
             assert_eq!(values.raw(2), index);
         }
-        // Un valor crudo fuera de rango se ancle al último modo, no a 0.
+        // Un índice de un modo eliminado (>=4, p. ej. de un TOML antiguo)
+        // se muestra y aplica como `Grid` (1), sin romperse.
         values.screen_effect = 99;
         assert_eq!(values.raw(2), 99);
-        assert_eq!(values.effective_effect("GBA"), 6);
+        assert_eq!(values.label(2), "Grid");
+        assert_eq!(values.effective_effect("GBA"), 1);
+        values.screen_effect = 4;
+        assert_eq!(values.label(2), "Grid");
+        assert_eq!(values.effective_effect("GB"), 1);
+        values.sanitize_screen_effect();
+        assert_eq!(values.raw(2), 1);
     }
 
     #[test]
@@ -642,16 +652,16 @@ cpu_speed=1
         assert!(!is_portable_tag("MD"));
 
         let mut values = FrontendValues::default();
-        values.set(2, 6); // LCD Grid
-        assert_eq!(values.effective_effect("GB"), 6);
-        assert_eq!(values.effective_effect("GBC"), 6);
-        assert_eq!(values.effective_effect("GBA"), 6);
+        values.set(2, 3); // Dot
+        assert_eq!(values.effective_effect("GB"), 3);
+        assert_eq!(values.effective_effect("GBC"), 3);
+        assert_eq!(values.effective_effect("GBA"), 3);
         assert_eq!(values.effective_effect("NES"), 0);
         assert_eq!(values.effective_effect("SNES"), 0);
         assert_eq!(values.effective_effect("PS"), 0);
         assert_eq!(values.effective_effect("MD"), 0);
         // El valor guardado no se mutationa al forzar en sistemas ajenos.
-        assert_eq!(values.raw(2), 6);
+        assert_eq!(values.raw(2), 3);
     }
 
     #[test]
