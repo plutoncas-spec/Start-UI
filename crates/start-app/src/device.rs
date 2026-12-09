@@ -19,14 +19,21 @@ use crate::common::{LaunchRequest, Outcome, Session};
 /// Aplica el brillo guardado (o el defecto equilibrado en una instalación
 /// nueva) antes de pintar nada: baja de inmediato el brillo alto con el
 /// que arranca el bootloader, para que ni el splash temprano deslumbre.
-fn apply_saved_brightness_early(paths: &ResolvedPaths) {
-    let level = UserSettings::load(&paths.userdata)
-        .or_else(|| UserSettings::from_nextui(&paths.userdata))
+fn saved_brightness(userdata: &Path) -> u8 {
+    UserSettings::load(userdata)
+        .or_else(|| UserSettings::from_nextui(userdata))
         .map(|settings| settings.brightness)
-        .unwrap_or(DEFAULT_BRIGHTNESS);
-    if let Err(error) = start_platform::apply_brightness_now(level) {
+        .unwrap_or(DEFAULT_BRIGHTNESS)
+}
+
+fn apply_saved_brightness_at(userdata: &Path) {
+    if let Err(error) = start_platform::apply_brightness_now(saved_brightness(userdata)) {
         log::warn!("cannot apply saved brightness before first frame: {error}");
     }
+}
+
+fn apply_saved_brightness_early(paths: &ResolvedPaths) {
+    apply_saved_brightness_at(&paths.userdata);
 }
 
 /// Lee `boot_splash` sin cargar nada más: es el único ajuste que hace falta
@@ -170,6 +177,11 @@ fn present_splash_base_fbdev(presenter: &mut FbdevPresenter) -> Result<(), Box<d
 /// (sin limpiar nunca el framebuffer) para reutilizarlo en [`run`]; si la
 /// apertura falla devuelve `None` y `run` reintenta abriendo el dispositivo.
 pub fn present_early_boot_splash(paths: &ResolvedPaths) -> Option<FbdevPresenter> {
+    // Primera operación del arranque en dispositivo: leer el nivel
+    // guardado (defecto 5) y aplicarlo por `/dev/disp` antes de abrir
+    // fbdev/GPU, recortando el `disp_para=100` del bootloader. Solo se
+    // lee `settings.toml` y se hace el ioctl: jamás se tocan particiones.
+    apply_saved_brightness_early(paths);
     let mut presenter = match FbdevPresenter::open() {
         Ok(presenter) => presenter,
         Err(error) => {
@@ -177,7 +189,6 @@ pub fn present_early_boot_splash(paths: &ResolvedPaths) -> Option<FbdevPresenter
             return None;
         }
     };
-    apply_saved_brightness_early(paths);
     if boot_splash_enabled(paths) {
         if let Err(error) = present_splash_base_fbdev(&mut presenter) {
             log::warn!("cannot present the early splash: {error}");
@@ -194,6 +205,10 @@ pub fn run(
     backend: &'static str,
     early_presenter: Option<FbdevPresenter>,
 ) -> Result<(), Box<dyn Error>> {
+    // Primera operación: brillo guardado (defecto 5) vía `/dev/disp`,
+    // antes de gobernador, fbdev o GPU (idempotente si ya vino del splash
+    // temprano: es un solo ioctl con el mismo valor).
+    apply_saved_brightness_early(&paths);
     // Start-UI fija el modo reposo (schedutil + GPU a máximo) al arrancar;
     // start-player alterna `performance` mientras dura el juego. Sin shell.
     if let Err(error) = start_platform::governor::apply(start_platform::governor::CpuMode::Auto) {
@@ -208,8 +223,6 @@ pub fn run(
     // Así nunca hay un frame negro entre el bootlogo y Splash: la cadena es
     // bootlogo → base por fbdev → base por GPU → Splash completo de sesión.
     let boot_splash = boot_splash_enabled(&paths);
-    // Idempotente y barato (un ioctl): cubre el camino sin splash temprano.
-    apply_saved_brightness_early(&paths);
     let mut presenter = Some(match early_presenter {
         Some(presenter) => presenter,
         None => {
@@ -638,6 +651,7 @@ fn present(
 /// `start-ui --splash-text`: dibuja el mensaje temprano y espera (el
 /// el llamador lo mata cuando toca seguir).
 pub fn run_splash_text_device(message: &str) -> Result<(), Box<dyn Error>> {
+    apply_saved_brightness_early(&Config::default().resolved());
     let mut presenter = FbdevPresenter::open()?;
     let text = TextRenderer::embedded()?;
     let mut fb = Framebuffer::new(presenter.width().max(1), presenter.height().max(1));
@@ -664,6 +678,9 @@ pub fn run_install_device(zip: &Path) -> Result<(), Box<dyn Error>> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // Antes de abrir fbdev ni dibujar la pantalla de instalación: nivel
+    // guardado (o defecto 5) aplicado por `/dev/disp`.
+    apply_saved_brightness_at(&sdcard.join(".system").join("h700").join("userdata"));
     let mut presenter = FbdevPresenter::open().ok();
     let text = TextRenderer::embedded()?;
     let mut draw = |phase: &str, percent: u8| {
