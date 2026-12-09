@@ -57,6 +57,14 @@ fn run_with(parsed: Args) -> AppResult {
         return Err("this build has no device backend; rebuild with --features device".into());
     }
 
+    #[cfg(feature = "desktop")]
+    if parsed.preview_install && !parsed.device {
+        return desktop::run_install_preview(parsed.scale);
+    }
+    if parsed.preview_install {
+        return Err("--preview-install requires a desktop build without --device".into());
+    }
+
     let config = load_config(&parsed)?;
     let paths = config.resolved();
 

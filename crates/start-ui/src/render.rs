@@ -573,6 +573,24 @@ const SPLASH_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/anbernic
 /// Logo propio `START-UI` (START morado, `-` gris, UI blanco) de las
 /// pantallas de instalación/bootloader temprano.
 const STARTUI_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/start-ui.png");
+/// Fondo a pantalla completa de la instalación (`720×480`, opaco).
+const INSTALL_BACKGROUND_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/install-bg.png");
+/// Logo pixel-art de la instalación en su tamaño nativo (`128×64`); se
+/// dibuja escalado 2× con nearest-neighbor (`256×128`).
+const INSTALL_LOGO_PNG: &[u8] = include_bytes!("../../../assets/Bootlogo/start-pixel.png");
+
+/// Y del borde superior del logo de instalación ya escalado 2×.
+pub const INSTALL_LOGO_Y_PX: i32 = 105;
+/// Y de la leyenda `INSTALL`.
+pub const INSTALL_TEXT_Y_PX: i32 = 330;
+/// Y de la barra de progreso.
+pub const INSTALL_BAR_Y_PX: i32 = 354;
+/// Ancho de la barra de progreso.
+pub const INSTALL_BAR_WIDTH_PX: i32 = 272;
+/// Alto de la barra de progreso.
+pub const INSTALL_BAR_HEIGHT_PX: i32 = 18;
+/// Grosor del contorno blanco exterior y del margen interior de la barra.
+pub const INSTALL_BAR_BORDER_PX: i32 = 2;
 
 /// Ancho del lienzo Splash de referencia (RG34XX).
 pub const SPLASH_WIDTH_PX: i32 = 720;
@@ -887,6 +905,72 @@ pub fn draw_splash_screen(
     }
 }
 
+/// Decodifica un PNG RGBA embebido una sola vez; ante un asset inválido
+/// devuelve una imagen vacía y el llamador cae a negro sin romper el arranque.
+fn decode_embedded_png(data: &[u8]) -> CoverImage {
+    image::load_from_memory_with_format(data, image::ImageFormat::Png)
+        .map(|img| CoverImage {
+            width: img.width(),
+            height: img.height(),
+            rgba: img.into_rgba8().into_raw(),
+        })
+        .unwrap_or(CoverImage {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        })
+}
+
+/// Fondo de instalación `install-bg.png` (`720×480`) decodificado una vez.
+fn install_background() -> &'static CoverImage {
+    static BACKGROUND: OnceLock<CoverImage> = OnceLock::new();
+    BACKGROUND.get_or_init(|| decode_embedded_png(INSTALL_BACKGROUND_PNG))
+}
+
+/// Escala entera nearest-neighbor de una imagen RGBA: cada píxel de
+/// origen se replica en un bloque `scale×scale`, sin suavizado.
+fn scale_cover_nearest(image: &CoverImage, scale: u32) -> CoverImage {
+    let scale = scale.max(1);
+    let width = image.width.saturating_mul(scale);
+    let height = image.height.saturating_mul(scale);
+    if image.width == 0
+        || image.height == 0
+        || image.rgba.len() != (image.width * image.height * 4) as usize
+        || width == 0
+        || height == 0
+    {
+        return CoverImage {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+    }
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let src_w = image.width as usize;
+    let dst_w = width as usize;
+    for dy in 0..height as usize {
+        let sy = dy / scale as usize;
+        for dx in 0..width as usize {
+            let sx = dx / scale as usize;
+            let src = (sy * src_w + sx) * 4;
+            let dst = (dy * dst_w + dx) * 4;
+            rgba[dst..dst + 4].copy_from_slice(&image.rgba[src..src + 4]);
+        }
+    }
+    CoverImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// Logo de instalación `start-pixel.png` preescalado 2× nearest-neighbor
+/// (`128×64` nativo -> `256×128`), una sola vez.
+fn install_logo_2x() -> &'static CoverImage {
+    static LOGO: OnceLock<CoverImage> = OnceLock::new();
+    LOGO.get_or_init(|| scale_cover_nearest(&decode_embedded_png(INSTALL_LOGO_PNG), 2))
+}
+
 /// Logo propio `start-ui.png` decodificado una sola vez.
 fn startui_logo() -> &'static CoverImage {
     static LOGO: OnceLock<CoverImage> = OnceLock::new();
@@ -971,91 +1055,76 @@ pub fn draw_splash_text_screen(fb: &mut Framebuffer, text: &TextRenderer, messag
     );
 }
 
-/// Pantalla de instalación/actualización: fondo negro, logo START-UI
-/// justo sobre la mitad vertical (borde inferior ≈230 px en 480p), y el
-/// bloque de progreso en la zona baja: título `INSTALLING`, barra limpia
-/// de 528×10 (radio 6, pista `#C9CDD6` translúcida, relleno blanco) con
-/// su porcentaje real a la derecha (y≈384) y la fase actual debajo (≈406).
-pub fn draw_install_screen(fb: &mut Framebuffer, text: &TextRenderer, phase: &str, percent: u8) {
-    fb.clear(Color::BLACK);
+/// Pantalla de instalación/actualización (maqueta `install-bg.png` +
+/// `start-pixel.png`): fondo real a pantalla completa, logo pixel-art
+/// escalado 2× nearest-neighbor centrado en la zona superior, la única
+/// leyenda `INSTALL` en blanco puro justo encima de la barra y la barra
+/// de progreso dibujada en Rust. Sin fase, porcentaje ni texto extra.
+///
+/// `progress` se espera en `0.0..=1.0` y se satura a ese rango: el
+/// instalador real pasa el porcentaje global (`percent / 100`) y la
+/// vista previa de escritorio lo anima en bucle.
+pub fn render_install_screen(fb: &mut Framebuffer, text: &TextRenderer, progress: f32) {
+    let background = install_background();
+    if background.width > 0
+        && background.height > 0
+        && background.rgba.len() == (background.width * background.height * 4) as usize
+    {
+        fb.blit_rgba(0, 0, background.width, background.height, &background.rgba);
+    } else {
+        fb.clear(Color::BLACK);
+    }
+
     let fb_w = fb.width() as i32;
-    let fb_h = fb.height() as i32;
-    let logo_top = fb_h / 2 - 12 - startui_logo().height as i32;
-    let _logo_bottom = draw_startui_logo_centered(fb, logo_top);
-    let cx = fb_w / 2;
-    let bar_w = 528;
-    let bar_h = 10;
-    let bar_x = (fb_w - bar_w) / 2;
-    let bar_y = fb_h - 96;
-    text.draw_centered(
+    let logo = install_logo_2x();
+    if logo.width > 0 && logo.height > 0 {
+        let logo_x = (fb_w - logo.width as i32) / 2;
+        fb.blit_rgba(
+            logo_x,
+            INSTALL_LOGO_Y_PX,
+            logo.width,
+            logo.height,
+            &logo.rgba,
+        );
+    }
+
+    text.draw_centered_plain(
         fb,
         TextStyle::Title,
-        cx,
-        bar_y - 40,
-        "INSTALLING",
+        fb_w / 2,
+        INSTALL_TEXT_Y_PX,
+        "INSTALL",
         Color::WHITE,
     );
-    let bar = Rect::new(bar_x, bar_y, bar_w, bar_h);
-    let fill_w = (bar_w * percent.min(100) as i32) / 100;
-    for y in bar_y..bar_y + bar_h {
-        for x in bar_x..bar_x + bar_w {
-            let coverage = rounded_rect_coverage(x, y, bar, 6.0);
-            if coverage <= 0.0 {
-                continue;
-            }
-            let (r, g, b) = if x < bar_x + fill_w {
-                let v = (255.0 * coverage).round() as u32;
-                (v, v, v)
-            } else {
-                let a = (coverage * 88.0).round() as u32;
-                (
-                    (201 * a + 127) / 255,
-                    (205 * a + 127) / 255,
-                    (214 * a + 127) / 255,
-                )
-            };
-            let fb_w = fb.width() as i32;
-            fb.pixels_mut()[(y * fb_w + x) as usize] = Color::rgb(r as u8, g as u8, b as u8).0;
-        }
+
+    // Barra rectangular: contorno blanco sólido de 2 px, interior negro
+    // y relleno blanco con el mismo margen interno de 2 px.
+    let bar_x = (fb_w - INSTALL_BAR_WIDTH_PX) / 2;
+    let bar_y = INSTALL_BAR_Y_PX;
+    let border = INSTALL_BAR_BORDER_PX;
+    fb.fill_rect(
+        Rect::new(bar_x, bar_y, INSTALL_BAR_WIDTH_PX, INSTALL_BAR_HEIGHT_PX),
+        Color::WHITE,
+    );
+    let inner_x = bar_x + border;
+    let inner_y = bar_y + border;
+    let inner_w = (INSTALL_BAR_WIDTH_PX - 2 * border).max(0);
+    let inner_h = (INSTALL_BAR_HEIGHT_PX - 2 * border).max(0);
+    fb.fill_rect(Rect::new(inner_x, inner_y, inner_w, inner_h), Color::BLACK);
+    let fill_w = (inner_w as f32 * progress.clamp(0.0, 1.0)).round() as i32;
+    if fill_w > 0 {
+        fb.fill_rect(
+            Rect::new(inner_x, inner_y, fill_w.min(inner_w), inner_h),
+            Color::WHITE,
+        );
     }
-    let mut pct_buf = [0u8; 8];
-    let pct = format_percent(percent, &mut pct_buf);
-    text.draw(
-        fb,
-        TextStyle::Body,
-        bar_x + bar_w + 16,
-        bar_y - (16 - bar_h) / 2,
-        pct,
-        Color::WHITE,
-    );
-    text.draw_centered(
-        fb,
-        TextStyle::Body,
-        cx,
-        bar_y + bar_h + 12,
-        phase,
-        Color::rgb(0xC9, 0xCD, 0xD6),
-    );
 }
 
-fn format_percent(percent: u8, buf: &mut [u8; 8]) -> &str {
-    let len;
-    let value = percent.min(100);
-    if value >= 100 {
-        buf[0] = b'1';
-        buf[1] = b'0';
-        buf[2] = b'0';
-        len = 3;
-    } else if value >= 10 {
-        buf[0] = b'0' + value / 10;
-        buf[1] = b'0' + value % 10;
-        len = 2;
-    } else {
-        buf[0] = b'0' + value;
-        len = 1;
-    }
-    buf[len] = b'%';
-    std::str::from_utf8(&buf[..=len]).unwrap_or("0%")
+/// Compatibilidad con la firma histórica: la fase ya no se dibuja (la
+/// maqueta solo lleva `INSTALL` + barra) y el porcentaje alimenta la
+/// misma barra de [`render_install_screen`].
+pub fn draw_install_screen(fb: &mut Framebuffer, text: &TextRenderer, _phase: &str, percent: u8) {
+    render_install_screen(fb, text, f32::from(percent.min(100)) / 100.0);
 }
 
 /// Alfa de la cortina oscura de las subpantallas del menú: negro puro al
@@ -12103,35 +12172,100 @@ mod tests {
     }
 
     #[test]
-    fn install_screen_draws_logo_title_bar_percent_and_phase() {
+    fn install_screen_draws_background_2x_logo_install_and_bar() {
         let text = TextRenderer::embedded().unwrap();
-        let mut fb = Framebuffer::new(720, 480);
-        fb.clear(Color::rgb(10, 10, 10));
-        draw_install_screen(&mut fb, &text, "Extracting files...", 50);
+        let bg = install_background();
+        assert_eq!(
+            (bg.width, bg.height),
+            (720, 480),
+            "install background asset"
+        );
+        let bg_px = |x: i32, y: i32| {
+            let i = ((y as usize * bg.width as usize) + x as usize) * 4;
+            Color::rgb(bg.rgba[i], bg.rgba[i + 1], bg.rgba[i + 2]).0
+        };
+        let logo = install_logo_2x();
+        assert_eq!((logo.width, logo.height), (256, 128), "logo escalado 2x");
+
+        let render_at = |progress: f32| {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::rgb(10, 10, 10));
+            render_install_screen(&mut fb, &text, progress);
+            fb
+        };
+        let fb = render_at(0.5);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
-        assert_eq!(px(0, 0), Color::BLACK.0, "pure black background");
-        // Logo START-UI justo sobre la mitad vertical (inferior ≈228 px).
-        let logo_nonblack = (170..235)
-            .flat_map(|y| (164..556).map(move |x| (x, y)))
-            .filter(|&(x, y)| px(x, y) != Color::BLACK.0)
+
+        // Fondo real a pantalla completa (no negro plano).
+        assert_eq!(px(0, 0), bg_px(0, 0));
+        assert_eq!(px(719, 479), bg_px(719, 479));
+        assert_eq!(px(360, 20), bg_px(360, 20));
+
+        // Logo 2x nearest centrado: caja 256x128 en (232,105); el píxel
+        // opaco de origen (31,10) cae en destino (294,125).
+        assert_eq!(INSTALL_LOGO_Y_PX, 105);
+        assert_eq!(px(294, 125), Color::rgb(134, 77, 255).0);
+        assert_eq!(
+            px(232 + 62, INSTALL_LOGO_Y_PX + 20),
+            Color::rgb(134, 77, 255).0
+        );
+
+        // Única leyenda INSTALL en blanco puro sobre la barra.
+        assert_eq!(INSTALL_TEXT_Y_PX, 330);
+        let install_white = (INSTALL_TEXT_Y_PX..INSTALL_BAR_Y_PX)
+            .flat_map(|y| (200..520).map(move |x| (x, y)))
+            .filter(|&(x, y)| px(x, y) == Color::WHITE.0)
             .count();
-        assert!(logo_nonblack > 1000, "logo pixels drawn: {logo_nonblack}");
-        // Título INSTALLING en blanco sobre la barra, en la zona baja.
-        assert!(
-            (340..372).any(|y| (200..520).any(|x| px(x, y) == Color::WHITE.0)),
-            "INSTALLING title in white above the bar"
+        assert!(install_white > 100, "INSTALL title pixels: {install_white}");
+
+        // Barra 272x18 en y=354: contorno blanco 2 px, interior negro y
+        // relleno blanco al 50 % del interior (268 px -> 134 px).
+        assert_eq!(
+            (
+                INSTALL_BAR_Y_PX,
+                INSTALL_BAR_WIDTH_PX,
+                INSTALL_BAR_HEIGHT_PX
+            ),
+            (354, 272, 18)
         );
-        assert!(
-            (400..430).any(|y| { (0..720).any(|x| px(x, y) == Color::rgb(0xC9, 0xCD, 0xD6).0) }),
-            "phase label in light grey below the bar"
+        assert_eq!(INSTALL_BAR_BORDER_PX, 2);
+        let bar_x = (720 - INSTALL_BAR_WIDTH_PX) / 2;
+        let bar_y = INSTALL_BAR_Y_PX;
+        assert_eq!(px(bar_x, bar_y), Color::WHITE.0, "border top-left");
+        assert_eq!(
+            px(bar_x + 271, bar_y + 17),
+            Color::WHITE.0,
+            "border bottom-right"
         );
-        // Barra 528x10 con top en y=384: relleno blanco al 50 %, pista a la derecha.
-        assert_eq!(px(150, 389), Color::WHITE.0, "bar fill at 50%");
-        assert_eq!(px(600, 389), Color::rgb(69, 71, 74).0, "bar track at 50%");
-        // Porcentaje a la derecha de la barra.
+        assert_eq!(
+            px(bar_x + 2 + 133, bar_y + 9),
+            Color::WHITE.0,
+            "fill at 50%"
+        );
+        assert_eq!(
+            px(bar_x + 2 + 134, bar_y + 9),
+            Color::BLACK.0,
+            "empty interior at 50%"
+        );
+        assert_eq!(px(bar_x + 272, bar_y + 9), bg_px(bar_x + 272, bar_y + 9));
+
+        // Sin porcentaje ni fase: nada blanco por debajo de la barra.
         assert!(
-            (630..715).any(|x| (378..402).any(|y| px(x, y) == Color::WHITE.0)),
-            "percent text right of the bar"
+            (bar_y + INSTALL_BAR_HEIGHT_PX..480)
+                .all(|y| (0..720).all(|x| px(x, y) != Color::WHITE.0)),
+            "no extra text below the bar"
+        );
+
+        // Extremos del progreso.
+        let empty = render_at(0.0);
+        let epx = |x: i32, y: i32| empty.pixels()[(y * 720 + x) as usize];
+        assert_eq!(epx(bar_x + 2, bar_y + 9), Color::BLACK.0, "empty at 0%");
+        let full = render_at(1.0);
+        let fpx = |x: i32, y: i32| full.pixels()[(y * 720 + x) as usize];
+        assert_eq!(
+            fpx(bar_x + 2 + 267, bar_y + 9),
+            Color::WHITE.0,
+            "full at 100%"
         );
 
         // Splash-text: fondo negro, logo centrado y mensaje Title debajo.

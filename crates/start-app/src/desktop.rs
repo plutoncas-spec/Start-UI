@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use gilrs::Gilrs;
 use start_core::{Catalog, Config, ResolvedPaths};
-use start_gfx::TextRenderer;
+use start_gfx::{Framebuffer, TextRenderer};
 use start_platform::desktop::{map_key, poll_gamepad, DesktopPresenter, GamepadState};
 use start_platform::MockHal;
 use winit::application::ApplicationHandler;
@@ -379,6 +379,131 @@ impl Drop for App {
         if let Some(mut job) = self.launch.take() {
             let _ = job.child.kill();
             let _ = job.child.wait();
+        }
+    }
+}
+
+/// Duración del bucle de animación de la vista previa de instalación.
+const INSTALL_PREVIEW_CYCLE: Duration = Duration::from_secs(3);
+
+struct InstallPreviewApp {
+    window: Option<Rc<Window>>,
+    presenter: Option<DesktopPresenter>,
+    text: TextRenderer,
+    framebuffer: Framebuffer,
+    started: Instant,
+    scale: u32,
+}
+
+/// `--preview-install`: ventana de escritorio con la misma
+/// `render_install_screen` del instalador en dispositivo, animando la
+/// barra en bucle 0 % -> 100 %. Esc/Q (o cerrar la ventana) salen.
+pub fn run_install_preview(scale: u32) -> Result<(), Box<dyn Error>> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = InstallPreviewApp {
+        window: None,
+        presenter: None,
+        text: TextRenderer::embedded()?,
+        framebuffer: Framebuffer::new(720, 480),
+        started: Instant::now(),
+        scale: scale.clamp(1, 2),
+    };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+impl InstallPreviewApp {
+    fn progress(&self) -> f32 {
+        let cycle = INSTALL_PREVIEW_CYCLE.as_secs_f32();
+        (self.started.elapsed().as_secs_f32() % cycle) / cycle
+    }
+}
+
+impl ApplicationHandler for InstallPreviewApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attributes = Window::default_attributes()
+            .with_title("Start-UI Install Preview (720x480)")
+            .with_inner_size(PhysicalSize::new(720 * self.scale, 480 * self.scale))
+            .with_resizable(false);
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Rc::new(window),
+            Err(error) => {
+                log::error!("cannot create install preview window: {error}");
+                event_loop.exit();
+                return;
+            }
+        };
+        match DesktopPresenter::new(window.clone()) {
+            Ok(mut presenter) => {
+                presenter.set_scale(self.scale);
+                self.presenter = Some(presenter);
+                self.window = Some(window.clone());
+                window.request_redraw();
+            }
+            Err(error) => {
+                log::error!("cannot create install preview presenter: {error}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.repeat || event.state != ElementState::Pressed {
+                    return;
+                }
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match code {
+                        winit::keyboard::KeyCode::Escape | winit::keyboard::KeyCode::KeyQ => {
+                            event_loop.exit()
+                        }
+                        winit::keyboard::KeyCode::F2 => {
+                            self.scale = if self.scale == 1 { 2 } else { 1 };
+                            if let Some(window) = &self.window {
+                                let _ = window.request_inner_size(PhysicalSize::new(
+                                    720 * self.scale,
+                                    480 * self.scale,
+                                ));
+                                window.request_redraw();
+                            }
+                            if let Some(presenter) = &mut self.presenter {
+                                presenter.set_scale(self.scale);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let progress = self.progress();
+                if let Some(presenter) = &mut self.presenter {
+                    start_ui::render_install_screen(&mut self.framebuffer, &self.text, progress);
+                    if let Err(error) = presenter.present(&self.framebuffer) {
+                        log::error!("install preview present failed: {error}");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(16),
+        ));
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 }

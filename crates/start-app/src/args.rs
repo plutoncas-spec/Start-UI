@@ -18,6 +18,8 @@ pub struct Args {
     pub scale: u32,
     /// Restore/save preview navigation state from this directory.
     pub sim_state: Option<PathBuf>,
+    /// Vista previa de escritorio de la pantalla de instalación.
+    pub preview_install: bool,
 }
 
 impl Default for Args {
@@ -30,6 +32,7 @@ impl Default for Args {
             device: false,
             scale: 1,
             sim_state: None,
+            preview_install: false,
         }
     }
 }
@@ -101,6 +104,7 @@ where
             }
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
+            "--preview-install" => parsed.preview_install = true,
             other => return Err(format!("unknown argument `{other}` (try --help)")),
         }
     }
@@ -124,6 +128,7 @@ OPTIONS:
         --probe input        List input devices and print events for 3 s
         --probe hal          Print a platform snapshot and exit
         --install <ZIP>      Install/update from a StartUI.zip and exit
+        --preview-install    Preview the install screen on desktop (Esc/Q closes)
         --splash-text <TXT>  Show a static splash message and wait
         --device             Use the fbdev/evdev backend (device builds)
     -h, --help               Show this help
@@ -169,6 +174,22 @@ mod tests {
             _ => panic!("expected splash text"),
         }
         assert!(parse(&["--install"]).is_err());
+    }
+
+    #[test]
+    fn parses_preview_install() {
+        match parse(&["--preview-install"]).unwrap() {
+            Command::Run(args) => assert!(args.preview_install),
+            _ => panic!("expected run"),
+        }
+        match parse(&["--scale", "2", "--preview-install"]).unwrap() {
+            Command::Run(args) => assert!(args.preview_install && args.scale == 2),
+            _ => panic!("expected run"),
+        }
+        match parse(&["--preview-install", "--scale", "2"]).unwrap() {
+            Command::Run(args) => assert!(args.preview_install && args.scale == 2),
+            _ => panic!("expected run"),
+        }
     }
 
     #[test]

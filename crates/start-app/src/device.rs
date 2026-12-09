@@ -653,7 +653,7 @@ pub fn run_install_device(zip: &Path) -> Result<(), Box<dyn Error>> {
     let mut draw = |phase: &str, percent: u8| {
         if let Some(presenter) = presenter.as_mut() {
             let mut fb = Framebuffer::new(presenter.width().max(1), presenter.height().max(1));
-            start_ui::draw_install_screen(&mut fb, &text, phase, percent);
+            start_ui::render_install_screen(&mut fb, &text, f32::from(percent.min(100)) / 100.0);
             let _ = presenter.present_boot_handoff(&fb);
         }
         log::info!("install: {phase} {percent}%");
