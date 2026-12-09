@@ -289,7 +289,7 @@ fn snes9x_visible_label(key: &str) -> Option<&'static str> {
 /// core) para que ni el menú ni un TOML antiguo puedan activar
 /// resamplers pesados, reverb, SPU asíncrona o canales mudos.
 /// Las de mgba no están aquí a propósito (curaduría propia, visibles).
-const AUDIO_HIDDEN_KEYS: [&str; 16] = [
+const AUDIO_HIDDEN_KEYS: [&str; 17] = [
     "snes9x_audio_interpolation",
     "snes9x_msu1_enhanced_audio",
     "fceumm_sndlowpass",
@@ -306,6 +306,7 @@ const AUDIO_HIDDEN_KEYS: [&str; 16] = [
     "pcsx_rearmed_spu_reverb",
     "pcsx_rearmed_spu_thread",
     "pcsx_rearmed_nocdaudio",
+    "pcsx_rearmed_noxadecoding",
 ];
 
 /// Prefijos de claves de audio a ocultar siempre (canales/volúmenes
@@ -446,6 +447,16 @@ fn pcsx_compat_category_option(option: &CoreOption) -> bool {
                 .eq_ignore_ascii_case("compatibility fixes"))
 }
 
+/// ¿Es una opción de pcsx_rearmed declarada bajo la categoría
+/// `Audio` del core? Toda esa categoría se oculta (XA decoding,
+/// interpolación/reverb/thread de SPU, CD audio…); sin forzar valores:
+/// mandan los defaults seguros del core (XA Decoding activo).
+fn pcsx_audio_category_option(option: &CoreOption) -> bool {
+    option.key.starts_with("pcsx_rearmed_")
+        && (option.category_key.eq_ignore_ascii_case("audio")
+            || option.category_desc.eq_ignore_ascii_case("audio"))
+}
+
 fn pcsx_input_category_option(option: &CoreOption) -> bool {
     option.key.starts_with("pcsx_rearmed_")
         && (option.category_key.eq_ignore_ascii_case("input")
@@ -502,6 +513,7 @@ impl CoreOptionTable {
                 || fceumm_system_category_option(option)
                 || pcsx_input_category_option(option)
                 || pcsx_compat_category_option(option)
+                || pcsx_audio_category_option(option)
             {
                 option.hidden = true;
             }
@@ -738,6 +750,10 @@ impl CoreOptionTable {
                 .options
                 .iter()
                 .any(|option| option.key == key && pcsx_compat_category_option(option))
+            || self
+                .options
+                .iter()
+                .any(|option| option.key == key && pcsx_audio_category_option(option))
         {
             return self.options.iter().any(|option| option.key == key);
         }
@@ -2446,5 +2462,70 @@ mod tests {
         assert!(table.set_display("pcsx_rearmed_vibration", true));
         let input = visible_rows(table.options(), table.categories(), Some("input"));
         assert!(input.is_empty());
+    }
+    #[test]
+    fn pcsx_audio_category_is_fully_hidden_without_forcing() {
+        let opt = |key: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![
+            CoreCategory {
+                key: "audio".into(),
+                desc: "Audio".into(),
+            },
+            CoreCategory {
+                key: "system".into(),
+                desc: "System".into(),
+            },
+        ];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt(
+                    "pcsx_rearmed_noxadecoding",
+                    "audio",
+                    &["enabled", "disabled"],
+                    "enabled",
+                ),
+                opt(
+                    "pcsx_rearmed_spu_interpolation",
+                    "audio",
+                    &["linear", "cubic"],
+                    "linear",
+                ),
+                opt("pcsx_rearmed_spu_reverb", "Audio", &["off", "on"], "off"),
+                opt("pcsx_rearmed_spu_thread", "audio", &["off", "on"], "on"),
+                opt("pcsx_rearmed_nocdaudio", "audio", &["off", "on"], "off"),
+                opt("pcsx_rearmed_future_audio_key", "audio", &["a", "b"], "a"),
+                // Control: System sigue visible, sin tocar.
+                opt("pcsx_rearmed_psxclock", "system", &["100%"], "100%"),
+            ],
+            Some(categories),
+        );
+
+        // Sin forzar: el default declarado se conserva (XA Decoding activo).
+        assert_eq!(table.get("pcsx_rearmed_noxadecoding"), Some("enabled"));
+        // Audio no aparece en la raíz ni tiene filas visibles.
+        let root = visible_rows(table.options(), table.categories(), None);
+        assert!(!root.iter().any(|row| row.key == "audio"));
+        assert!(root.iter().any(|row| row.key == "system"));
+        let audio = visible_rows(table.options(), table.categories(), Some("audio"));
+        assert!(audio.is_empty());
+        // El callback del core no resucita ninguna oculta de Audio.
+        assert!(table.set_display("pcsx_rearmed_noxadecoding", true));
+        assert!(table.set_display("pcsx_rearmed_spu_reverb", true));
+        let audio = visible_rows(table.options(), table.categories(), Some("audio"));
+        assert!(audio.is_empty());
     }
 }
