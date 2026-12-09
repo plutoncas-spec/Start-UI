@@ -364,6 +364,13 @@ fn is_exit_chord(menu_held: bool, button: Button, down: bool) -> bool {
     menu_held && button == Button::Y && down
 }
 
+/// La salida del juego con `Y` (y el atajo Save & Quit) solo existe en
+/// la raíz del menú in-game: dentro de Settings, Controls o cualquier
+/// submenú se ignora por completo (ni cierra el juego ni el menú).
+fn quit_allowed_here(settings_mode: bool, controls_mode: bool) -> bool {
+    !settings_mode && !controls_mode
+}
+
 /// Aplica el evento al pad salvo que active la salida; devuelve `true` en ese
 /// caso. Es el punto por el que entran los eventos normales del juego. El `Y`
 /// del acorde se descarta para que no quede pulsación residual en el core y se
@@ -1304,6 +1311,14 @@ pub fn run(
             // abre el menú al soltar M. El motor decide la acción configurada.
             if let Some((action, pressed)) = combos.process(*button, *down) {
                 pad.clear_button(*button);
+                // Save & Quit solo en la raíz del menú (o en juego): en
+                // Settings/Controls el acorde se consume sin salir.
+                if action == crate::combo::ShortcutAction::SaveAndQuit
+                    && ui.menu
+                    && !quit_allowed_here(ui.settings_mode, ui.controls_mode)
+                {
+                    continue;
+                }
                 let quit = apply_shortcut(
                     action,
                     pressed,
@@ -2740,7 +2755,7 @@ fn handle_emulator_action(
                 ui.options.go_back(OptionsScreen::Settings);
             }
         }
-        Button::Y => return Ok(true),
+        // Sin brazo `Y`: salir al juego solo existe en la raíz del menú.
         Button::VolumeUp | Button::VolumeDown => adjust_volume(button, ui, pad),
         Button::A => {
             if let Some(row) = rows.get(ui.options.selected) {
@@ -2806,7 +2821,7 @@ fn handle_settings_action(
                 ui.options.go_back(back);
                 ui.settings_mode = true;
             }
-            Button::Y => return Ok(true),
+            // Sin brazo `Y`: salir al juego solo existe en la raíz del menú.
             Button::VolumeUp | Button::VolumeDown => adjust_volume(button, ui, pad),
             Button::A if ui.options.screen == OptionsScreen::SaveChanges => {
                 let action = match ui.options.selected {
@@ -3081,7 +3096,7 @@ fn handle_settings_action(
             }
             _ => {}
         },
-        Button::Y => return Ok(true),
+        // Sin brazo `Y`: salir al juego solo existe en la raíz del menú.
         Button::VolumeUp | Button::VolumeDown => adjust_volume(button, ui, pad),
         _ => {}
     }
@@ -3511,6 +3526,17 @@ mod tests {
         assert_eq!(step_slot(4, -1), 3);
         assert_eq!(step_slot(0, 1), 2);
         assert_eq!(step_slot(9, -1), 7);
+    }
+
+    #[test]
+    fn y_quit_is_only_allowed_at_the_menu_root() {
+        // Raíz del menú in-game (y partida en curso): Y/Save & Quit salen.
+        assert!(quit_allowed_here(false, false));
+        // Settings (raíz de ajustes o cualquier submenú suyo): ignorado.
+        assert!(!quit_allowed_here(true, false));
+        // Controls: ignorado igual que en Settings.
+        assert!(!quit_allowed_here(false, true));
+        assert!(!quit_allowed_here(true, true));
     }
 
     #[test]
