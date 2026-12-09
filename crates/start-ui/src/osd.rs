@@ -15,7 +15,10 @@ use start_gfx::{
 
 use crate::{
     backdrop::CoverImage,
-    render::{draw_frosted_card_bg, draw_icon_drop_shadow, shadow_texture_from_mask},
+    render::{
+        draw_frosted_card_bg, draw_frosted_card_bg_in_game, draw_icon_drop_shadow,
+        shadow_texture_from_mask,
+    },
     theme,
 };
 
@@ -201,6 +204,31 @@ pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
 /// barra se mueven al cambiar de modo.
 pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdKind, value: u8) {
     let rect = osd_rect(layout);
+    // Mismo fondo cristalino que las tarjetas de juegos y de menú, con el
+    // anillo exterior traslúcido exacto de la portada (3 px, alfa 62).
+    draw_frosted_card_bg(fb, rect);
+    draw_osd_content_at(fb, rect, kind, value);
+}
+
+/// Variante in-game del OSD para la extracción cacheada de
+/// `start-player`: fondo oscurecido (tinte alfa 170, velo 20) **sin
+/// sombra exterior** —fuera del anillo el alfa es 0— pero con las
+/// sombras internas del icono y de la barra intactas. El `draw_osd`
+/// del launcher y del fallback CPU no cambia.
+pub fn draw_osd_in_game(
+    fb: &mut Framebuffer,
+    layout: &crate::layout::Layout,
+    kind: OsdKind,
+    value: u8,
+) {
+    let rect = osd_rect(layout);
+    draw_frosted_card_bg_in_game(fb, rect);
+    draw_osd_content_at(fb, rect, kind, value);
+}
+
+/// Icono (con su sombra interna) y barra (con la suya) centrados en
+/// `rect`; el fondo lo pone quien llama.
+fn draw_osd_content_at(fb: &mut Framebuffer, rect: Rect, kind: OsdKind, value: u8) {
     let wide = osd_widest_icon_silhouette();
     let tall = osd_reference_icon_silhouette();
 
@@ -216,10 +244,6 @@ pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdK
     let bar_x = bar_silhouette_x + TEXT_OUTLINE_PX;
     // Centro vertical exacto con el icono: mismo eje horizontal central.
     let bar_y = icon_y + (icon_size - OSD_BAR_HEIGHT) / 2;
-
-    // Mismo fondo cristalino que las tarjetas de juegos y de menú, con el
-    // anillo exterior traslúcido exacto de la portada (3 px, alfa 62).
-    draw_frosted_card_bg(fb, rect);
 
     // PNG RGBA nativo 24×24 limpio a escala 1:1, sin contorno de 1 px;
     // `osd_icon_silhouette` conserva la geometría reservada del layout.

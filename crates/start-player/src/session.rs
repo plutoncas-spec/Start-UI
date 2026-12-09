@@ -3257,12 +3257,14 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
     // dejaba la píldora fuera del buffer y la extracción salía negra.
     let count = (w * h) as usize;
     let mut rgba = Vec::with_capacity(count * 4);
+    // Variante in-game: fondo oscurecido sin sombra exterior (alfa 0
+    // fuera del anillo); icono/barra y sus sombras internas intactos.
     let mut fb_black = Framebuffer::new(layout.width as u32, layout.height as u32);
     fb_black.clear(Color::BLACK);
-    start_ui::draw_osd(&mut fb_black, layout, kind, value);
+    start_ui::osd::draw_osd_in_game(&mut fb_black, layout, kind, value);
     let mut fb_white = Framebuffer::new(layout.width as u32, layout.height as u32);
     fb_white.clear(Color(0xFFFFFF));
-    start_ui::draw_osd(&mut fb_white, layout, kind, value);
+    start_ui::osd::draw_osd_in_game(&mut fb_white, layout, kind, value);
     let black_full = fb_black.pixels();
     let white_full = fb_white.pixels();
     let stride = layout.width as usize;
@@ -3339,11 +3341,30 @@ mod tests {
             ring.3 > 0 && ring.0 > 100 && ring.1 > 100 && ring.2 > 100,
             "cover ring must be present in the overlay: {ring:?}"
         );
-        // Esquinas exteriores (fuera de la tarjeta redondeada): alpha < 255.
+        // Interior oscurecido in-game (tinte 170 + velo 20): sobre el
+        // fondo de extracción el alfa compuesto es ~177 y el color
+        // desmezclado es el gris del velo (~29), sin sombra exterior.
+        let rect = start_ui::osd::osd_rect(&layout);
+        let inside = px(
+            (rect.x + 70 - ov.x as i32) as u32,
+            (rect.y + 6 - ov.y as i32) as u32,
+        );
+        assert!(
+            (170..=185).contains(&inside.3),
+            "in-game interior alpha must be the darkened tint (~177): {inside:?}"
+        );
+        assert!(
+            (24..=34).contains(&inside.0)
+                && (24..=34).contains(&inside.1)
+                && (24..=34).contains(&inside.2),
+            "in-game interior color must be the softened veil gray (~29): {inside:?}"
+        );
+        // Sin sombra exterior: esquinas del overlay con alfa exactamente 0.
         for (cx, cy) in [(0, 0), (ov.w - 1, 0), (0, ov.h - 1), (ov.w - 1, ov.h - 1)] {
-            assert!(
-                px(cx, cy).3 < 255,
-                "corner ({cx},{cy}) must be (semi)transparent: {:?}",
+            assert_eq!(
+                px(cx, cy).3,
+                0,
+                "corner ({cx},{cy}) must be fully transparent (no exterior shadow): {:?}",
                 px(cx, cy)
             );
         }

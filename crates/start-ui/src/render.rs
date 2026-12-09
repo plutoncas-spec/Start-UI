@@ -4255,6 +4255,29 @@ fn draw_blurred_card_bg_with_ring(
     ring_width_px: f32,
     ring_max_alpha: u16,
 ) {
+    draw_blurred_card_bg_inner(
+        canvas,
+        rect,
+        radius,
+        tint_rgba,
+        ring_width_px,
+        ring_max_alpha,
+        FROSTED_LIGHT_TINT_RGBA[3],
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_blurred_card_bg_inner(
+    canvas: &mut Framebuffer,
+    rect: Rect,
+    radius: i32,
+    tint_rgba: [u8; 4],
+    ring_width_px: f32,
+    ring_max_alpha: u16,
+    light_alpha: u8,
+    draw_shadow: bool,
+) {
     if rect.w <= 0 || rect.h <= 0 {
         return;
     }
@@ -4294,7 +4317,15 @@ fn draw_blurred_card_bg_with_ring(
             let small_h = (work.h / scale).max(1) as usize;
             let small = downsample_box(&source, work_w, work_h, small_w, small_h);
             let blurred = box_blur_separable(&small, small_w, small_h, radius_reduced as usize);
-            render_frosted_card(&blurred, small_w, small_h, out_w, out_h, tint_rgba)
+            render_frosted_card(
+                &blurred,
+                small_w,
+                small_h,
+                out_w,
+                out_h,
+                tint_rgba,
+                light_alpha,
+            )
         };
 
         FROSTED_CARD_CACHE.with(|cache| {
@@ -4304,7 +4335,9 @@ fn draw_blurred_card_bg_with_ring(
         });
     }
 
-    draw_card_drop_shadow(canvas, rect, CARD_CORNER_RADIUS_PX);
+    if draw_shadow {
+        draw_card_drop_shadow(canvas, rect, CARD_CORNER_RADIUS_PX);
+    }
     FROSTED_CARD_CACHE.with(|cache| {
         if let Some(entry) = cache.borrow().get(&key) {
             canvas.blit_rgba(rect.x, rect.y, rect.w as u32, rect.h as u32, &entry.rgba);
@@ -4330,6 +4363,25 @@ pub(crate) fn draw_frosted_card_bg(fb: &mut Framebuffer, rect: Rect) {
         FROSTED_TINT_RGBA,
         GAME_CARD_RING_WIDTH_PX,
         GAME_CARD_RING_MAX_ALPHA,
+    );
+}
+
+/// Fondo de la píldora del OSD in-game: mismo blur/anillo que las
+/// tarjetas, pero **sin sombra exterior** y con el tinte oscuro mucho
+/// más denso (alfa 170 frente a 98) y el velo claro suavizado (20
+/// frente a 38), para que icono/barra resalten sobre juegos claros.
+/// Solo lo usa la extracción cacheada de `start-player`; el launcher
+/// y el fallback CPU conservan `draw_frosted_card_bg` intacto.
+pub(crate) fn draw_frosted_card_bg_in_game(fb: &mut Framebuffer, rect: Rect) {
+    draw_blurred_card_bg_inner(
+        fb,
+        rect,
+        FROSTED_BLUR_RADIUS_REDUCED,
+        [0, 0, 0, 170],
+        GAME_CARD_RING_WIDTH_PX,
+        GAME_CARD_RING_MAX_ALPHA,
+        20,
+        false,
     );
 }
 
@@ -4790,6 +4842,7 @@ fn render_frosted_card(
     out_w: i32,
     out_h: i32,
     tint_rgba: [u8; 4],
+    light_alpha: u8,
 ) -> Vec<u8> {
     let mut rgba = vec![0u8; out_w.max(0) as usize * out_h.max(0) as usize * 4];
     if out_w <= 0 || out_h <= 0 || src_w == 0 || src_h == 0 {
@@ -4802,7 +4855,7 @@ fn render_frosted_card(
     let tint_g = tint_rgba[1] as u32;
     let tint_b = tint_rgba[2] as u32;
     // Velo blanco sutil sobre el tinte oscuro: aclara el vidrio sin perder contraste.
-    let light_a = FROSTED_LIGHT_TINT_RGBA[3] as u32;
+    let light_a = light_alpha as u32;
     let light_inv = 255u32.saturating_sub(light_a);
     let with_light_tint = |value: u32| ((255 * light_a + value * light_inv + 127) / 255).min(255);
 
