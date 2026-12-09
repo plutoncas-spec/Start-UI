@@ -237,10 +237,9 @@ fn gambatte_visible_label(key: &str) -> Option<&'static str> {
 /// limpia que ve el usuario: las 3 primeras sin categoría (raíz) y el
 /// resto en sus categorías V2 `Audio`/`Performance` del core. Cualquier
 /// otra clave `mgba_*` queda oculta.
-const MGBA_VISIBLE: [(&str, &str); 9] = [
+const MGBA_VISIBLE: [(&str, &str); 8] = [
     ("mgba_color_correction", "Color Correction"),
     ("mgba_interframe_blending", "Interframe Blending"),
-    ("mgba_solar_sensor_level", "Solar Sensor"),
     ("mgba_audio_low_pass_filter", "Audio Low-Pass Filter"),
     ("mgba_audio_low_pass_range", "Low-Pass Filter Range"),
     ("mgba_frameskip", "Frameskip"),
@@ -1080,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn mgba_curation_root_shows_three_options_and_two_categories() {
+    fn mgba_curation_root_shows_two_options_and_two_categories() {
         let (options, categories) = mgba_fixture();
         let mut table = CoreOptionTable::default();
         table.declare(options, Some(categories));
@@ -1102,11 +1101,6 @@ mod tests {
                     OptionRowKind::Value,
                     "mgba_interframe_blending",
                     "Interframe Blending"
-                ),
-                (
-                    OptionRowKind::Value,
-                    "mgba_solar_sensor_level",
-                    "Solar Sensor"
                 ),
                 (OptionRowKind::Category, "audio", "Audio"),
                 (OptionRowKind::Category, "performance", "Performance"),
@@ -1179,6 +1173,8 @@ mod tests {
         // No forzadas: el guardado se respeta, pero siguen ocultas.
         assert_eq!(table.get("mgba_use_bios"), Some("enabled"));
         assert_eq!(table.get("mgba_gb_colors"), Some("SGB 1-A"));
+        // Solar Sensor: oculto y sin forzar (default del core intacto).
+        assert_eq!(table.get("mgba_solar_sensor_level"), Some("5"));
         assert_eq!(table.get("mgba_color_correction"), Some("Auto"));
         assert!(!table.set("mgba_sgb_borders", "ON"));
         assert_eq!(table.get("mgba_sgb_borders"), Some("OFF"));
@@ -1194,6 +1190,7 @@ mod tests {
                 "mgba_allow_opposing_directions",
                 "mgba_future_key",
                 "mgba_sgb_borders",
+                "mgba_solar_sensor_level",
             ] {
                 assert!(
                     !rows.iter().any(|row| row.key == hidden),
