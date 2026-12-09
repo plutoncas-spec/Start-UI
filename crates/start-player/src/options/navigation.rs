@@ -304,9 +304,26 @@ impl Default for FrontendValues {
 /// `None` al aplicar, para no proyectar una rejilla de portátil sobre
 /// una pantalla de sobremesa.
 pub fn is_portable_tag(tag: &str) -> bool {
-    ["GB", "GBC", "GBA"]
-        .iter()
-        .any(|portable| tag.eq_ignore_ascii_case(portable))
+    [
+        "GB", "GBC", "GBA", "GG", "NGP", "NGPC", "WS", "WSC", "LYNX", "POKE", "PCE",
+    ]
+    .iter()
+    .any(|portable| tag.eq_ignore_ascii_case(portable))
+}
+
+/// ¿Es un sistema portátil con efectos LCD de pantalla? Alias semántico
+/// de `is_portable_tag` para el filtrado de filas del menú Frontend.
+pub fn is_handheld_system(tag: &str) -> bool {
+    is_portable_tag(tag)
+}
+
+/// Índices de `FRONTEND_ITEMS` visibles para `tag`: `Screen Effect`
+/// (ítem 1) solo existe en portátiles; en sobremesa la fila se oculta
+/// y el efecto queda forzado a `None` vía `effective_effect`.
+pub fn frontend_visible_items(tag: &str) -> Vec<usize> {
+    (0..FRONTEND_ITEMS.len())
+        .filter(|&item| item != 1 || is_handheld_system(tag))
+        .collect()
 }
 
 impl FrontendValues {
@@ -662,6 +679,31 @@ cpu_speed=1
         assert_eq!(values.effective_effect("MD"), 0);
         // El valor guardado no se mutationa al forzar en sistemas ajenos.
         assert_eq!(values.raw(2), 3);
+    }
+
+    #[test]
+    fn screen_effect_row_only_visible_on_handheld_systems() {
+        // Ítem 1 = Screen Effect en FRONTEND_ITEMS.
+        assert_eq!(FRONTEND_ITEMS[1], "Screen Effect");
+        for tag in [
+            "GB", "GBC", "GBA", "GG", "NGP", "NGPC", "WS", "WSC", "LYNX", "PCE",
+        ] {
+            assert!(is_handheld_system(tag), "{tag} must be handheld");
+            assert!(
+                frontend_visible_items(tag).contains(&1),
+                "{tag} must show the Screen Effect row"
+            );
+            assert_eq!(frontend_visible_items(tag).len(), FRONTEND_ITEMS.len());
+        }
+        for tag in ["NES", "SNES", "PS", "MD"] {
+            assert!(!is_handheld_system(tag), "{tag} must not be handheld");
+            let visible = frontend_visible_items(tag);
+            assert!(
+                !visible.contains(&1),
+                "{tag} must hide the Screen Effect row"
+            );
+            assert_eq!(visible.len(), FRONTEND_ITEMS.len() - 1);
+        }
     }
 
     #[test]

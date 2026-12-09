@@ -17,8 +17,9 @@ pub use core_options::{
     OptionRowKind,
 };
 pub use navigation::{
-    is_portable_tag, FrontendValues, InGameOptionsState, OptionsScreen, SaveChangesAction,
-    FRONTEND_ITEMS, FRONTEND_LABELS, SAVE_CHANGES_ITEMS,
+    frontend_visible_items, is_handheld_system, is_portable_tag, FrontendValues,
+    InGameOptionsState, OptionsScreen, SaveChangesAction, FRONTEND_ITEMS, FRONTEND_LABELS,
+    SAVE_CHANGES_ITEMS,
 };
 pub use shader_preset::{
     discover as discover_shaders, display_value, load as load_shader, shader_roots, ShaderEntry,

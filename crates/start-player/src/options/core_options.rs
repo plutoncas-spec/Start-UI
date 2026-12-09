@@ -258,6 +258,12 @@ const MGBA_FORCED: [(&str, &str); 3] = [
     ("mgba_gb_model", "Autodetect"),
 ];
 
+/// Valores sembrados por defecto para mgba cuando el usuario no ha
+/// guardado override: Mix en interframe blending suaviza las
+/// transparencias de GBA sin estela. Se prueba cada candidato contra
+/// la lista real del core (`mix`/`Mix` según declare el .so).
+const MGBA_SEEDED_DEFAULTS: [(&str, &[&str]); 1] = [("mgba_interframe_blending", &["mix", "Mix"])];
+
 fn mgba_visible_label(key: &str) -> Option<&'static str> {
     MGBA_VISIBLE
         .iter()
@@ -355,6 +361,20 @@ impl CoreOptionTable {
 
     fn reseed(&mut self) {
         seed_defaults(&mut self.options, &self.saved);
+        // Siembra por defecto sin override guardado (p. ej. Mix en mgba).
+        for (key, candidates) in MGBA_SEEDED_DEFAULTS {
+            if self.saved.contains_key(key) {
+                continue;
+            }
+            if let Some(option) = self.options.iter_mut().find(|option| option.key == key) {
+                if let Some(value) = candidates
+                    .iter()
+                    .find(|candidate| option.is_valid(candidate))
+                {
+                    option.current_value = value.to_string();
+                }
+            }
+        }
         // Lo forzado por curaduría gana siempre a lo guardado en TOML.
         for option in &mut self.options {
             if let Some(safe) = self.forced.get(&option.key) {
@@ -1172,6 +1192,23 @@ mod tests {
         assert!(root
             .iter()
             .any(|row| row.key == "mgba_skip_bios" && row.kind == OptionRowKind::Value));
+    }
+
+    #[test]
+    fn mgba_interframe_blending_seeds_mix_without_saved_override() {
+        let (options, categories) = mgba_fixture();
+        let mut table = CoreOptionTable::default();
+        table.declare(options, Some(categories));
+        // Sin override guardado: Mix por defecto (el fixture declara OFF).
+        assert_eq!(table.get("mgba_interframe_blending"), Some("Mix"));
+
+        // Con override guardado: manda el usuario (OFF).
+        let saved: BTreeMap<String, String> =
+            [("mgba_interframe_blending".to_string(), "OFF".to_string())]
+                .into_iter()
+                .collect();
+        table.apply_saved(&saved);
+        assert_eq!(table.get("mgba_interframe_blending"), Some("OFF"));
     }
 
     #[test]

@@ -172,10 +172,10 @@ fn exit_needs_final_save(resume_already_saved: bool) -> bool {
 use crate::host::{default_dirs, LibretroCore};
 use crate::input::{button_name, ControlValues, Pad, MAPPING_SLOTS, MAX_VOLUME};
 use crate::options::{
-    discover_shaders, load_shader, next_value, shader_roots, visible_rows, Cheat, CheatFile,
-    CheatState, ConfigSource, FrontendValues, InGameOptionsState, OptionRowKind, OptionsConfig,
-    OptionsScreen, SaveChangesAction, ShaderEntry, ShaderPreset, ShaderState, FRONTEND_ITEMS,
-    FRONTEND_LABELS, MAX_SHADER_PASSES, SAVE_CHANGES_ITEMS,
+    discover_shaders, frontend_visible_items, load_shader, next_value, shader_roots, visible_rows,
+    Cheat, CheatFile, CheatState, ConfigSource, FrontendValues, InGameOptionsState, OptionRowKind,
+    OptionsConfig, OptionsScreen, SaveChangesAction, ShaderEntry, ShaderPreset, ShaderState,
+    FRONTEND_ITEMS, FRONTEND_LABELS, MAX_SHADER_PASSES, SAVE_CHANGES_ITEMS,
 };
 use crate::persist::{png_rgb, Store};
 use crate::{PlayerResult, RetroCore};
@@ -1879,7 +1879,10 @@ pub fn run(
                 OptionsScreen::ShaderParameters => {
                     shader_param_labels.iter().map(String::as_str).collect()
                 }
-                OptionsScreen::Frontend => FRONTEND_ITEMS.to_vec(),
+                OptionsScreen::Frontend => frontend_visible_items(&options_ctx.system)
+                    .iter()
+                    .map(|&item| FRONTEND_ITEMS[item])
+                    .collect(),
                 OptionsScreen::Shortcuts => SHORTCUT_ITEMS.to_vec(),
                 OptionsScreen::SaveChanges => SAVE_CHANGES_ITEMS.to_vec(),
                 OptionsScreen::Emulator if emulator_rows.is_empty() => {
@@ -1896,8 +1899,9 @@ pub fn run(
                 OptionsScreen::ShaderParameters => {
                     shader_param_values.iter().map(String::as_str).collect()
                 }
-                OptionsScreen::Frontend => (0..FRONTEND_ITEMS.len())
-                    .map(|i| {
+                OptionsScreen::Frontend => frontend_visible_items(&options_ctx.system)
+                    .iter()
+                    .map(|&i| {
                         ui.frontend
                             .label(crate::options::navigation::frontend_field_index(i))
                     })
@@ -2802,7 +2806,7 @@ fn handle_settings_action(
     if ui.options.screen != OptionsScreen::Settings {
         let len = match ui.options.screen {
             OptionsScreen::Cheats => ui.cheats.cheats.len().max(1),
-            OptionsScreen::Frontend => FRONTEND_ITEMS.len(),
+            OptionsScreen::Frontend => frontend_visible_items(&ctx.system).len(),
             OptionsScreen::Shortcuts => SHORTCUT_ITEMS.len(),
             OptionsScreen::SaveChanges => SAVE_CHANGES_ITEMS.len(),
             OptionsScreen::Shaders if !ui.shader_entries.is_empty() => SHADER_ITEMS.len(),
@@ -2909,7 +2913,8 @@ fn handle_settings_action(
                 }
             }
             Button::Left | Button::Right if ui.options.screen == OptionsScreen::Frontend => {
-                let item = ui.options.selected.min(FRONTEND_ITEMS.len() - 1);
+                let visible = frontend_visible_items(&ctx.system);
+                let item = visible[ui.options.selected.min(visible.len() - 1)];
                 let index = crate::options::navigation::frontend_field_index(item);
                 let current = ui.frontend.raw(index);
                 let delta = if button == Button::Left { -1 } else { 1 };
