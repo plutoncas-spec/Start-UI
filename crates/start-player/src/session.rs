@@ -1107,6 +1107,9 @@ pub fn run(
     // En H700 fbdev+Mali, eglSwapInterval(1) puede ser no-op/triple-buffer.
     // Usamos Pacer adaptativo estilo slot: aprende periodo real 12..22ms (EMA 95/5).
     let mut pacer = crate::pacer::Pacer::new(nominal_period);
+    // Deadline acumulativo para cores sub-60 Hz: desacopla el ritmo de
+    // retro_run del grid de vsync del panel (ver EmuDeadline).
+    let mut emu_deadline = crate::pacer::EmuDeadline::new(nominal_period);
     eprintln!(
         "start-player: timing fps={:.4} nominal={:.3}ms pacer=adaptive",
         av.fps,
@@ -2061,14 +2064,27 @@ pub fn run(
         } else {
             // H700 fbdev+Mali: eglSwapInterval(1) puede ser no-op/triple-buffer.
             // Pacer adaptativo (slot-style) gobierna cadencia; swap_took indica bloqueo real.
-            pacer.wait();
+            // Cores sub-60 Hz: el ritmo lo marca el deadline acumulativo
+            // al periodo nominal exacto, nunca el grid de 60 Hz del panel
+            // (el present puede terminar en cualquier frontera; el
+            // siguiente retro_run no sale hasta su deadline).
+            let sub60 = nominal_period > Duration::from_secs_f64(1.0 / 55.0);
+            if sub60 {
+                let nap = emu_deadline.sleep_duration(Instant::now());
+                if !nap.is_zero() {
+                    std::thread::sleep(nap);
+                }
+            } else {
+                pacer.wait();
+            }
             let t0 = Instant::now();
             let axes = pad.analog_axes();
             core.set_analog(0, 0, axes[0][0], axes[0][1]);
             core.set_analog(0, 1, axes[1][0], axes[1][1]);
             // FF ejecuta varios retro_run por ciclo del Pacer, pero la imagen
             // se present una sola vez. No se toca `Pacer` ni `audio.rs`.
-            for _ in 0..ff.frames() {
+            let runs = ff.frames();
+            for _ in 0..runs {
                 core.set_input(0, pad.mask());
                 run_frame_with_cheats(&mut core, &ui.cheats.cheats, pad.mask());
             }
@@ -2100,6 +2116,7 @@ pub fn run(
                     } else {
                         Duration::from_micros(1500)
                     });
+                    emu_deadline.set_period(new_nominal);
                     eprintln!(
                         "start-player: timing resync fps={:.4} nominal={:.3}ms",
                         av_now.fps,
@@ -2108,6 +2125,11 @@ pub fn run(
                 }
             }
             let dt_scale = (pacer.period().as_secs_f64() / nominal_secs).clamp(0.98, 1.02);
+            if sub60 {
+                // El deadline avanza por los runs de esta iteración con
+                // el factor DRC ya acotado a ±0,5 % dentro de advance().
+                emu_deadline.advance(Instant::now(), runs, dt_scale);
+            }
             if !ff.active() || ff.audio {
                 core.pump_audio(pad.volume(), dt_scale);
             } else {

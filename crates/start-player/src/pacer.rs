@@ -179,6 +179,59 @@ impl Pacer {
     }
 }
 
+/// Acumulador de deadline para cores sub-60 Hz (PAL 50 Hz): el ritmo
+/// de `retro_run` lo marca exclusivamente `period` nominal, no el grid
+/// de vsync del panel. Cada iteración duerme hasta el deadline
+/// vigente y luego lo avanza en pasos exactos de `period` (ajustados
+/// solo por el factor DRC de audio, ±0,5 %), así un present bloqueado
+/// a 16,7 ms jamás arrastra la cadencia de emulación: la media se
+/// mantiene en el periodo nominal aunque haya frames que terminen
+/// tarde (el siguiente sleep se acorta, sin espiral).
+pub struct EmuDeadline {
+    period: Duration,
+    next: Option<Instant>,
+}
+
+impl EmuDeadline {
+    pub fn new(period: Duration) -> Self {
+        Self { period, next: None }
+    }
+
+    pub fn set_period(&mut self, period: Duration) {
+        self.period = period;
+    }
+
+    /// Espera restante hasta el deadline vigente (0 si ya pasó). La
+    /// primera llamada siembra el deadline en `now` (sin espera).
+    pub fn sleep_duration(&mut self, now: Instant) -> Duration {
+        self.next.get_or_insert(now).saturating_duration_since(now)
+    }
+
+    /// Avanza el deadline `steps` periodos (× factor DRC clampado a
+    /// ±0,5 %). Si el acumulado quedó >100 ms por detrás de `now`
+    /// (pausa del SO, menú, suspensión), se re-ancla a `now + period`
+    /// en vez de entrar en espiral de frames encadenados.
+    pub fn advance(&mut self, now: Instant, steps: u32, factor: f64) {
+        let factor = if factor.is_finite() {
+            factor.clamp(0.995, 1.005)
+        } else {
+            1.0
+        };
+        let step = self.period.mul_f64(factor * steps.max(1) as f64);
+        match self.next {
+            None => self.next = Some(now + self.period),
+            Some(next) => {
+                let advanced = next + step;
+                self.next = Some(if advanced + Duration::from_millis(100) <= now {
+                    now + self.period
+                } else {
+                    advanced
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +415,67 @@ mod tests {
             .filter(|interval| **interval > Duration::from_millis(20))
             .count();
         assert_eq!(slow, 0, "no frame may slip to the next vsync boundary");
+    }
+    #[test]
+    fn pal_deadline_cadence_stays_at_20ms_despite_vsync_presents() {
+        // Core PAL 50 Hz; el present siempre termina en la siguiente
+        // frontera de 60 Hz (16,7 ms) aunque el swap sea no bloqueante
+        // en la práctica (cola de flips del driver). Con el deadline,
+        // los arranques de retro_run quedan clavados a 20,0 ms.
+        let period = Duration::from_millis(20);
+        let grid = Duration::from_secs_f64(1.0 / 60.0);
+        let work = Duration::from_millis(8);
+        let mut deadline = EmuDeadline::new(period);
+        let base = Instant::now();
+        let mut t = base;
+        let mut starts = Vec::new();
+        for _ in 0..300 {
+            let nap = deadline.sleep_duration(t);
+            t += nap;
+            starts.push(t);
+            t += work;
+            // Present bloqueado hasta la siguiente frontera de vsync.
+            let since = t.duration_since(base);
+            let n = since.as_nanos() / grid.as_nanos() + 1;
+            let done = base + Duration::from_nanos((n * grid.as_nanos()) as u64);
+            deadline.advance(done, 1, 1.0);
+            t = done;
+        }
+        let intervals: Vec<Duration> = starts
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect();
+        let avg = intervals[intervals.len() - 200..]
+            .iter()
+            .sum::<Duration>()
+            .div_f64(200.0);
+        assert!(
+            avg >= Duration::from_micros(19_500) && avg <= Duration::from_micros(20_500),
+            "PAL run cadence must stay ~20.0ms, got {avg:?}"
+        );
+    }
+
+    #[test]
+    fn emu_deadline_antispiral_resets_after_long_pause() {
+        let period = Duration::from_millis(20);
+        let base = Instant::now();
+        let mut deadline = EmuDeadline::new(period);
+        assert_eq!(deadline.sleep_duration(base), Duration::ZERO);
+        deadline.advance(base, 1, 1.0);
+        // Pausa larga (>100 ms por detrás): se re-ancla a ahora+periodo.
+        let later = base + Duration::from_millis(500);
+        deadline.advance(later, 1, 1.0);
+        assert_eq!(deadline.sleep_duration(later), period);
+    }
+
+    #[test]
+    fn emu_deadline_factor_is_clamped_to_half_percent() {
+        let period = Duration::from_millis(20);
+        let base = Instant::now();
+        let mut deadline = EmuDeadline::new(period);
+        assert_eq!(deadline.sleep_duration(base), Duration::ZERO);
+        deadline.advance(base, 1, 1.2);
+        // Paso clampado a x1,005: quedan 20,1 ms exactos hasta el deadline.
+        assert_eq!(deadline.sleep_duration(base), period.mul_f64(1.005));
     }
 }
