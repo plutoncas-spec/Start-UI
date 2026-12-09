@@ -328,7 +328,7 @@ fn footer_hints<'a>(
         Route::Games => {
             if select_held {
                 push("M", "MENU");
-                push("X", fav_texts.add);
+                push("X", "Fav");
                 push("B", back);
             } else {
                 let has_resume = selected_game_has_resume(state, catalog);
@@ -340,7 +340,7 @@ fn footer_hints<'a>(
         Route::AllGames => {
             if select_held {
                 push("Y", pin_hint(state));
-                push("X", fav_texts.add);
+                push("X", "Fav");
             } else {
                 let has_resume = selected_all_game_has_resume(state, catalog);
                 push("M", "MENU");
@@ -368,7 +368,7 @@ fn footer_hints<'a>(
                 push("B", back);
             } else if select_held {
                 push("Y", pin_hint(state));
-                push("X", fav_texts.add);
+                push("X", "Fav");
             } else {
                 let has_resume = selected_recent_has_resume(state);
                 push("M", "MENU");
@@ -7707,6 +7707,50 @@ mod tests {
     }
 
     #[test]
+    fn favorites_card_heart_is_filled_next_to_quit() {
+        // En Favorites la tarjeta muestra el corazón relleno junto a
+        // Quit; fuera de Favorites con favorito también (misma tinta),
+        // y sin favorito el corazón vacío pinta mucho menos.
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let rect = game_meta_card_rect(&layout, &text);
+        let draw_card = |favorite: bool, in_favorites: bool| {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            draw_game_metadata_card(
+                &mut fb,
+                &text,
+                rect,
+                favorite,
+                "GBA",
+                60,
+                "Auto",
+                false,
+                in_favorites,
+                Instant::now(),
+                None,
+            );
+            fb
+        };
+        let white_in_heart_box = |fb: &Framebuffer| {
+            let total_rows_h = 4 * GAME_META_ROW_H_PX + 3 * GAME_META_ROW_GAP;
+            let first_y = rect.y + (rect.h - total_rows_h).max(0) / 2;
+            let icon_x = rect.x + GAME_META_LIST_LEFT_PAD;
+            let icon_y = first_y + (GAME_META_ROW_H_PX - GAME_META_ICON_SIZE_PX) / 2;
+            (icon_x..icon_x + GAME_META_ICON_SIZE_PX)
+                .flat_map(|x| (icon_y..icon_y + GAME_META_ICON_SIZE_PX).map(move |y| (x, y)))
+                .filter(|&(x, y)| fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0)
+                .count()
+        };
+        let filled = white_in_heart_box(&draw_card(true, true));
+        let outline = white_in_heart_box(&draw_card(false, false));
+        assert!(
+            filled > outline,
+            "corazón relleno en Favorites ({filled}) debe pintar más que el vacío ({outline})"
+        );
+    }
+
+    #[test]
     fn empty_catalog_draws_glass_card_and_menu_still_opens() {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
@@ -10331,7 +10375,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "Add"
+                    action: "Fav"
                 },
             ]
         );
@@ -10414,7 +10458,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "Add"
+                    action: "Fav"
                 },
                 Hint {
                     key: "B",
