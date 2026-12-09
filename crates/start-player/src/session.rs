@@ -505,14 +505,17 @@ struct SwapIntervalGuard {
 }
 
 impl SwapIntervalGuard {
-    fn arm(gpu: &mut Option<crate::gpu::Gpu>, fps: f64) -> Self {
+    fn arm(gpu: &mut Option<crate::gpu::Gpu>, fps: f64) -> (Self, i32) {
         let target = crate::gpu::swap_interval_for_fps(fps);
         if let Some(g) = gpu.as_mut() {
             g.set_swap_interval(target);
         }
-        Self {
-            gpu: gpu as *mut Option<crate::gpu::Gpu>,
-        }
+        (
+            Self {
+                gpu: gpu as *mut Option<crate::gpu::Gpu>,
+            },
+            target,
+        )
     }
 }
 
@@ -1111,7 +1114,14 @@ pub fn run(
     );
     // Cores sub-60 Hz (PAL): swap sin bloqueo, cadencia por sleep del
     // Pacer; el guard restaura el intervalo 1 al salir de la sesión.
-    let _swap_guard = SwapIntervalGuard::arm(gpu, av.fps);
+    // El margen de fase del Pacer va ligado al intervalo: 1,5 ms con
+    // bloqueo (aterriza antes del vsync), 0 sin bloqueo (sleep exacto).
+    let (_swap_guard, mut swap_interval) = SwapIntervalGuard::arm(gpu, av.fps);
+    pacer.set_sleep_margin(if swap_interval == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_micros(1500)
+    });
 
     let mut samples = Vec::with_capacity(32);
     let mut repeat: Option<Repeat> = None;
@@ -2081,9 +2091,15 @@ pub fn run(
                     nominal_period = new_nominal;
                     nominal_secs = new_nominal.as_secs_f64().max(0.001);
                     pacer.set_nominal_period(new_nominal);
+                    swap_interval = crate::gpu::swap_interval_for_fps(av_now.fps);
                     if let Some(g) = gpu.as_mut() {
-                        g.set_swap_interval(crate::gpu::swap_interval_for_fps(av_now.fps));
+                        g.set_swap_interval(swap_interval);
                     }
+                    pacer.set_sleep_margin(if swap_interval == 0 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_micros(1500)
+                    });
                     eprintln!(
                         "start-player: timing resync fps={:.4} nominal={:.3}ms",
                         av_now.fps,
@@ -2183,11 +2199,17 @@ pub fn run(
             let swap_took = t4.saturating_duration_since(swap_start);
             let frame_dt = t4.saturating_duration_since(last_present);
             last_present = t4;
-            // Work de pacing SIN el bloqueo del swap: incluirlo
-            // colapsaba el delay a ~0 y cuantizaba la cadencia al grid
-            // de 60 Hz (PAL acelerado). El bloqueo sigue alimentando
-            // el aprendizaje vía `blocked`.
-            let work = t3.saturating_duration_since(t0);
+            // Work de pacing según régimen: con swap bloqueante
+            // (interval 1) manda el trabajo pre-present (`t3-t0`), sin
+            // la espera al vsync que contaminaba el delay; con
+            // interval 0 el present no bloquea y es trabajo puro
+            // (upload+draw), así que cuenta entero (`t4-t0`). El flag
+            // `blocked` sigue viniendo de `swap_took`.
+            let work = if swap_interval == 0 {
+                t4.saturating_duration_since(t0)
+            } else {
+                t3.saturating_duration_since(t0)
+            };
             let _missed = pacer.swapped(work, swap_took > Duration::from_millis(1));
             static mut N: u32 = 0;
             static mut RUN_US: u64 = 0;

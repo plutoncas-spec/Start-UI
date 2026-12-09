@@ -11,6 +11,11 @@ pub struct Pacer {
     /// sub-60 Hz hacia la cadencia del panel.
     nominal_period: Duration,
     period: Duration,
+    /// Margen de fase antes de la frontera de vsync (solo modo
+    /// bloqueante, swap interval 1): 1,5 ms para aterrizar el present
+    /// antes del borde y absorber picos de trabajo altos (hires).
+    /// Con interval 0 la sesión lo pone a cero para no comer cadencia.
+    sleep_margin: Duration,
     work: Duration,
     works: [Duration; WORK_WINDOW],
     next: usize,
@@ -31,6 +36,7 @@ impl Pacer {
             last_return: None,
             nominal_period,
             period: nominal_period,
+            sleep_margin: Duration::from_micros(1500),
             work: Duration::from_millis(4),
             works: [Duration::from_millis(4); WORK_WINDOW],
             next: 0,
@@ -72,6 +78,12 @@ impl Pacer {
         self.period
     }
 
+    /// Margen de fase previo al vsync (ver `sleep_margin`): la sesión
+    /// lo pone a 1,5 ms con swap interval 1 y a cero con intervalo 0.
+    pub fn set_sleep_margin(&mut self, margin: Duration) {
+        self.sleep_margin = margin;
+    }
+
     #[allow(dead_code)]
     pub fn work(&self) -> Duration {
         self.work
@@ -92,12 +104,15 @@ impl Pacer {
     pub fn plan(&mut self, now: Instant) -> Option<Instant> {
         let Some(vblank) = self.vblank else {
             // Sin lock de vsync la cadencia la manda el sleep: despertar
-            // exactamente `period - work` después del último present.
-            // Restar además el margen de vsync comía ~1,5 ms por frame
-            // con swap no bloqueante (interval 0 en cores PAL), que es
-            // justo lo que se corrige aquí; con bloqueo, el propio swap
-            // absorbe el margen hasta la frontera del panel.
-            let delay = self.period.saturating_sub(self.work);
+            // `period - work - sleep_margin` después del último present.
+            // El margen (1,5 ms con swap bloqueante) hace aterrizar el
+            // present justo antes de la frontera del panel y absorbe
+            // picos de trabajo (frames hires); con interval 0 la sesión
+            // pone el margen a cero y el sleep cubre el periodo exacto.
+            let delay = self
+                .period
+                .saturating_sub(self.work)
+                .saturating_sub(self.sleep_margin);
             return self.last_return.map(|last| last + delay);
         };
         let mut earliest = now + self.work;
@@ -227,6 +242,9 @@ mod tests {
         // el plan, se trabaja `work` y se presenta al instante.
         let work = Duration::from_millis(3);
         let mut pacer = Pacer::new(Duration::from_millis(20));
+        // Régimen interval 0 (PAL): sin margen de fase, el sleep cubre
+        // el periodo exacto menos el trabajo.
+        pacer.set_sleep_margin(Duration::ZERO);
         let base = Instant::now();
         let mut t = base;
         let mut last_present = base;
@@ -295,5 +313,54 @@ mod tests {
             avg >= Duration::from_micros(16_400) && avg <= Duration::from_micros(16_900),
             "NTSC cadence must lock to panel ~16.67ms, got {avg:?}"
         );
+    }
+    #[test]
+    fn ntsc_cadence_holds_vsync_grid_despite_hires_work_spikes() {
+        // Régimen bloqueante (interval 1, margen 1,5 ms por defecto):
+        // frames alternos de trabajo normal (3 ms) y pico hires (12 ms)
+        // deben seguir aterrizando en la frontera de 60 Hz sin perder
+        // el ritmo a 33 ms.
+        let grid = Duration::from_secs_f64(1.0 / 60.0);
+        let mut pacer = Pacer::new(Duration::from_secs_f64(1.0 / 60.09));
+        let base = Instant::now();
+        let mut t = base;
+        let mut last_present = base;
+        let mut presents = Vec::new();
+        for i in 0..300 {
+            if let Some(at) = pacer.plan(t) {
+                t = at;
+            }
+            let work = if i % 2 == 0 {
+                Duration::from_millis(3)
+            } else {
+                Duration::from_millis(12)
+            };
+            t += work;
+            let since = t.duration_since(base);
+            let n = since.as_nanos() / grid.as_nanos() + 1;
+            let done = base + Duration::from_nanos((n * grid.as_nanos()) as u64);
+            let seen = done.duration_since(last_present);
+            pacer.record(work, true, Some(seen), done);
+            t = done;
+            last_present = done;
+            presents.push(done);
+        }
+        let intervals: Vec<Duration> = presents
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect();
+        let avg = intervals[intervals.len() - 200..]
+            .iter()
+            .sum::<Duration>()
+            .div_f64(200.0);
+        assert!(
+            avg >= Duration::from_micros(16_400) && avg <= Duration::from_micros(16_900),
+            "NTSC cadence with hires spikes must stay ~16.67ms, got {avg:?}"
+        );
+        let slow = intervals[intervals.len() - 200..]
+            .iter()
+            .filter(|interval| **interval > Duration::from_millis(20))
+            .count();
+        assert_eq!(slow, 0, "no frame may slip to the next vsync boundary");
     }
 }
