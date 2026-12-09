@@ -979,7 +979,7 @@ pub fn run(
     ui.shaders = loaded.0.shaders;
     reload_shader_preset(&mut ui, &sdcard, system_path.as_deref());
     ui.options.loaded_from = loaded.1;
-    apply_frontend_live(&ui.frontend, gpu);
+    apply_frontend_live(&ui.frontend, gpu, &launch.system);
     apply_shader_live(&ui, gpu, true);
     // Sin segunda `apply_controller_devices`: la llamada útil es la de
     // tras `retro_load_game`; es idempotente (fija los mismos puertos
@@ -2314,7 +2314,7 @@ fn apply_shortcut(
             let next = (ui.frontend.raw(index) + 1) % FRONTEND_LABELS[index].len();
             ui.frontend.set(index, next);
             ui.options.dirty = true;
-            apply_frontend_live(&ui.frontend, gpu);
+            apply_frontend_live(&ui.frontend, gpu, system);
             ui.set_message(FRONTEND_LABELS[index][next], now);
         }
         ShortcutAction::ToggleFf => {
@@ -2362,12 +2362,12 @@ fn apply_shortcut(
 /// Aplica en tiempo real las opciones seguras de `Frontend`.
 /// El camino por defecto es el histórico: `Aspect` + `Sharp`, sin tocar
 /// `Pacer`, `audio.rs` ni el bucle de `retro_run`.
-fn apply_frontend_live(values: &FrontendValues, gpu: &mut Option<crate::gpu::Gpu>) {
+fn apply_frontend_live(values: &FrontendValues, gpu: &mut Option<crate::gpu::Gpu>, tag: &str) {
     if let Some(g) = gpu.as_mut() {
         g.set_frontend_options(
             values.screen_sharpness == 1,
             values.screen_scaling,
-            values.screen_effect,
+            values.effective_effect(tag),
         );
     }
     let mode = match values.cpu_speed {
@@ -2796,7 +2796,7 @@ fn handle_settings_action(
                             reload_shader_preset(ui, sdcard, system_path);
                             ui.options.loaded_from = ConfigSource::Defaults;
                             ui.options.dirty = false;
-                            apply_frontend_live(&ui.frontend, gpu);
+                            apply_frontend_live(&ui.frontend, gpu, &ctx.system);
                             apply_shader_live(ui, gpu, true);
                         }
                         removed
@@ -2827,7 +2827,7 @@ fn handle_settings_action(
                     .options
                     .step_value(delta, FRONTEND_LABELS[index].len(), current);
                 ui.frontend.set(index, next);
-                apply_frontend_live(&ui.frontend, gpu);
+                apply_frontend_live(&ui.frontend, gpu, &ctx.system);
             }
             Button::A | Button::Left | Button::Right
                 if ui.options.screen == OptionsScreen::Cheats =>

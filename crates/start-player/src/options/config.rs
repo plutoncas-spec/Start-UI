@@ -97,6 +97,22 @@ pub struct OptionsConfig {
 }
 
 impl OptionsConfig {
+    /// Defaults sembrados cuando no existe archivo para el `tag`: efecto
+    /// LCD de portátil en GB/GBC/GBA (`Grid` en GBA, `Simpletex` en
+    /// GB/GBC) y `None` en sistemas de sobremesa. Un archivo guardado por
+    /// el usuario siempre manda sobre esta siembra (ver `load`).
+    pub fn defaults_for(tag: &str) -> Self {
+        let mut config = Self::defaults();
+        config.frontend.screen_effect = if tag.eq_ignore_ascii_case("GBA") {
+            1 // Grid
+        } else if tag.eq_ignore_ascii_case("GB") || tag.eq_ignore_ascii_case("GBC") {
+            4 // Simpletex
+        } else {
+            0 // None
+        };
+        config
+    }
+
     pub fn defaults() -> Self {
         Self {
             frontend: FrontendValues::default(),
@@ -136,7 +152,7 @@ impl OptionsConfig {
         if let Some(config) = read_config(&console) {
             return (config, ConfigSource::Console);
         }
-        (Self::defaults(), ConfigSource::Defaults)
+        (Self::defaults_for(tag), ConfigSource::Defaults)
     }
 
     /// Guarda una copia con `.tmp` + `sync_all` + `rename`, dejando un `.bak`
@@ -250,6 +266,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn defaults_for_seeds_the_lcd_effect_per_system() {
+        assert_eq!(OptionsConfig::defaults_for("GBA").frontend.screen_effect, 1);
+        assert_eq!(OptionsConfig::defaults_for("GB").frontend.screen_effect, 4);
+        assert_eq!(OptionsConfig::defaults_for("GBC").frontend.screen_effect, 4);
+        assert_eq!(OptionsConfig::defaults_for("gba").frontend.screen_effect, 1);
+        assert_eq!(OptionsConfig::defaults_for("NES").frontend.screen_effect, 0);
+        assert_eq!(
+            OptionsConfig::defaults_for("SNES").frontend.screen_effect,
+            0
+        );
+        assert_eq!(OptionsConfig::defaults_for("PS").frontend.screen_effect, 0);
+        assert_eq!(OptionsConfig::defaults_for("MD").frontend.screen_effect, 0);
+        // `defaults()` genérico (fallback de deserialización) sigue en None.
+        assert_eq!(OptionsConfig::defaults().frontend.screen_effect, 0);
+    }
+
+    #[test]
+    fn load_without_files_uses_per_system_defaults_but_saved_file_wins() {
+        let root = tempfile::tempdir().unwrap();
+        let userdata = root.path();
+
+        let (loaded, source) = OptionsConfig::load(userdata, "GBC", "gambatte", "Tetris");
+        assert_eq!(source, ConfigSource::Defaults);
+        assert_eq!(loaded.frontend.screen_effect, 4);
+
+        // Una configuración guardada (aunque sea None) manda sobre la siembra.
+        let mut saved = OptionsConfig::defaults();
+        saved.frontend.screen_effect = 0;
+        saved
+            .save_atomic(&OptionsConfig::console_path(userdata, "GBC", "gambatte"))
+            .unwrap();
+        let (loaded, source) = OptionsConfig::load(userdata, "GBC", "gambatte", "Tetris");
+        assert_eq!(source, ConfigSource::Console);
+        assert_eq!(loaded.frontend.screen_effect, 0);
+    }
+
+    #[test]
     fn game_config_wins_over_console_and_defaults() {
         let root = tempfile::tempdir().unwrap();
         let userdata = root.path();
@@ -275,7 +328,7 @@ mod tests {
 
         let (loaded, source) = OptionsConfig::load(userdata, "GB", "gambatte", "Tetris");
         assert_eq!(source, ConfigSource::Defaults);
-        assert_eq!(loaded, OptionsConfig::defaults());
+        assert_eq!(loaded, OptionsConfig::defaults_for("GB"));
     }
 
     #[test]
@@ -479,7 +532,7 @@ mod tests {
 
         let (loaded, source) = OptionsConfig::load(userdata, "GB", "gambatte", "Other");
         assert_eq!(source, ConfigSource::Defaults);
-        assert_eq!(loaded, OptionsConfig::defaults());
+        assert_eq!(loaded, OptionsConfig::defaults_for("GB"));
     }
 
     #[test]
@@ -511,6 +564,6 @@ mod tests {
         assert!(userdata.join("settings.toml").is_file());
         let (loaded, source) = OptionsConfig::load(userdata, "GB", "gambatte", "Game");
         assert_eq!(source, ConfigSource::Defaults);
-        assert_eq!(loaded, OptionsConfig::defaults());
+        assert_eq!(loaded, OptionsConfig::defaults_for("GB"));
     }
 }

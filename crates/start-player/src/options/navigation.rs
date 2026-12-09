@@ -90,7 +90,15 @@ pub const FRONTEND_LABELS: FrontendLabels = [
     // (valores crudos).
     &["Original", "Aspect", "Cropped", "Fullscreen"],
     &["Sharp", "Smooth"],
-    &["None", "Line", "Grid"],
+    &[
+        "None",
+        "Grid",
+        "LCD3x",
+        "Dot",
+        "Simpletex",
+        "Shimmerless",
+        "LCD Grid",
+    ],
     &["Off", "2x", "3x", "4x", "6x", "8x"],
     &["Off", "On"],
     &["Auto", "Performance", "Power Save"],
@@ -299,7 +307,27 @@ impl Default for FrontendValues {
     }
 }
 
+/// Sistemas portátiles con efectos LCD de pantalla (`GB`/`GBC`/`GBA`).
+/// En el resto (`NES`, `SNES`, `PS`, `MD`, …) el efecto se fuerza a
+/// `None` al aplicar, para no proyectar una rejilla de portátil sobre
+/// una pantalla de sobremesa.
+pub fn is_portable_tag(tag: &str) -> bool {
+    ["GB", "GBC", "GBA"]
+        .iter()
+        .any(|portable| tag.eq_ignore_ascii_case(portable))
+}
+
 impl FrontendValues {
+    /// Modo de efecto realmente aplicado para `tag`: el guardado en
+    /// sistemas portátiles y `0` (`None`) en el resto.
+    pub fn effective_effect(&self, tag: &str) -> u8 {
+        if is_portable_tag(tag) {
+            self.screen_effect.min(6)
+        } else {
+            0
+        }
+    }
+
     pub fn label(&self, index: usize) -> &'static str {
         let values = [
             self.screen_scaling as usize,
@@ -570,11 +598,60 @@ cpu_speed=1
         let mut values = FrontendValues::default();
         let next = state.step_value(1, FRONTEND_LABELS[2].len(), values.raw(2));
         values.set(2, next);
-        assert_eq!(values.label(2), "Line");
+        assert_eq!(values.label(2), "Grid");
         let next = state.step_value(-1, FRONTEND_LABELS[2].len(), values.raw(2));
         values.set(2, next);
         assert_eq!(values.label(2), "None");
         assert!(state.dirty);
+    }
+
+    #[test]
+    fn screen_effect_labels_cover_the_seven_lcd_modes() {
+        assert_eq!(
+            FRONTEND_LABELS[2],
+            [
+                "None",
+                "Grid",
+                "LCD3x",
+                "Dot",
+                "Simpletex",
+                "Shimmerless",
+                "LCD Grid"
+            ]
+        );
+        let mut values = FrontendValues::default();
+        for (index, label) in FRONTEND_LABELS[2].iter().enumerate() {
+            values.set(2, index);
+            assert_eq!(values.label(2), *label);
+            assert_eq!(values.raw(2), index);
+        }
+        // Un valor crudo fuera de rango se ancle al último modo, no a 0.
+        values.screen_effect = 99;
+        assert_eq!(values.raw(2), 99);
+        assert_eq!(values.effective_effect("GBA"), 6);
+    }
+
+    #[test]
+    fn screen_effect_is_forced_off_outside_portable_systems() {
+        assert!(is_portable_tag("GB"));
+        assert!(is_portable_tag("gbc"));
+        assert!(is_portable_tag("GBA"));
+        assert!(!is_portable_tag("NES"));
+        assert!(!is_portable_tag("SNES"));
+        assert!(!is_portable_tag("PS"));
+        assert!(!is_portable_tag("MD"));
+
+        let mut values = FrontendValues::default();
+        values.set(2, 6); // LCD Grid
+        assert_eq!(values.effective_effect("GB"), 6);
+        assert_eq!(values.effective_effect("GBC"), 6);
+        assert_eq!(values.effective_effect("GBA"), 6);
+        assert_eq!(values.effective_effect("NES"), 0);
+        assert_eq!(values.effective_effect("SNES"), 0);
+        assert_eq!(values.effective_effect("PS"), 0);
+        assert_eq!(values.effective_effect("MD"), 0);
+        // El valor guardado no se mutationa al forzar en sistemas ajenos.
+        assert_eq!(values.raw(2), 6);
     }
 
     #[test]
