@@ -566,6 +566,9 @@ pub const SPLASH_START_SPRITE_HEIGHT_PX: i32 = 32;
 pub const HEADER_START_SPRITE_WIDTH_PX: i32 = 122;
 /// Alto del sprite de cabecera (96/3 = 32; proporción 366:96 intacta).
 pub const HEADER_START_SPRITE_HEIGHT_PX: i32 = 32;
+/// Padding de la textura precompuesta de cabecera (sombra + contorno)
+/// alrededor de los 122x32 del glifo.
+pub const HEADER_START_SPRITE_PAD_PX: i32 = 3;
 /// Separación horizontal exacta entre `"PRESS"` y el sprite, y entre el
 /// sprite y `"TO PLAY"` (ancho de un espacio tipográfico de la fuente).
 pub const SPLASH_START_SPRITE_GAP_PX: i32 = 16;
@@ -878,15 +881,112 @@ fn splash_start_sprite() -> &'static CoverImage {
     })
 }
 
+/// Compone `rgb` con alfa `alpha` (0..=255) sobre el píxel `idx` de un
+/// lienzo RGBA (src-over estándar).
+fn composite_over(rgba: &mut [u8], idx: usize, rgb: (u8, u8, u8), alpha: u32) {
+    if alpha == 0 {
+        return;
+    }
+    // Src-over estándar: el RGB resultante se normaliza por el alfa de
+    // salida para que un píxel semitransparente sobre lienzo transparente
+    // conserve su color exacto (no pre-multiplicado).
+    let inv = 255 - alpha;
+    let dst_a = u32::from(rgba[idx + 3]);
+    let out_a = alpha + (dst_a * inv + 127) / 255;
+    if out_a == 0 {
+        return;
+    }
+    let src = [rgb.0, rgb.1, rgb.2];
+    for ch in 0..3 {
+        let dst = u32::from(rgba[idx + ch]);
+        let premult = u32::from(src[ch]) * alpha + (dst * dst_a * inv + 127) / 255;
+        rgba[idx + ch] = ((premult + out_a / 2) / out_a) as u8;
+    }
+    rgba[idx + 3] = out_a as u8;
+}
+
 /// Sprite `START` de la cabecera del Menú: el mismo `startw.png` a
-/// `122x32` (divisor entero /3, proporción intacta), tintado `#864DFF`.
+/// `122x32` (divisor entero /3, proporción intacta), tintado `#864DFF`,
+/// precompuesto una vez con padding de 3 px en este orden: sombra
+/// proyectada negra semitransparente desplazada (+2,+2), contorno
+/// exterior negro sólido de 1 px por dilatación de 8 vecinos, y el
+/// sprite principal encima — mismo acabado con relieve que los títulos
+/// de cabecera de texto. La textura mide 128x38; al dibujarla se compensa
+/// el padding (`x-3, y-3`) para que el glifo quede en su sitio.
 fn header_start_sprite() -> &'static CoverImage {
     static SPRITE: OnceLock<CoverImage> = OnceLock::new();
     SPRITE.get_or_init(|| {
-        tinted_startw_sprite(
+        let base = tinted_startw_sprite(
             HEADER_START_SPRITE_WIDTH_PX as u32,
             HEADER_START_SPRITE_HEIGHT_PX as u32,
-        )
+        );
+        if base.width == 0 || base.height == 0 {
+            return base;
+        }
+        let pad = HEADER_START_SPRITE_PAD_PX as usize;
+        let base_w = base.width as usize;
+        let base_h = base.height as usize;
+        let w = base_w + 2 * pad;
+        let h = base_h + 2 * pad;
+        let src_alpha = |x: i32, y: i32| -> u32 {
+            if x < 0 || y < 0 || x as usize >= base_w || y as usize >= base_h {
+                0
+            } else {
+                u32::from(base.rgba[(y as usize * base_w + x as usize) * 4 + 3])
+            }
+        };
+        let mut rgba = vec![0u8; w * h * 4];
+        // 1) Sombra proyectada: negro alfa 170 desplazado (+2, +2).
+        for y in 0..base_h {
+            for x in 0..base_w {
+                let a = src_alpha(x as i32, y as i32);
+                if a == 0 {
+                    continue;
+                }
+                let idx = ((pad + 2 + y) * w + (pad + 2 + x)) * 4;
+                composite_over(&mut rgba, idx, (0, 0, 0), a * 170 / 255);
+            }
+        }
+        // 2) Contorno exterior de 1 px: dilatación de 8 vecinos en
+        // rgba(10, 8, 18, 235) sobre el fondo de la silueta.
+        for y in 0..base_h {
+            for x in 0..base_w {
+                if src_alpha(x as i32, y as i32) > 0 {
+                    continue;
+                }
+                let dilated = (-1..=1).any(|dy| {
+                    (-1..=1).any(|dx| {
+                        !(dx == 0 && dy == 0) && src_alpha(x as i32 + dx, y as i32 + dy) > 0
+                    })
+                });
+                if dilated {
+                    let idx = ((pad + y) * w + (pad + x)) * 4;
+                    composite_over(&mut rgba, idx, (10, 8, 18), 235);
+                }
+            }
+        }
+        // 3) Sprite principal tintado encima, 100 % nítido.
+        for y in 0..base_h {
+            for x in 0..base_w {
+                let src = (y * base_w + x) * 4;
+                let a = u32::from(base.rgba[src + 3]);
+                if a == 0 {
+                    continue;
+                }
+                let idx = ((pad + y) * w + (pad + x)) * 4;
+                composite_over(
+                    &mut rgba,
+                    idx,
+                    (base.rgba[src], base.rgba[src + 1], base.rgba[src + 2]),
+                    a,
+                );
+            }
+        }
+        CoverImage {
+            width: w as u32,
+            height: h as u32,
+            rgba,
+        }
     })
 }
 
@@ -2574,7 +2674,7 @@ fn draw_header(
             // Cabecera del Menú: solo el sprite `startw.png` tintado
             // #864DFF a 122x32 en el lugar del título, sin texto duplicado.
             let sprite = header_start_sprite();
-            if cell_w < sprite.width as i32 {
+            if cell_w < HEADER_START_SPRITE_WIDTH_PX {
                 draw_text_with_drop_shadow_truncated(
                     fb,
                     text,
@@ -2586,7 +2686,13 @@ fn draw_header(
                     cell_w,
                 );
             } else if sprite.width > 0 {
-                fb.blit_rgba(x, y, sprite.width, sprite.height, &sprite.rgba);
+                fb.blit_rgba(
+                    x - HEADER_START_SPRITE_PAD_PX,
+                    y - HEADER_START_SPRITE_PAD_PX,
+                    sprite.width,
+                    sprite.height,
+                    &sprite.rgba,
+                );
             }
         } else {
             draw_text_with_drop_shadow_truncated(
@@ -7374,7 +7480,23 @@ mod tests {
         let sprite = header_start_sprite();
         assert_eq!(
             (sprite.width as i32, sprite.height as i32),
-            (HEADER_START_SPRITE_WIDTH_PX, HEADER_START_SPRITE_HEIGHT_PX)
+            (
+                HEADER_START_SPRITE_WIDTH_PX + 2 * HEADER_START_SPRITE_PAD_PX,
+                HEADER_START_SPRITE_HEIGHT_PX + 2 * HEADER_START_SPRITE_PAD_PX
+            ),
+            "textura precompuesta con padding de 3 px"
+        );
+        assert!(
+            sprite.rgba.chunks_exact(4).any(|p| p == [10, 8, 18, 235]),
+            "contorno exterior negro solido presente"
+        );
+        assert!(
+            sprite.rgba.chunks_exact(4).any(|p| p[0] == 0
+                && p[1] == 0
+                && p[2] == 0
+                && p[3] > 0
+                && p[3] < 255),
+            "sombra proyectada semitransparente presente"
         );
         assert_eq!(
             HEADER_START_SPRITE_WIDTH_PX * 96,
