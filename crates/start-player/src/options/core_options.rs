@@ -428,6 +428,15 @@ fn pcsx_video_hidden_key(key: &str) -> bool {
     PCSX_VIDEO_HIDDEN.contains(&key)
 }
 
+/// ¿Es una opción de pcsx_rearmed declarada bajo la categoría `Input`
+/// del core? Toda esa categoría se oculta (tipos de pad, negcon,
+/// ajustes de guncon, sensibilidad, vibración…); sin forzar valores.
+fn pcsx_input_category_option(option: &CoreOption) -> bool {
+    option.key.starts_with("pcsx_rearmed_")
+        && (option.category_key.eq_ignore_ascii_case("input")
+            || option.category_desc.eq_ignore_ascii_case("input"))
+}
+
 fn audio_hidden_key(key: &str) -> bool {
     AUDIO_HIDDEN_KEYS.contains(&key)
         || AUDIO_HIDDEN_PREFIXES
@@ -476,6 +485,7 @@ impl CoreOptionTable {
             if audio_hidden_key(&option.key)
                 || fceumm_hidden_extra_key(&option.key)
                 || fceumm_system_category_option(option)
+                || pcsx_input_category_option(option)
             {
                 option.hidden = true;
             }
@@ -704,6 +714,10 @@ impl CoreOptionTable {
                 .options
                 .iter()
                 .any(|option| option.key == key && fceumm_system_category_option(option))
+            || self
+                .options
+                .iter()
+                .any(|option| option.key == key && pcsx_input_category_option(option))
         {
             return self.options.iter().any(|option| option.key == key);
         }
@@ -2325,5 +2339,95 @@ mod tests {
         assert!(system.iter().any(|row| row.key == "pcsx_rearmed_psxclock"));
         let compat = visible_rows(table.options(), table.categories(), Some("compat_hack"));
         assert!(compat.iter().any(|row| row.key == "pcsx_rearmed_nostalls"));
+    }
+    #[test]
+    fn pcsx_input_category_is_fully_hidden_without_forcing() {
+        let opt = |key: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![
+            CoreCategory {
+                key: "input".into(),
+                desc: "Input".into(),
+            },
+            CoreCategory {
+                key: "system".into(),
+                desc: "System".into(),
+            },
+        ];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt(
+                    "pcsx_rearmed_pad1type",
+                    "input",
+                    &["standard", "analog"],
+                    "analog",
+                ),
+                opt(
+                    "pcsx_rearmed_pad2type",
+                    "Input",
+                    &["none", "standard"],
+                    "none",
+                ),
+                opt("pcsx_rearmed_negcon_deadzone", "input", &["0", "31"], "0"),
+                opt(
+                    "pcsx_rearmed_negcon_response",
+                    "input",
+                    &["quadratic", "cubic"],
+                    "quadratic",
+                ),
+                opt(
+                    "pcsx_rearmed_analog_axis_modifier",
+                    "input",
+                    &["square", "circle"],
+                    "square",
+                ),
+                opt("pcsx_rearmed_gunconadjustx", "input", &["0", "10"], "0"),
+                opt(
+                    "pcsx_rearmed_gunconadjustratioy",
+                    "input",
+                    &["1.0", "1.5"],
+                    "1.0",
+                ),
+                opt("pcsx_rearmed_vibration", "input", &["off", "on"], "on"),
+                opt("pcsx_rearmed_input_sensitivity", "input", &["1", "5"], "1"),
+                opt(
+                    "pcsx_rearmed_up_down_allowed",
+                    "input",
+                    &["off", "on"],
+                    "off",
+                ),
+                // Control: System sigue visible, sin tocar.
+                opt("pcsx_rearmed_psxclock", "system", &["100%"], "100%"),
+            ],
+            Some(categories),
+        );
+
+        // Sin forzar: los defaults declarados se conservan.
+        assert_eq!(table.get("pcsx_rearmed_pad1type"), Some("analog"));
+        assert_eq!(table.get("pcsx_rearmed_vibration"), Some("on"));
+        // Input no aparece en la raíz ni tiene filas visibles.
+        let root = visible_rows(table.options(), table.categories(), None);
+        assert!(!root.iter().any(|row| row.key == "input"));
+        assert!(root.iter().any(|row| row.key == "system"));
+        let input = visible_rows(table.options(), table.categories(), Some("input"));
+        assert!(input.is_empty());
+        // El callback del core no resucita ninguna opción de Input.
+        assert!(table.set_display("pcsx_rearmed_pad1type", true));
+        assert!(table.set_display("pcsx_rearmed_vibration", true));
+        let input = visible_rows(table.options(), table.categories(), Some("input"));
+        assert!(input.is_empty());
     }
 }
