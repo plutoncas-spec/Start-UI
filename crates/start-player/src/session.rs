@@ -2221,17 +2221,19 @@ pub fn run(
             let swap_took = t4.saturating_duration_since(swap_start);
             let frame_dt = t4.saturating_duration_since(last_present);
             last_present = t4;
-            // Work de pacing según régimen: con swap bloqueante
-            // (interval 1) manda el trabajo pre-present (`t3-t0`), sin
-            // la espera al vsync que contaminaba el delay; con
-            // interval 0 el present no bloquea y es trabajo puro
-            // (upload+draw), así que cuenta entero (`t4-t0`). El flag
-            // `blocked` sigue viniendo de `swap_took`.
-            let work = if swap_interval == 0 {
-                t4.saturating_duration_since(t0)
-            } else {
-                t3.saturating_duration_since(t0)
-            };
+            // Work de pacing por régimen:
+            // - NTSC (interval 1, bloqueante): ciclo completo (`t4-t0`,
+            //   con el bloqueo del swap incluido). El delay se satura
+            //   a ~0 y el margen de 1,5 ms hace aterrizar el present
+            //   antes de la frontera de vsync (16,67 ms exactos).
+            //   Excluir el present dejaba la llamada sobre la frontera:
+            //   cualquier pico la empujaba al siguiente vsync (dt
+            //   ~18,4 ms, underruns) — regresión ya medida en Top Gear 2.
+            // - PAL (interval 0): la cadencia la manda el emu_deadline
+            //   acumulativo; este `work` solo alimenta el aprendizaje
+            //   del periodo (dt_scale), y con interval 0 el ciclo
+            //   completo es trabajo puro (upload+draw sin espera).
+            let work = t4.saturating_duration_since(t0);
             let _missed = pacer.swapped(work, swap_took > Duration::from_millis(1));
             static mut N: u32 = 0;
             static mut RUN_US: u64 = 0;

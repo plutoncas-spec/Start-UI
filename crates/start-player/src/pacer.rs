@@ -478,4 +478,58 @@ mod tests {
         // Paso clampado a x1,005: quedan 20,1 ms exactos hasta el deadline.
         assert_eq!(deadline.sleep_duration(base), period.mul_f64(1.005));
     }
+    #[test]
+    fn ntsc_full_cycle_work_holds_16_67ms_cadence() {
+        // Régimen NTSC (Top Gear 2: run≈7,7ms + present≈3,7ms, periodo
+        // nominal 16,639ms): con el trabajo de ciclo completo
+        // (`complete - wake`, bloqueo incluido) y margen de 1,5 ms, el
+        // present aterriza siempre antes de la frontera de 16,67 ms y
+        // la cadencia se clava en el grid del panel, sin derivar a
+        // 18,4 ms ni perder vsync.
+        let grid = Duration::from_secs_f64(1.0 / 60.0);
+        let nominal = Duration::from_secs_f64(1.0 / 60.0988);
+        let mut pacer = Pacer::new(nominal);
+        let base = Instant::now();
+        let mut t = base;
+        let mut last_present = base;
+        let mut presents = Vec::new();
+        for _ in 0..300 {
+            if let Some(at) = pacer.plan(t) {
+                t = at;
+            }
+            let wake = t;
+            // retro_run + conversión + pump (run≈7,7ms medido en log).
+            t += Duration::from_micros(7_693);
+            // Upload+draw hasta la llamada al swap (present≈3,2ms).
+            t += Duration::from_micros(3_245);
+            // Swap bloqueante: completa en la siguiente frontera.
+            let since = t.duration_since(base);
+            let n = since.as_nanos() / grid.as_nanos() + 1;
+            let done = base + Duration::from_nanos((n * grid.as_nanos()) as u64);
+            let seen = done.duration_since(last_present);
+            let work = done.duration_since(wake);
+            pacer.record(work, true, Some(seen), done);
+            t = done;
+            last_present = done;
+            presents.push(done);
+        }
+        let intervals: Vec<Duration> = presents
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect();
+        let avg = intervals[intervals.len() - 200..]
+            .iter()
+            .sum::<Duration>()
+            .div_f64(200.0);
+        assert!(
+            avg >= Duration::from_micros(16_400) && avg <= Duration::from_micros(16_900),
+            "NTSC full-cycle cadence must stay ~16.67ms, got {avg:?} (period {:?})",
+            pacer.period()
+        );
+        let slow = intervals[intervals.len() - 200..]
+            .iter()
+            .filter(|interval| **interval > Duration::from_millis(20))
+            .count();
+        assert_eq!(slow, 0, "no frame may slip past the vsync boundary");
+    }
 }
