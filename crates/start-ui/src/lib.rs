@@ -4,6 +4,7 @@
 //! decoding and filesystem access happen once in `backdrop`, before drawing.
 
 pub mod backdrop;
+pub mod i18n;
 pub mod layout;
 pub mod osd;
 pub mod render;

@@ -71,6 +71,48 @@ pub const SYSTEMS: [SystemSpec; 7] = [
     },
 ];
 
+/// Carpetas base que se crean idempotentemente en la raíz de la SD al
+/// instalar y al arrancar (primer arranque en una tarjeta vacía): tags
+/// cortos de sistema bajo `Roms/` más `Bios`/`Saves`/`States`. No
+/// sustituyen a las carpetas largas NextUI de [`SYSTEMS`], que sigue
+/// usando el escáner; solo garantizan la estructura visible al usuario.
+pub const BASE_SD_FOLDERS: &[&str] = &[
+    "Roms/GB",
+    "Roms/GBC",
+    "Roms/GBA",
+    "Roms/NES",
+    "Roms/SNES",
+    "Roms/MD",
+    "Roms/PS",
+    "Roms/N64",
+    "Roms/ARCADE",
+    "Bios",
+    "Saves",
+    "States",
+];
+
+/// Crea [`BASE_SD_FOLDERS`] bajo `sdcard` sin sobrescribir nada existente
+/// (`create_dir_all` es idempotente). Si la raíz no existe (p. ej. una
+/// preview en un host sin SD montada) no hace nada. Intenta todas las
+/// carpetas y devuelve el primer error encontrado, si lo hubo.
+pub fn ensure_base_folders(sdcard: &std::path::Path) -> std::io::Result<()> {
+    if !sdcard.is_dir() {
+        return Ok(());
+    }
+    let mut first_error: Option<std::io::Error> = None;
+    for folder in BASE_SD_FOLDERS {
+        if let Err(error) = std::fs::create_dir_all(sdcard.join(folder)) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 /// Find a system by its ROM-folder tag, case-insensitively.
 pub fn by_tag(tag: &str) -> Option<&'static SystemSpec> {
     SYSTEMS
@@ -136,6 +178,27 @@ mod tests {
                 "snes9x_libretro.so",
             ]
         );
+    }
+
+    #[test]
+    fn ensure_base_folders_creates_every_base_dir_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sdcard = tmp.path().join("sdcard");
+        std::fs::create_dir_all(&sdcard).unwrap();
+        // Contenido previo: nunca se sobrescribe ni se borra nada.
+        let rom = sdcard.join("Roms/GB");
+        std::fs::create_dir_all(&rom).unwrap();
+        std::fs::write(rom.join("keep.gb"), b"ROM").unwrap();
+
+        ensure_base_folders(&sdcard).unwrap();
+        ensure_base_folders(&sdcard).unwrap();
+        for folder in BASE_SD_FOLDERS {
+            assert!(sdcard.join(folder).is_dir(), "{folder} creado");
+        }
+        assert_eq!(std::fs::read(rom.join("keep.gb")).unwrap(), b"ROM");
+
+        // Sin raíz montada (host sin SD) es un no-op sin error.
+        ensure_base_folders(&tmp.path().join("ausente")).unwrap();
     }
 
     #[test]

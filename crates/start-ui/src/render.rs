@@ -3821,6 +3821,138 @@ fn draw_hint_in_cell(
     );
 }
 
+/// Icono de mando del estado vacío: `gamepad_16px.png` ampliado 3x con
+/// nearest-neighbor (48x48), decodificado una sola vez.
+fn empty_state_gamepad_icon() -> &'static start_gfx::RgbaIcon {
+    static ICON: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let png = include_bytes!("../../../assets/pixel icons/gamepad_16px.png");
+        match image::load_from_memory(png) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let width = rgba.width().saturating_mul(3);
+                let height = rgba.height().saturating_mul(3);
+                let scaled = image::imageops::resize(
+                    &rgba,
+                    width,
+                    height,
+                    image::imageops::FilterType::Nearest,
+                );
+                let leaked: &'static mut [u8] = Box::leak(scaled.into_raw().into_boxed_slice());
+                start_gfx::RgbaIcon {
+                    rgba: leaked,
+                    width,
+                    height,
+                }
+            }
+            Err(_) => start_gfx::RgbaIcon {
+                rgba: &[0, 0, 0, 0],
+                width: 1,
+                height: 1,
+            },
+        }
+    })
+}
+
+/// Envuelve `msg` por palabras a `max_w` px en `style` (sin recortar con
+/// `...`: la instrucción del estado vacío debe leerse completa).
+fn wrap_empty_instruction(text: &TextRenderer, msg: &str, max_w: i32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in msg.split_whitespace() {
+        if text.measure(TextStyle::Body, word) > max_w {
+            // Palabra más larga que la línea: trocearla por caracteres.
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            let mut piece = String::new();
+            for ch in word.chars() {
+                let mut candidate = piece.clone();
+                candidate.push(ch);
+                if text.measure(TextStyle::Body, &candidate) > max_w && !piece.is_empty() {
+                    lines.push(std::mem::take(&mut piece));
+                }
+                piece.push(ch);
+            }
+            current = piece;
+            continue;
+        }
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if text.measure(TextStyle::Body, &candidate) <= max_w {
+            current = candidate;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current = word.to_string();
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Tarjeta central de estado vacío (sin juegos en la SD): mismo marco
+/// exterior traslúcido de vidrio que la portada y las tarjetas de juego
+/// (3 px, alfa 62), icono de mando, título localizado e instrucción para
+/// copiar ROMs y reiniciar. Devuelve el rectángulo dibujado.
+fn draw_empty_games_card(fb: &mut Framebuffer, text: &TextRenderer, layout: &Layout) -> Rect {
+    let texts = crate::i18n::empty_state_texts(crate::i18n::UiLang::current());
+    let icon = empty_state_gamepad_icon();
+    let card_w = 480.min((layout.width - 2 * theme::PAD).max(1));
+    let inner_w = (card_w - 48).max(1);
+    let lines = wrap_empty_instruction(text, texts.instruction, inner_w);
+    let icon_h = icon.height as i32;
+    let line_h = 20;
+    let card_h = 18
+        + icon_h
+        + 14
+        + text.line_height(TextStyle::Title)
+        + 12
+        + lines.len() as i32 * line_h
+        + 18;
+    let area_top = layout.header.bottom();
+    let area_h = (layout.footer.y - area_top).max(1);
+    let card = Rect::new(
+        (layout.width - card_w) / 2,
+        area_top + ((area_h - card_h) / 2).max(0),
+        card_w,
+        card_h,
+    );
+    draw_blurred_card_bg_with_ring(
+        fb,
+        card,
+        FROSTED_BLUR_RADIUS_REDUCED,
+        FROSTED_TINT_RGBA,
+        GAME_CARD_RING_WIDTH_PX,
+        GAME_CARD_RING_MAX_ALPHA,
+    );
+
+    let center_x = card.x + card.w / 2;
+    let icon_x = center_x - icon.width as i32 / 2;
+    let mut y = card.y + 18;
+    draw_icon_drop_shadow(fb, icon_x, y, icon, 0);
+    draw_rgba_icon(fb, icon_x, y, icon, theme::SELECTED);
+    y += icon_h + 14;
+    text.draw_centered(
+        fb,
+        TextStyle::Title,
+        center_x,
+        y,
+        texts.title,
+        theme::SELECTED,
+    );
+    y += text.line_height(TextStyle::Title) + 12;
+    for line in &lines {
+        text.draw_centered(fb, TextStyle::Body, center_x, y, line, theme::MUTED);
+        y += line_h;
+    }
+    card
+}
+
 /// Screen 1: every system in one full-width column, just its name.
 fn draw_systems_screen(
     fb: &mut Framebuffer,
@@ -3831,17 +3963,10 @@ fn draw_systems_screen(
     now: Instant,
 ) {
     // The header already shows both the view name and its item count.
-    if catalog.systems.is_empty() {
-        let center_x = layout.list.x + layout.list.w / 2;
-        let center_y = layout.list.y + layout.list.h / 2;
-        text.draw_centered(
-            fb,
-            TextStyle::Body,
-            center_x,
-            center_y - text.line_height(TextStyle::Body) / 2,
-            "NO GAMES FOUND",
-            theme::DIM,
-        );
+    // Primer arranque sin juegos en la SD (lista vacía o sistemas sin
+    // ROMs todavía): tarjeta guía central; Menu sigue abriendo normal.
+    if catalog.total_games() == 0 {
+        draw_empty_games_card(fb, text, layout);
         return;
     }
 
@@ -6791,34 +6916,16 @@ fn draw_all_games_screen(
     now: Instant,
 ) {
     draw_game_title_strip(fb, text, state, catalog, layout, now);
-    let list_y = game_list_content_top(layout, text);
     let total = catalog.all_games().len();
+    if total == 0 {
+        // Sin juegos en toda la SD: misma tarjeta guía que en Systems.
+        draw_empty_games_card(fb, text, layout);
+        return;
+    }
     let cover_rect =
         cover.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
     if let (Some(img), Some(r)) = (cover, cover_rect) {
         draw_cover_with_shadow(fb, img, r);
-    }
-
-    if total == 0 {
-        let center_x = layout.width / 2;
-        let center_y = list_y + (layout.list.bottom() - list_y) / 2;
-        text.draw_centered(
-            fb,
-            TextStyle::Body,
-            center_x,
-            center_y - 22,
-            "NO GAMES FOUND",
-            theme::MUTED,
-        );
-        text.draw_centered(
-            fb,
-            TextStyle::Small,
-            center_x,
-            center_y + 2,
-            "Copy ROMs into the Roms folder",
-            theme::DIM,
-        );
-        return;
     }
 
     if let Some((system, game)) = catalog.all_game(state.allgame_sel) {
@@ -7447,26 +7554,64 @@ mod tests {
     }
 
     #[test]
-    fn empty_catalog_draws_centered_no_games_found() {
+    fn empty_catalog_draws_glass_card_and_menu_still_opens() {
         let text = TextRenderer::embedded().unwrap();
-        let catalog = Catalog::default();
-        let state = AppState::new(start_core::PlatformSnapshot::mock());
         let layout = Layout::new(720, 480);
+
+        // La tarjeta (sin shell) queda centrada en pantalla y en el área
+        // entre cabecera y footer.
+        let mut card_fb = Framebuffer::new(720, 480);
+        card_fb.clear(Color::BLACK);
+        let card = draw_empty_games_card(&mut card_fb, &text, &layout);
+        assert!(
+            (card.x + card.w / 2 - layout.width / 2).abs() <= 1,
+            "{card:?}"
+        );
+        let area_center = (layout.header.bottom() + layout.footer.y) / 2;
+        assert!((card.y + card.h / 2 - area_center).abs() <= 1, "{card:?}");
+        assert_eq!(GAME_CARD_RING_WIDTH_PX, 3.0);
+        assert_eq!(
+            GAME_CARD_RING_MAX_ALPHA,
+            crate::backdrop::COVER_RING_MAX_ALPHA
+        );
+        let whites = card_fb
+            .pixels()
+            .iter()
+            .filter(|&&px| px == theme::SELECTED.0)
+            .count();
+        assert!(whites > 100, "icono + título en blanco: {whites}");
+
+        // systems = []: render completo sin panic y Menu abre normal.
+        let catalog = Catalog::default();
+        assert!(catalog.systems.is_empty());
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
+        let whites = (card.y..card.bottom())
+            .filter(|&y| {
+                (card.x..card.right())
+                    .any(|x| fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0)
+            })
+            .count();
+        assert!(whites > 10, "la pantalla completa muestra la tarjeta vacía");
 
-        let message = "NO GAMES FOUND";
-        let w = text.measure(TextStyle::Body, message);
-        let h = text.line_height(TextStyle::Body);
-        let x = (layout.width - w) / 2;
-        let y = layout.list.y + layout.list.h / 2 - h / 2;
-        let has_text = (y..y + h)
-            .any(|py| (x..x + w).any(|px| fb.pixels()[(py * 720 + px) as usize] != Color::BLACK.0));
+        // AllGames vacío: misma tarjeta, sin panic.
+        state.route = Route::AllGames;
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
         assert!(
-            has_text,
-            "the empty Systems screen must show a centered message"
+            fb.pixels().iter().any(|&px| px == theme::SELECTED.0),
+            "AllGames vacío también dibuja la tarjeta guía"
         );
+
+        state.route = Route::Systems;
+        assert_eq!(
+            state.handle(start_core::Action::Menu, &catalog, Instant::now()),
+            start_core::Effect::Route(Route::Menu)
+        );
+        assert_eq!(state.route, Route::Menu);
     }
 
     #[test]

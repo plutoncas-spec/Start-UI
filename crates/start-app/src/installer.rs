@@ -665,6 +665,11 @@ fn run_install_locked(
     progress: &mut dyn FnMut(&str, u8),
 ) -> InstallResult<()> {
     install_log(sdcard, &format!("install: start {}", zip_path.display()));
+    // Estructura base visible en una SD vacía (Roms/<tag>, Bios, Saves,
+    // States): idempotente y sin tocar contenido existente del usuario.
+    if let Err(error) = start_core::ensure_base_folders(sdcard) {
+        install_log(sdcard, &format!("install: carpetas base: {error}"));
+    }
     progress("Extracting files...", 0);
     let staging = sdcard.join(STAGING_DIR);
     let _ = fs::remove_dir_all(&staging);
@@ -850,6 +855,9 @@ mod tests {
                 b"USER",
                 "{rel} intacto"
             );
+        }
+        for folder in start_core::BASE_SD_FOLDERS {
+            assert!(sdcard.join(folder).is_dir(), "{folder} creado al instalar");
         }
         assert!(!zip_path.exists(), "zip borrado tras instalar");
         assert!(!sdcard.join(".system.new").exists(), "staging limpio");

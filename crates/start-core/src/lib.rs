@@ -47,8 +47,9 @@ pub use state::{
 };
 pub use status::{PlatformSnapshot, WifiRadioState};
 pub use systems::{
-    state_thumb_size, state_view_aspect, state_view_inner_width, STATE_VIEW_BORDER,
-    STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
+    ensure_base_folders, state_thumb_size, state_view_aspect, state_view_inner_width,
+    BASE_SD_FOLDERS, STATE_VIEW_BORDER, STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT,
+    STATE_VIEW_INNER_HEIGHT,
 };
 pub use timezone::{
     set_process_timezone, step_timezone, timezone_by_index, timezone_by_name, timezone_by_offset,

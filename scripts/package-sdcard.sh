@@ -14,6 +14,8 @@ MENU_FONT="$ROOT/assets/fonts/PressStart2P-Regular.ttf"
 # the NextUI build tree or in a previous package is deliberately discarded.
 ALLOWED_CORES="gambatte_libretro.so fceumm_libretro.so mgba_libretro.so pcsx_rearmed_libretro.so picodrive_libretro.so snes9x_libretro.so"
 SYSTEM_FOLDERS="Game Boy Advance (GBA)|Game Boy Color (GBC)|Game Boy (GB)|Nintendo (NES)|Super Nintendo (SNES)|Play Station (PS)|Sega Genesis (SG)"
+# Carpetas cortas por tag que se crean junto a las largas NextUI.
+BASE_SYSTEM_TAGS="GB GBC GBA NES SNES MD PS N64 ARCADE"
 
 for required in "$NEXTUI_SYSTEM/lib" \
     "$NEXTUI_SYSTEM/shaders" "$NEXTUI_RES" "$MENU_FONT"; do
@@ -192,6 +194,11 @@ for needed in $(cat "$NEEDED_LIST"); do
 done
 echo "==> readelf: $(wc -l < "$NEEDED_LIST" | tr -d ' ') dynamic dependencies resolved"
 
+# Create the short base ROM folders (Roms/<tag>) even when empty.
+for tag in $BASE_SYSTEM_TAGS; do
+    mkdir -p "$DIST/Roms/$tag"
+done
+
 # Create the seven supported ROM folders even when the package starts empty.
 old_ifs=$IFS
 IFS='|'
@@ -220,7 +227,7 @@ if [ ! -e "$COMPAT" ]; then
 fi
 mkdir -p "$COMPAT"
 
-mkdir -p "$SYS/userdata" "$SD/Bios" "$SD/Roms" "$SD/Saves" "$SD/logs"
+mkdir -p "$SYS/userdata" "$SD/Bios" "$SD/Roms" "$SD/Saves" "$SD/States" "$SD/logs"
 for system in \
     "Game Boy Advance (GBA)" \
     "Game Boy Color (GBC)" \
@@ -230,6 +237,9 @@ for system in \
     "Play Station (PS)" \
     "Sega Genesis (SG)"; do
     mkdir -p "$SD/Roms/$system"
+done
+for tag in GB GBC GBA NES SNES MD PS N64 ARCADE; do
+    mkdir -p "$SD/Roms/$tag"
 done
 
 export SYSTEM_PATH=$SYS

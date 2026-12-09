@@ -220,6 +220,11 @@ impl Session {
         mut hal: Box<dyn Hal>,
         backend: &'static str,
     ) -> Self {
+        // Primer arranque en una SD vacía: estructura base idempotente
+        // (Roms/<tag>, Bios, Saves, States). Sin raíz montada es no-op.
+        if let Err(error) = start_core::ensure_base_folders(&paths.sdcard) {
+            log::warn!("cannot create base SD folders: {error}");
+        }
         // Restore our own settings when present, otherwise migrate the H700
         // values once. With neither file, leave the hardware exactly as booted.
         let mut state = AppState::new(hal.snapshot());

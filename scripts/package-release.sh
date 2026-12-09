@@ -106,6 +106,8 @@ for folder in \
     "Roms/Game Boy Advance (GBA)" "Roms/Game Boy Color (GBC)" "Roms/Game Boy (GB)" \
     "Roms/Nintendo (NES)" "Roms/Super Nintendo (SNES)" "Roms/Play Station (PS)" \
     "Roms/Sega Genesis (SG)" \
+    "Roms/GB" "Roms/GBC" "Roms/GBA" "Roms/NES" "Roms/SNES" "Roms/MD" \
+    "Roms/PS" "Roms/N64" "Roms/ARCADE" \
     "Saves" "States" "Bios" "Cheats" "Wallpapers" "logs"; do
     mkdir -p "$REL/$folder"
 done
