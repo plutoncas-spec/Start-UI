@@ -258,6 +258,12 @@ pub fn run(
         }
     }
 
+    // Auto-resume directo: se resuelve tras la base de splash ya en
+    // pantalla (nada negro) y antes de crear/pintar la UI del launcher.
+    // Si hay marcador válido, el primer frame de la UI ni se presenta:
+    // el bucle consume el lanzamiento en su primera vuelta.
+    let mut pending_auto_resume = resolve_auto_resume(&config, &paths, &catalog);
+
     let session_started = Instant::now();
     let mut session = Session::new(
         config,
@@ -269,6 +275,11 @@ pub fn run(
     );
     let session_ms = session_started.elapsed().as_millis() as u64;
     session.apply_startup_screen();
+    // Primer arranque forzado (reloj sin configurar): manda la pantalla
+    // de fecha/hora; el marcador se conserva para el siguiente boot.
+    if !session.settings.clock_set && session.state.status.year < 2020 {
+        pending_auto_resume = None;
+    }
     {
         let (w, h) = if let Some(g) = gpu.as_ref() {
             (g.w, g.h)
@@ -284,7 +295,12 @@ pub fn run(
     // primer frame completo de sesión (con `PRESS START TO PLAY`) se
     // presenta enseguida, antes de sondear evdev, sin frame negro intermedio.
     let first = Instant::now();
-    let boot_settled_until = first + Duration::from_millis(1200);
+    // Con auto-resume directo no hay asentamiento de UI que repintar.
+    let boot_settled_until = if pending_auto_resume.is_some() {
+        first
+    } else {
+        first + Duration::from_millis(1200)
+    };
     session.draw(first);
     // La portada inicial ya viene resuelta síncronamente desde
     // `Session::new` (`CoverCache::prime_sync`), igual que el fondo: este
@@ -295,7 +311,11 @@ pub fn run(
     // cual, sin fade-in ni zoom, para empalmar 1:1 con el bootlogo del
     // hardware (mismo `render_splash_base` que exporta el BMP).
     let mut cover_arrived_during_zoom = false;
-    if session.state.route == Route::Splash {
+    if pending_auto_resume.is_some() {
+        // Arranque directo al juego: no se presenta ni splash completo
+        // ni el primer frame del launcher; la base ya pintada empalma
+        // con el fade de entrada de start-player.
+    } else if session.state.route == Route::Splash {
         if let Some(g) = gpu.as_mut() {
             g.present_framebuffer(
                 session.fb.pixels(),
@@ -375,9 +395,6 @@ pub fn run(
         log::warn!("no evdev gamepad found; only the launcher will be visible");
     }
 
-    // Auto-resume estilo slot.: si existe marcador, lanzar automáticamente tras mostrar UI.
-    let mut pending_auto_resume: Option<LaunchRequest> = resolve_auto_resume(&session);
-
     let mut samples = Vec::with_capacity(32);
     let mut next_status = first + Duration::from_secs(1);
     let mut next_input_rescan = first + Duration::from_secs(1);
@@ -392,6 +409,9 @@ pub fn run(
 
         let now = Instant::now();
         let input_outcome = if let Some(req) = pending_auto_resume.take() {
+            // Lanzamiento directo en curso: contar el intento antes de
+            // entrar (anti-bootloop; el player lo borra al presentar).
+            start_player::bump_auto_resume_attempts(&session.paths.sdcard);
             Outcome::Launch(Box::new(req))
         } else {
             session.handle_input(now)
@@ -599,20 +619,72 @@ pub fn run(
     Ok(())
 }
 
-fn resolve_auto_resume(session: &Session) -> Option<LaunchRequest> {
-    let sd = session.paths.sdcard.clone();
-    let (system_tag, rom_path) = start_player::read_auto_resume(&sd)?;
-    if !rom_path.is_file() {
-        start_player::clear_auto_resume(&sd);
+/// Resuelve el marcador de auto-resume a un lanzamiento directo. Opera
+/// antes de crear/pintar la UI del launcher: solo necesita config,
+/// rutas y catálogo. Marcador inválido (tag desconocido, ROM ausente o
+/// sin `resume.state` válido) o contador de intentos agotado ⇒ se
+/// limpia todo y `None` (arranque normal a la UI). El contador de
+/// intentos se incrementa al consumir el lanzamiento, no aquí.
+fn resolve_auto_resume(
+    config: &Config,
+    paths: &ResolvedPaths,
+    catalog: &Catalog,
+) -> Option<LaunchRequest> {
+    let sd = &paths.sdcard;
+    let (system_tag, rom_path) = start_player::read_auto_resume(sd)?;
+    let known_tag = start_core::systems::SYSTEMS
+        .iter()
+        .any(|spec| spec.tag.eq_ignore_ascii_case(&system_tag));
+    if !known_tag || !start_player::validate_auto_resume(sd, &system_tag, &rom_path) {
+        start_player::clear_auto_resume(sd);
+        start_player::clear_auto_resume_attempts(sd);
         return None;
     }
-    let system = session
-        .catalog
+    if start_player::read_auto_resume_attempts(sd) >= start_player::AUTO_RESUME_MAX_ATTEMPTS {
+        start_player::clear_auto_resume(sd);
+        start_player::clear_auto_resume_attempts(sd);
+        return None;
+    }
+    // Plan desde el catálogo si la ROM sigue escaneada; si no, plan
+    // sintético desde el marcador (tag conocido + ROM presente).
+    let catalog_hit = catalog
         .systems
         .iter()
-        .find(|s| s.tag.eq_ignore_ascii_case(&system_tag))?;
-    let game = system.games.iter().find(|g| g.path == rom_path)?;
-    let plan = start_launcher::resolve(&session.config, &session.paths, system, game).ok()?;
+        .find(|s| s.tag.eq_ignore_ascii_case(&system_tag))
+        .and_then(|system| {
+            system
+                .games
+                .iter()
+                .find(|game| game.path == rom_path)
+                .map(|game| (system, game))
+        });
+    let (plan, game_name, tag) = match catalog_hit {
+        Some((system, game)) => {
+            let plan = start_launcher::resolve(config, paths, system, game).ok()?;
+            (plan, game.name.clone(), system.tag.clone())
+        }
+        None => {
+            let name = rom_path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "game".to_string());
+            let system = start_core::System {
+                name: system_tag.clone(),
+                tag: system_tag.clone(),
+                dir: rom_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| sd.clone()),
+                games: Vec::new(),
+            };
+            let game = start_core::Game {
+                name,
+                path: rom_path.clone(),
+            };
+            let plan = start_launcher::resolve(config, paths, &system, &game).ok()?;
+            (plan, game.name.clone(), system_tag.clone())
+        }
+    };
     let core_name = match &plan {
         start_launcher::LaunchPlan::Player { core, .. } => {
             start_core::clean_core_name(&core.to_string_lossy())
@@ -629,9 +701,9 @@ fn resolve_auto_resume(session: &Session) -> Option<LaunchRequest> {
         plan,
         env: Vec::new(),
         log: None,
-        game: game.name.clone(),
-        system: system.tag.clone(),
-        rom_path: game.path.clone(),
+        game: game_name,
+        system: tag,
+        rom_path,
         core_name,
     })
 }
@@ -764,6 +836,113 @@ pub fn run_install_device(zip: &Path) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn auto_resume_fixture(root: &Path) -> (Config, ResolvedPaths, Catalog, PathBuf) {
+        let rom = root.join("Roms/Game (GBA)/game.gba");
+        fs::create_dir_all(rom.parent().unwrap()).unwrap();
+        let paths = ResolvedPaths {
+            sdcard: root.to_path_buf(),
+            roms: root.join("Roms"),
+            emus: root.join("Emus"),
+            cores: root.join(".system/h700/cores"),
+            bios: root.join("Bios"),
+            saves: root.join("Saves"),
+            cheats: root.join("Cheats"),
+            system: root.join(".system/h700"),
+            userdata: root.join(".userdata"),
+            shared_userdata: root.join(".userdata"),
+            logs: root.join(".logs"),
+            platform: "h700".into(),
+            device: "rg34xx".into(),
+        };
+        let mut catalog = Catalog::default();
+        catalog.systems = vec![start_core::System {
+            name: "Game Boy Advance".into(),
+            tag: "GBA".into(),
+            dir: rom.parent().unwrap().to_path_buf(),
+            games: vec![start_core::Game {
+                name: "game".into(),
+                path: rom.clone(),
+            }],
+        }];
+        (Config::default(), paths, catalog, rom)
+    }
+
+    fn write_resume_state(root: &Path, rom: &Path) {
+        let state = start_player::Store::resume_state_path(root, "GBA", rom);
+        fs::create_dir_all(state.parent().unwrap()).unwrap();
+        fs::write(&state, b"state").unwrap();
+    }
+
+    #[test]
+    fn auto_resume_valid_marker_resolves_to_a_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (config, paths, catalog, rom) = auto_resume_fixture(root);
+        fs::write(&rom, b"rom").unwrap();
+        write_resume_state(root, &rom);
+        start_player::write_auto_resume(root, "GBA", &rom);
+
+        let request = resolve_auto_resume(&config, &paths, &catalog)
+            .expect("marcador válido debe resolver a lanzamiento");
+        assert_eq!(request.system, "GBA");
+        assert_eq!(request.rom_path, rom);
+        // Resolver no incrementa el contador: se incrementa al consumir.
+        assert_eq!(start_player::read_auto_resume_attempts(root), 0);
+    }
+
+    #[test]
+    fn auto_resume_missing_rom_clears_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (config, paths, catalog, rom) = auto_resume_fixture(root);
+        // La ROM no se crea en disco.
+        start_player::write_auto_resume(root, "GBA", &rom);
+
+        assert!(resolve_auto_resume(&config, &paths, &catalog).is_none());
+        assert!(!root.join(".system/h700/auto_resume.txt").exists());
+    }
+
+    #[test]
+    fn auto_resume_without_state_clears_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (config, paths, catalog, rom) = auto_resume_fixture(root);
+        fs::write(&rom, b"rom").unwrap();
+        // Sin resume.state en disco.
+        start_player::write_auto_resume(root, "GBA", &rom);
+
+        assert!(resolve_auto_resume(&config, &paths, &catalog).is_none());
+        assert!(!root.join(".system/h700/auto_resume.txt").exists());
+    }
+
+    #[test]
+    fn auto_resume_attempts_guard_clears_marker_and_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (config, paths, catalog, rom) = auto_resume_fixture(root);
+        fs::write(&rom, b"rom").unwrap();
+        write_resume_state(root, &rom);
+        start_player::write_auto_resume(root, "GBA", &rom);
+        start_player::bump_auto_resume_attempts(root);
+        start_player::bump_auto_resume_attempts(root);
+
+        assert!(resolve_auto_resume(&config, &paths, &catalog).is_none());
+        assert!(!root.join(".system/h700/auto_resume.txt").exists());
+        assert!(!root.join(".system/h700/auto_resume.attempts").exists());
+    }
+
+    #[test]
+    fn auto_resume_unknown_tag_clears_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (config, paths, catalog, rom) = auto_resume_fixture(root);
+        fs::write(&rom, b"rom").unwrap();
+        start_player::write_auto_resume(root, "XXX", &rom);
+
+        assert!(resolve_auto_resume(&config, &paths, &catalog).is_none());
+        assert!(!root.join(".system/h700/auto_resume.txt").exists());
+    }
 
     #[test]
     fn boot_zoom_steps_match_player_transition_rhythm() {

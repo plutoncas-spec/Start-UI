@@ -59,4 +59,7 @@ pub fn clear_resume(system: &str, rom: &std::path::Path) -> std::io::Result<()> 
 pub use start_ui::{render_in_game, render_overlays, InGameMenu, IN_GAME_ITEMS};
 pub use video::{blit_nearest, fit_rect, thumbnail_rgb, OUT_H, OUT_W};
 
-pub use session::{clear_auto_resume, read_auto_resume, write_auto_resume};
+pub use session::{
+    bump_auto_resume_attempts, clear_auto_resume, clear_auto_resume_attempts, read_auto_resume,
+    read_auto_resume_attempts, validate_auto_resume, write_auto_resume, AUTO_RESUME_MAX_ATTEMPTS,
+};

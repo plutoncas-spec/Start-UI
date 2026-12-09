@@ -49,7 +49,7 @@ fn is_ro_fs(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(30))
 }
 
-fn sync_dir(dir: &Path) {
+pub(crate) fn sync_dir(dir: &Path) {
     match File::open(dir).and_then(|d| d.sync_all()) {
         Ok(()) => {}
         Err(error) => eprintln!(

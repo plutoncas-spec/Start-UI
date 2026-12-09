@@ -45,7 +45,72 @@ pub fn write_auto_resume(sdcard: &std::path::Path, system: &str, rom: &std::path
 
 pub fn clear_auto_resume(sdcard: &std::path::Path) {
     let path = auto_resume_path(sdcard);
-    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(&path);
+    // Sincronizar el directorio: sin esto, un corte de energía inmediato
+    // puede resucitar un marcador ya borrado (Quit) en el siguiente boot.
+    if let Some(parent) = path.parent() {
+        crate::persist::sync_dir(parent);
+    }
+}
+
+/// Intentos de auto-resume directos sin éxito: a partir de este número el
+/// arranque limpia el marcador y cae a la UI (protección anti-bootloop
+/// ante un savestate o core que crashea de forma determinista).
+pub const AUTO_RESUME_MAX_ATTEMPTS: u32 = 2;
+
+fn auto_resume_attempts_path(sdcard: &std::path::Path) -> PathBuf {
+    sdcard.join(".system/h700/auto_resume.attempts")
+}
+
+pub fn read_auto_resume_attempts(sdcard: &std::path::Path) -> u32 {
+    std::fs::read_to_string(auto_resume_attempts_path(sdcard))
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Incrementa atómicamente el contador de intentos y devuelve el nuevo valor.
+pub fn bump_auto_resume_attempts(sdcard: &std::path::Path) -> u32 {
+    let next = read_auto_resume_attempts(sdcard) + 1;
+    if let Err(error) = crate::persist::atomic_write(
+        &auto_resume_attempts_path(sdcard),
+        format!("{next}\n").as_bytes(),
+    ) {
+        eprintln!("start-player: auto_resume attempts write failed: {error}");
+    }
+    next
+}
+
+pub fn clear_auto_resume_attempts(sdcard: &std::path::Path) {
+    let path = auto_resume_attempts_path(sdcard);
+    let _ = std::fs::remove_file(&path);
+    if let Some(parent) = path.parent() {
+        crate::persist::sync_dir(parent);
+    }
+}
+
+/// ¿Existe una reanudación válida para este sistema/ROM? ROM presente en
+/// disco y `resume.state` (slot 0) válido (>0 bytes).
+pub fn validate_auto_resume(sdcard: &std::path::Path, system: &str, rom: &Path) -> bool {
+    rom.is_file() && Store::has_resume(sdcard, system, rom)
+}
+
+/// Qué hacer con el marcador al salir del juego. La salida voluntaria
+/// (Quit / Save & Quit) siempre limpia, aunque el guardado del nuevo
+/// estado haya fallado: si no, el juego resucitaría solo al encender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitMarkerAction {
+    Clear,
+    Write,
+    Keep,
+}
+
+fn exit_marker_action(voluntary_quit: bool, saved_ok: bool) -> ExitMarkerAction {
+    match (voluntary_quit, saved_ok) {
+        (true, _) => ExitMarkerAction::Clear,
+        (false, true) => ExitMarkerAction::Write,
+        (false, false) => ExitMarkerAction::Keep,
+    }
 }
 
 pub fn read_auto_resume(sdcard: &std::path::Path) -> Option<(String, PathBuf)> {
@@ -1087,6 +1152,10 @@ pub fn run(
     let _ = core.start_audio();
     let t_audio = t_audio_start.elapsed();
     write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
+    // La entrada superó la carga y presentó frames reales: el contador
+    // anti-bootloop ya no hace falta (un crash posterior reescribe el
+    // marcador arriba y el próximo arranque directo parte de cero).
+    clear_auto_resume_attempts(&sdcard_root);
     eprintln!(
         "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
         t_core.as_millis(),
@@ -2146,15 +2215,17 @@ pub fn run(
         eprintln!("start-player: resume already saved by Save & Quit; skipping second save");
         true
     };
-    if saved_ok {
-        if voluntary_quit {
-            // Sólo se descarta el marcador cuando el guardado fue bueno.
+    match exit_marker_action(voluntary_quit, saved_ok) {
+        // Salida voluntaria: siempre se limpia, aunque el guardado haya
+        // fallado (el estado anterior válido se conserva por atomicidad).
+        ExitMarkerAction::Clear => {
             clear_auto_resume(&sdcard_root);
-        } else {
-            // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
-            // (`write_auto_resume` ya sincroniza el propio archivo; sin sync global.)
-            write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
+            clear_auto_resume_attempts(&sdcard_root);
         }
+        // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
+        // (`write_auto_resume` ya sincroniza el propio archivo; sin sync global.)
+        ExitMarkerAction::Write => write_auto_resume(&sdcard_root, &system_tag, &launch.rom),
+        ExitMarkerAction::Keep => {}
     }
 
     if let Some(g) = gpu.as_mut() {
@@ -2600,6 +2671,10 @@ fn handle_menu_action(
                         );
                     }
                     let _ = std::fs::remove_file(store.sram_path());
+                    // Reiniciar es empezar de cero también tras un
+                    // apagado posterior: sin marcador ni intentos.
+                    clear_auto_resume(sdcard);
+                    clear_auto_resume_attempts(sdcard);
                     ui.menu = false;
                     ui.set_message("Reiniciado", now);
                 }
@@ -3601,6 +3676,52 @@ mod tests {
         let (labels, values) = cheats_rows(&file);
         assert_eq!(labels, vec!["Infinite lives".to_owned()]);
         assert_eq!(values, vec![VALUE_ON.to_owned()]);
+    }
+
+    #[test]
+    fn exit_marker_clears_on_voluntary_quit_even_when_save_fails() {
+        assert_eq!(exit_marker_action(true, true), ExitMarkerAction::Clear);
+        assert_eq!(exit_marker_action(true, false), ExitMarkerAction::Clear);
+        assert_eq!(exit_marker_action(false, true), ExitMarkerAction::Write);
+        assert_eq!(exit_marker_action(false, false), ExitMarkerAction::Keep);
+    }
+
+    #[test]
+    fn auto_resume_attempts_roundtrip_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(read_auto_resume_attempts(root), 0);
+        assert_eq!(bump_auto_resume_attempts(root), 1);
+        assert_eq!(bump_auto_resume_attempts(root), 2);
+        assert_eq!(read_auto_resume_attempts(root), AUTO_RESUME_MAX_ATTEMPTS);
+        clear_auto_resume_attempts(root);
+        assert_eq!(read_auto_resume_attempts(root), 0);
+        assert!(!auto_resume_attempts_path(root).exists());
+    }
+
+    #[test]
+    fn validate_auto_resume_requires_rom_and_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rom = root.join("Game.gba");
+        // Sin ROM ni estado: inválido.
+        assert!(!validate_auto_resume(root, "GBA", &rom));
+        // ROM presente pero sin resume.state: inválido.
+        std::fs::write(&rom, b"rom").unwrap();
+        assert!(!validate_auto_resume(root, "GBA", &rom));
+        // Estado presente pero vacío (0 bytes): inválido.
+        let state = Store::resume_state_path(root, "GBA", &rom);
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"").unwrap();
+        assert!(!validate_auto_resume(root, "GBA", &rom));
+        // Estado con contenido: válido.
+        std::fs::write(&state, b"state").unwrap();
+        assert!(validate_auto_resume(root, "GBA", &rom));
+        // clear_auto_resume borra el marcador de disco.
+        write_auto_resume(root, "GBA", &rom);
+        assert!(auto_resume_path(root).is_file());
+        clear_auto_resume(root);
+        assert!(!auto_resume_path(root).exists());
     }
 
     #[test]
