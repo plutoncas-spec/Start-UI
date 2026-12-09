@@ -4398,7 +4398,7 @@ const FROSTED_BLUR_RADIUS_REDUCED: i32 = 5;
 /// el anterior 128: el fondo atraviesa claramente el cristal) + velo claro 38.
 const FROSTED_TINT_RGBA: [u8; 4] = [0, 0, 0, 98];
 const FROSTED_LIGHT_TINT_RGBA: [u8; 4] = [255, 255, 255, 38];
-pub const CARD_CORNER_RADIUS_PX: f32 = 14.0;
+const CARD_CORNER_RADIUS_PX: f32 = 14.0;
 
 #[derive(Clone, PartialEq, Eq)]
 struct FrostedCacheKey {
@@ -4449,7 +4449,7 @@ fn rounded_rect_sdf(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
 }
 
 /// Cobertura anti-aliasing `0..1` del rectángulo redondeado para un píxel.
-pub fn rounded_rect_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
+fn rounded_rect_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
     (0.5 - rounded_rect_sdf(x, y, rect, radius)).clamp(0.0, 1.0)
 }
 
@@ -4457,7 +4457,7 @@ pub fn rounded_rect_coverage(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
 /// el perfil que pinta `draw_card_crystalline_ring` (`expanded-inside`
 /// por `ring_max_alpha/255`), reutilizable para componer el alfa del
 /// vidrio del OSD in-game sin duplicar la fórmula.
-pub fn crystalline_ring_alpha(
+fn crystalline_ring_alpha(
     x: i32,
     y: i32,
     rect: Rect,
@@ -4469,25 +4469,6 @@ pub fn crystalline_ring_alpha(
     let inside = (0.5 - sdf).clamp(0.0, 1.0);
     let expanded = (0.5 - (sdf - ring_width_px)).clamp(0.0, 1.0);
     (expanded - inside).max(0.0) * (ring_max_alpha as f32 / 255.0)
-}
-
-/// Alfa normalizado `0..1` de la sombra difuminada de tarjeta en un
-/// píxel (misma textura cacheada que dibuja `draw_card_drop_shadow`):
-/// permite reconstruir el alfa exterior exacto fuera de la píldora.
-pub fn card_shadow_alpha_at(x: i32, y: i32, rect: Rect, radius: f32) -> f32 {
-    let margin = CARD_SHADOW_MARGIN_PX;
-    CARD_SHADOW_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let idx = card_shadow_cache_index(&mut cache, rect.w, rect.h, radius);
-        let texture = &cache[idx].3;
-        let lx = x - (rect.x - margin);
-        let ly = y - (rect.y - margin + DROP_SHADOW_OFFSET_Y);
-        if lx < 0 || ly < 0 || lx >= texture.width as i32 || ly >= texture.height as i32 {
-            return 0.0;
-        }
-        let pos = (ly as usize * texture.width as usize + lx as usize) * 4 + 3;
-        texture.rgba.get(pos).copied().unwrap_or(0) as f32 / 255.0
-    })
 }
 
 /// Margen de la sombra de tarjeta: blur 6 + desplazamiento `y+2` al dibujar.
@@ -4503,8 +4484,7 @@ thread_local! {
 type CardShadowCache = Vec<(i32, i32, u32, crate::backdrop::CoverImage)>;
 
 /// Índice MRU de la textura de sombra `(w, h, radius)` en la caché,
-/// creándola (silueta SDF difuminada) si falta. Compartido por el
-/// dibujo de la sombra y por `card_shadow_alpha_at`.
+/// creándola (silueta SDF difuminada) si falta.
 fn card_shadow_cache_index(
     cache: &mut CardShadowCache,
     rect_w: i32,
@@ -4563,8 +4543,8 @@ pub(crate) fn draw_card_drop_shadow(canvas: &mut Framebuffer, rect: Rect, radius
 /// la máscara de la portada dilatada 3 px), blanco translúcido con
 /// alfa máxima `COVER_RING_MAX_ALPHA` (62). Solo para `TARJETA` y
 /// `CONTADOR`; el resto de tarjetas conserva el anillo 2 px / 72.
-pub const GAME_CARD_RING_WIDTH_PX: f32 = 3.0;
-pub const GAME_CARD_RING_MAX_ALPHA: u16 = crate::backdrop::COVER_RING_MAX_ALPHA;
+const GAME_CARD_RING_WIDTH_PX: f32 = 3.0;
+const GAME_CARD_RING_MAX_ALPHA: u16 = crate::backdrop::COVER_RING_MAX_ALPHA;
 const CARD_RING_CACHE_CAPACITY: usize = 8;
 
 type CardRingCacheEntry = (i32, i32, u32, u32, u16, crate::backdrop::CoverImage);

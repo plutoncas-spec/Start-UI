@@ -1691,7 +1691,7 @@ fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
 /// - `3` Fullscreen: ocupa todo el panel estirado.
 ///
 /// No se toca `glFinish`/swap.
-pub(crate) fn frontend_rect(
+fn frontend_rect(
     scaling: u8,
     aspect: f32,
     sw: u32,

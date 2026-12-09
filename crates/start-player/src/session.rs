@@ -1083,6 +1083,9 @@ pub fn run(
     let mut ff = FfState::new(ui.frontend.max_ff_speed, ui.shortcuts.ff_audio);
     let mut rewind = RewindState::new(ui.frontend.rewind == 1);
     let mut last_frame = Instant::now();
+    // Cache de `osd_overlay` por (kind, value): la píldora es estática
+    // (oscurecimiento tenue horneado), coste cero por frame visible.
+    let mut osd_overlay_cache: Option<((OsdKind, u8), OsdOverlayOwned)> = None;
     #[allow(unused_assignments)]
     let mut fps = 0.0_f64;
     #[allow(unused_assignments)]
@@ -2035,32 +2038,25 @@ pub fn run(
                 g.set_color_temperature(ui.status.color_temperature);
                 g.set_saturation_contrast(ui.saturation, ui.contrast);
                 if let Some((kind, value)) = osd {
-                    // Vidrio esmerilado exacto de las tarjetas por
-                    // mini-crop CPU (solo mientras el OSD es visible);
-                    // la textura resultante se compone en GPU sobre el
-                    // pipeline habitual, sin cambiar el muestreo del juego.
-                    let dst = crate::gpu::frontend_rect(
-                        ui.frontend.screen_scaling,
-                        aspect,
-                        fw,
-                        fh,
-                        g.w,
-                        g.h,
-                    );
-                    let ov = build_osd_overlay_frosted(
-                        pixels,
-                        fw,
-                        fh,
-                        dst,
-                        &layout,
-                        kind,
-                        value,
-                        ui.status.color_temperature,
-                        ui.saturation,
-                        ui.contrast,
-                    );
-                    let ov_ref = ov.as_ref().map(|owned| owned.as_overlay());
-                    g.present_with_active_shader_and_osd(pixels, fw, fh, aspect, ov_ref.as_ref());
+                    // Misma ruta GPU con y sin OSD (sin escalado por CPU):
+                    // la píldora estática cacheada se compone en GPU sobre
+                    // el pipeline habitual; coste cero por frame visible.
+                    let key = (kind, value);
+                    let need = !matches!(&osd_overlay_cache, Some((k, _)) if *k == key);
+                    if need {
+                        osd_overlay_cache =
+                            crate::session::osd_overlay(kind, value, &layout).map(|ov| (key, ov));
+                    }
+                    match osd_overlay_cache.as_ref() {
+                        Some((_, ov)) => g.present_with_active_shader_and_osd(
+                            pixels,
+                            fw,
+                            fh,
+                            aspect,
+                            Some(&ov.as_overlay()),
+                        ),
+                        None => g.present_with_active_shader_and_osd(pixels, fw, fh, aspect, None),
+                    }
                 } else if ui.frontend.debug_hud == 1 {
                     // Debug HUD conectado (no se borra): FPS + frametime, sin OSD.
                     crate::video::blit_frontend(
@@ -3233,118 +3229,87 @@ impl OsdOverlayOwned {
     }
 }
 
-/// Textura del OSD con el vidrio esmerilado exacto de las tarjetas,
-/// construida por mini-crop: recorta el rectángulo de la píldora
-/// expandido (radio de blur 44 px + sombra) del frame del core,
-/// lo escala a píxeles de panel, aplica el mismo grado de color y
-/// ejecuta `draw_osd_at` (el mismo `draw_blurred_card_bg_with_ring`
-/// del launcher). El alfa se recompone de las mismas SDF: interior
-/// opaco, anillo `(expanded-inside)*62/255` y sombra difuminada.
-#[allow(clippy::too_many_arguments)]
-pub fn build_osd_overlay_frosted(
-    pixels: &[u32],
-    fw: u32,
-    fh: u32,
-    dst: (f32, f32, f32, f32),
-    layout: &Layout,
-    kind: OsdKind,
-    value: u8,
-    color_temperature: u8,
-    saturation: u8,
-    contrast: u8,
-) -> Option<OsdOverlayOwned> {
-    use start_gfx::Rect;
-    if fw == 0 || fh == 0 || pixels.len() < (fw * fh) as usize {
-        return None;
-    }
-    const MARGIN_PX: i32 = 36;
+pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverlayOwned> {
+    // El overlay incluye el anillo exterior traslúcido de la píldora
+    // (3 px, el mismo grosor que la portada y las tarjetas de juegos):
+    // sin este margen el anillo quedaría recortado en el overlay GPU.
+    const RING_MARGIN_PX: i32 = 3;
     let rect = start_ui::osd::osd_rect(layout);
-    let panel = Rect::new(0, 0, layout.width, layout.height);
-    let expanded = Rect::new(
-        rect.x - MARGIN_PX,
-        rect.y - MARGIN_PX,
-        rect.w + 2 * MARGIN_PX,
-        rect.h + 2 * MARGIN_PX,
-    )
-    .intersect(panel);
-    if expanded.w <= 0 || expanded.h <= 0 {
+    let x = (rect.x - RING_MARGIN_PX).clamp(0, layout.width);
+    let y = (rect.y - RING_MARGIN_PX).clamp(0, layout.height);
+    let right = (rect.right() + RING_MARGIN_PX).clamp(0, layout.width);
+    let bottom = (rect.bottom() + RING_MARGIN_PX).clamp(0, layout.height);
+    let (x, y, w, h) = (
+        x as u32,
+        y as u32,
+        (right - x).max(0) as u32,
+        (bottom - y).max(0) as u32,
+    );
+    if w == 0 || h == 0 {
         return None;
     }
-    let (dst_x, dst_y, dst_w, dst_h) = dst;
-    let mut mini = Framebuffer::new(expanded.w as u32, expanded.h as u32);
-    // Recorte NEAREST del frame del core al rect expandido (negro fuera
-    // del rect destino, como el letterbox real) + grado de color.
-    for my in 0..expanded.h {
-        for mx in 0..expanded.w {
-            let panel_x = expanded.x + mx;
-            let panel_y = expanded.y + my;
-            let inside = dst_w > 0.0
-                && dst_h > 0.0
-                && panel_x as f32 >= dst_x
-                && panel_x as f32 <= dst_x + dst_w
-                && panel_y as f32 >= dst_y
-                && panel_y as f32 <= dst_y + dst_h;
-            let color = if inside {
-                let tx = (((panel_x as f32 - dst_x) / dst_w) * fw as f32)
-                    .floor()
-                    .clamp(0.0, (fw - 1) as f32) as usize;
-                let ty = (((panel_y as f32 - dst_y) / dst_h) * fh as f32)
-                    .floor()
-                    .clamp(0.0, (fh - 1) as f32) as usize;
-                Color(pixels[ty * fw as usize + tx])
-            } else {
-                Color::BLACK
-            };
-            mini.pixels_mut()[(my * expanded.w + mx) as usize] = color.0;
-        }
-    }
-    mini.apply_color_grade(color_temperature, saturation, contrast);
-    let crop = mini.pixels().to_vec();
-    let local = Rect::new(rect.x - expanded.x, rect.y - expanded.y, rect.w, rect.h);
-    start_ui::osd::draw_osd_at(&mut mini, local, kind, value);
 
-    let radius = start_ui::render::CARD_CORNER_RADIUS_PX;
-    let ring_w = start_ui::render::GAME_CARD_RING_WIDTH_PX;
-    let ring_max = start_ui::render::GAME_CARD_RING_MAX_ALPHA;
-    let mut rgba = Vec::with_capacity((expanded.w * expanded.h) as usize * 4);
-    for my in 0..expanded.h {
-        for mx in 0..expanded.w {
-            let idx = (my * expanded.w + mx) as usize;
-            let fin = mini.pixels()[idx];
-            let cin = crop[idx];
-            let cov = start_ui::render::rounded_rect_coverage(mx, my, local, radius);
-            let ring =
-                start_ui::render::crystalline_ring_alpha(mx, my, local, radius, ring_w, ring_max);
-            let shadow = start_ui::render::card_shadow_alpha_at(mx, my, local, radius);
-            let alpha = 1.0 - (1.0 - cov) * (1.0 - ring) * (1.0 - shadow);
-            if alpha <= 0.001 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            let unmix = |f: u32, c: u32| -> u8 {
-                let v = (f as f32 - c as f32 * (1.0 - alpha)) / alpha;
-                v.round().clamp(0.0, 255.0) as u8
+    // Técnica de doble pase (negro/blanco) para extraer alpha del OSD.
+    // Los pases se dibujan a tamaño de panel completo (`draw_osd` usa
+    // coordenadas del layout) y solo se suben los píxeles del
+    // sub-rectángulo `osd_rect` ampliado con el margen del anillo;
+    // dibujar en un framebuffer recortado
+    // dejaba la píldora fuera del buffer y la extracción salía negra.
+    let count = (w * h) as usize;
+    let mut rgba = Vec::with_capacity(count * 4);
+    let mut fb_black = Framebuffer::new(layout.width as u32, layout.height as u32);
+    fb_black.clear(Color::BLACK);
+    start_ui::draw_osd(&mut fb_black, layout, kind, value);
+    let mut fb_white = Framebuffer::new(layout.width as u32, layout.height as u32);
+    fb_white.clear(Color(0xFFFFFF));
+    start_ui::draw_osd(&mut fb_white, layout, kind, value);
+    let black_full = fb_black.pixels();
+    let white_full = fb_white.pixels();
+    let stride = layout.width as usize;
+    for row in 0..h {
+        for col in 0..w {
+            let idx = ((y + row) as usize * stride) + (x + col) as usize;
+            let b = black_full[idx];
+            let wpx = white_full[idx];
+            // Extraer componentes RGB de 24-bit (0xRRGGBB)
+            let br = ((b >> 16) & 0xFF) as u16;
+            let bg = ((b >> 8) & 0xFF) as u16;
+            let bb = (b & 0xFF) as u16;
+            let wr = ((wpx >> 16) & 0xFF) as u16;
+            let wg = ((wpx >> 8) & 0xFF) as u16;
+            let wb = (wpx & 0xFF) as u16;
+            // blanco - negro por canal = 255 - A_real (el fondo blanco
+            // aporta 255*(1-A/255) y el color se cancela): el alpha real
+            // es 255 menos esa diferencia, no la diferencia misma.
+            let ar = wr.saturating_sub(br);
+            let ag = wg.saturating_sub(bg);
+            let ab = wb.saturating_sub(bb);
+            let diff = ar.max(ag).max(ab).min(255);
+            let alpha = (255 - diff) as u8;
+            // Si alpha == 0, color = 0. Si no, color = black * 255 / alpha
+            let r = if alpha == 0 {
+                0
+            } else {
+                (br as u32 * 255 / alpha as u32) as u8
             };
-            // Orden B,G,R,A: el shader base invierte R/B al muestrear.
-            rgba.push(unmix((fin & 0xFF) as u32, (cin & 0xFF) as u32));
-            rgba.push(unmix(
-                ((fin >> 8) & 0xFF) as u32,
-                ((cin >> 8) & 0xFF) as u32,
-            ));
-            rgba.push(unmix(
-                ((fin >> 16) & 0xFF) as u32,
-                ((cin >> 16) & 0xFF) as u32,
-            ));
-            rgba.push((alpha * 255.0).round() as u8);
+            let g = if alpha == 0 {
+                0
+            } else {
+                (bg as u32 * 255 / alpha as u32) as u8
+            };
+            let b = if alpha == 0 {
+                0
+            } else {
+                (bb as u32 * 255 / alpha as u32) as u8
+            };
+            // Almacenar en orden B,G,R,A porque el shader base invierte R/B
+            rgba.push(b);
+            rgba.push(g);
+            rgba.push(r);
+            rgba.push(alpha);
         }
     }
-    Some(OsdOverlayOwned {
-        x: expanded.x.max(0) as u32,
-        y: expanded.y.max(0) as u32,
-        w: expanded.w as u32,
-        h: expanded.h as u32,
-        rgba,
-    })
+    Some(OsdOverlayOwned { x, y, w, h, rgba })
 }
 
 #[cfg(test)]
@@ -3353,123 +3318,35 @@ mod tests {
     use start_core::hold_reached;
 
     #[test]
-    fn osd_overlay_frosted_matches_card_glass_on_solid_frame() {
+    fn osd_overlay_extracts_pill_with_real_alpha() {
         let layout = Layout::new(720, 480);
-        let rect = start_ui::osd::osd_rect(&layout);
-        // Frame sólido rojo a resolución del core; destino Aspect 3x.
-        let pixels = vec![0x00FF0000u32; 240 * 160];
-        let ov = build_osd_overlay_frosted(
-            &pixels,
-            240,
-            160,
-            (0.0, 0.0, 720.0, 480.0),
-            &layout,
-            OsdKind::Volume,
-            50,
-            50,
-            0,
-            0,
-        )
-        .expect("overlay");
-        // Orden B,G,R,A en la textura.
+        let ov = osd_overlay(OsdKind::Volume, 12, &layout).expect("overlay");
         let px = |x: u32, y: u32| {
             let i = ((y * ov.w + x) * 4) as usize;
             (ov.rgba[i], ov.rgba[i + 1], ov.rgba[i + 2], ov.rgba[i + 3])
         };
-        let lx = |panel_x: i32| (panel_x - ov.x as i32) as u32;
-        let ly = |panel_y: i32| (panel_y - ov.y as i32) as u32;
-        // Interior opaco con el tinte/velo exactos de las tarjetas sobre
-        // rojo sólido: blur=(255,0,0) -> (172,38,38) (canales B,G,R).
-        let inside = px(lx(rect.x + 70), ly(rect.y + 6));
-        assert_eq!(inside.3, 255, "pill interior must be opaque: {inside:?}");
-        assert!(
-            (172..=174).contains(&inside.2)
-                && (36..=40).contains(&inside.1)
-                && (36..=40).contains(&inside.0),
-            "frosted interior must match card tint+veil over red: {inside:?}"
-        );
-        // Centro (barra) sigue opaco y visible.
+        // Centro de la píldora: alpha real (>0) y color visible.
         let center = px(ov.w / 2, ov.h / 2);
-        assert_eq!(center.3, 255, "pill center must be opaque: {center:?}");
-        // Anillo (2 px sobre el borde superior): alfa mayor que la sola
-        // sombra 10 px más arriba; la sombra sola es negra (U~0).
-        let ring = px(lx(rect.x + rect.w / 2), ly(rect.y - 2));
-        let shadow = px(lx(rect.x + rect.w / 2), ly(rect.y - 4));
+        assert!(center.3 > 0, "pill center alpha must be real: {center:?}");
         assert!(
-            ring.3 > shadow.3,
-            "ring must add alpha over shadow: ring={ring:?} shadow={shadow:?}"
+            center.0 > 0 || center.1 > 0 || center.2 > 0,
+            "pill center must have visible color: {center:?}"
         );
+        // El anillo exterior traslúcido de la portada (3 px) entra en el
+        // overlay: la fila superior del margen es blanca translúcida.
+        let ring = px(ov.w / 2, 1);
         assert!(
-            shadow.3 > 0 && shadow.0 < 40 && shadow.1 < 40 && shadow.2 < 40,
-            "outer shadow must be soft black: {shadow:?}"
+            ring.3 > 0 && ring.0 > 100 && ring.1 > 100 && ring.2 > 100,
+            "cover ring must be present in the overlay: {ring:?}"
         );
-        // Esquinas exteriores del recorte: (semi)transparentes.
+        // Esquinas exteriores (fuera de la tarjeta redondeada): alpha < 255.
         for (cx, cy) in [(0, 0), (ov.w - 1, 0), (0, ov.h - 1), (ov.w - 1, ov.h - 1)] {
             assert!(
                 px(cx, cy).3 < 255,
-                "corner must be (semi)transparent: {:?}",
+                "corner ({cx},{cy}) must be (semi)transparent: {:?}",
                 px(cx, cy)
             );
         }
-    }
-
-    #[test]
-    fn osd_overlay_frosted_handles_letterbox_without_artifacts() {
-        let layout = Layout::new(720, 480);
-        let rect = start_ui::osd::osd_rect(&layout);
-        // GB con Original: destino centrado 480x432 en (120,24); la
-        // parte superior de la píldora cae sobre el letterbox negro.
-        let pixels = vec![0x0000FF00u32; 160 * 144];
-        let ov = build_osd_overlay_frosted(
-            &pixels,
-            160,
-            144,
-            (120.0, 24.0, 480.0, 432.0),
-            &layout,
-            OsdKind::Brightness,
-            50,
-            50,
-            0,
-            0,
-        )
-        .expect("overlay");
-        let center_x = (rect.x + rect.w / 2 - ov.x as i32) as u32;
-        let center_y = (rect.y + rect.h / 2 - ov.y as i32) as u32;
-        let i = ((center_y * ov.w + center_x) * 4) as usize;
-        assert_eq!(
-            ov.rgba[i + 3],
-            255,
-            "pill center over letterbox must stay opaque"
-        );
-        // Ningún NaN/artefacto: el alfa reconstruido es monótono en la
-        // columna central desde fuera (sombra) hasta dentro (opaco).
-        let top = (rect.y - ov.y as i32) as u32;
-        assert!(ov.rgba[((top * ov.w + center_x) * 4 + 3) as usize] == 255);
-
-        // Fullscreen: dst a todo el panel; el interior sobre verde
-        // sólido lleva el mismo tinte+velo de tarjeta (38,172,38).
-        let full = build_osd_overlay_frosted(
-            &pixels,
-            160,
-            144,
-            (0.0, 0.0, 720.0, 480.0),
-            &layout,
-            OsdKind::Brightness,
-            50,
-            50,
-            0,
-            0,
-        )
-        .expect("overlay");
-        let fcx = (rect.x + 70 - full.x as i32) as u32;
-        let fcy = (rect.y + 6 - full.y as i32) as u32;
-        let fi = ((fcy * full.w + fcx) * 4) as usize;
-        assert_eq!(full.rgba[fi + 3], 255, "fullscreen interior must be opaque");
-        assert!(
-            (170..=175).contains(&full.rgba[fi + 1]),
-            "fullscreen interior green channel must match card veil: {:?}",
-            &full.rgba[fi..fi + 4]
-        );
     }
 
     #[test]

@@ -15,10 +15,7 @@ use start_gfx::{
 
 use crate::{
     backdrop::CoverImage,
-    render::{
-        draw_card_drop_shadow, draw_frosted_card_bg, draw_icon_drop_shadow,
-        shadow_texture_from_mask, CARD_CORNER_RADIUS_PX,
-    },
+    render::{draw_frosted_card_bg, draw_icon_drop_shadow, shadow_texture_from_mask},
     theme,
 };
 
@@ -203,42 +200,7 @@ pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
 /// de brillo, la más ancha; la altura, la de temperatura. Ni el marco ni la
 /// barra se mueven al cambiar de modo.
 pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdKind, value: u8) {
-    draw_osd_at(fb, osd_rect(layout), kind, value);
-}
-
-/// `draw_osd` completo sobre un rect explícito: mismo fondo cristalino
-/// que las tarjetas (con su sombra y anillo) + icono y barra. Lo usa el
-/// mini-crop del OSD in-game, donde el framebuffer es un recorte local
-/// y el rect llega desplazado a sus coordenadas.
-pub fn draw_osd_at(fb: &mut Framebuffer, rect: Rect, kind: OsdKind, value: u8) {
-    // La ruta CPU/fbdev dibuja esto sobre el frame ya compuesto, así que
-    // el fondo se difumina de verdad sobre lo que haya detrás.
-    draw_frosted_card_bg(fb, rect);
-    // El fondo frosted ya dibujó la sombra de la tarjeta: el contenido
-    // no la repite (doble sombra oscurecería la píldora).
-    draw_osd_inner_at(fb, rect, kind, value, false);
-}
-
-/// Contenido del OSD sin fondo: sombra de la tarjeta + icono + barra. Lo
-/// usa la ruta GPU, que extrae esta textura sobre fondos sólidos y pone
-/// el vidrio esmerilado real (blur del juego) en un pase previo de GPU,
-/// para no duplicar el tinte oscuro al componer.
-pub fn draw_osd_content(
-    fb: &mut Framebuffer,
-    layout: &crate::layout::Layout,
-    kind: OsdKind,
-    value: u8,
-) {
-    draw_osd_inner_at(fb, osd_rect(layout), kind, value, true);
-}
-
-fn draw_osd_inner_at(
-    fb: &mut Framebuffer,
-    rect: Rect,
-    kind: OsdKind,
-    value: u8,
-    card_shadow: bool,
-) {
+    let rect = osd_rect(layout);
     let wide = osd_widest_icon_silhouette();
     let tall = osd_reference_icon_silhouette();
 
@@ -255,9 +217,9 @@ fn draw_osd_inner_at(
     // Centro vertical exacto con el icono: mismo eje horizontal central.
     let bar_y = icon_y + (icon_size - OSD_BAR_HEIGHT) / 2;
 
-    if card_shadow {
-        draw_card_drop_shadow(fb, rect, CARD_CORNER_RADIUS_PX);
-    }
+    // Mismo fondo cristalino que las tarjetas de juegos y de menú, con el
+    // anillo exterior traslúcido exacto de la portada (3 px, alfa 62).
+    draw_frosted_card_bg(fb, rect);
 
     // PNG RGBA nativo 24×24 limpio a escala 1:1, sin contorno de 1 px;
     // `osd_icon_silhouette` conserva la geometría reservada del layout.
