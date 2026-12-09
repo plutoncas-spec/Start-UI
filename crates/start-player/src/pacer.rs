@@ -1,6 +1,5 @@
 use std::time::{Duration, Instant};
 
-const MARGIN: Duration = Duration::from_micros(1500);
 const VBLANK_MARGIN: Duration = Duration::from_millis(5);
 const WORK_WINDOW: usize = 32;
 
@@ -92,7 +91,13 @@ impl Pacer {
 
     pub fn plan(&mut self, now: Instant) -> Option<Instant> {
         let Some(vblank) = self.vblank else {
-            let delay = self.period.saturating_sub(self.work + MARGIN);
+            // Sin lock de vsync la cadencia la manda el sleep: despertar
+            // exactamente `period - work` después del último present.
+            // Restar además el margen de vsync comía ~1,5 ms por frame
+            // con swap no bloqueante (interval 0 en cores PAL), que es
+            // justo lo que se corrige aquí; con bloqueo, el propio swap
+            // absorbe el margen hasta la frontera del panel.
+            let delay = self.period.saturating_sub(self.work);
             return self.last_return.map(|last| last + delay);
         };
         let mut earliest = now + self.work;
@@ -215,5 +220,80 @@ mod tests {
         pacer.period = Duration::from_millis(17);
         pacer.set_nominal_period(Duration::from_millis(20));
         assert_eq!(pacer.period, Duration::from_millis(20).mul_f64(0.98));
+    }
+    #[test]
+    fn pal_cadence_stays_at_20ms_with_nonblocking_swaps() {
+        // Simulación del bucle real con swap interval 0: se duerme hasta
+        // el plan, se trabaja `work` y se presenta al instante.
+        let work = Duration::from_millis(3);
+        let mut pacer = Pacer::new(Duration::from_millis(20));
+        let base = Instant::now();
+        let mut t = base;
+        let mut last_present = base;
+        let mut presents = Vec::new();
+        for _ in 0..300 {
+            if let Some(at) = pacer.plan(t) {
+                t = at;
+            }
+            t += work;
+            let seen = t.duration_since(last_present);
+            pacer.record(work, false, Some(seen), t);
+            last_present = t;
+            presents.push(t);
+        }
+        let intervals: Vec<Duration> = presents
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect();
+        let avg = intervals[intervals.len() - 200..]
+            .iter()
+            .sum::<Duration>()
+            .div_f64(200.0);
+        assert!(
+            avg >= Duration::from_millis(20) * 98 / 100
+                && avg <= Duration::from_millis(20) * 102 / 100,
+            "PAL cadence must stay ~20ms, got {avg:?} (period {:?})",
+            pacer.period()
+        );
+    }
+
+    #[test]
+    fn ntsc_cadence_locks_to_vsync_grid() {
+        // Swap interval 1: el present termina en la siguiente frontera
+        // del panel (60 Hz); la cadencia media debe ser la del panel.
+        let grid = Duration::from_secs_f64(1.0 / 60.0);
+        let work = Duration::from_millis(3);
+        let mut pacer = Pacer::new(Duration::from_secs_f64(1.0 / 60.09));
+        let base = Instant::now();
+        let mut t = base;
+        let mut last_present = base;
+        let mut presents = Vec::new();
+        for _ in 0..300 {
+            if let Some(at) = pacer.plan(t) {
+                t = at;
+            }
+            t += work;
+            // El swap termina en la siguiente frontera de vsync.
+            let since = t.duration_since(base);
+            let n = since.as_nanos() / grid.as_nanos() + 1;
+            let done = base + Duration::from_nanos((n * grid.as_nanos()) as u64);
+            let seen = done.duration_since(last_present);
+            pacer.record(work, true, Some(seen), done);
+            t = done;
+            last_present = done;
+            presents.push(done);
+        }
+        let intervals: Vec<Duration> = presents
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect();
+        let avg = intervals[intervals.len() - 200..]
+            .iter()
+            .sum::<Duration>()
+            .div_f64(200.0);
+        assert!(
+            avg >= Duration::from_micros(16_400) && avg <= Duration::from_micros(16_900),
+            "NTSC cadence must lock to panel ~16.67ms, got {avg:?}"
+        );
     }
 }

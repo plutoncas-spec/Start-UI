@@ -81,6 +81,18 @@ pub fn clamp_screen_effect(effect: u8) -> u8 {
     effect.min(MAX_SCREEN_EFFECT)
 }
 
+/// Intervalo de swap EGL para un fps nominal dado: cores sub-60 Hz
+/// (PAL 50 Hz) van con intervalo 0 para que la cadencia exacta la
+/// gobierne el `sleep` del Pacer sin cuantizarse al grid de 60 Hz del
+/// panel; el resto queda vsync-locked (1) como hasta ahora.
+pub(crate) fn swap_interval_for_fps(fps: f64) -> i32 {
+    if fps.is_finite() && fps > 1.0 && fps < 55.0 {
+        0
+    } else {
+        1
+    }
+}
+
 /// Overlay RGBA en coordenadas del panel, recortado a su rectángulo.
 /// Los bytes ya vienen en orden B,G,R,A porque el shader base invierte R/B.
 pub struct OsdOverlay<'a> {
@@ -170,6 +182,9 @@ pub struct Gpu {
     /// Screen Effect: 0 None, 1 Grid, 2 LCD3x, 3 Dot
     /// (ver `clamp_screen_effect`).
     front_effect: u8,
+    /// Intervalo de swap EGL activo (1 = vsync-locked; 0 = pacing por
+    /// sleep para cores sub-60 Hz, ver `swap_interval_for_fps`).
+    swap_interval: i32,
     vbo: GLuint,
     /// `None` = camino histórico exacto, sin coste extra por frame.
     shader: Option<ShaderChain>,
@@ -680,6 +695,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 contrast: 0.0,
                 front_scaling: 1,
                 front_effect: 0,
+                swap_interval: 1,
                 vbo,
                 shader: None,
                 egl_get_display,
@@ -796,6 +812,18 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             (self.gl_uniform2f)(self.u_dst_size, dst_w.max(1.0), dst_h.max(1.0));
             (self.gl_uniform2f)(self.u_dst_origin, dst_x, self.h as f32 - (dst_y + dst_h));
         }
+    }
+
+    /// Cambia el intervalo de swap EGL (0 = sin bloqueo en vsync,
+    /// 1 = vsync-locked) sin repetir la llamada si ya está activo.
+    pub fn set_swap_interval(&mut self, interval: i32) {
+        if interval == self.swap_interval {
+            return;
+        }
+        unsafe {
+            (self.egl_swap_interval)(self.display, interval);
+        }
+        self.swap_interval = interval;
     }
 
     /// Instala o retira la cadena de shaders. Con `None` se libera todo y el
@@ -2058,6 +2086,17 @@ fn is_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swap_interval_is_zero_only_below_55hz() {
+        assert_eq!(swap_interval_for_fps(50.0), 0);
+        assert_eq!(swap_interval_for_fps(54.99), 0);
+        assert_eq!(swap_interval_for_fps(55.0), 1);
+        assert_eq!(swap_interval_for_fps(59.73), 1);
+        assert_eq!(swap_interval_for_fps(60.09), 1);
+        assert_eq!(swap_interval_for_fps(f64::NAN), 1);
+        assert_eq!(swap_interval_for_fps(0.0), 1);
+    }
 
     #[test]
     fn screen_effect_modes_clamp_to_the_four_lcd_modes() {

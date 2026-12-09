@@ -495,6 +495,39 @@ impl FfState {
     }
 }
 
+/// Restaura `eglSwapInterval(1)` al salir de la sesión, caiga por la
+/// ruta que caiga (`return` o `?`): el intervalo 0 solo vive dentro
+/// del juego con cores sub-60 Hz. Guard crudo sobre el `Option<Gpu>`
+/// prestado (la sesión es de un solo hilo y el guard es el último en
+/// caer al desenrollar `run()`).
+struct SwapIntervalGuard {
+    gpu: *mut Option<crate::gpu::Gpu>,
+}
+
+impl SwapIntervalGuard {
+    fn arm(gpu: &mut Option<crate::gpu::Gpu>, fps: f64) -> Self {
+        let target = crate::gpu::swap_interval_for_fps(fps);
+        if let Some(g) = gpu.as_mut() {
+            g.set_swap_interval(target);
+        }
+        Self {
+            gpu: gpu as *mut Option<crate::gpu::Gpu>,
+        }
+    }
+}
+
+impl Drop for SwapIntervalGuard {
+    fn drop(&mut self) {
+        // SAFETY: el puntero vive mientras dura `run()`; el guard es
+        // local a la sesión y cae antes de devolver el Gpu al launcher.
+        unsafe {
+            if let Some(g) = (*self.gpu).as_mut() {
+                g.set_swap_interval(1);
+            }
+        }
+    }
+}
+
 /// Anillo de rewind (port minimalista de unslot `rewind`): estados `serialize`
 /// periódicos; `unserialize` al retroceder. Activado en Frontend → Rewind.
 struct RewindState {
@@ -1076,6 +1109,9 @@ pub fn run(
         av.fps,
         nominal_period.as_secs_f64() * 1000.0
     );
+    // Cores sub-60 Hz (PAL): swap sin bloqueo, cadencia por sleep del
+    // Pacer; el guard restaura el intervalo 1 al salir de la sesión.
+    let _swap_guard = SwapIntervalGuard::arm(gpu, av.fps);
 
     let mut samples = Vec::with_capacity(32);
     let mut repeat: Option<Repeat> = None;
@@ -2045,6 +2081,9 @@ pub fn run(
                     nominal_period = new_nominal;
                     nominal_secs = new_nominal.as_secs_f64().max(0.001);
                     pacer.set_nominal_period(new_nominal);
+                    if let Some(g) = gpu.as_mut() {
+                        g.set_swap_interval(crate::gpu::swap_interval_for_fps(av_now.fps));
+                    }
                     eprintln!(
                         "start-player: timing resync fps={:.4} nominal={:.3}ms",
                         av_now.fps,
@@ -2144,7 +2183,11 @@ pub fn run(
             let swap_took = t4.saturating_duration_since(swap_start);
             let frame_dt = t4.saturating_duration_since(last_present);
             last_present = t4;
-            let work = t4.saturating_duration_since(t0);
+            // Work de pacing SIN el bloqueo del swap: incluirlo
+            // colapsaba el delay a ~0 y cuantizaba la cadencia al grid
+            // de 60 Hz (PAL acelerado). El bloqueo sigue alimentando
+            // el aprendizaje vía `blocked`.
+            let work = t3.saturating_duration_since(t0);
             let _missed = pacer.swapped(work, swap_took > Duration::from_millis(1));
             static mut N: u32 = 0;
             static mut RUN_US: u64 = 0;
