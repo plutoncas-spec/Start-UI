@@ -328,11 +328,11 @@ fn footer_hints<'a>(
         Route::Games => {
             if select_held {
                 push("M", "MENU");
+                push("X", fav_texts.add);
                 push("B", back);
             } else {
                 let has_resume = selected_game_has_resume(state, catalog);
                 push("M", "MENU");
-                push("Y", fav_texts.favorite);
                 push("B", back);
                 push("A", if has_resume { "RESUME" } else { "LAUNCH" });
             }
@@ -340,10 +340,10 @@ fn footer_hints<'a>(
         Route::AllGames => {
             if select_held {
                 push("Y", pin_hint(state));
+                push("X", fav_texts.add);
             } else {
                 let has_resume = selected_all_game_has_resume(state, catalog);
                 push("M", "MENU");
-                push("Y", fav_texts.favorite);
                 push("A", if has_resume { "RESUME" } else { "LAUNCH" });
             }
         }
@@ -368,10 +368,10 @@ fn footer_hints<'a>(
                 push("B", back);
             } else if select_held {
                 push("Y", pin_hint(state));
+                push("X", fav_texts.add);
             } else {
                 let has_resume = selected_recent_has_resume(state);
                 push("M", "MENU");
-                push("Y", fav_texts.favorite);
                 push("A", if has_resume { "RESUME" } else { "LAUNCH" });
             }
         }
@@ -7238,7 +7238,7 @@ fn draw_menu_screen(
 /// estilo Customize, centrada en el área de contenido.
 fn draw_help_screen(fb: &mut Framebuffer, text: &TextRenderer, layout: &Layout) {
     let lines = [
-        "SELECT + Y - Favorite game",
+        "SELECT + X - Favorite game",
         "SELECT (hold) - Alternate hints",
         "L / R - Change system",
         "A - Open / confirm",
@@ -9366,10 +9366,6 @@ mod tests {
                     action: "MENU"
                 },
                 Hint {
-                    key: "Y",
-                    action: "Favorite"
-                },
-                Hint {
                     key: "B",
                     action: "BACK"
                 },
@@ -10080,17 +10076,17 @@ mod tests {
                 hint.action
             );
         }
-        // Games no usa `L | R`: sus 4 pistas (M, Y, B, A) ocupan las
-        // casillas 0..3. Nunca se dibuja una quinta casilla.
-        assert_eq!(used_slots, 0);
+        // Games no usa `L | R`: sus 3 pistas de capa 1 (M, B, A) ocupan
+        // las casillas 1..3 y la 0 queda vacía. Nunca una quinta casilla.
+        assert_eq!(used_slots, 1);
         assert_eq!(hint_cell_x(3, &layout), 562);
         assert_eq!(hint_cell_x(0, &layout), 16);
-        let first_x = hint_cell_x(0, &layout);
+        let empty_x = hint_cell_x(0, &layout);
         assert!(
-            (first_x..first_x + BADGE_DIAMETER).any(|xx| {
-                (badge_y..badge_y + BADGE_DIAMETER).any(|yy| px(xx, yy) != Color::BLACK.0)
+            (empty_x..empty_x + BADGE_DIAMETER).all(|xx| {
+                (badge_y..badge_y + BADGE_DIAMETER).all(|yy| px(xx, yy) == Color::BLACK.0)
             }),
-            "cell 0 holds the leftmost Games hint badge"
+            "cell 0 stays empty when the view has no L | R hint"
         );
     }
 
@@ -10321,10 +10317,6 @@ mod tests {
                     action: "MENU"
                 },
                 Hint {
-                    key: "Y",
-                    action: "Favorite"
-                },
-                Hint {
                     key: "A",
                     action: "LAUNCH"
                 },
@@ -10332,10 +10324,16 @@ mod tests {
         );
         assert_eq!(
             footer_hints(&state, &catalog, true, &mut buf),
-            &[Hint {
-                key: "Y",
-                action: "PIN"
-            },]
+            &[
+                Hint {
+                    key: "Y",
+                    action: "PIN"
+                },
+                Hint {
+                    key: "X",
+                    action: "Add"
+                },
+            ]
         );
 
         state.route = Route::Favorites;
@@ -10383,10 +10381,6 @@ mod tests {
                     action: "MENU"
                 },
                 Hint {
-                    key: "Y",
-                    action: "Favorite"
-                },
-                Hint {
                     key: "A",
                     action: "LAUNCH"
                 },
@@ -10400,10 +10394,6 @@ mod tests {
                 Hint {
                     key: "M",
                     action: "MENU"
-                },
-                Hint {
-                    key: "Y",
-                    action: "Favorite"
                 },
                 Hint {
                     key: "B",
@@ -10421,6 +10411,10 @@ mod tests {
                 Hint {
                     key: "M",
                     action: "MENU"
+                },
+                Hint {
+                    key: "X",
+                    action: "Add"
                 },
                 Hint {
                     key: "B",

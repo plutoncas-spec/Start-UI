@@ -1072,15 +1072,16 @@ impl Session {
             self.state.dirty = true;
             return Outcome::None;
         }
-        // Y (sin Select): en Favorites quita el favorito; en el resto de
-        // vistas de juegos solo agrega (nunca elimina un favorito hecho).
-        // `X` queda libre en estas vistas (sin etiqueta ni acción).
-        if !self.select_held
-            && button == Button::Y
-            && matches!(
-                self.state.route,
-                Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
-            )
+        // Favoritos: `Y` pelado solo quita dentro de Favorites;
+        // `Select + X` solo agrega fuera de Favorites (nunca elimina un
+        // favorito hecho). `X`/`Y` pelados quedan libres en el resto.
+        if (!self.select_held && button == Button::Y && self.state.route == Route::Favorites)
+            || (self.select_held
+                && button == Button::X
+                && matches!(
+                    self.state.route,
+                    Route::Games | Route::AllGames | Route::RecentGames
+                ))
         {
             if let Some(item) = self.selected_carousel_game() {
                 let already = self.state.is_favorite(&item.system_tag, &item.rom_path);
@@ -1102,10 +1103,20 @@ impl Session {
             }
             return Outcome::None;
         }
-        // Y sin Select es inerte en Systems: `PIN/UNPIN` sólo existe en
-        // la Capa 2 con Select. Evita que caiga en `Action::Y` (legacy
-        // Menu). En las vistas de juegos lo atiende el bloque anterior.
-        if button == Button::Y && !self.select_held && self.state.route == Route::Systems {
+        // Y sin Select es inerte en el carrusel (en Favorites lo atiende
+        // el bloque de favoritos anterior): `PIN/UNPIN` sólo existe con
+        // Select. Evita que caiga en `Action::Y` (legacy Menu).
+        if button == Button::Y
+            && !self.select_held
+            && matches!(
+                self.state.route,
+                Route::Systems
+                    | Route::Games
+                    | Route::AllGames
+                    | Route::Favorites
+                    | Route::RecentGames
+            )
+        {
             return Outcome::None;
         }
         // Select+A en Games/AllGames/Favorites/RecentGames: borra solo resume.state (slot 0)+thumb y lanza desde cero.
@@ -4350,7 +4361,7 @@ mod tests {
     }
 
     #[test]
-    fn y_only_adds_favorites_outside_favorites_view() {
+    fn select_x_only_adds_favorites_outside_favorites_view() {
         let (_dir, mut session) = session();
         let now = Instant::now();
         let mut catalog = Catalog::default();
@@ -4367,7 +4378,15 @@ mod tests {
         session.state.route = Route::AllGames;
         session.state.allgame_sel = 0;
 
+        // Capa 1 (sin Select): ni `Y` solo ni `X` solo tocan favoritos.
         session.dispatch_press(Button::Y, now);
+        assert!(session.state.favorite_games.is_empty(), "Y solo no agrega");
+        session.dispatch_press(Button::X, now);
+        assert!(session.state.favorite_games.is_empty(), "X solo no agrega");
+
+        // Capa 2: Select + X agrega.
+        session.select_held = true;
+        session.dispatch_press(Button::X, now);
         assert_eq!(session.state.favorite_games.len(), 1);
         assert_eq!(
             session.state.favorite_games[0].rom_path,
@@ -4376,7 +4395,7 @@ mod tests {
 
         // Segunda pulsación fuera de Favorites: nunca elimina; queda
         // intacto y muestra el feedback localizado.
-        session.dispatch_press(Button::Y, now + Duration::from_secs(1));
+        session.dispatch_press(Button::X, now + Duration::from_secs(1));
         assert_eq!(session.state.favorite_games.len(), 1);
         let expected =
             start_ui::i18n::favorite_action_texts(start_ui::i18n::UiLang::current()).favorite;
