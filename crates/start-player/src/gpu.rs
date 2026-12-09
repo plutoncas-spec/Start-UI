@@ -159,13 +159,6 @@ pub struct Gpu {
     u_bright: GLint,
     /// 1.0 solo durante `draw_osd_quad`: el shader emite el alfa de la textura.
     u_osd_alpha: GLint,
-    /// Programa de vidrio esmerilado del OSD (0 = degradado a translucidez).
-    blur_prog: GLuint,
-    b_u_tex: GLint,
-    b_u_sub: GLint,
-    b_u_step: GLint,
-    b_u_texel: GLint,
-    b_u_size: GLint,
     /// -1.0 = warm, 0.0 = neutral, 1.0 = cool.
     temp: f32,
     /// Saturation boost `0.0..=0.6` (step/9*0.6) and contrast boost
@@ -242,7 +235,6 @@ pub struct Gpu {
     gl_uniform1i: unsafe extern "C" fn(GLint, GLint),
     gl_uniform1f: unsafe extern "C" fn(GLint, GLfloat),
     gl_uniform2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
-    gl_uniform4f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat),
     gl_uniform_matrix4fv: Option<unsafe extern "C" fn(GLint, GLsizei, u8, *const GLfloat)>,
     gl_active_texture: unsafe extern "C" fn(GLenum),
     gl_draw_arrays: unsafe extern "C" fn(GLenum, GLint, GLsizei),
@@ -453,8 +445,6 @@ impl Gpu {
             let gl_uniform1i: unsafe extern "C" fn(GLint, GLint) = gs!(b"glUniform1i\0");
             let gl_uniform1f: unsafe extern "C" fn(GLint, GLfloat) = gs!(b"glUniform1f\0");
             let gl_uniform2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat) = gs!(b"glUniform2f\0");
-            let gl_uniform4f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat) =
-                gs!(b"glUniform4f\0");
             let gl_uniform_matrix4fv: Option<
                 unsafe extern "C" fn(GLint, GLsizei, u8, *const GLfloat),
             > = sym(&gles, b"glUniformMatrix4fv\0").ok();
@@ -651,63 +641,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             gl_bind_texture(GL_TEXTURE_2D, tex);
             gl_pixel_storei(0x0CF5 /*UNPACK_ALIGNMENT*/, 1);
 
-            // Vidrio esmerilado del OSD: blur de 9 taps sobre la textura
-            // fuente del juego + tinte + anillo SDF, en un solo pase sin
-            // FBO. Si no compila, `blur_prog = 0` y el OSD degrada al
-            // comportamiento translúcido anterior.
-            let blur_fs = b"precision mediump float;\n\
-varying vec2 vUv;\n\
-uniform sampler2D uBlurTex;\n\
-uniform vec4 uSubRect;\n\
-uniform vec2 uStepTexel;\n\
-uniform vec2 uTexel;\n\
-uniform vec2 uSizePx;\n\
-vec3 tapB(vec2 uv){ vec2 c=clamp(uv,uTexel*0.5,vec2(1.0)-uTexel*0.5); return texture2D(uBlurTex,c).bgr; }\n\
-float sdRoundBox(vec2 p,vec2 b,float r){ vec2 q=abs(p)-b+vec2(r); return length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; }\n\
-void main(){\n\
-vec2 sub=vec2(mix(uSubRect.x,uSubRect.z,vUv.x),mix(uSubRect.y,uSubRect.w,1.0-vUv.y));\n\
-vec2 s=uStepTexel;\n\
-vec3 col=tapB(sub)*4.0+(tapB(sub+vec2(s.x,0.0))+tapB(sub-vec2(s.x,0.0))+tapB(sub+vec2(0.0,s.y))+tapB(sub-vec2(0.0,s.y)))*2.0+tapB(sub+s)+tapB(sub-s)+tapB(sub+vec2(s.x,-s.y))+tapB(sub+vec2(-s.x,s.y));\n\
-col/=16.0;\n\
-col=col*(1.0-0.384)+vec3(0.058);\n\
-vec2 p=vec2(vUv.x,1.0-vUv.y)*uSizePx;\n\
-vec2 centre=uSizePx*0.5;\n\
-float d=sdRoundBox(p-centre,centre-vec2(3.0),14.0);\n\
-float alpha=smoothstep(0.75,-0.75,d)*0.475;\n\
-vec3 outCol=col;\n\
-if(d>0.0){ outCol=vec3(1.0); alpha=(1.0-smoothstep(0.0,3.0,d))*(62.0/255.0); }\n\
-gl_FragColor=vec4(outCol,alpha);}\0";
-            let (blur_prog, b_u_tex, b_u_sub, b_u_step, b_u_texel, b_u_size) = match make_prog(
-                gl_create_shader,
-                gl_shader_source,
-                gl_compile_shader,
-                gl_get_shaderiv,
-                gl_create_program,
-                gl_attach_shader,
-                gl_link_program,
-                gl_get_programiv,
-                vs_src,
-                blur_fs,
-            ) {
-                Ok(program) => {
-                    gl_use_program(program);
-                    let loc = |name: &[u8]| gl_get_uniform_location(program, name.as_ptr().cast());
-                    let tex_loc = loc(b"uBlurTex\0");
-                    gl_uniform1i(tex_loc, 0);
-                    (
-                        program,
-                        tex_loc,
-                        loc(b"uSubRect\0"),
-                        loc(b"uStepTexel\0"),
-                        loc(b"uTexel\0"),
-                        loc(b"uSizePx\0"),
-                    )
-                }
-                Err(error) => {
-                    eprintln!("start-player: OSD blur shader unavailable: {error}");
-                    (0, -1, -1, -1, -1, -1)
-                }
-            };
             gl_use_program(prog);
             gl_active_texture(GL_TEXTURE0);
             gl_bind_texture(GL_TEXTURE_2D, tex);
@@ -741,12 +674,6 @@ gl_FragColor=vec4(outCol,alpha);}\0";
                 u_contrast,
                 u_bright,
                 u_osd_alpha,
-                blur_prog,
-                b_u_tex,
-                b_u_sub,
-                b_u_step,
-                b_u_texel,
-                b_u_size,
                 // no-op: clean shader, no color vars
                 temp: 0.0,
                 saturation: 0.0,
@@ -793,7 +720,6 @@ gl_FragColor=vec4(outCol,alpha);}\0";
                 gl_uniform1i,
                 gl_uniform1f,
                 gl_uniform2f,
-                gl_uniform4f,
                 gl_uniform_matrix4fv,
                 gl_active_texture,
                 gl_draw_arrays,
@@ -1351,9 +1277,6 @@ gl_FragColor=vec4(outCol,alpha);}\0";
                 (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
             }
             if let Some(ov) = overlay {
-                // Vidrio esmerilado en tiempo real sobre el juego y solo
-                // con overlay visible; sin overlay no hay pase extra.
-                self.draw_osd_backdrop(ov, sw, sh, dst_x, dst_y, dst_w, dst_h);
                 self.draw_osd_quad(ov);
             }
             // Viewport completo siempre antes del swap: el último pase lo
@@ -1411,92 +1334,6 @@ gl_FragColor=vec4(outCol,alpha);}\0";
             brightness.clamp(0.0, 1.5),
             None,
         );
-    }
-
-    /// Pase de vidrio esmerilado del OSD: desenfoca la textura fuente del
-    /// juego bajo la píldora (9 taps en el subrectángulo fuente), aplica
-    /// el tinte oscuro de las tarjetas y el anillo cristalino SDF. Sin
-    /// FBO ni readback: un draw call solo cuando hay overlay visible.
-    /// Degrada a nada si el programa de blur no compiló (`blur_prog==0`).
-    #[allow(clippy::too_many_arguments)]
-    fn draw_osd_backdrop(
-        &mut self,
-        overlay: &OsdOverlay<'_>,
-        sw: u32,
-        sh: u32,
-        dst_x: f32,
-        dst_y: f32,
-        dst_w: f32,
-        dst_h: f32,
-    ) {
-        if self.blur_prog == 0 || sw == 0 || sh == 0 || overlay.w == 0 || overlay.h == 0 {
-            return;
-        }
-        let fw = self.w as f32;
-        let fh = self.h as f32;
-        if fw == 0.0 || fh == 0.0 {
-            return;
-        }
-        let sub = overlay_source_uv(
-            dst_x,
-            dst_y,
-            dst_w,
-            dst_h,
-            overlay.x as f32,
-            overlay.y as f32,
-            overlay.w as f32,
-            overlay.h as f32,
-        );
-        // Paso de blur: 8 px de panel convertidos a texels de la fuente.
-        let step = (
-            8.0 * sw as f32 / dst_w.max(1.0),
-            8.0 * sh as f32 / dst_h.max(1.0),
-        );
-        let l = (overlay.x as f32 / fw) * 2.0 - 1.0;
-        let r = ((overlay.x + overlay.w) as f32 / fw) * 2.0 - 1.0;
-        let t = 1.0 - (overlay.y as f32 / fh) * 2.0;
-        let b = 1.0 - ((overlay.y + overlay.h) as f32 / fh) * 2.0;
-        let verts: [f32; 16] = [l, b, 0., 1., r, b, 1., 1., l, t, 0., 0., r, t, 1., 0.];
-        unsafe {
-            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
-            (self.gl_enable)(GL_BLEND);
-            (self.gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            (self.gl_use_program)(self.blur_prog);
-            (self.gl_uniform4f)(self.b_u_sub, sub[0], sub[1], sub[2], sub[3]);
-            (self.gl_uniform2f)(self.b_u_step, step.0, step.1);
-            (self.gl_uniform2f)(self.b_u_texel, 1.0 / sw as f32, 1.0 / sh as f32);
-            (self.gl_uniform2f)(self.b_u_size, overlay.w as f32, overlay.h as f32);
-            (self.gl_active_texture)(GL_TEXTURE0);
-            (self.gl_bind_texture)(GL_TEXTURE_2D, self.tex);
-            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-            (self.gl_buffer_data)(
-                GL_ARRAY_BUFFER,
-                (verts.len() * 4) as isize,
-                verts.as_ptr().cast(),
-                GL_STATIC_DRAW,
-            );
-            (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
-            (self.gl_vertex_attrib_pointer)(
-                self.a_pos as GLuint,
-                2,
-                GL_FLOAT,
-                GL_FALSE,
-                16,
-                ptr::null(),
-            );
-            (self.gl_enable_vertex_attrib_array)(self.a_uv as GLuint);
-            (self.gl_vertex_attrib_pointer)(
-                self.a_uv as GLuint,
-                2,
-                GL_FLOAT,
-                GL_FALSE,
-                16,
-                UV_ATTRIB_OFFSET as *const c_void,
-            );
-            (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-            (self.gl_disable)(GL_BLEND);
-            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
-        }
     }
 
     /// Devuelve `true` cuando hay una cadena de shaders instalada.
@@ -1854,34 +1691,7 @@ fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
 /// - `3` Fullscreen: ocupa todo el panel estirado.
 ///
 /// No se toca `glFinish`/swap.
-/// Mapea el rectángulo de la píldora del OSD (coordenadas de panel,
-/// `y` desde arriba) al subrectángulo UV de la textura fuente del juego,
-/// invirtiendo el destino `dst_*` de `frontend_rect`. Devuelve
-/// `[u0, v_abajo, u1, v_arriba]` con clamp limpio a `0.0..=1.0` por eje:
-/// válido para Aspect, Original (entero), Fullscreen y Cropped (donde
-/// `dst_y` puede ser negativo y la píldora cae dentro del recorte).
-#[allow(clippy::too_many_arguments)]
-fn overlay_source_uv(
-    dst_x: f32,
-    dst_y: f32,
-    dst_w: f32,
-    dst_h: f32,
-    ov_x: f32,
-    ov_y: f32,
-    ov_w: f32,
-    ov_h: f32,
-) -> [f32; 4] {
-    if dst_w <= 0.0 || dst_h <= 0.0 {
-        return [0.0, 0.0, 0.0, 0.0];
-    }
-    let u0 = ((ov_x - dst_x) / dst_w).clamp(0.0, 1.0);
-    let u1 = ((ov_x + ov_w - dst_x) / dst_w).clamp(0.0, 1.0);
-    let top0 = ((ov_y - dst_y) / dst_h).clamp(0.0, 1.0);
-    let top1 = ((ov_y + ov_h - dst_y) / dst_h).clamp(0.0, 1.0);
-    [u0, 1.0 - top1, u1, 1.0 - top0]
-}
-
-fn frontend_rect(
+pub(crate) fn frontend_rect(
     scaling: u8,
     aspect: f32,
     sw: u32,
@@ -2257,64 +2067,6 @@ mod tests {
         }
         assert_eq!(clamp_screen_effect(4), 3);
         assert_eq!(clamp_screen_effect(u8::MAX), 3);
-    }
-
-    #[test]
-    fn overlay_source_uv_maps_panel_rect_across_scaling_modes() {
-        let close =
-            |a: [f32; 4], b: [f32; 4]| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-4);
-        // Aspect GBA: destino a pantalla completa 720x480.
-        let aspect = frontend_rect(1, 3.0 / 2.0, 240, 160, 720, 480);
-        assert!(close(
-            overlay_source_uv(aspect.0, aspect.1, aspect.2, aspect.3, 260.0, 20.0, 200.0, 44.0),
-            [
-                260.0 / 720.0,
-                1.0 - 64.0 / 480.0,
-                460.0 / 720.0,
-                1.0 - 20.0 / 480.0
-            ]
-        ));
-        // Original GB: entero 3x centrado (480x432 en (120,24)); la
-        // píldora asoma por arriba del destino y se clampa a v=1.
-        let original = frontend_rect(0, 10.0 / 9.0, 160, 144, 720, 480);
-        assert!(close(
-            overlay_source_uv(
-                original.0, original.1, original.2, original.3, 260.0, 20.0, 200.0, 44.0
-            ),
-            [
-                140.0 / 480.0,
-                1.0 - (64.0 - 24.0) / 432.0,
-                340.0 / 480.0,
-                1.0
-            ]
-        ));
-        // Fullscreen: destino completo con cualquier fuente.
-        let full = frontend_rect(3, 4.0 / 3.0, 256, 224, 720, 480);
-        assert!(close(
-            overlay_source_uv(full.0, full.1, full.2, full.3, 260.0, 20.0, 200.0, 44.0),
-            [
-                260.0 / 720.0,
-                1.0 - 64.0 / 480.0,
-                460.0 / 720.0,
-                1.0 - 20.0 / 480.0
-            ]
-        ));
-        // Cropped: destino desborda arriba y abajo (y negativo).
-        let cropped = frontend_rect(2, 4.0 / 3.0, 256, 224, 720, 480);
-        assert!(close(
-            overlay_source_uv(cropped.0, cropped.1, cropped.2, cropped.3, 260.0, 20.0, 200.0, 44.0),
-            [
-                260.0 / 720.0,
-                1.0 - (64.0 + 30.0) / 540.0,
-                460.0 / 720.0,
-                1.0 - (20.0 + 30.0) / 540.0
-            ]
-        ));
-        // Destino degenerado: cero, sin NaN.
-        assert_eq!(
-            overlay_source_uv(0.0, 0.0, 0.0, 480.0, 260.0, 20.0, 200.0, 44.0),
-            [0.0, 0.0, 0.0, 0.0]
-        );
     }
 
     #[test]

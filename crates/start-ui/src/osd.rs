@@ -203,15 +203,20 @@ pub fn osd_rect(layout: &crate::layout::Layout) -> Rect {
 /// de brillo, la más ancha; la altura, la de temperatura. Ni el marco ni la
 /// barra se mueven al cambiar de modo.
 pub fn draw_osd(fb: &mut Framebuffer, layout: &crate::layout::Layout, kind: OsdKind, value: u8) {
-    let rect = osd_rect(layout);
-    // Mismo fondo cristalino que las tarjetas de juegos y de menú, con el
-    // anillo exterior traslúcido exacto de la portada (3 px, alfa 62).
+    draw_osd_at(fb, osd_rect(layout), kind, value);
+}
+
+/// `draw_osd` completo sobre un rect explícito: mismo fondo cristalino
+/// que las tarjetas (con su sombra y anillo) + icono y barra. Lo usa el
+/// mini-crop del OSD in-game, donde el framebuffer es un recorte local
+/// y el rect llega desplazado a sus coordenadas.
+pub fn draw_osd_at(fb: &mut Framebuffer, rect: Rect, kind: OsdKind, value: u8) {
     // La ruta CPU/fbdev dibuja esto sobre el frame ya compuesto, así que
     // el fondo se difumina de verdad sobre lo que haya detrás.
     draw_frosted_card_bg(fb, rect);
     // El fondo frosted ya dibujó la sombra de la tarjeta: el contenido
     // no la repite (doble sombra oscurecería la píldora).
-    draw_osd_inner(fb, layout, kind, value, false);
+    draw_osd_inner_at(fb, rect, kind, value, false);
 }
 
 /// Contenido del OSD sin fondo: sombra de la tarjeta + icono + barra. Lo
@@ -224,17 +229,16 @@ pub fn draw_osd_content(
     kind: OsdKind,
     value: u8,
 ) {
-    draw_osd_inner(fb, layout, kind, value, true);
+    draw_osd_inner_at(fb, osd_rect(layout), kind, value, true);
 }
 
-fn draw_osd_inner(
+fn draw_osd_inner_at(
     fb: &mut Framebuffer,
-    layout: &crate::layout::Layout,
+    rect: Rect,
     kind: OsdKind,
     value: u8,
     card_shadow: bool,
 ) {
-    let rect = osd_rect(layout);
     let wide = osd_widest_icon_silhouette();
     let tall = osd_reference_icon_silhouette();
 
