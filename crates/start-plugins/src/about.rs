@@ -1,8 +1,7 @@
 use std::fmt::Write;
 
 use start_core::{Action, Effect};
-use start_gfx::{Color, Framebuffer, Rect, TextRenderer, TextStyle};
-use start_ui::theme;
+use start_gfx::{Framebuffer, Rect, TextRenderer};
 
 use crate::registry::{Module, ModuleCtx};
 use crate::rows::{block_y, draw_key_value, StackBuf, ROW_HEIGHT};
@@ -38,22 +37,22 @@ impl Module for AboutModule {
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, fb: &mut Framebuffer, text: &TextRenderer, area: Rect) {
-        // Logo tricolor START-UI, mismo tamaño grande que nombres de lista Systems.
-        let logo_style = TextStyle::Display;
+        // Logo `start-pixel.png` a 2x (256x128, nearest), centrado justo
+        // debajo de la cabecera; las filas bajan bajo el logo con un
+        // margen limpio y simétrico en el área de contenido.
+        let logo = start_ui::backdrop::start_pixel_logo_2x();
+        let logo_w = logo.width as i32;
+        let logo_h = logo.height as i32;
         let logo_y = area.y + 8;
-        let start_w = text.measure(logo_style, "START");
-        let dash_w = text.measure(logo_style, "-");
-        let ui_w = text.measure(logo_style, "UI");
-        let total_w = start_w + dash_w + ui_w;
-        let mut x = area.x + (area.w - total_w) / 2;
-        x = text.draw(fb, logo_style, x, logo_y, "START", Color::WHITE);
-        x = text.draw(fb, logo_style, x, logo_y, "-", theme::HEADER);
-        let _ = text.draw(fb, logo_style, x, logo_y, "UI", theme::HEADER_UI);
+        if logo.width > 0 {
+            let logo_x = area.x + (area.w - logo_w) / 2;
+            fb.blit_rgba(logo_x, logo_y, logo.width, logo.height, &logo.rgba);
+        }
 
         // Lista solo lectura, 5 filas, fuente de lista de juegos (Body via draw_key_value), sin cursor.
         // Bloque centrado en el área útil igual que el resto de vistas,
         // sin tapar el logo superior.
-        let list_top = logo_y + text.line_height(logo_style) + 24;
+        let list_top = logo_y + logo_h + 24;
         let mut y = block_y(area, ABOUT_ITEMS).max(list_top);
 
         for (index, label) in LABELS.iter().enumerate() {
@@ -92,7 +91,7 @@ impl Module for AboutModule {
 mod tests {
     use super::*;
     use start_core::{AppState, Catalog, Config, PlatformSnapshot, Route};
-    use start_gfx::TextStyle;
+    use start_gfx::Color;
 
     #[test]
     fn about_shows_readonly_info() {
@@ -121,13 +120,13 @@ mod tests {
         AboutModule::new().draw(&ctx, &mut fb, &text, area);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
-        // Logo START-UI presente
+        // Logo start-pixel 2x presente (256x128 en la banda superior).
+        let logo = start_ui::backdrop::start_pixel_logo_2x();
+        assert_eq!((logo.width, logo.height), (256, 128));
         let logo_y = area.y + 8;
-        let has_white = (area.x..area.right()).any(|x| {
-            (logo_y..logo_y + text.line_height(TextStyle::Display))
-                .any(|y| px(x, y) == Color::WHITE.0)
-        });
-        assert!(has_white, "START-UI logo should be drawn");
+        let has_ink = (area.x..area.right())
+            .any(|x| (logo_y..logo_y + logo.height as i32).any(|y| px(x, y) != Color::BLACK.0));
+        assert!(has_ink, "start-pixel logo should be drawn");
 
         assert_eq!(AboutModule::new().handle(Action::Back, &ctx), Effect::Back);
     }

@@ -1352,6 +1352,33 @@ pub(crate) fn generic_cover() -> &'static CoverImage {
     })
 }
 
+/// Logo `start-pixel.png` para la cabecera de About: nativo 128x64
+/// escalado 2x (`256x128`) con nearest-neighbor, un solo `OnceLock`.
+/// Sin tinte: conserva los colores del asset tal cual.
+pub fn start_pixel_logo_2x() -> &'static CoverImage {
+    static LOGO: OnceLock<CoverImage> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        let Ok(decoded) = image::load_from_memory_with_format(
+            include_bytes!("../../../assets/Bootlogo/start-pixel.png"),
+            ImageFormat::Png,
+        ) else {
+            return CoverImage {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            };
+        };
+        let width = decoded.width().saturating_mul(2);
+        let height = decoded.height().saturating_mul(2);
+        let scaled = decoded.resize_exact(width, height, image::imageops::FilterType::Nearest);
+        CoverImage {
+            width,
+            height,
+            rgba: scaled.into_rgba8().into_raw(),
+        }
+    })
+}
+
 /// Tamaño de la textura de sombra suave alrededor de la portada.
 pub(crate) const COVER_SHADOW_SIZE_PX: u32 = 320;
 const COVER_SHADOW_MARGIN_PX: usize = 10;

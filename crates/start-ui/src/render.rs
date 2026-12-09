@@ -562,6 +562,10 @@ pub const SPLASH_START_SPRITE_COLOR: Color = Color::rgb(134, 77, 255);
 pub const SPLASH_START_SPRITE_WIDTH_PX: i32 = 122;
 /// Alto del sprite `START` con divisor entero exacto 3 (96 → 32; proporción 366:96 intacta).
 pub const SPLASH_START_SPRITE_HEIGHT_PX: i32 = 32;
+/// Ancho del sprite `START` de cabecera del Menú (366/3 = 122).
+pub const HEADER_START_SPRITE_WIDTH_PX: i32 = 122;
+/// Alto del sprite de cabecera (96/3 = 32; proporción 366:96 intacta).
+pub const HEADER_START_SPRITE_HEIGHT_PX: i32 = 32;
 /// Separación horizontal exacta entre `"PRESS"` y el sprite, y entre el
 /// sprite y `"TO PLAY"` (ancho de un espacio tipográfico de la fuente).
 pub const SPLASH_START_SPRITE_GAP_PX: i32 = 16;
@@ -833,37 +837,56 @@ pub fn render_splash_base(fb: &mut Framebuffer, text: &TextRenderer) {
 /// a la de las palabras del prompt) con `FilterType::Nearest` y tintado
 /// a [`SPLASH_START_SPRITE_COLOR`] conservando el canal alfa de origen.
 /// Decodificado una sola vez.
+fn tinted_startw_sprite(width: u32, height: u32) -> CoverImage {
+    let Ok(decoded) =
+        image::load_from_memory_with_format(SPLASH_START_SPRITE_PNG, image::ImageFormat::Png)
+    else {
+        return CoverImage {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+    };
+    let mut rgba = image::imageops::resize(
+        &decoded,
+        width,
+        height,
+        image::imageops::FilterType::Nearest,
+    )
+    .into_raw();
+    for pixel in rgba.chunks_exact_mut(4) {
+        if pixel[3] > 0 {
+            pixel[0] = SPLASH_START_SPRITE_COLOR.r();
+            pixel[1] = SPLASH_START_SPRITE_COLOR.g();
+            pixel[2] = SPLASH_START_SPRITE_COLOR.b();
+        }
+    }
+    CoverImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
 fn splash_start_sprite() -> &'static CoverImage {
     static SPRITE: OnceLock<CoverImage> = OnceLock::new();
     SPRITE.get_or_init(|| {
-        let Ok(decoded) =
-            image::load_from_memory_with_format(SPLASH_START_SPRITE_PNG, image::ImageFormat::Png)
-        else {
-            return CoverImage {
-                width: 0,
-                height: 0,
-                rgba: Vec::new(),
-            };
-        };
-        let mut rgba = image::imageops::resize(
-            &decoded,
+        tinted_startw_sprite(
             SPLASH_START_SPRITE_WIDTH_PX as u32,
             SPLASH_START_SPRITE_HEIGHT_PX as u32,
-            image::imageops::FilterType::Nearest,
         )
-        .into_raw();
-        for pixel in rgba.chunks_exact_mut(4) {
-            if pixel[3] > 0 {
-                pixel[0] = SPLASH_START_SPRITE_COLOR.r();
-                pixel[1] = SPLASH_START_SPRITE_COLOR.g();
-                pixel[2] = SPLASH_START_SPRITE_COLOR.b();
-            }
-        }
-        CoverImage {
-            width: SPLASH_START_SPRITE_WIDTH_PX as u32,
-            height: SPLASH_START_SPRITE_HEIGHT_PX as u32,
-            rgba,
-        }
+    })
+}
+
+/// Sprite `START` de la cabecera del Menú: el mismo `startw.png` a
+/// `122x32` (divisor entero /3, proporción intacta), tintado `#864DFF`.
+fn header_start_sprite() -> &'static CoverImage {
+    static SPRITE: OnceLock<CoverImage> = OnceLock::new();
+    SPRITE.get_or_init(|| {
+        tinted_startw_sprite(
+            HEADER_START_SPRITE_WIDTH_PX as u32,
+            HEADER_START_SPRITE_HEIGHT_PX as u32,
+        )
     })
 }
 
@@ -2548,10 +2571,10 @@ fn draw_header(
                 x,
             );
         } else if title == "START-UI" {
-            let start_w = text.measure(title_style, "START");
-            let dash_w = text.measure(title_style, "-");
-            let ui_w = text.measure(title_style, "UI");
-            if cell_w < start_w + dash_w + ui_w {
+            // Cabecera del Menú: solo el sprite `startw.png` tintado
+            // #864DFF a 122x32 en el lugar del título, sin texto duplicado.
+            let sprite = header_start_sprite();
+            if cell_w < sprite.width as i32 {
                 draw_text_with_drop_shadow_truncated(
                     fb,
                     text,
@@ -2562,26 +2585,8 @@ fn draw_header(
                     theme::HEADER,
                     cell_w,
                 );
-            } else {
-                draw_text_shadow(
-                    fb,
-                    text,
-                    x,
-                    y,
-                    title_style,
-                    title,
-                    Some(Rect::new(
-                        x - 8,
-                        y - 8,
-                        (cell_w + 16).max(0),
-                        text.line_height(title_style) + 16,
-                    )),
-                );
-                // Segmentos consecutivos medidos (pen devuelto por cada
-                // `draw`): START morado de marca, guion gris, UI blanco.
-                let p = text.draw(fb, title_style, x, y, "START", SPLASH_ACCENT_COLOR);
-                let p = text.draw(fb, title_style, p, y, "-", WIFI_NETWORK_IDLE_COLOR);
-                text.draw(fb, title_style, p, y, "UI", Color::WHITE);
+            } else if sprite.width > 0 {
+                fb.blit_rgba(x, y, sprite.width, sprite.height, &sprite.rgba);
             }
         } else {
             draw_text_with_drop_shadow_truncated(
@@ -7349,7 +7354,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_title_start_ui_segments_are_purple_grey_white() {
+    fn menu_title_shows_tinted_startw_sprite() {
         let text = TextRenderer::embedded().unwrap();
         let catalog = catalog_with_system("Game Boy Advance");
         let layout = Layout::new(720, 480);
@@ -7361,33 +7366,28 @@ mod tests {
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
         let has_color = |x0: i32, x1: i32, color: Color| {
             (x0..x1).any(|x| {
-                (HEADER_LINE_Y..HEADER_LINE_Y + text.line_height(TextStyle::Title))
+                (HEADER_LINE_Y..HEADER_LINE_Y + HEADER_START_SPRITE_HEIGHT_PX)
                     .any(|y| px(x, y) == color.0)
             })
         };
         let x = HEADER_SIDE_MARGIN;
-        let start_w = text.measure(TextStyle::Title, "START");
-        let dash_w = text.measure(TextStyle::Title, "-");
-        let ui_w = text.measure(TextStyle::Title, "UI");
-        assert!(
-            has_color(x, x + start_w, SPLASH_ACCENT_COLOR),
-            "START segment must be brand purple #AF5FFF"
+        let sprite = header_start_sprite();
+        assert_eq!(
+            (sprite.width as i32, sprite.height as i32),
+            (HEADER_START_SPRITE_WIDTH_PX, HEADER_START_SPRITE_HEIGHT_PX)
         );
-        assert!(
-            has_color(x + start_w, x + start_w + dash_w, WIFI_NETWORK_IDLE_COLOR),
-            "dash segment must be grey #9CA3AF"
+        assert_eq!(
+            HEADER_START_SPRITE_WIDTH_PX * 96,
+            HEADER_START_SPRITE_HEIGHT_PX * 366,
+            "proporción 366:96 intacta"
         );
         assert!(
             has_color(
-                x + start_w + dash_w,
-                x + start_w + dash_w + ui_w,
-                Color::WHITE
+                x,
+                x + HEADER_START_SPRITE_WIDTH_PX,
+                SPLASH_START_SPRITE_COLOR
             ),
-            "UI segment must be pure white"
-        );
-        assert!(
-            !has_color(x, x + start_w + dash_w + ui_w, theme::HEADER_UI),
-            "the old purple UI tone must be gone from the menu title"
+            "el sprite de cabecera se dibuja tintado #864DFF"
         );
     }
 
