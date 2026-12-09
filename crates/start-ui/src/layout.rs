@@ -299,6 +299,13 @@ impl Layout {
         top + ((grid_y - top - line_height) / 2).max(0)
     }
 
+    /// `y` que centra un bloque de `block_h` px entre `top_bound` y
+    /// `bottom_bound`: `top + (bottom - top - block_h) / 2`, con margen
+    /// nunca negativo si el bloque no cabe (queda pegado arriba).
+    pub fn centered_block_top(&self, top_bound: i32, bottom_bound: i32, block_h: i32) -> i32 {
+        top_bound + ((bottom_bound - top_bound - block_h) / 2).max(0)
+    }
+
     /// Bordes horizontales simétricos de las tarjetas de juegos
     /// (`TARJETA` superior + `CONTADOR` inferior) respecto a la portada:
     ///
@@ -456,6 +463,19 @@ mod tests {
             "separación tarjetas↔portada = separación entre tarjetas"
         );
         assert_eq!((cards_x, cards_w), (14, 372));
+    }
+
+    #[test]
+    fn centered_block_top_centres_between_bounds() {
+        let layout = Layout::new(720, 480);
+        // Hueco título(91)..medallones(436) para el bloque de 300 px.
+        assert_eq!(layout.centered_block_top(91, 436, 300), 113);
+        assert_eq!(layout.centered_block_top(0, 100, 40), 30);
+        assert_eq!(
+            layout.centered_block_top(10, 50, 300),
+            10,
+            "un bloque que no cabe queda pegado al límite superior"
+        );
     }
 
     #[test]

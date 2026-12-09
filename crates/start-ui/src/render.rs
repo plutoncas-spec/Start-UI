@@ -65,8 +65,6 @@ pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// separación horizontal entre las tarjetas y la portada (ver
 /// `Layout::game_cards_horizontal` en `layout.rs`).
 const GAME_CARDS_GAP_PX: i32 = 20;
-/// Desplazamiento vertical en conjunto de portada + tarjetas.
-const GAME_CARDS_LIFT_PX: i32 = 20;
 /// Altura del contador de posición (`1 / N` + flechas PNG) sobre la barra
 /// inferior. Derivada para que el conjunto TARJETA + gap + CONTADOR
 /// iguale exactamente los 300 px de la portada (216 + 20 + 64): con el
@@ -5227,20 +5225,32 @@ fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 64]) -> &'a str {
     std::str::from_utf8(&buf[..len]).unwrap_or("-")
 }
 
-/// Rectángulo de la portada de juegos: pegada al margen derecho
-/// (`theme::PAD`) y elevada `GAME_CARDS_LIFT_PX` sobre los medallones
-/// inferiores. Idéntica en las 4 pantallas (`Games`, `AllGames`,
-/// `Favorites`, `RecentGames`).
-fn game_cover_rect(layout: &Layout, w: i32, h: i32) -> Rect {
-    Rect::new(
-        layout.width - theme::PAD - w,
-        cover_bottom_y(layout, h) - GAME_CARDS_LIFT_PX,
-        w,
-        h,
-    )
+/// Límite superior libre del bloque de juegos: borde inferior de la
+/// tira de título del juego (bajo la cabecera), sin el padding extra de
+/// `game_list_content_top`.
+fn game_block_top_bound(layout: &Layout, text: &TextRenderer) -> i32 {
+    layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET + text.line_height(TextStyle::Display)
 }
 
-fn game_meta_card_rect(layout: &Layout) -> Rect {
+/// Límite inferior libre del bloque de juegos: borde superior de los
+/// medallones de la barra inferior.
+fn game_block_bottom_bound(layout: &Layout) -> i32 {
+    (layout.height - BADGE_DIAMETER - 8).max(0)
+}
+
+/// Rectángulo de la portada de juegos: pegada al margen derecho
+/// (`theme::PAD`) y centrada verticalmente al píxel en el espacio libre
+/// entre la tira de título y los medallones inferiores
+/// (`Layout::centered_block_top`). Idéntica en las 4 pantallas
+/// (`Games`, `AllGames`, `Favorites`, `RecentGames`).
+fn game_cover_rect(layout: &Layout, text: &TextRenderer, w: i32, h: i32) -> Rect {
+    let top_bound = game_block_top_bound(layout, text);
+    let bottom_bound = game_block_bottom_bound(layout);
+    let y = layout.centered_block_top(top_bound, bottom_bound, h);
+    Rect::new(layout.width - theme::PAD - w, y, w, h)
+}
+
+fn game_meta_card_rect(layout: &Layout, text: &TextRenderer) -> Rect {
     let row_h = GAME_META_ROW_H_PX;
     let row_gap = GAME_META_ROW_GAP;
     let pad_y = GAME_META_CARD_PAD_Y;
@@ -5255,7 +5265,7 @@ fn game_meta_card_rect(layout: &Layout) -> Rect {
     // Canónica, presente o no haya portada cargada, igual que el
     // anclaje vertical siguiente: las tarjetas nunca se desplazan.
     let cover_size = crate::backdrop::COVER_SIZE_PX as i32;
-    let cover = game_cover_rect(layout, cover_size, cover_size);
+    let cover = game_cover_rect(layout, text, cover_size, cover_size);
     let (x, w) = layout.game_cards_horizontal(cover, GAME_CARDS_GAP_PX);
     // Alineación vertical exacta con la portada canónica de 300×300,
     // presente o no haya portada cargada: el borde superior de TARJETA
@@ -5297,11 +5307,6 @@ fn draw_cover_with_shadow(fb: &mut Framebuffer, cover: &CoverImage, rect: Rect) 
     fb.blit_rgba(ring_x, ring_y, ring.width, ring.height, &ring.rgba);
 }
 
-fn cover_bottom_y(layout: &Layout, h: i32) -> i32 {
-    let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0);
-    (badge_top - COVER_MEDALLONES_GAP_PX - h).max(0)
-}
-
 fn draw_favorites_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -5326,13 +5331,14 @@ fn draw_favorites_screen(
         return;
     }
 
-    let cover_rect = cover.map(|img| game_cover_rect(layout, img.width as i32, img.height as i32));
+    let cover_rect =
+        cover.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
         draw_cover_with_shadow(fb, img, rect);
     }
 
     if let Some(game) = favorites.get(state.favorite_sel) {
-        let card = game_meta_card_rect(layout);
+        let card = game_meta_card_rect(layout, text);
         let meta = state.game_meta(&game.system_tag, &game.rom_path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
         let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("Auto");
@@ -5377,13 +5383,14 @@ fn draw_recent_screen(
         return;
     }
 
-    let cover_rect = cover.map(|img| game_cover_rect(layout, img.width as i32, img.height as i32));
+    let cover_rect =
+        cover.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
     if let (Some(img), Some(rect)) = (cover, cover_rect) {
         draw_cover_with_shadow(fb, img, rect);
     }
 
     if let Some(game) = recents.get(state.recent_sel) {
-        let card = game_meta_card_rect(layout);
+        let card = game_meta_card_rect(layout, text);
         let favorite = state.is_favorite(&game.system_tag, &game.rom_path);
         let meta = state
             .game_meta(&game.system_tag, &game.rom_path)
@@ -6720,7 +6727,8 @@ fn draw_games_screen(
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let list_y = game_list_content_top(layout, text);
     let games = catalog.games(state.system_sel);
-    let cover_rect = cover.map(|img| game_cover_rect(layout, img.width as i32, img.height as i32));
+    let cover_rect =
+        cover.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
     if let (Some(img), Some(r)) = (cover, cover_rect) {
         draw_cover_with_shadow(fb, img, r);
     }
@@ -6750,7 +6758,7 @@ fn draw_games_screen(
     if let (Some(game), Some(system)) =
         (games.get(state.game_sel), catalog.system(state.system_sel))
     {
-        let card = game_meta_card_rect(layout);
+        let card = game_meta_card_rect(layout, text);
         let favorite = state.is_favorite(&system.tag, &game.path);
         let meta = state.game_meta(&system.tag, &game.path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
@@ -6785,7 +6793,8 @@ fn draw_all_games_screen(
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let list_y = game_list_content_top(layout, text);
     let total = catalog.all_games().len();
-    let cover_rect = cover.map(|img| game_cover_rect(layout, img.width as i32, img.height as i32));
+    let cover_rect =
+        cover.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
     if let (Some(img), Some(r)) = (cover, cover_rect) {
         draw_cover_with_shadow(fb, img, r);
     }
@@ -6813,7 +6822,7 @@ fn draw_all_games_screen(
     }
 
     if let Some((system, game)) = catalog.all_game(state.allgame_sel) {
-        let card = game_meta_card_rect(layout);
+        let card = game_meta_card_rect(layout, text);
         let favorite = state.is_favorite(&system.tag, &game.path);
         let meta = state.game_meta(&system.tag, &game.path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
@@ -8125,9 +8134,10 @@ mod tests {
 
     #[test]
     fn game_cards_rect_is_symmetric_with_cover_identical_ring() {
+        let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
-        let card = game_meta_card_rect(&layout);
-        let cover = game_cover_rect(&layout, 300, 300);
+        let card = game_meta_card_rect(&layout, &text);
+        let cover = game_cover_rect(&layout, &text, 300, 300);
         // Márgenes simétricos: izquierda = derecha de la portada.
         assert_eq!(card.x, layout.width - (cover.x + cover.w));
         // Separación tarjetas↔portada = separación vertical entre tarjetas.
@@ -8152,6 +8162,22 @@ mod tests {
             cover.h
         );
         assert_eq!(GAME_POSITION_COUNTER_HEIGHT, 64);
+        // Centrado vertical al píxel entre la tira de título (91) y los
+        // medallones inferiores (436): y=113, márgenes 22/23.
+        let top_bound = game_block_top_bound(&layout, &text);
+        let bottom_bound = game_block_bottom_bound(&layout);
+        assert_eq!((top_bound, bottom_bound), (91, 436));
+        assert_eq!(cover.y, 113);
+        assert_eq!(
+            cover.y,
+            layout.centered_block_top(top_bound, bottom_bound, cover.h)
+        );
+        let top_margin = cover.y - top_bound;
+        let bottom_margin = bottom_bound - cover.bottom();
+        assert!(
+            (top_margin - bottom_margin).abs() <= 1,
+            "márgenes verticales simétricos: {top_margin} vs {bottom_margin}"
+        );
         // Anillo idéntico al de la portada: 3 px, alfa 62 (radio base 14).
         assert_eq!(GAME_CARD_RING_WIDTH_PX, 3.0);
         assert_eq!(
@@ -8176,7 +8202,7 @@ mod tests {
         // sobre negro), como en el test de tarjeta con fondo 40 (52). Sirve
         // para localizar las tarjetas.
         let interior = Color::rgb(38, 38, 38).0;
-        let card = game_meta_card_rect(&layout);
+        let card = game_meta_card_rect(&layout, &text);
         let render_with = |cover: Option<&CoverImage>| {
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
@@ -8248,7 +8274,7 @@ mod tests {
     fn counter_arrows_outline_only_the_unselected_arrow() {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
-        let card = game_meta_card_rect(&layout);
+        let card = game_meta_card_rect(&layout, &text);
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         // selected=0 de 3: arriba deshabilitada (llevá contorno), abajo
@@ -8457,7 +8483,7 @@ mod tests {
     #[test]
     fn metadata_card_long_labels_stay_inside_the_card_at_24px() {
         let text = TextRenderer::embedded().unwrap();
-        let rect = game_meta_card_rect(&Layout::new(720, 480));
+        let rect = game_meta_card_rect(&Layout::new(720, 480), &text);
         // Ancho útil de texto tras icono, gap y paddings de la tarjeta.
         let text_max_w = rect.w
             - GAME_META_LIST_LEFT_PAD
@@ -8509,7 +8535,7 @@ mod tests {
     #[test]
     fn metadata_card_shows_the_short_tag_and_ellipsizes_long_names() {
         let text = TextRenderer::embedded().unwrap();
-        let rect = game_meta_card_rect(&Layout::new(720, 480));
+        let rect = game_meta_card_rect(&Layout::new(720, 480), &text);
         let now = Instant::now();
         let render_platform = |platform: &str| {
             let mut fb = Framebuffer::new(720, 480);
@@ -8572,7 +8598,7 @@ mod tests {
     #[test]
     fn metadata_card_save_icon_sits_top_right_symmetric_to_the_heart_with_saves() {
         let text = TextRenderer::embedded().unwrap();
-        let rect = game_meta_card_rect(&Layout::new(720, 480));
+        let rect = game_meta_card_rect(&Layout::new(720, 480), &text);
         let now = Instant::now();
         let render = |platform: &str, has_saves: bool| {
             let mut fb = Framebuffer::new(720, 480);
