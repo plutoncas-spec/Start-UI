@@ -341,6 +341,15 @@ fn fceumm_hidden_extra_key(key: &str) -> bool {
     FCEUMM_HIDDEN_EXTRA.contains(&key)
 }
 
+/// ¿Es una opción de fceumm declarada bajo la categoría `System` del
+/// core? Toda esa categoría se oculta (región, Game Genie, HD packs,
+/// flash, puertas avanzadas, dipswitches…); sin forzar valores.
+fn fceumm_system_category_option(option: &CoreOption) -> bool {
+    option.key.starts_with("fceumm_")
+        && (option.category_key.eq_ignore_ascii_case("system")
+            || option.category_desc.eq_ignore_ascii_case("system"))
+}
+
 fn audio_hidden_key(key: &str) -> bool {
     AUDIO_HIDDEN_KEYS.contains(&key)
         || AUDIO_HIDDEN_PREFIXES
@@ -384,7 +393,10 @@ impl CoreOptionTable {
         self.curate_fceumm_audio_labels();
         self.curate_fceumm_input();
         for option in &mut self.options {
-            if audio_hidden_key(&option.key) || fceumm_hidden_extra_key(&option.key) {
+            if audio_hidden_key(&option.key)
+                || fceumm_hidden_extra_key(&option.key)
+                || fceumm_system_category_option(option)
+            {
                 option.hidden = true;
             }
         }
@@ -557,6 +569,10 @@ impl CoreOptionTable {
             || audio_hidden_key(key)
             || fceumm_input_hidden_key(key)
             || fceumm_hidden_extra_key(key)
+            || self
+                .options
+                .iter()
+                .any(|option| option.key == key && fceumm_system_category_option(option))
         {
             return self.options.iter().any(|option| option.key == key);
         }
@@ -1734,5 +1750,97 @@ mod tests {
         // Y sigue visible en raíz el límite de sprites (sin cambios).
         let root = visible_rows(table.options(), table.categories(), None);
         assert!(root.iter().any(|row| row.key == "fceumm_nospritelimit"));
+    }
+    #[test]
+    fn fceumm_system_category_is_fully_hidden_without_forcing() {
+        let opt = |key: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![
+            CoreCategory {
+                key: "system".into(),
+                desc: "System".into(),
+            },
+            CoreCategory {
+                key: "video".into(),
+                desc: "Video".into(),
+            },
+        ];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt(
+                    "fceumm_palette",
+                    "video",
+                    &["default", "nes-classic-fbx"],
+                    "default",
+                ),
+                opt("fceumm_region", "system", &["Auto", "System: PAL"], "Auto"),
+                opt("fceumm_game_genie", "system", &["off", "on"], "off"),
+                opt("fceumm_hdpacks", "system", &["off", "on"], "off"),
+                opt("fceumm_flash_buf", "system", &["off", "on"], "off"),
+                opt(
+                    "fceumm_show_adv_system_options",
+                    "system",
+                    &["false", "true"],
+                    "false",
+                ),
+                opt("fceumm_dipswitch_nwc", "system", &["off", "on"], "off"),
+                opt("fceumm_future_system_key", "System", &["a", "b"], "a"),
+            ],
+            Some(categories),
+        );
+
+        // Sin forzar: los defaults declarados se conservan.
+        assert_eq!(table.get("fceumm_region"), Some("Auto"));
+        // Ni la raíz ni la categoría System muestran esas opciones.
+        let root = visible_rows(table.options(), table.categories(), None);
+        assert!(!root.iter().any(|row| row.key == "system"));
+        assert!(
+            root.iter()
+                .any(|row| row.key == "video" && row.kind == OptionRowKind::Category),
+            "Video category must remain: {root:?}"
+        );
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert!(system.is_empty());
+        for category in [None, Some("system"), Some("video")] {
+            let rows = visible_rows(table.options(), table.categories(), category);
+            for hidden in [
+                "fceumm_region",
+                "fceumm_game_genie",
+                "fceumm_hdpacks",
+                "fceumm_flash_buf",
+                "fceumm_show_adv_system_options",
+                "fceumm_dipswitch_nwc",
+                "fceumm_future_system_key",
+            ] {
+                assert!(
+                    !rows.iter().any(|row| row.key == hidden),
+                    "{hidden} must stay hidden (category {category:?})"
+                );
+            }
+        }
+        assert!(rows_contain_video(&table));
+        // El callback del core tampoco las resucita.
+        assert!(table.set_display("fceumm_region", true));
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert!(system.is_empty());
+    }
+
+    fn rows_contain_video(table: &CoreOptionTable) -> bool {
+        visible_rows(table.options(), table.categories(), Some("video"))
+            .iter()
+            .any(|row| row.key == "fceumm_palette")
     }
 }
