@@ -373,6 +373,9 @@ pub struct Launch {
     pub bt_audio_pcm: Option<String>,
     /// Minutos en Sleep antes del apagado automático (0 = Off).
     pub auto_power_off_mins: u16,
+    /// Preferencia de LED en juego del launcher (Customize); las
+    /// excepciones de carga/batería baja (< 20 %) manda la sesión.
+    pub game_led: bool,
 }
 
 struct Repeat {
@@ -538,6 +541,13 @@ fn restore_menu_backdrop(ui: &Ui, frame: &mut start_gfx::Framebuffer, core: &imp
     crate::video::blit_nearest(pixels, width, height, aspect, frame);
 }
 
+/// Regla del LED en partida: encendido si la preferencia lo pide, si
+/// está cargando, o si la batería bajó del 20 % (porcentaje desconocido
+/// cuenta como >= 20 %).
+fn should_enable_work_led(game_led: bool, is_charging: bool, battery_percent: Option<u8>) -> bool {
+    game_led || is_charging || battery_percent.map(|percent| percent < 20).unwrap_or(false)
+}
+
 struct Ui {
     menu: bool,
     selected: usize,
@@ -593,10 +603,21 @@ struct Ui {
     pub(crate) shader_preset: ShaderPreset,
     /// Ajustes en memoria sucios; se persiste UNA vez cuando el OSD expira / al salir.
     pub(crate) settings_dirty: bool,
+    /// Preferencia `game_led` heredada del launcher para esta partida.
+    game_led: bool,
+    /// Último estado efectivo ya escrito al LED (`None` = aún sin escribir
+    /// en esta partida); evita escrituras sysfs repetidas en cada sondeo.
+    led_enabled: Option<bool>,
 }
 
 impl Ui {
-    fn new(volume: u8, color_temperature: u8, saturation: u8, contrast: u8) -> Self {
+    fn new(
+        volume: u8,
+        color_temperature: u8,
+        saturation: u8,
+        contrast: u8,
+        game_led: bool,
+    ) -> Self {
         let mut hal: Box<dyn Hal> = Box::new(LinuxHal::new());
         let mut ui = Self {
             menu: false,
@@ -636,10 +657,41 @@ impl Ui {
             shader_entries: Vec::new(),
             settings_dirty: false,
             shader_preset: ShaderPreset::default(),
+            game_led: true,
+            led_enabled: None,
         };
+        ui.game_led = game_led;
         ui.status.volume = volume.min(MAX_VOLUME);
         ui.status.color_temperature = color_temperature.min(100);
         ui
+    }
+
+    /// Escribe el LED solo cuando cambia el estado efectivo (evita tocar
+    /// sysfs en cada sondeo). Ante error no se marca como escrito y se
+    /// reintenta en el siguiente sondeo.
+    fn update_work_led(&mut self) {
+        let desired = should_enable_work_led(
+            self.game_led,
+            self.status.charging,
+            self.status.battery_percent,
+        );
+        if self.led_enabled == Some(desired) {
+            return;
+        }
+        match self.hal.set_work_led(desired) {
+            Ok(()) => self.led_enabled = Some(desired),
+            Err(error) => eprintln!("start-player: cannot set work LED {desired}: {error}"),
+        }
+    }
+
+    /// Restaura el LED encendido al volver a la interfaz.
+    fn restore_work_led(&mut self) {
+        if self.led_enabled == Some(false) {
+            match self.hal.set_work_led(true) {
+                Ok(()) => self.led_enabled = Some(true),
+                Err(error) => eprintln!("start-player: cannot restore work LED: {error}"),
+            }
+        }
     }
 
     fn refresh(&mut self, now: Instant) {
@@ -652,6 +704,9 @@ impl Ui {
             self.status.brightness = brightness;
             self.status.color_temperature = temperature;
             self.next_status = now + STATUS_INTERVAL;
+            // LED de juego: se reevalúa con el sondeo periódico ya
+            // existente (sin lecturas extra por frame).
+            self.update_work_led();
         }
         if self.message.is_some() && now >= self.message_until {
             self.message = None;
@@ -667,6 +722,18 @@ impl Ui {
     /// reutilice una captura que ya no corresponde al estado seleccionado.
     fn invalidate_preview(&mut self) {
         clear_preview(&mut self.preview, &mut self.preview_key);
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        // Red de seguridad ante salidas por error/pánico tras apagar el
+        // LED: la salida normal ya lo restaura de forma explícita.
+        if self.led_enabled == Some(false) {
+            if let Err(error) = self.hal.set_work_led(true) {
+                eprintln!("start-player: cannot restore work LED on drop: {error}");
+            }
+        }
     }
 }
 
@@ -894,6 +961,7 @@ pub fn run(
         launch.color_temperature,
         launch.saturation,
         launch.contrast,
+        launch.game_led,
     );
     if let Some(brightness) = UserSettings::load(&launch.userdata)
         .or_else(|| UserSettings::from_nextui(&launch.userdata))
@@ -902,6 +970,8 @@ pub fn run(
         ui.status.brightness = brightness;
         let _ = ui.hal.set_brightness(brightness);
     }
+    // Estado inicial del LED al entrar en la partida (primera escritura).
+    ui.update_work_led();
     refresh_controls(&mut ui, &pad);
     ui.frontend = loaded.0.frontend;
     ui.shortcuts = loaded.0.shortcuts.clone();
@@ -2122,6 +2192,8 @@ pub fn run(
     }
     // Persistir SIEMPRE los ajustes sucios (brillo/volumen/temperatura) al salir
     // de la sesión, aunque el OSD no haya expirado.
+    // Al salir, el LED vuelve encendido para la interfaz de Start-UI.
+    ui.restore_work_led();
     persist_settings_dirty(&mut ui, &launch.userdata);
     Ok(())
 }
@@ -3590,7 +3662,27 @@ mod tests {
             shader_entries: Vec::new(),
             settings_dirty: false,
             shader_preset: ShaderPreset::default(),
+            game_led: true,
+            led_enabled: None,
         }
+    }
+
+    #[test]
+    fn work_led_rule_covers_charging_and_low_battery() {
+        // Preferencia encendida: siempre encendido.
+        assert!(should_enable_work_led(true, false, Some(85)));
+        assert!(should_enable_work_led(true, false, Some(10)));
+        // Preferencia apagada: cargando siempre enciende.
+        assert!(should_enable_work_led(false, true, Some(85)));
+        assert!(should_enable_work_led(false, true, Some(50)));
+        // Preferencia apagada, sin cargar: < 20 % enciende; >= 20 % no.
+        assert!(should_enable_work_led(false, false, Some(19)));
+        assert!(should_enable_work_led(false, false, Some(0)));
+        assert!(!should_enable_work_led(false, false, Some(20)));
+        assert!(!should_enable_work_led(false, false, Some(85)));
+        // Porcentaje desconocido no fuerza el encendido.
+        assert!(!should_enable_work_led(false, false, None));
+        assert!(should_enable_work_led(false, true, None));
     }
 
     #[test]

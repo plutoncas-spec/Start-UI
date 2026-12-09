@@ -32,6 +32,8 @@ const BATTERY_VOLTAGE: &str = "/sys/class/power_supply/axp2202-battery/voltage_n
 const USB_ONLINE: &str = "/sys/class/power_supply/axp2202-usb/online";
 const BACKLIGHT_DIR: &str = "/sys/class/backlight";
 const DISP_DEVICE: &str = "/dev/disp";
+/// Nodo del LED de estado AXP2202 en la RG34XX/H700 (`1` = encendido).
+const WORK_LED_PATH: &str = "/sys/class/power_supply/axp2202-battery/work_led";
 const DISP_LCD_SET_BRIGHTNESS: libc::Ioctl = 0x102;
 
 /// Authoritative Wi-Fi state. A running `wpa_supplicant` alone is *not* enough
@@ -924,6 +926,26 @@ impl Hal for LinuxHal {
         self.set_sysfs_brightness(level)?;
         self.brightness = level;
         Ok(())
+    }
+
+    fn set_work_led(&self, enabled: bool) -> Result<(), HalError> {
+        // Nodo ausente o sin permiso en esta plataforma: se ignora en
+        // silencio (el LED es un detalle cosmético, nunca bloquea la UI).
+        match fs::write(WORK_LED_PATH, if enabled { "1\n" } else { "0\n" }) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(())
+            }
+            Err(source) => Err(HalError::Io {
+                path: PathBuf::from(WORK_LED_PATH),
+                source,
+            }),
+        }
     }
 
     fn set_volume(&mut self, level: u8) -> Result<(), HalError> {

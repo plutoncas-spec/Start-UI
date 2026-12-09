@@ -53,9 +53,44 @@ pub const fn empty_state_texts(lang: UiLang) -> EmptyStateTexts {
     }
 }
 
+/// Textos de la fila `Game LED` de `Customize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameLedTexts {
+    pub label: &'static str,
+    pub on: &'static str,
+    pub off: &'static str,
+}
+
+/// Cadenas localizadas de la fila del LED de juego.
+pub const fn game_led_texts(lang: UiLang) -> GameLedTexts {
+    match lang {
+        UiLang::En => GameLedTexts {
+            label: "Game LED",
+            on: "On",
+            off: "Off",
+        },
+        UiLang::Es => GameLedTexts {
+            label: "LED en juego",
+            on: "Activado",
+            off: "Desactivado",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_led_texts_are_localized() {
+        let en = game_led_texts(UiLang::En);
+        assert_eq!((en.label, en.on, en.off), ("Game LED", "On", "Off"));
+        let es = game_led_texts(UiLang::Es);
+        assert_eq!(
+            (es.label, es.on, es.off),
+            ("LED en juego", "Activado", "Desactivado")
+        );
+    }
 
     #[test]
     fn empty_state_texts_are_localized() {

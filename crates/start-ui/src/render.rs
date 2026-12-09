@@ -4061,6 +4061,7 @@ fn draw_customize_screen(
     let rows_count = CUSTOMIZE_ROWS as i32;
     let top = ListLayout::block_base_top(rows_count as usize);
     let wallpaper_label = wallpaper_counter(state);
+    let led_texts = crate::i18n::game_led_texts(crate::i18n::UiLang::current());
     let rows = [
         ("Background", wallpaper_label.as_str()),
         ("Battery Percentage", state.battery_percentage.label()),
@@ -4076,6 +4077,14 @@ fn draw_customize_screen(
                 VALUE_ON
             } else {
                 VALUE_OFF
+            },
+        ),
+        (
+            led_texts.label,
+            if state.game_led {
+                led_texts.on
+            } else {
+                led_texts.off
             },
         ),
     ];
@@ -11167,7 +11176,7 @@ mod tests {
         let a_ink = text.glyph_ink(style, 'a');
         // Columna uniforme: el borde derecho sale de la fila más larga de
         // las seis, igual que en la pantalla real.
-        let all_rows: [(&str, String); 6] = [
+        let all_rows: [(&str, String); 7] = [
             ("Background", wallpaper_counter(&state)),
             (
                 "Battery Percentage",
@@ -11188,6 +11197,13 @@ mod tests {
                 }
                 .to_string(),
             ),
+            {
+                let led = crate::i18n::game_led_texts(crate::i18n::UiLang::current());
+                (
+                    led.label,
+                    if state.game_led { led.on } else { led.off }.to_string(),
+                )
+            },
         ];
         let uniform_needed = all_rows
             .iter()

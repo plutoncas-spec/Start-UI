@@ -472,6 +472,7 @@ pub fn run(
                     userdata: session.paths.userdata.clone(),
                     bt_audio_pcm: session.hal.bt_audio_pcm(),
                     auto_power_off_mins: session.settings.auto_power_off_mins,
+                    game_led: session.settings.game_led,
                 };
                 let ui_frame = session.fb.clone();
                 // `gpu` prestado; NO se llama a `p.clear_all_black()`.

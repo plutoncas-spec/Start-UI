@@ -266,6 +266,11 @@ pub trait Hal {
     /// Handle for asynchronous Wi-Fi toggles in the UI worker thread.
     fn wifi_control(&self) -> WifiControl;
     fn set_brightness(&mut self, level: u8) -> Result<(), HalError>;
+    /// LED de estado/encendido (`work_led` AXP2202 en H700). No-op por
+    /// defecto: solo `LinuxHal` lo escribe en sysfs.
+    fn set_work_led(&self, _enabled: bool) -> Result<(), HalError> {
+        Ok(())
+    }
     fn set_volume(&mut self, level: u8) -> Result<(), HalError>;
     fn set_wifi(&mut self, on: bool) -> Result<(), HalError>;
     fn set_bluetooth(&mut self, on: bool) -> Result<(), HalError>;

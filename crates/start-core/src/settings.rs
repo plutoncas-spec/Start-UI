@@ -205,6 +205,10 @@ pub struct UserSettings {
     /// archivos antiguos: por defecto `true` (ver [`default_boot_splash`]).
     #[serde(default = "default_boot_splash")]
     pub boot_splash: bool,
+    /// LED de estado encendido durante las partidas. Ausente en archivos
+    /// antiguos: por defecto `true` (ver [`default_game_led`]).
+    #[serde(default = "default_game_led")]
+    pub game_led: bool,
     /// Pantalla fijada con `Select + Y` (`Pin`); ausente/`None` en archivos
     /// antiguos = ninguna pantalla fijada. Se guarda al instante al
     /// fijar/desfijar para que nunca se pierda al apagar o reiniciar.
@@ -247,6 +251,11 @@ fn default_boot_splash() -> bool {
     true
 }
 
+/// Defecto de `game_led` para archivos `settings.toml` anteriores a la opción.
+fn default_game_led() -> bool {
+    true
+}
+
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
@@ -262,6 +271,7 @@ impl Default for UserSettings {
             screen_timeout: ScreenTimeout::OneMin,
             wallpaper: None,
             boot_splash: true,
+            game_led: true,
             pinned_screen: None,
             auto_power_off_mins: 0,
             saturation: 0,
@@ -340,6 +350,7 @@ impl UserSettings {
                 screen_timeout: ScreenTimeout::OneMin,
                 wallpaper: None,
                 boot_splash: true,
+                game_led: true,
                 pinned_screen: None,
                 auto_power_off_mins: 0,
                 saturation: 0,
@@ -627,6 +638,7 @@ mod tests {
             screen_timeout: ScreenTimeout::TenMin,
             wallpaper: None,
             boot_splash: false,
+            game_led: false,
             pinned_screen: Some(Route::RecentGames),
             auto_power_off_mins: 5,
             saturation: 4,
@@ -772,6 +784,10 @@ mod tests {
         assert!(
             UserSettings::load(dir.path()).unwrap().boot_splash,
             "older settings files must default to boot_splash = true"
+        );
+        assert!(
+            UserSettings::load(dir.path()).unwrap().game_led,
+            "older settings files must default to game_led = true"
         );
 
         for value in ScreenTimeout::ALL {

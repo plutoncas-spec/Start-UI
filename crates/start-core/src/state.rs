@@ -28,8 +28,8 @@ pub const MENU_ABOUT: usize = 5;
 pub const MENU_RESET: usize = 6;
 pub const MENU_POWER_OFF: usize = 7;
 /// Filas de `Customize`: Background, Battery Percentage, Clock, Screen Timeout,
-/// Auto Power Off, Boot Splash.
-pub const CUSTOMIZE_ROWS: usize = 6;
+/// Auto Power Off, Boot Splash, Game LED.
+pub const CUSTOMIZE_ROWS: usize = 7;
 /// Duración del fundido a negro al salir de `Route::Splash` con A/START.
 pub const SPLASH_FADE_DURATION: Duration = Duration::from_millis(150);
 /// Semiperíodo del parpadeo de `PRESS START TO PLAY` en `Route::Splash`:
@@ -137,6 +137,8 @@ pub enum Effect {
     Wallpaper(Option<String>),
     /// Persistir el interruptor `Boot Splash` elegido en `Customize`.
     BootSplash(bool),
+    /// Persistir el LED de juego elegido en `Customize`.
+    GameLed(bool),
     Route(Route),
     /// Retrocede un nivel en la pila de navegación.
     Back,
@@ -764,6 +766,8 @@ pub struct AppState {
     /// Interruptor `Boot Splash` de `Customize` / `settings.toml`
     /// (por defecto `true`).
     pub boot_splash: bool,
+    /// LED de juego de `Customize` / `settings.toml` (por defecto `true`).
+    pub game_led: bool,
     /// Saturation step aplicado a la UI (0..=9, 0 = Off), espejo de
     /// `UserSettings.saturation`.
     pub saturation: u8,
@@ -851,6 +855,7 @@ impl AppState {
             screen_timeout: ScreenTimeout::OneMin,
             auto_power_off_mins: 0,
             boot_splash: true,
+            game_led: true,
             saturation: 0,
             contrast: 0,
             clock_picker: None,
@@ -992,12 +997,14 @@ impl AppState {
         screen_timeout: ScreenTimeout,
         auto_power_off_mins: u16,
         boot_splash: bool,
+        game_led: bool,
     ) {
         self.battery_percentage = battery_percentage;
         self.clock = clock;
         self.screen_timeout = screen_timeout;
         self.auto_power_off_mins = auto_power_off_mins;
         self.boot_splash = boot_splash;
+        self.game_led = game_led;
         // Sin reset de navegación: al arrancar debe sobrevivir la última
         // pantalla restaurada (ver `restore`), no volver siempre a Systems.
     }
@@ -2032,7 +2039,7 @@ impl AppState {
         }
     }
 
-    /// `Customize` tiene cinco filas: arriba/abajo eligen la fila y
+    /// `Customize` tiene siete filas: arriba/abajo eligen la fila y
     /// izquierda/derecha/A cambian su valor.
     fn handle_customize(&mut self, action: Action) -> Effect {
         match action {
@@ -2069,9 +2076,13 @@ impl AppState {
                         crate::settings::auto_power_off_step(self.auto_power_off_mins, direction);
                     Effect::AutoPowerOff(self.auto_power_off_mins)
                 }
-                _ => {
+                5 => {
                     self.boot_splash = !self.boot_splash;
                     Effect::BootSplash(self.boot_splash)
+                }
+                _ => {
+                    self.game_led = !self.game_led;
+                    Effect::GameLed(self.game_led)
                 }
             },
             Action::Back => Effect::Back,
@@ -3014,7 +3025,7 @@ mod tests {
         );
         assert_eq!(state.route, Route::Customize);
         assert_eq!(state.customize_sel, 0);
-        assert_eq!(CUSTOMIZE_ROWS, 6);
+        assert_eq!(CUSTOMIZE_ROWS, 7);
 
         // Fila 0: Background. Sin fondos disponibles, cicla a `None`
         // y emite `Effect::Wallpaper(None)`.
@@ -3106,6 +3117,26 @@ mod tests {
             Effect::BootSplash(false)
         );
 
+        // Fila 6: Game LED, On -> Off -> On con Izquierda/Derecha/A.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 6);
+        assert!(state.game_led);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::GameLed(false)
+        );
+        assert!(!state.game_led);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::GameLed(true)
+        );
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::GameLed(false)
+        );
+
+        state.handle(Action::Up, &catalog, now);
+        assert_eq!(state.customize_sel, 5);
         state.handle(Action::Up, &catalog, now);
         assert_eq!(state.customize_sel, 4);
         state.handle(Action::Up, &catalog, now);
@@ -3397,7 +3428,9 @@ mod tests {
             ScreenTimeout::FiveMin,
             5,
             false,
+            false,
         );
+        assert!(!state.game_led);
         // Sin reset: la última pantalla restaurada sobrevive a las prefs,
         // para poder abrir siempre donde estaba el usuario al apagar.
         assert_eq!(state.route, Route::AllGames);

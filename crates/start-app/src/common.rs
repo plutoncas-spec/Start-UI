@@ -297,6 +297,7 @@ impl Session {
                 screen_timeout: ScreenTimeout::OneMin,
                 wallpaper: None,
                 boot_splash: true,
+                game_led: true,
                 pinned_screen: None,
                 auto_power_off_mins: 0,
                 saturation: 0,
@@ -307,6 +308,11 @@ impl Session {
                 last_known_utc: None,
             }
         };
+        // En la interfaz el LED de estado va siempre encendido (la
+        // preferencia `game_led` solo gobierna dentro de las partidas).
+        if let Err(error) = hal.set_work_led(true) {
+            log::warn!("cannot restore work LED at boot: {error}");
+        }
         // The switch follows the persisted intent, not the lagging probe.
         state.wifi_intent = settings.wifi;
         state.bt_intent = settings.bluetooth;
@@ -344,6 +350,7 @@ impl Session {
             settings.screen_timeout,
             settings.auto_power_off_mins,
             settings.boot_splash,
+            settings.game_led,
         );
         // Fondos PNG disponibles: `<sdcard>/Wallpapers` o, en escritorio si no
         // hay, `<sdcard>/assets/images/bg`; `.media/bg.png` va antepuesto.
@@ -1143,6 +1150,7 @@ impl Session {
         self.state.screen_timeout = self.settings.screen_timeout;
         self.state.auto_power_off_mins = self.settings.auto_power_off_mins;
         self.state.boot_splash = self.settings.boot_splash;
+        self.state.game_led = self.settings.game_led;
         self.state.saturation = self.settings.saturation;
         self.state.contrast = self.settings.contrast;
         self.state.pinned_route = self.settings.pinned_screen;
@@ -1156,6 +1164,10 @@ impl Session {
         // session instead of overwriting it with the pre-game HAL snapshot.
         if let Err(error) = self.hal.set_volume(self.settings.volume) {
             log::warn!("cannot restore volume: {error}");
+        }
+        // Al volver de una partida el LED de la interfaz va encendido.
+        if let Err(error) = self.hal.set_work_led(true) {
+            log::warn!("cannot restore work LED after game: {error}");
         }
         self.state.status.volume = self.settings.volume;
         if let Some(on) = self.state.status.bluetooth {
@@ -1633,6 +1645,7 @@ impl Session {
             self.settings.screen_timeout,
             self.settings.auto_power_off_mins,
             self.settings.boot_splash,
+            self.settings.game_led,
         );
         // Primera configuración (o RTC muerto < 2020): abrir Date & Time
         // directamente, como slot abre su pantalla de reloj al arrancar.
@@ -1797,6 +1810,17 @@ impl Session {
                 self.state.boot_splash = value;
                 self.settings.boot_splash = value;
                 self.save_settings();
+                self.state.dirty = true;
+                Outcome::None
+            }
+            Effect::GameLed(value) => {
+                self.state.game_led = value;
+                self.settings.game_led = value;
+                self.save_settings();
+                // En la interfaz el LED va siempre encendido.
+                if let Err(error) = self.hal.set_work_led(true) {
+                    log::warn!("cannot restore work LED in UI: {error}");
+                }
                 self.state.dirty = true;
                 Outcome::None
             }
