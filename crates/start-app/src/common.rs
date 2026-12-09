@@ -532,6 +532,18 @@ impl Session {
         if key == self.cover_lookup_key {
             return;
         }
+        // Entrada a una vista de juegos desde fuera de ellas (Systems,
+        // Menu, Splash…): la primera portada de la visita se resuelve
+        // síncronamente (abajo) para que el primer frame no enseñe el
+        // hueco vacío. El scroll dentro de la misma lista no entra aquí
+        // (la ruta anterior ya era de juegos) y sigue asíncrono.
+        let entered_games_view = !matches!(
+            self.cover_lookup_key.map(|(route, _, _, _)| route),
+            Some(Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames)
+        ) && matches!(
+            key.map(|(route, _, _, _)| route),
+            Some(Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames)
+        );
         self.cover_lookup_key = key;
 
         let neighbor_indices = |sel: usize| {
@@ -592,11 +604,18 @@ impl Session {
         self.cover_cache.invalidate_changed_media_dirs(&roms);
 
         if let Some((first, neighbors)) = roms.split_first() {
-            // La selección tiene prioridad máxima en la cola del trabajador
-            // (generación vigente, descartando lo obsoleto); sus vecinas
-            // (`+1`, `-1`, `+2`, `-2`) se precargan de inmediato con
-            // prioridad baja FIFO.
-            self.cover_cache.ensure_rom(Some(first));
+            if entered_games_view {
+                // Primera visita del día a esta lista: síncrono, sin
+                // frame con el hueco vacío (la navegación intra-lista de
+                // abajo sí va asíncrona con `held_cover`).
+                self.cover_cache.prime_sync(Some(first));
+            } else {
+                // La selección tiene prioridad máxima en la cola del trabajador
+                // (generación vigente, descartando lo obsoleto); sus vecinas
+                // (`+1`, `-1`, `+2`, `-2`) se precargan de inmediato con
+                // prioridad baja FIFO.
+                self.cover_cache.ensure_rom(Some(first));
+            }
             self.cover_cache.prefetch_roms(neighbors);
         } else if key.is_some() {
             self.cover_cache.ensure_rom(None);
@@ -2921,6 +2940,61 @@ mod tests {
         assert!(
             session.cover_cache.image().is_some(),
             "game change must not flash an empty cover"
+        );
+    }
+
+    #[test]
+    fn entering_games_view_primes_cover_before_first_draw() {
+        let (_dir, mut session) = session();
+        let rom_dir = _dir.path().join("Roms/GBA");
+        std::fs::create_dir_all(rom_dir.join(".media")).unwrap();
+        let png = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/pixel icons/save.png"
+        ))
+        .expect("fixture PNG");
+        let mut rom_paths = Vec::new();
+        for stem in ["game0", "game1"] {
+            std::fs::write(rom_dir.join(format!("{stem}.gba")), b"rom").unwrap();
+            std::fs::write(rom_dir.join(".media").join(format!("{stem}.png")), &png).unwrap();
+            rom_paths.push(rom_dir.join(format!("{stem}.gba")));
+        }
+        session.catalog.systems.push(start_core::System {
+            name: "Game Boy Advance".into(),
+            tag: "GBA".into(),
+            dir: PathBuf::from("gba"),
+            games: rom_paths
+                .iter()
+                .zip(["Alpha", "Beta"])
+                .map(|(path, name)| start_core::Game {
+                    name: name.into(),
+                    path: path.clone(),
+                })
+                .collect(),
+        });
+
+        // Systems -> Games: el primer draw en Games ya lleva la portada
+        // (prime síncrono al entrar), sin ningún fotograma con `None`.
+        session.state.route = Route::Systems;
+        session.draw(Instant::now());
+        session.state.route = Route::Games;
+        session.state.system_sel = 0;
+        session.state.game_sel = 0;
+        session.draw(Instant::now());
+        assert!(
+            session.cover_cache.image().is_some(),
+            "Systems -> Games: primer frame con portada"
+        );
+
+        // Menu -> AllGames (segundo juego, frío en RAM): igual.
+        session.state.route = Route::Menu;
+        session.draw(Instant::now());
+        session.state.route = Route::AllGames;
+        session.state.allgame_sel = 1;
+        session.draw(Instant::now());
+        assert!(
+            session.cover_cache.image().is_some(),
+            "Menu -> AllGames: primer frame con portada"
         );
     }
 
