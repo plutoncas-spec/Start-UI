@@ -267,10 +267,9 @@ const MGBA_SEEDED_DEFAULTS: [(&str, &[&str]); 1] = [("mgba_interframe_blending",
 /// Claves `snes9x_*` visibles en `Settings -> Emulator`, con la etiqueta
 /// limpia que ve el usuario. Las tres se promueven a la raíz (sin
 /// categoría). Cualquier otra clave `snes9x_*` queda oculta.
-const SNES9X_VISIBLE: [(&str, &str); 3] = [
+const SNES9X_VISIBLE: [(&str, &str); 2] = [
     ("snes9x_overscan", "Overscan Trim"),
     ("snes9x_reduce_sprite_flicker", "Reduce Sprite Flicker"),
-    ("snes9x_blargg", "Blargg NTSC Filter"),
 ];
 
 /// Valores seguros forzados para snes9x: estado de la región siempre
@@ -2029,9 +2028,10 @@ mod tests {
                     "snes9x_reduce_sprite_flicker",
                     "Reduce Sprite Flicker"
                 ),
-                (OptionRowKind::Value, "snes9x_blargg", "Blargg NTSC Filter"),
             ]
         );
+        // Blargg oculto y sin forzar: conserva el default del core.
+        assert_eq!(table.get("snes9x_blargg"), Some("off"));
         // Región forzada a Auto pese al default declarado PAL.
         assert_eq!(table.get("snes9x_region"), Some("Auto"));
         // Sin forzar el resto: defaults del core intactos.
@@ -2053,6 +2053,7 @@ mod tests {
         for category in [None, Some("video"), Some("hacks")] {
             let rows = visible_rows(table.options(), table.categories(), category);
             for hidden in [
+                "snes9x_blargg",
                 "snes9x_region",
                 "snes9x_superfx_overclock",
                 "snes9x_overclock_cycles",
