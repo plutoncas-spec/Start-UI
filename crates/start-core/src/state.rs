@@ -27,8 +27,8 @@ pub const MENU_HELP: usize = 4;
 pub const MENU_ABOUT: usize = 5;
 pub const MENU_RESET: usize = 6;
 pub const MENU_POWER_OFF: usize = 7;
-/// Filas de `Customize`: Background, Battery Percentage, Clock, Screen Timeout,
-/// Auto Power Off, Boot Splash, Game LED.
+/// Filas de `Customize`: Background, Game LED, Battery Percentage, Clock,
+/// Screen Timeout, Auto Power Off, Boot Splash.
 pub const CUSTOMIZE_ROWS: usize = 7;
 /// Duración del fundido a negro al salir de `Route::Splash` con A/START.
 pub const SPLASH_FADE_DURATION: Duration = Duration::from_millis(150);
@@ -2058,31 +2058,31 @@ impl AppState {
                     Effect::Wallpaper(self.wallpaper.clone())
                 }
                 1 => {
+                    self.game_led = !self.game_led;
+                    Effect::GameLed(self.game_led)
+                }
+                2 => {
                     self.battery_percentage = self.battery_percentage.toggle();
                     Effect::BatteryPercentage(self.battery_percentage)
                 }
-                2 => {
+                3 => {
                     self.clock = self.clock.toggle();
                     Effect::Clock(self.clock)
                 }
-                3 => {
+                4 => {
                     let direction = if action == Action::Left { -1 } else { 1 };
                     self.screen_timeout = self.screen_timeout.step(direction);
                     Effect::ScreenTimeout(self.screen_timeout)
                 }
-                4 => {
+                5 => {
                     let direction = if action == Action::Left { -1 } else { 1 };
                     self.auto_power_off_mins =
                         crate::settings::auto_power_off_step(self.auto_power_off_mins, direction);
                     Effect::AutoPowerOff(self.auto_power_off_mins)
                 }
-                5 => {
+                _ => {
                     self.boot_splash = !self.boot_splash;
                     Effect::BootSplash(self.boot_splash)
-                }
-                _ => {
-                    self.game_led = !self.game_led;
-                    Effect::GameLed(self.game_led)
                 }
             },
             Action::Back => Effect::Back,
@@ -3040,86 +3040,9 @@ mod tests {
             Effect::Wallpaper(None)
         );
 
-        // Fila 1: Battery Percentage, Hidden -> Shown -> Hidden.
+        // Fila 1: Game LED, On -> Off -> On con Izquierda/Derecha/A.
         state.handle(Action::Down, &catalog, now);
         assert_eq!(state.customize_sel, 1);
-        assert_eq!(
-            state.handle(Action::Right, &catalog, now),
-            Effect::BatteryPercentage(BatteryPercentage::Shown)
-        );
-        assert_eq!(state.battery_percentage, BatteryPercentage::Shown);
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::BatteryPercentage(BatteryPercentage::Hidden)
-        );
-        assert_eq!(
-            state.handle(Action::Confirm, &catalog, now),
-            Effect::BatteryPercentage(BatteryPercentage::Shown)
-        );
-
-        // Fila 2: Clock, Shown -> Hidden con Izquierda/Derecha/A.
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 2);
-        assert_eq!(
-            state.handle(Action::Right, &catalog, now),
-            Effect::Clock(ClockVisibility::Hidden)
-        );
-        assert_eq!(state.clock, ClockVisibility::Hidden);
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::Clock(ClockVisibility::Shown)
-        );
-        assert_eq!(
-            state.handle(Action::Confirm, &catalog, now),
-            Effect::Clock(ClockVisibility::Hidden)
-        );
-
-        // Fila 3: Screen Timeout.
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 3);
-        assert_eq!(
-            state.handle(Action::Right, &catalog, now),
-            Effect::ScreenTimeout(ScreenTimeout::TwoMin)
-        );
-        assert_eq!(state.screen_timeout, ScreenTimeout::TwoMin);
-        state.handle(Action::Left, &catalog, now);
-        assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
-
-        // Fila 4: Auto Power Off, Off -> 1 min -> Off ciclando pasos.
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 4);
-        assert_eq!(state.auto_power_off_mins, 0);
-        assert_eq!(
-            state.handle(Action::Right, &catalog, now),
-            Effect::AutoPowerOff(1)
-        );
-        assert_eq!(state.auto_power_off_mins, 1);
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::AutoPowerOff(0)
-        );
-
-        // Fila 5: Boot Splash, On -> Off -> On con Izquierda/Derecha/A.
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 5);
-        assert!(state.boot_splash);
-        assert_eq!(
-            state.handle(Action::Right, &catalog, now),
-            Effect::BootSplash(false)
-        );
-        assert!(!state.boot_splash);
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::BootSplash(true)
-        );
-        assert_eq!(
-            state.handle(Action::Confirm, &catalog, now),
-            Effect::BootSplash(false)
-        );
-
-        // Fila 6: Game LED, On -> Off -> On con Izquierda/Derecha/A.
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 6);
         assert!(state.game_led);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
@@ -3135,16 +3058,89 @@ mod tests {
             Effect::GameLed(false)
         );
 
-        state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 5);
-        state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 4);
-        state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 3);
-        state.handle(Action::Up, &catalog, now);
+        // Fila 2: Battery Percentage, Hidden -> Shown -> Hidden.
+        state.handle(Action::Down, &catalog, now);
         assert_eq!(state.customize_sel, 2);
-        state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 1);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::BatteryPercentage(BatteryPercentage::Shown)
+        );
+        assert_eq!(state.battery_percentage, BatteryPercentage::Shown);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::BatteryPercentage(BatteryPercentage::Hidden)
+        );
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::BatteryPercentage(BatteryPercentage::Shown)
+        );
+
+        // Fila 3: Clock, Shown -> Hidden con Izquierda/Derecha/A.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 3);
+        assert_eq!(state.clock, ClockVisibility::Shown);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::Clock(ClockVisibility::Hidden)
+        );
+        assert_eq!(state.clock, ClockVisibility::Hidden);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::Clock(ClockVisibility::Shown)
+        );
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::Clock(ClockVisibility::Hidden)
+        );
+
+        // Fila 4: Screen Timeout.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 4);
+        assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::ScreenTimeout(ScreenTimeout::TwoMin)
+        );
+        assert_eq!(state.screen_timeout, ScreenTimeout::TwoMin);
+        state.handle(Action::Left, &catalog, now);
+        assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
+
+        // Fila 5: Auto Power Off, Off -> 1 min -> Off ciclando pasos.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 5);
+        assert_eq!(state.auto_power_off_mins, 0);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::AutoPowerOff(1)
+        );
+        assert_eq!(state.auto_power_off_mins, 1);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::AutoPowerOff(0)
+        );
+
+        // Fila 6: Boot Splash, On -> Off -> On con Izquierda/Derecha/A.
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 6);
+        assert!(state.boot_splash);
+        assert_eq!(
+            state.handle(Action::Right, &catalog, now),
+            Effect::BootSplash(false)
+        );
+        assert!(!state.boot_splash);
+        assert_eq!(
+            state.handle(Action::Left, &catalog, now),
+            Effect::BootSplash(true)
+        );
+        assert_eq!(
+            state.handle(Action::Confirm, &catalog, now),
+            Effect::BootSplash(false)
+        );
+
+        for expected in [5, 4, 3, 2, 1] {
+            state.handle(Action::Up, &catalog, now);
+            assert_eq!(state.customize_sel, expected);
+        }
 
         assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
         assert_eq!(state.route, Route::Menu);
@@ -3212,7 +3208,7 @@ mod tests {
         let now = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 3;
+        state.customize_sel = 4;
 
         assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
         for expected in [
@@ -3232,9 +3228,9 @@ mod tests {
             Effect::ScreenTimeout(ScreenTimeout::TenMin)
         );
         state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 2);
-        state.handle(Action::Down, &catalog, now);
         assert_eq!(state.customize_sel, 3);
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(state.customize_sel, 4);
     }
 
     #[test]
@@ -4027,7 +4023,7 @@ name = "Pokemon"
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
 
         state.route = Route::Customize;
-        state.customize_sel = 3;
+        state.customize_sel = 4;
         let timeout = state.screen_timeout;
         assert_eq!(state.handle(Action::X, &catalog, now), Effect::None);
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);

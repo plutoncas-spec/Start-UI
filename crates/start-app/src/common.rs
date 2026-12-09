@@ -3021,7 +3021,8 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.battery_percentage, BatteryPercentage::Hidden);
 
-        // Fila 0 ahora es Background; bajar a Battery Percentage (fila 1).
+        // Fila 0 Background, fila 1 Game LED; bajar a Battery Percentage (fila 2).
+        session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
         assert_eq!(
@@ -3053,7 +3054,8 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.clock, ClockVisibility::Shown);
 
-        // Fila 0 Background, fila 1 Battery; Clock ahora es fila 2.
+        // Fila 0 Background, fila 1 Game LED, fila 2 Battery; Clock ahora es fila 3.
+        session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
@@ -3143,17 +3145,17 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert!(session.state.boot_splash);
 
-        // Fila 4: Auto Power Off (Off -> 1 min) persiste en settings.toml.
-        for _ in 0..4 {
+        // Fila 5: Auto Power Off (Off -> 1 min) persiste en settings.toml.
+        for _ in 0..5 {
             session.dispatch(Action::Down, now);
         }
-        assert_eq!(session.state.customize_sel, 4);
+        assert_eq!(session.state.customize_sel, 5);
         session.dispatch(Action::Right, now);
         assert_eq!(session.state.auto_power_off_mins, 1);
         let saved_apo = UserSettings::load(&session.paths.userdata).unwrap();
         assert_eq!(saved_apo.auto_power_off_mins, 1);
 
-        // Fila 5: Boot Splash.
+        // Fila 6: Boot Splash.
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
         assert!(!session.state.boot_splash);
@@ -3747,11 +3749,12 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.customize_sel, 0);
 
-        // Screen Timeout ahora es fila 3 (tras Background/Battery/Clock).
+        // Screen Timeout ahora es fila 4 (tras Background/Game LED/Battery/Clock).
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
-        assert_eq!(session.state.customize_sel, 3);
+        session.dispatch(Action::Down, now);
+        assert_eq!(session.state.customize_sel, 4);
         session.dispatch(Action::Right, now);
         assert_eq!(session.settings.screen_timeout, ScreenTimeout::TwoMin);
         assert_eq!(session.state.screen_timeout, ScreenTimeout::TwoMin);

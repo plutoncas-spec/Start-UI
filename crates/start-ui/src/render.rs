@@ -4064,6 +4064,14 @@ fn draw_customize_screen(
     let led_texts = crate::i18n::game_led_texts(crate::i18n::UiLang::current());
     let rows = [
         ("Background", wallpaper_label.as_str()),
+        (
+            led_texts.label,
+            if state.game_led {
+                led_texts.on
+            } else {
+                led_texts.off
+            },
+        ),
         ("Battery Percentage", state.battery_percentage.label()),
         ("Clock", state.clock.label()),
         ("Sleep Timeout", state.screen_timeout.label()),
@@ -4077,14 +4085,6 @@ fn draw_customize_screen(
                 VALUE_ON
             } else {
                 VALUE_OFF
-            },
-        ),
-        (
-            led_texts.label,
-            if state.game_led {
-                led_texts.on
-            } else {
-                led_texts.off
             },
         ),
     ];
@@ -11176,8 +11176,15 @@ mod tests {
         let a_ink = text.glyph_ink(style, 'a');
         // Columna uniforme: el borde derecho sale de la fila más larga de
         // las seis, igual que en la pantalla real.
+        let led_texts = crate::i18n::game_led_texts(crate::i18n::UiLang::current());
+        let led_value = if state.game_led {
+            led_texts.on
+        } else {
+            led_texts.off
+        };
         let all_rows: [(&str, String); 7] = [
             ("Background", wallpaper_counter(&state)),
+            (led_texts.label, led_value.to_string()),
             (
                 "Battery Percentage",
                 state.battery_percentage.label().to_string(),
@@ -11197,13 +11204,6 @@ mod tests {
                 }
                 .to_string(),
             ),
-            {
-                let led = crate::i18n::game_led_texts(crate::i18n::UiLang::current());
-                (
-                    led.label,
-                    if state.game_led { led.on } else { led.off }.to_string(),
-                )
-            },
         ];
         let uniform_needed = all_rows
             .iter()
@@ -11261,52 +11261,53 @@ mod tests {
             );
         };
 
+        let bg_value = wallpaper_counter(&state);
         state.customize_sel = 0;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-        check_row(&fb, 0, "Default", true);
-        check_row(&fb, 1, state.battery_percentage.label(), false);
-        check_row(&fb, 2, state.clock.label(), false);
-        check_row(&fb, 3, state.screen_timeout.label(), false);
+        check_row(&fb, 0, &bg_value, true);
+        check_row(&fb, 1, led_value, false);
+        check_row(&fb, 2, state.battery_percentage.label(), false);
+        check_row(&fb, 3, state.clock.label(), false);
 
         state.customize_sel = 1;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-        check_row(&fb, 0, "Default", false);
-        check_row(&fb, 1, state.battery_percentage.label(), true);
-        check_row(&fb, 2, state.clock.label(), false);
-        check_row(&fb, 3, state.screen_timeout.label(), false);
+        check_row(&fb, 0, &bg_value, false);
+        check_row(&fb, 1, led_value, true);
+        check_row(&fb, 2, state.battery_percentage.label(), false);
+        check_row(&fb, 3, state.clock.label(), false);
 
         state.customize_sel = 2;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-        check_row(&fb, 0, "Default", false);
-        check_row(&fb, 1, state.battery_percentage.label(), false);
-        check_row(&fb, 2, state.clock.label(), true);
-        check_row(&fb, 3, state.screen_timeout.label(), false);
+        check_row(&fb, 0, &bg_value, false);
+        check_row(&fb, 1, led_value, false);
+        check_row(&fb, 2, state.battery_percentage.label(), true);
+        check_row(&fb, 3, state.clock.label(), false);
 
         state.customize_sel = 3;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
-        check_row(&fb, 0, "Default", false);
-        check_row(&fb, 1, state.battery_percentage.label(), false);
-        check_row(&fb, 2, state.clock.label(), false);
-        check_row(&fb, 3, state.screen_timeout.label(), true);
+        check_row(&fb, 0, &bg_value, false);
+        check_row(&fb, 1, led_value, false);
+        check_row(&fb, 2, state.battery_percentage.label(), false);
+        check_row(&fb, 3, state.clock.label(), true);
 
-        state.customize_sel = 2;
+        state.customize_sel = 3;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         // Franja con padding simétrico: se extiende 14 px a la izquierda
         // del texto (fuera de la columna de 528 px) en la fila enfocada.
         assert_eq!(
-            fb.pixels()[((row_y(2) + 8) * 720 + layout.menu_list.x - 7) as usize],
+            fb.pixels()[((row_y(3) + 8) * 720 + layout.menu_list.x - 7) as usize],
             Color::rgb(69, 71, 74).0,
             "selection strip extends 14px past the text on the left"
         );
         let clock_label_x = layout.menu_list.x;
         assert!(
             (clock_label_x..clock_label_x + text.measure(style, "Clock")).any(|x| {
-                (row_y(2)..row_y(2) + line_h)
+                (row_y(3)..row_y(3) + line_h)
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
             }),
             "the focused Clock label must be pure white"
@@ -12151,11 +12152,11 @@ mod tests {
         let layout = Layout::new(720, 480);
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 3;
+        state.customize_sel = 4;
         let style = TextStyle::Body;
         let line_h = text.line_height(style);
         let strip_rect = ListLayout::strip_rect(
-            ListLayout::block_base_top(CUSTOMIZE_ROWS) + 3 * ListLayout::ROW_STEP,
+            ListLayout::block_base_top(CUSTOMIZE_ROWS) + 4 * ListLayout::ROW_STEP,
             0,
             0,
         );
@@ -12190,7 +12191,7 @@ mod tests {
         let layout = Layout::new(720, 480);
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 3;
+        state.customize_sel = 4;
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
@@ -12202,7 +12203,7 @@ mod tests {
             style,
             "Sleep Timeout",
             ListLayout::strip_rect(
-                ListLayout::block_base_top(CUSTOMIZE_ROWS) + 3 * ListLayout::ROW_STEP,
+                ListLayout::block_base_top(CUSTOMIZE_ROWS) + 4 * ListLayout::ROW_STEP,
                 0,
                 0,
             ),
