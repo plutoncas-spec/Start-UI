@@ -268,43 +268,49 @@ mod os {
     }
 
     /// Coloca los hilos del host según el plan cuando empieza el core.
+    /// Un único hilo por proceso (guardia `Once`): el bucle es infinito a
+    /// propósito (recoloca hilos nuevos), pero lanzarlo en cada partida
+    /// acumularía un hilo huérfano por sesión.
     pub fn place_host(plan: Plan) {
-        let spawned = std::thread::Builder::new()
-            .name("start-player-cpus".into())
-            .spawn(move || {
-                let pid = std::process::id() as i32;
-                let start = Instant::now();
-                let mut placed: HashMap<i32, String> = HashMap::new();
-                loop {
-                    let now = threads();
-                    for (tid, comm) in &now {
-                        if placed.get(tid) == Some(comm) {
-                            continue;
-                        }
-                        let (at, nice_to) = host_thread(*tid == pid, comm);
-                        place(*tid, comm, &plan.cpus(at), nice_to, &mut Vec::new());
-                        if at == Place::Emu {
-                            // Preferir el emulador frente al trabajo normal-policy en su CPU.
-                            if let Err(e) = set_rt(*tid, RT_PRIO) {
-                                eprintln!(
-                                    "start-player: cpus: {comm} ({tid}) keeps scheduling: {e}"
-                                );
+        static PLACED: std::sync::Once = std::sync::Once::new();
+        PLACED.call_once(|| {
+            let spawned = std::thread::Builder::new()
+                .name("start-player-cpus".into())
+                .spawn(move || {
+                    let pid = std::process::id() as i32;
+                    let start = Instant::now();
+                    let mut placed: HashMap<i32, String> = HashMap::new();
+                    loop {
+                        let now = threads();
+                        for (tid, comm) in &now {
+                            if placed.get(tid) == Some(comm) {
+                                continue;
                             }
+                            let (at, nice_to) = host_thread(*tid == pid, comm);
+                            place(*tid, comm, &plan.cpus(at), nice_to, &mut Vec::new());
+                            if at == Place::Emu {
+                                // Preferir el emulador frente al trabajo normal-policy en su CPU.
+                                if let Err(e) = set_rt(*tid, RT_PRIO) {
+                                    eprintln!(
+                                        "start-player: cpus: {comm} ({tid}) keeps scheduling: {e}"
+                                    );
+                                }
+                            }
+                            placed.insert(*tid, comm.clone());
                         }
-                        placed.insert(*tid, comm.clone());
+                        placed.retain(|tid, _| now.iter().any(|(t, _)| t == tid));
+                        let wait = if start.elapsed() < Duration::from_secs(30) {
+                            500
+                        } else {
+                            5000
+                        };
+                        std::thread::sleep(Duration::from_millis(wait));
                     }
-                    placed.retain(|tid, _| now.iter().any(|(t, _)| t == tid));
-                    let wait = if start.elapsed() < Duration::from_secs(30) {
-                        500
-                    } else {
-                        5000
-                    };
-                    std::thread::sleep(Duration::from_millis(wait));
-                }
-            });
-        if let Err(e) = spawned {
-            eprintln!("start-player: cpus: threads left to scheduler: {e}");
-        }
+                });
+            if let Err(e) = spawned {
+                eprintln!("start-player: cpus: threads left to scheduler: {e}");
+            }
+        });
     }
 }
 

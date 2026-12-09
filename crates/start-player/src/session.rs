@@ -919,7 +919,6 @@ pub fn run(
     // (antes del bucle principal), igual que la salida difiere el
     // guardado: ningún trabajo bloqueante entre las Fases A y B.
     // (Asignado siempre en el bloque diferido, antes del log `boot_open`.)
-    let mut t_audio: Duration;
 
     let width = presenter.as_ref().map(FbdevPresenter::width).unwrap_or(720);
     let height = presenter
@@ -1086,7 +1085,7 @@ pub fn run(
     // la Fase B no hay `retro_run`, así que el audio no pierde muestras.
     let t_audio_start = Instant::now();
     let _ = core.start_audio();
-    t_audio = t_audio_start.elapsed();
+    let t_audio = t_audio_start.elapsed();
     write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
     eprintln!(
         "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",

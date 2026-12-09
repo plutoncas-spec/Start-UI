@@ -100,7 +100,7 @@ fn systems_games_and_back_use_full_width_rows() {
     );
     // Fase 3: la vista de juegos muestra tarjeta de metadatos (no filas de lista).
     let white = Color::WHITE.0;
-    let has_white = fb.pixels().iter().any(|p| *p == white);
+    let has_white = fb.pixels().contains(&white);
     assert!(has_white, "games screen must render selected metadata/text");
 
     assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);

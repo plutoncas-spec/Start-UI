@@ -29,7 +29,7 @@ impl Level {
     /// Cuánto debe mover la tasa que la cola está fuera de objetivo.
     /// Pequeño, así el jitter normal de tamaño-periodo (~10% del objetivo)
     /// no se interpreta como drift.
-    pub fn push(&mut self, dt: f64, queued_frames: usize, target_frames: usize) -> f64 {
+    pub fn push(&mut self, _dt: f64, queued_frames: usize, target_frames: usize) -> f64 {
         let mut learned = self.learned;
         let error = (queued_frames as f64 - target_frames as f64).abs() / target_frames as f64;
         // Cota estricta ±0.5 % de pitch

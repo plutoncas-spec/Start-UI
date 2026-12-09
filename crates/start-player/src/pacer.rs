@@ -7,7 +7,6 @@ const WORK_WINDOW: usize = 32;
 pub struct Pacer {
     last_return: Option<Instant>,
     period: Duration,
-    nominal: Duration,
     work: Duration,
     works: [Duration; WORK_WINDOW],
     next: usize,
@@ -27,7 +26,6 @@ impl Pacer {
         Pacer {
             last_return: None,
             period: nominal_period,
-            nominal: nominal_period,
             work: Duration::from_millis(4),
             works: [Duration::from_millis(4); WORK_WINDOW],
             next: 0,
@@ -40,7 +38,6 @@ impl Pacer {
     pub fn fixed(period: Duration) -> Self {
         Pacer {
             period,
-            nominal: period,
             learns: false,
             ..Default::default()
         }

@@ -152,7 +152,7 @@ impl LinuxHal {
         // El atómico lo mantiene el worker BT (attach + BlueZ); el probe
         // D-Bus solo se usa hasta la primera publicación, nunca por tick.
         bluetooth_radio_state()
-            .or_else(|| Self::bluetooth_probe())
+            .or_else(Self::bluetooth_probe)
             .or(self.bluetooth)
     }
 

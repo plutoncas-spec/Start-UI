@@ -3237,7 +3237,7 @@ fn blit_rgba_clipped(
 thread_local! {
     static TEXT_SHADOW_CACHE:
         std::cell::RefCell<Vec<(String, TextStyle, crate::backdrop::CoverImage)>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn make_text_shadow(
@@ -3316,6 +3316,7 @@ fn draw_text_with_drop_shadow(
 }
 
 /// Como `draw_text_with_drop_shadow`, pero respetando el truncado por ancho.
+#[allow(clippy::too_many_arguments)]
 fn draw_text_with_drop_shadow_truncated(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -3339,7 +3340,7 @@ fn draw_text_with_drop_shadow_truncated(
 thread_local! {
     static ICON_SHADOW_CACHE:
         std::cell::RefCell<Vec<((usize, i32), crate::backdrop::CoverImage)>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Sombra difuminada cacheada de un icono RGBA junto con su contorno.
@@ -3983,10 +3984,6 @@ fn draw_systems_screen(
     }
 }
 
-/// `Customize`: cinco filas, cada una con su valor justificado al margen derecho.
-/// La fila activa lleva el foco (blanco puro y sombra interior de 1 px); las
-/// demás quedan en gris. Arriba/Abajo cambian de fila e Izquierda/Derecha/A el valor.
-
 /// Contador limpio del fondo activo para `Customize` (`01 / NN`, dos
 /// dígitos): sin nombre de archivo. La lista unificada es
 /// `[Default (embebido, slot 0), ...extras]`, así que el total es
@@ -4005,6 +4002,9 @@ fn wallpaper_counter(state: &AppState) -> String {
     format!("{:02} / {:02}", index + 1, total)
 }
 
+/// `Customize`: siete filas, cada una con su valor justificado al margen derecho.
+/// La fila activa lleva el foco (blanco puro y sombra interior de 1 px); las
+/// demás quedan en gris. Arriba/Abajo cambian de fila e Izquierda/Derecha/A el valor.
 fn draw_customize_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -4104,26 +4104,10 @@ fn draw_customize_screen(
 ///
 /// `radius` es el radio de blur reducido (llamadas usan 5). No modifica geometría.
 /// Caché `thread_local`: si `rect`, `radius`, `tint` y píxeles fuente no cambian, reutiliza `rgba`.
-pub(crate) fn draw_blurred_card_bg(
-    canvas: &mut Framebuffer,
-    rect: Rect,
-    radius: i32,
-    tint_rgba: [u8; 4],
-) {
-    draw_blurred_card_bg_with_ring(
-        canvas,
-        rect,
-        radius,
-        tint_rgba,
-        CARD_RING_WIDTH_PX,
-        CARD_RING_MAX_ALPHA,
-    );
-}
-
-/// Igual que [`draw_blurred_card_bg`] pero con el anillo cristalino
-/// exterior a medida (`ring_width_px` de banda fuera del borde y
-/// `ring_max_alpha`): las tarjetas de juego pasan el anillo exacto de
-/// la portada (3 px, alfa 62).
+/// Fondo frosted con el anillo cristalino exterior a medida
+/// (`ring_width_px` de banda fuera del borde y `ring_max_alpha`): las
+/// tarjetas de juego pasan el anillo exacto de la portada (3 px, alfa 62)
+/// y el resto conserva el anillo por defecto (2 px, alfa 72).
 #[allow(clippy::too_many_arguments)]
 fn draw_blurred_card_bg_with_ring(
     canvas: &mut Framebuffer,
@@ -4338,7 +4322,7 @@ const CARD_SHADOW_CACHE_CAPACITY: usize = 8;
 thread_local! {
     static CARD_SHADOW_CACHE:
         std::cell::RefCell<Vec<(i32, i32, u32, crate::backdrop::CoverImage)>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Sombra paralela difuminada de una tarjeta, cacheada por `(w, h, radius)`:
@@ -4385,12 +4369,6 @@ fn draw_card_drop_shadow(canvas: &mut Framebuffer, rect: Rect, radius: f32) {
     });
 }
 
-/// Ancho del anillo cristalino exterior de las tarjetas frosted, en px:
-/// se extiende 2 px fuera del borde redondeado, como el anillo de las
-/// portadas (`cover_ring`), con alfa máxima translúcida ligeramente
-/// superior (+10) para un vidrio un poco más cristalino y luminoso.
-const CARD_RING_WIDTH_PX: f32 = 2.0;
-const CARD_RING_MAX_ALPHA: u16 = crate::backdrop::COVER_RING_MAX_ALPHA + 10;
 /// Contorno de las tarjetas de juegos idéntico al anillo exterior de la
 /// portada (`cover_ring` en `backdrop.rs`): banda de 3 px fuera del
 /// borde sobre el radio base de 14 px (radio exterior 17 px, igual que
@@ -4401,10 +4379,11 @@ const GAME_CARD_RING_WIDTH_PX: f32 = 3.0;
 const GAME_CARD_RING_MAX_ALPHA: u16 = crate::backdrop::COVER_RING_MAX_ALPHA;
 const CARD_RING_CACHE_CAPACITY: usize = 8;
 
+type CardRingCacheEntry = (i32, i32, u32, u32, u16, crate::backdrop::CoverImage);
+type CardRingCache = std::cell::RefCell<Vec<CardRingCacheEntry>>;
+
 thread_local! {
-    static CARD_RING_CACHE:
-        std::cell::RefCell<Vec<(i32, i32, u32, u32, u16, crate::backdrop::CoverImage)>> =
-        std::cell::RefCell::new(Vec::new());
+    static CARD_RING_CACHE: CardRingCache = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Anillo cristalino de una tarjeta, cacheado por
@@ -4565,13 +4544,11 @@ fn downsample_box(
                     count = count.saturating_add(1);
                 }
             }
-            if count != 0 {
-                out[oy * out_w + ox] = [
-                    (sum[0] + count / 2) / count,
-                    (sum[1] + count / 2) / count,
-                    (sum[2] + count / 2) / count,
-                ];
-            }
+            out[oy * out_w + ox] = [
+                (sum[0] + count / 2).checked_div(count).unwrap_or(0),
+                (sum[1] + count / 2).checked_div(count).unwrap_or(0),
+                (sum[2] + count / 2).checked_div(count).unwrap_or(0),
+            ];
         }
     }
     out
@@ -5247,8 +5224,9 @@ fn draw_game_metadata_card(
 
     let fav_texts = crate::i18n::favorite_action_texts(crate::i18n::UiLang::current());
     let (fav_icon, fav_label) = if in_favorites {
-        // Vista Favorites: la acción quita el juego de la lista.
-        (unfavorite_rgba(), fav_texts.quit)
+        // Vista Favorites: la acción quita el juego de la lista; el
+        // corazón va relleno, como en el resto de listas con favorito.
+        (favorite_rgba(), fav_texts.quit)
     } else if favorite {
         (favorite_rgba(), fav_texts.favorite)
     } else {
@@ -5860,7 +5838,6 @@ const WIFI_STRIP_RADIUS_PX: f32 = 6.0;
 const RADIO_TOGGLE_GAP_PX: i32 = 20;
 /// (Sin hueco extra: la primera fila de la lista va exactamente un
 /// `ListLayout::ROW_STEP` tras el interruptor, dejando `STRIP_GAP`.)
-
 fn radio_toggle_y(layout: &Layout) -> i32 {
     (layout.header.bottom() + RADIO_TOGGLE_GAP_PX).min(layout.list.y)
 }
@@ -7612,7 +7589,7 @@ mod tests {
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         assert!(
-            fb.pixels().iter().any(|&px| px == theme::SELECTED.0),
+            fb.pixels().contains(&theme::SELECTED.0),
             "AllGames vacío también dibuja la tarjeta guía"
         );
 
@@ -8400,7 +8377,7 @@ mod tests {
         let solid_cover = CoverImage {
             width: 300,
             height: 300,
-            rgba: vec![90, 90, 90, 255].repeat(300 * 300),
+            rgba: [90, 90, 90, 255].repeat(300 * 300),
         };
         let without_cover = render_with(None);
         let with_cover = render_with(Some(&solid_cover));
@@ -8578,11 +8555,13 @@ mod tests {
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(background);
         let rect = Rect::new(10, 20, 340, 44);
-        draw_blurred_card_bg(
+        draw_blurred_card_bg_with_ring(
             &mut fb,
             rect,
             FROSTED_BLUR_RADIUS_REDUCED,
             FROSTED_TINT_RGBA,
+            2.0,
+            crate::backdrop::COVER_RING_MAX_ALPHA + 10,
         );
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
@@ -8772,9 +8751,8 @@ mod tests {
         let platform_y = first_y + row_h + GAME_META_ROW_GAP;
         let white_x_in_band = |fb: &Framebuffer, band_y: i32, x_from: i32| -> Option<i32> {
             (band_y..band_y + row_h).find_map(|y| {
-                (x_from..rect.right()).find_map(|x| {
-                    (fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0).then_some(x)
-                })
+                (x_from..rect.right())
+                    .find(|x| fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0)
             })
         };
         // Simetría de márgenes: el corazón va a `GAME_META_LIST_LEFT_PAD`
@@ -10544,7 +10522,7 @@ mod tests {
         let mut prev: Option<i32> = None;
         for y in 340..438 {
             if (0..720).any(|x| fb.pixels()[(y * 720 + x) as usize] == dim) {
-                if prev.map_or(true, |p| y > p + 4) {
+                if prev.is_none_or(|p| y > p + 4) {
                     first_rows.push(y);
                 }
                 prev = Some(y);

@@ -338,7 +338,7 @@ impl ClockPicker {
         }
         self.part = match self.part {
             Some(_) => None,
-            None => Some(0).filter(|_| self.row_opens()),
+            None => self.row_opens().then_some(0),
         };
     }
 

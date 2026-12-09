@@ -1540,7 +1540,7 @@ mod tests {
             append_u32(buf, 0);
             len_pos
         }
-        fn dict_array_end(buf: &mut Vec<u8>, len_pos: usize) {
+        fn dict_array_end(buf: &mut [u8], len_pos: usize) {
             let len = (buf.len() - (len_pos + 4)) as u32;
             buf[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
         }

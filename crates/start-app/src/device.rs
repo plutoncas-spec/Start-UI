@@ -358,7 +358,7 @@ pub fn run(
 
         let now = Instant::now();
         let input_outcome = if let Some(req) = pending_auto_resume.take() {
-            Outcome::Launch(req)
+            Outcome::Launch(Box::new(req))
         } else {
             session.handle_input(now)
         };

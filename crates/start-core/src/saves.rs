@@ -110,9 +110,10 @@ fn stem_matches_state(file_name_lower: &str, stems: &[String]) -> bool {
 /// cada pulsación pagaba hasta tres `read_dir` síncronos en el hilo
 /// principal. Un cambio de `mtime` (archivo creado/borrado/renombrado en
 /// la carpeta) invalida la entrada y se reconstruye una sola vez.
-fn dir_listing_cache() -> &'static Mutex<HashMap<PathBuf, (SystemTime, Vec<(String, u64)>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, Vec<(String, u64)>)>>> =
-        OnceLock::new();
+type DirListingCache = Mutex<HashMap<PathBuf, (SystemTime, Vec<(String, u64)>)>>;
+
+fn dir_listing_cache() -> &'static DirListingCache {
+    static CACHE: OnceLock<DirListingCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

@@ -35,8 +35,10 @@ pub struct LaunchRequest {
     #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub system: String,
     /// Ruta del ROM lanzado (para acumular tiempo y core al volver).
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub rom_path: PathBuf,
     /// Nombre corto del core resuelto.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub core_name: String,
 }
 
@@ -50,15 +52,17 @@ pub enum Outcome {
     Suspend,
     Reset,
     PowerOff,
-    Launch(LaunchRequest),
+    Launch(Box<LaunchRequest>),
 }
 
 /// Contexto de un lanzamiento activo para registrar tiempo jugado y core al volver.
 #[derive(Debug, Clone)]
 pub struct ActiveLaunch {
     pub system_tag: String,
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub rom_path: PathBuf,
     pub game_name: String,
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub core_name: String,
     pub started_at: Instant,
 }
@@ -1626,6 +1630,7 @@ impl Session {
     }
 
     /// Llamado por backend device al volver de start-player in-process.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub fn finish_launch_session(&mut self, now: Instant) {
         self.repeat.clear();
         self.finish_active_launch(now);
@@ -2685,7 +2690,7 @@ impl Session {
                     core_name: core_name.clone(),
                     started_at: now,
                 });
-                Outcome::Launch(LaunchRequest {
+                Outcome::Launch(Box::new(LaunchRequest {
                     plan,
                     env,
                     log,
@@ -2693,7 +2698,7 @@ impl Session {
                     system: system.tag,
                     rom_path: game.path,
                     core_name,
-                })
+                }))
             }
             Err(error) => {
                 self.launch_failed(&error.to_string(), now);

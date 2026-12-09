@@ -413,7 +413,7 @@ fn decode_bmp(bytes: &[u8]) -> Option<BmpImage> {
         return None;
     }
     let bytes_per_pixel = (bpp / 8) as usize;
-    let stride = ((width as usize * bpp as usize + 31) / 32) * 4;
+    let stride = (width as usize * bpp as usize).div_ceil(32) * 4;
     let mut pixels = vec![[0u8; 3]; width as usize * height as usize];
     for file_row in 0..height as usize {
         let y = if height_signed > 0 {
@@ -455,7 +455,7 @@ fn decode_bmp(bytes: &[u8]) -> Option<BmpImage> {
 }
 
 fn encode_bmp24(image: &BmpImage) -> Vec<u8> {
-    let stride = ((image.width as usize * 3 + 3) / 4) * 4;
+    let stride = (image.width as usize * 3).div_ceil(4) * 4;
     let image_size = (stride * image.height as usize) as u32;
     let mut out = Vec::with_capacity(54 + image_size as usize);
     out.extend_from_slice(b"BM");
@@ -480,9 +480,7 @@ fn encode_bmp24(image: &BmpImage) -> Vec<u8> {
             let [r, g, b] = image.pixels[y * image.width as usize + x];
             out.extend_from_slice(&[b, g, r]);
         }
-        for _ in (image.width as usize * 3)..stride {
-            out.push(0);
-        }
+        out.extend(std::iter::repeat_n(0, stride - image.width as usize * 3));
     }
     out
 }
@@ -675,11 +673,11 @@ fn run_install_locked(
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
     let extract_result = extract_zip(zip_path, &staging, &mut |done, total| {
-        let pct = if total > 0 {
-            (done * 85 / total).min(85) as u8
-        } else {
-            85
-        };
+        let pct = done
+            .checked_mul(85)
+            .and_then(|n| n.checked_div(total))
+            .map(|v| v.min(85) as u8)
+            .unwrap_or(85);
         progress("Extracting files...", pct);
     });
     let manifest = match extract_result {

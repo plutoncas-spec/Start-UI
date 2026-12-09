@@ -682,6 +682,18 @@ impl Drop for Sink {
     }
 }
 
+pub fn resample_and_push_level(
+    ring: &Ring,
+    resampler: &mut Resampler,
+    level: &mut crate::drc::Level,
+    src: &[i16],
+    dt: f64,
+    dt_scale: f64,
+) {
+    let _ = level.push(dt, ring.queued_frames(), drc_target(ring.capacity_frames()));
+    resample_and_push(ring, resampler, src, 20, dt_scale);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,16 +751,4 @@ mod tests {
         clamp_samples(&mut samples);
         assert_eq!(samples, [100, -200, i16::MAX, i16::MIN]);
     }
-}
-
-pub fn resample_and_push_level(
-    ring: &Ring,
-    resampler: &mut Resampler,
-    level: &mut crate::drc::Level,
-    src: &[i16],
-    dt: f64,
-    dt_scale: f64,
-) {
-    let _ = level.push(dt, ring.queued_frames(), drc_target(ring.capacity_frames()));
-    resample_and_push(ring, resampler, src, 20, dt_scale);
 }

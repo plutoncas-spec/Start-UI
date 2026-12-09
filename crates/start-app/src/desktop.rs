@@ -334,7 +334,7 @@ impl ApplicationHandler for App {
                 event_loop.exit();
                 return;
             }
-            Outcome::Launch(request) => self.start_launch(request, now),
+            Outcome::Launch(request) => self.start_launch(*request, now),
             Outcome::None => {}
         }
 

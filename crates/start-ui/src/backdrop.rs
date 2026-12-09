@@ -558,6 +558,8 @@ fn lock_cover_queue(shared: &SharedCoverQueue) -> MutexGuard<'_, CoverWorkQueue>
 /// prefetch mientras el `mtime` de su carpeta `.media/` no cambie; la
 /// invalidación por `mtime` las purga para recargar portadas nuevas o
 /// reemplazadas sin reiniciar.
+type CoverResultReceiver = Receiver<(CoverKey, Option<CoverImage>, Option<CoverTelemetry>)>;
+
 pub struct CoverCache {
     current: Option<CoverKey>,
     /// Última portada efectivamente mostrada (copia retenida): se sirve
@@ -577,7 +579,7 @@ pub struct CoverCache {
     /// [`CoverCache::invalidate_changed_media_dirs`].
     media_mtimes: HashMap<PathBuf, SystemTime>,
     worker_queue: Option<SharedCoverQueue>,
-    result_rx: Option<Receiver<(CoverKey, Option<CoverImage>, Option<CoverTelemetry>)>>,
+    result_rx: Option<CoverResultReceiver>,
     /// Telemetría de la selección actual ya incorporada, pendiente de que
     /// el hilo principal la presente y vuelque `present_latency_ms`.
     current_telemetry: Option<CoverTelemetry>,
@@ -1097,9 +1099,10 @@ fn entry_in_media_dir(key: &CoverKey, dir: &Path) -> bool {
 /// para todos los juegos de esa carpeta (lookup O(1), 0 syscalls tras el
 /// primer escaneo). Lo invalida `purge_media_dir` cuando el `mtime` del
 /// directorio cambia (detectado en `invalidate_changed_media_dirs`).
-fn media_index() -> &'static Arc<Mutex<HashMap<PathBuf, HashMap<String, PathBuf>>>> {
-    static INDEX: OnceLock<Arc<Mutex<HashMap<PathBuf, HashMap<String, PathBuf>>>>> =
-        OnceLock::new();
+type MediaIndex = HashMap<PathBuf, HashMap<String, PathBuf>>;
+
+fn media_index() -> &'static Arc<Mutex<MediaIndex>> {
+    static INDEX: OnceLock<Arc<Mutex<MediaIndex>>> = OnceLock::new();
     INDEX.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
 }
 
