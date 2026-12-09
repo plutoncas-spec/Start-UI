@@ -277,6 +277,36 @@ const SNES9X_VISIBLE: [(&str, &str); 2] = [
 /// velocidad). Se prueba cada candidato contra la lista del core.
 const SNES9X_FORCED: [(&str, &[&str]); 1] = [("snes9x_region", &["Auto", "auto"])];
 
+/// Claves `picodrive_*` visibles en `Settings -> Emulator`, con la
+/// etiqueta limpia que ve el usuario. Las cuatro se promueven a la
+/// raíz (sin categoría). Cualquier otra clave `picodrive_*` queda
+/// oculta (salvo las forzadas de abajo, también ocultas).
+const PICODRIVE_VISIBLE: [(&str, &str); 4] = [
+    ("picodrive_lcdfilter", "LCD Ghosting Filter"),
+    ("picodrive_lowpass_range", "Low-Pass Filter %"),
+    ("picodrive_sprlim", "No Sprite Limit"),
+    ("picodrive_overclk68k", "68K Overclock"),
+];
+
+/// Valores seguros forzados para picodrive: ganan siempre al TOML
+/// guardado y no se pueden cambiar desde el menú (también ocultas).
+/// Región autodetectada, renderer accurate, dynarec de 68k encendido,
+/// RAM cart del Sega CD y sonido FM de Master System activos.
+const PICODRIVE_FORCED: [(&str, &str); 5] = [
+    ("picodrive_region", "Auto"),
+    ("picodrive_renderer", "Accurate"),
+    ("picodrive_drc", "enabled"),
+    ("picodrive_ramcart", "enabled"),
+    ("picodrive_smsfm", "enabled"),
+];
+
+fn picodrive_visible_label(key: &str) -> Option<&'static str> {
+    PICODRIVE_VISIBLE
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, label)| *label)
+}
+
 fn snes9x_visible_label(key: &str) -> Option<&'static str> {
     SNES9X_VISIBLE
         .iter()
@@ -519,6 +549,7 @@ impl CoreOptionTable {
         self.curate_fceumm_audio_labels();
         self.curate_fceumm_input();
         self.curate_snes9x();
+        self.curate_picodrive();
         self.curate_pcsx_video();
         self.curate_pcsx_system();
         for option in &mut self.options {
@@ -706,6 +737,34 @@ impl CoreOptionTable {
         }
     }
 
+    /// Curaduría de picodrive (Genesis/MS/GG/Sega CD): las 4 visibles
+    /// se promueven a la raíz sin categoría, se registran los valores
+    /// forzados seguros y el resto de claves `picodrive_*` queda
+    /// oculto sin forzar. No toca ninguna otra clave de otros cores.
+    fn curate_picodrive(&mut self) {
+        for option in &mut self.options {
+            if !option.key.starts_with("picodrive_") {
+                continue;
+            }
+            match picodrive_visible_label(&option.key) {
+                Some(label) => {
+                    option.label = label.to_owned();
+                    option.category_key.clear();
+                    option.category_desc.clear();
+                }
+                None => option.hidden = true,
+            }
+            if let Some((_, safe)) = PICODRIVE_FORCED
+                .iter()
+                .find(|(candidate, _)| *candidate == option.key)
+            {
+                if option.is_valid(safe) {
+                    self.forced.insert(option.key.clone(), safe.to_string());
+                }
+            }
+        }
+    }
+
     fn reseed(&mut self) {
         seed_defaults(&mut self.options, &self.saved);
         // Siembra por defecto sin override guardado (p. ej. Mix en mgba).
@@ -773,6 +832,7 @@ impl CoreOptionTable {
         if (key.starts_with("gambatte_") && gambatte_visible_label(key).is_none())
             || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
             || (key.starts_with("snes9x_") && snes9x_visible_label(key).is_none())
+            || (key.starts_with("picodrive_") && picodrive_visible_label(key).is_none())
             || pcsx_video_hidden_key(key)
             || pcsx_system_hidden_key(key)
             || audio_hidden_key(key)
@@ -2639,5 +2699,138 @@ mod tests {
         assert!(table.set_display("pcsx_rearmed_drc", true));
         let system = visible_rows(table.options(), table.categories(), Some("system"));
         assert!(!system.iter().any(|row| row.key == "pcsx_rearmed_drc"));
+    }
+    #[test]
+    fn picodrive_curation_root_forced_and_hidden() {
+        let opt = |key: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![
+            CoreCategory {
+                key: "video".into(),
+                desc: "Video".into(),
+            },
+            CoreCategory {
+                key: "audio".into(),
+                desc: "Audio".into(),
+            },
+        ];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt("picodrive_lcdfilter", "video", &["off", "on"], "off"),
+                opt("picodrive_lowpass_range", "audio", &["0", "50"], "0"),
+                opt("picodrive_sprlim", "video", &["off", "on"], "off"),
+                opt("picodrive_overclk68k", "system", &["100%", "200%"], "100%"),
+                // Forzadas (defaults declarados inseguros a propósito).
+                opt(
+                    "picodrive_region",
+                    "system",
+                    &["Auto", "NTSC", "PAL"],
+                    "PAL",
+                ),
+                opt(
+                    "picodrive_renderer",
+                    "video",
+                    &["Accurate", "OpenGL"],
+                    "OpenGL",
+                ),
+                opt(
+                    "picodrive_drc",
+                    "system",
+                    &["disabled", "enabled"],
+                    "disabled",
+                ),
+                opt(
+                    "picodrive_ramcart",
+                    "system",
+                    &["disabled", "enabled"],
+                    "disabled",
+                ),
+                opt(
+                    "picodrive_smsfm",
+                    "audio",
+                    &["disabled", "enabled"],
+                    "disabled",
+                ),
+                // Ocultas sin forzar.
+                opt("picodrive_aspect", "video", &["4:3", "8:7"], "4:3"),
+                opt("picodrive_frameskip", "video", &["off", "auto"], "off"),
+                opt("picodrive_smsmapper", "system", &["auto", "mapper"], "auto"),
+                opt("picodrive_input1", "input", &["gamepad", "none"], "gamepad"),
+                opt("picodrive_future_key", "video", &["a", "b"], "a"),
+            ],
+            Some(categories),
+        );
+
+        // Raíz: únicamente las 4 visibles promovidas, sin subcarpetas.
+        let rows = visible_rows(table.options(), table.categories(), None);
+        let visible: Vec<(OptionRowKind, &str, &str)> = rows
+            .iter()
+            .map(|row| (row.kind, row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                (
+                    OptionRowKind::Value,
+                    "picodrive_lcdfilter",
+                    "LCD Ghosting Filter"
+                ),
+                (
+                    OptionRowKind::Value,
+                    "picodrive_lowpass_range",
+                    "Low-Pass Filter %"
+                ),
+                (OptionRowKind::Value, "picodrive_sprlim", "No Sprite Limit"),
+                (
+                    OptionRowKind::Value,
+                    "picodrive_overclk68k",
+                    "68K Overclock"
+                ),
+            ]
+        );
+        // Forzadas ya aplicadas desde la declaración.
+        assert_eq!(table.get("picodrive_region"), Some("Auto"));
+        assert_eq!(table.get("picodrive_renderer"), Some("Accurate"));
+        assert_eq!(table.get("picodrive_drc"), Some("enabled"));
+        assert_eq!(table.get("picodrive_ramcart"), Some("enabled"));
+        assert_eq!(table.get("picodrive_smsfm"), Some("enabled"));
+        // Sin forzar el resto: defaults del core intactos.
+        assert_eq!(table.get("picodrive_aspect"), Some("4:3"));
+        assert_eq!(table.get("picodrive_input1"), Some("gamepad"));
+
+        // Un TOML previo no puede romper lo forzado ni resucitar ocultas.
+        let saved: BTreeMap<String, String> = [
+            ("picodrive_region", "PAL"),
+            ("picodrive_renderer", "OpenGL"),
+            ("picodrive_drc", "disabled"),
+            ("picodrive_ramcart", "disabled"),
+            ("picodrive_smsfm", "disabled"),
+        ]
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        table.apply_saved(&saved);
+        assert_eq!(table.get("picodrive_region"), Some("Auto"));
+        assert_eq!(table.get("picodrive_renderer"), Some("Accurate"));
+        assert_eq!(table.get("picodrive_drc"), Some("enabled"));
+        assert_eq!(table.get("picodrive_ramcart"), Some("enabled"));
+        assert_eq!(table.get("picodrive_smsfm"), Some("enabled"));
+        assert!(!table.set("picodrive_drc", "disabled"));
+        assert!(table.set_display("picodrive_aspect", true));
+        let rows = visible_rows(table.options(), table.categories(), None);
+        assert_eq!(rows.len(), 4);
     }
 }
