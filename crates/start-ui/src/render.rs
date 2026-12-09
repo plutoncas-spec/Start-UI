@@ -2005,7 +2005,7 @@ fn render_options(
                 // frente al valor (nunca se monta sobre él).
                 let label_max = (right - left - value_total_w - 16).max(0);
                 let mut trunc_buf = StackBuf::<96>::new();
-                let label_fit = ellipsis_truncate(text, label, label_max, &mut trunc_buf);
+                let label_fit = ellipsis_truncate(text, style, label, label_max, &mut trunc_buf);
                 // Etiqueta y valor centrados por su tinta real en la franja.
                 let label_y = centered_text_y(text, style, label_fit, strip_rect);
                 if selected {
@@ -2257,8 +2257,13 @@ fn render_controls(
             draw_selection_strip(fb, base_rect);
         }
         let mut trunc_buf = StackBuf::<96>::new();
-        let label_fit =
-            ellipsis_truncate(text, label, (right - left - vw - 16).max(0), &mut trunc_buf);
+        let label_fit = ellipsis_truncate(
+            text,
+            TextStyle::Body,
+            label,
+            (right - left - vw - 16).max(0),
+            &mut trunc_buf,
+        );
         // Etiqueta y valor centrados por su tinta real en la franja.
         let label_y = centered_text_y(text, TextStyle::Body, label_fit, strip_rect);
         let value_y = centered_text_y(text, TextStyle::Body, value, strip_rect);
@@ -5393,11 +5398,12 @@ fn draw_game_meta_row(
 /// (por caracteres) que + `...` sigue dentro del ancho.
 fn ellipsis_truncate<'a>(
     text: &TextRenderer,
+    style: TextStyle,
     label: &str,
     max_w: i32,
     buf: &'a mut StackBuf<96>,
 ) -> &'a str {
-    if text.measure(GAME_META_LABEL_STYLE, label) <= max_w {
+    if text.measure(style, label) <= max_w {
         let _ = write!(buf, "{label}");
         return buf.as_str();
     }
@@ -5407,7 +5413,7 @@ fn ellipsis_truncate<'a>(
     }
     while cut > 0 {
         let candidate = format!("{}...", &label[..cut]);
-        if text.measure(GAME_META_LABEL_STYLE, &candidate) <= max_w {
+        if text.measure(style, &candidate) <= max_w {
             let _ = write!(buf, "{candidate}");
             return buf.as_str();
         }
@@ -5499,6 +5505,7 @@ fn draw_game_metadata_card(
     let mut platform_trimmed = StackBuf::<96>::new();
     let platform_label = ellipsis_truncate(
         text,
+        GAME_META_LABEL_STYLE,
         platform_upper,
         platform_text_max_w,
         &mut platform_trimmed,
@@ -9046,6 +9053,7 @@ mod tests {
             - GAME_META_ICON_GAP;
         let truncated = ellipsis_truncate(
             &text,
+            GAME_META_LABEL_STYLE,
             "UNA PLATAFORMA EXTREMADAMENTE LARGA PARA PROBAR",
             text_max_w,
             &mut buf,
@@ -9060,7 +9068,13 @@ mod tests {
         );
         let mut small_buf = StackBuf::<96>::new();
         assert_eq!(
-            ellipsis_truncate(&text, "GBA", text_max_w, &mut small_buf),
+            ellipsis_truncate(
+                &text,
+                GAME_META_LABEL_STYLE,
+                "GBA",
+                text_max_w,
+                &mut small_buf
+            ),
             "GBA",
             "short names are kept whole"
         );
@@ -11418,6 +11432,78 @@ mod tests {
             max_x - min_x >= 660,
             "strip must use (within AA tolerance) the full capped column, got {min_x}..{max_x}"
         );
+    }
+
+    #[test]
+    fn emulator_rows_render_full_labels_and_values_without_ellipsis() {
+        // Las 4 filas curadas de gambatte en Emulator: ninguna etiqueta
+        // ni valor puede truncarse con `...` habiendo espacio en la caja
+        // (la truncación medía a 24 px una etiqueta dibujada a 16 px).
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let style = TextStyle::Body;
+        let labels = [
+            "GB Colorization",
+            "Internal Palette",
+            "Color Correction",
+            "Interframe Blending",
+        ];
+        let values = ["Internal", "GBC - Blue", "GBC Only", "disabled"];
+        let kinds = [InGameOptionRowKind::Value; 4];
+        let arrow_w = rgba_alpha_ink(arrow_right_rgba()).width() + 2 * TEXT_OUTLINE_PX;
+        let arrow_gap = 4 * selector_scale(&text, style);
+
+        for (index, (label, value)) in labels.iter().zip(values.iter()).enumerate() {
+            let view = InGameOptionsView {
+                screen: "Emulator",
+                labels: &labels,
+                values: &values,
+                selected: index,
+                detail: "",
+                confirmation: None,
+                kinds: &kinds,
+                now: Instant::now(),
+                marquee_started: None,
+            };
+            let mut menu = in_game_menu("Game", "GBA", 2);
+            menu.settings_mode = true;
+            menu.options = Some(&view);
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            render_in_game(&mut fb, &text, &menu, &layout);
+
+            let top = ListLayout::block_base_top(4);
+            let row_top = top + index as i32 * ListLayout::ROW_STEP;
+            let (column_left, column_right) = Layout::centered_column_edges(layout.width, 528);
+            let base_rect = Rect::new(
+                column_left,
+                row_top,
+                column_right - column_left,
+                ListLayout::STRIP_BASE_HEIGHT,
+            );
+            let strip_rect = selection_strip_rect(base_rect);
+            let band = |fb: &Framebuffer, x0: i32, x1: i32| {
+                (strip_rect.y..strip_rect.bottom()).any(|y| {
+                    (x0..x1).any(|x| fb.pixels()[(y * 720 + x) as usize] != Color::WHITE.0)
+                })
+            };
+            // Fin de la etiqueta completa: tinta en sus últimos ~20 px.
+            let label_end = column_left + text.measure(style, label);
+            assert!(
+                band(&fb, label_end - 20, label_end),
+                "row {index}: label {label:?} truncated before its full width"
+            );
+            // Fin del valor completo, junto a la flecha derecha.
+            let value_end = column_right - arrow_w - arrow_gap;
+            assert!(
+                band(&fb, value_end - text.measure(style, value) - 4, value_end),
+                "row {index}: value {value:?} not fully drawn at the right edge"
+            );
+            assert!(
+                band(&fb, value_end - 20, value_end),
+                "row {index}: value {value:?} truncated before its last glyphs"
+            );
+        }
     }
 
     #[test]
