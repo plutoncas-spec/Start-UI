@@ -269,9 +269,16 @@ const MGBA_SEEDED_DEFAULTS: [(&str, &[&str]); 1] = [("mgba_interframe_blending",
 /// core) para que ni el menú ni un TOML antiguo puedan activar
 /// resamplers pesados, reverb, SPU asíncrona o canales mudos.
 /// Las de mgba no están aquí a propósito (curaduría propia, visibles).
-const AUDIO_HIDDEN_KEYS: [&str; 9] = [
+const AUDIO_HIDDEN_KEYS: [&str; 16] = [
     "snes9x_audio_interpolation",
     "snes9x_msu1_enhanced_audio",
+    "fceumm_sndlowpass",
+    "fceumm_sndstereodelay",
+    "fceumm_removetrianglenoise",
+    "fceumm_reducedmcpopping",
+    "fceumm_swapduty",
+    "fceumm_advance_sound_options",
+    "fceumm_show_adv_sound_options",
     "picodrive_audio_filter",
     "picodrive_fm_filter",
     "picodrive_sound_rate",
@@ -282,8 +289,17 @@ const AUDIO_HIDDEN_KEYS: [&str; 9] = [
 ];
 
 /// Prefijos de claves de audio a ocultar siempre (canales/volúmenes
-/// por canal de SNES).
-const AUDIO_HIDDEN_PREFIXES: [&str; 1] = ["snes9x_sndchan_"];
+/// por canal de SNES y canales APU de NES).
+const AUDIO_HIDDEN_PREFIXES: [&str; 2] = ["snes9x_sndchan_", "fceumm_apu_"];
+
+/// Únicas opciones de audio de fceumm visibles en `Settings ->
+/// Emulator` (categoría Audio del core), con su etiqueta limpia. El
+/// resto del bloque de audio de NES queda oculto sin forzar valores.
+const FCEUMM_AUDIO_VISIBLE: [(&str, &str); 3] = [
+    ("fceumm_sndrate_hint", "Sound Sample Rate"),
+    ("fceumm_sndquality", "Sound Quality"),
+    ("fceumm_sndvolume", "Master Volume"),
+];
 
 fn audio_hidden_key(key: &str) -> bool {
     AUDIO_HIDDEN_KEYS.contains(&key)
@@ -325,6 +341,7 @@ impl CoreOptionTable {
         self.forced.clear();
         self.curate_gambatte();
         self.curate_mgba();
+        self.curate_fceumm_audio_labels();
         for option in &mut self.options {
             if audio_hidden_key(&option.key) {
                 option.hidden = true;
@@ -399,6 +416,20 @@ impl CoreOptionTable {
                 if option.is_valid(safe) {
                     self.forced.insert(option.key.clone(), safe.to_string());
                 }
+            }
+        }
+    }
+
+    /// Renombra las 3 opciones de audio visibles de fceumm; el resto
+    /// del bloque lo oculta el bucle `audio_hidden_key` de `declare`.
+    /// No toca categorías ni valores de ninguna otra opción de NES.
+    fn curate_fceumm_audio_labels(&mut self) {
+        for option in &mut self.options {
+            if let Some((_, label)) = FCEUMM_AUDIO_VISIBLE
+                .iter()
+                .find(|(candidate, _)| *candidate == option.key)
+            {
+                option.label = label.to_string();
             }
         }
     }
@@ -1430,5 +1461,103 @@ mod tests {
             root.is_empty(),
             "empty Audio category must not appear: {root:?}"
         );
+    }
+    #[test]
+    fn fceumm_audio_category_shows_only_three_curated_options() {
+        let opt = |key: &str, category: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                category.into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let categories = vec![
+            CoreCategory {
+                key: "audio".into(),
+                desc: "Audio".into(),
+            },
+            CoreCategory {
+                key: "video".into(),
+                desc: "Video".into(),
+            },
+        ];
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt(
+                    "fceumm_sndrate_hint",
+                    "audio",
+                    &["32KHz", "48KHz", "96KHz"],
+                    "48KHz",
+                ),
+                opt(
+                    "fceumm_sndquality",
+                    "audio",
+                    &["Low", "High", "Very High"],
+                    "High",
+                ),
+                opt("fceumm_sndvolume", "audio", &["0", "10", "100"], "100"),
+                opt("fceumm_sndlowpass", "audio", &["off", "on"], "on"),
+                opt("fceumm_sndstereodelay", "audio", &["off", "on"], "off"),
+                opt("fceumm_removetrianglenoise", "audio", &["off", "on"], "off"),
+                opt("fceumm_reducedmcpopping", "audio", &["off", "on"], "off"),
+                opt("fceumm_swapduty", "audio", &["off", "on"], "off"),
+                opt(
+                    "fceumm_advance_sound_options",
+                    "audio",
+                    &["false", "true"],
+                    "false",
+                ),
+                opt(
+                    "fceumm_show_adv_sound_options",
+                    "audio",
+                    &["false", "true"],
+                    "false",
+                ),
+                opt("fceumm_apu_1", "audio", &["on", "off"], "on"),
+                opt("fceumm_apu_fds", "audio", &["on", "off"], "on"),
+                opt("fceumm_apu_x", "audio", &["on", "off"], "on"),
+                // Una opción no-audio de NES: debe seguir visible.
+                opt(
+                    "fceumm_palette",
+                    "video",
+                    &["default", "nes-classic-fbx"],
+                    "default",
+                ),
+            ],
+            Some(categories),
+        );
+
+        let audio = visible_rows(table.options(), table.categories(), Some("audio"));
+        let audio: Vec<(&str, &str)> = audio
+            .iter()
+            .map(|row| (row.key.as_str(), row.label.as_str()))
+            .collect();
+        assert_eq!(
+            audio,
+            [
+                ("fceumm_sndrate_hint", "Sound Sample Rate"),
+                ("fceumm_sndquality", "Sound Quality"),
+                ("fceumm_sndvolume", "Master Volume"),
+            ]
+        );
+        // Sin forzar: el default declarado del core se conserva.
+        assert_eq!(table.get("fceumm_sndvolume"), Some("100"));
+        assert_eq!(table.get("fceumm_sndrate_hint"), Some("48KHz"));
+        // El resto de categorías/opciones de NES no se toca.
+        let video = visible_rows(table.options(), table.categories(), Some("video"));
+        assert_eq!(video.len(), 1);
+        assert_eq!(video[0].key, "fceumm_palette");
+        // Y el callback del core no resucita las ocultas de audio.
+        assert!(table.set_display("fceumm_apu_1", true));
+        let audio = visible_rows(table.options(), table.categories(), Some("audio"));
+        assert!(!audio.iter().any(|row| row.key == "fceumm_apu_1"));
     }
 }
