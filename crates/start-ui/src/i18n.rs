@@ -77,6 +77,33 @@ pub const fn game_led_texts(lang: UiLang) -> GameLedTexts {
     }
 }
 
+/// Textos de la acción de favoritos en la tarjeta de metadatos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FavoriteActionTexts {
+    /// Ya favorito fuera de `Favorites` (la acción solo agrega).
+    pub favorite: &'static str,
+    /// Aún no favorito.
+    pub add: &'static str,
+    /// Dentro de `Favorites`: quitar de la lista.
+    pub quit: &'static str,
+}
+
+/// Cadenas localizadas de la acción de favoritos.
+pub const fn favorite_action_texts(lang: UiLang) -> FavoriteActionTexts {
+    match lang {
+        UiLang::En => FavoriteActionTexts {
+            favorite: "Favorite",
+            add: "Add",
+            quit: "Quit",
+        },
+        UiLang::Es => FavoriteActionTexts {
+            favorite: "Favorito",
+            add: "Agregar",
+            quit: "Quitar",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +116,17 @@ mod tests {
         assert_eq!(
             (es.label, es.on, es.off),
             ("LED en juego", "Activado", "Desactivado")
+        );
+    }
+
+    #[test]
+    fn favorite_action_texts_are_localized() {
+        let en = favorite_action_texts(UiLang::En);
+        assert_eq!((en.favorite, en.add, en.quit), ("Favorite", "Add", "Quit"));
+        let es = favorite_action_texts(UiLang::Es);
+        assert_eq!(
+            (es.favorite, es.add, es.quit),
+            ("Favorito", "Agregar", "Quitar")
         );
     }
 

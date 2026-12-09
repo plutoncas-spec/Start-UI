@@ -222,12 +222,9 @@ fn selected_all_game_has_resume(state: &AppState, catalog: &Catalog) -> bool {
     start_core::has_resume(&system.tag, &game.path)
 }
 
-fn favorite_hint(is_favorite: bool) -> &'static str {
-    if is_favorite {
-        "UNFAV"
-    } else {
-        "FAV"
-    }
+fn favorite_hint(_is_favorite: bool) -> &'static str {
+    // Fuera de Favorites la acción solo agrega: nunca quita.
+    "FAV"
 }
 
 fn pin_hint(state: &AppState) -> &'static str {
@@ -236,13 +233,6 @@ fn pin_hint(state: &AppState) -> &'static str {
     } else {
         "PIN"
     }
-}
-
-fn selected_favorite_is_favorite(state: &AppState) -> bool {
-    let Some(g) = state.favorite_games.get(state.favorite_sel) else {
-        return false;
-    };
-    state.is_favorite(&g.system_tag, &g.rom_path)
 }
 
 fn selected_game_is_favorite(state: &AppState, catalog: &Catalog) -> bool {
@@ -397,7 +387,7 @@ fn footer_hints<'a>(
                 push("B", back);
             } else if select_held {
                 push("Y", pin_hint(state));
-                push("X", favorite_hint(selected_favorite_is_favorite(state)));
+                push("X", "QUIT");
             } else {
                 let has_resume = selected_favorite_has_resume(state);
                 push("M", "MENU");
@@ -5270,6 +5260,7 @@ fn draw_game_metadata_card(
     play_seconds: u64,
     core_label: &str,
     has_saves: bool,
+    in_favorites: bool,
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
@@ -5289,10 +5280,14 @@ fn draw_game_metadata_card(
     let mut y = rect.y + (rect.h - total_rows_h).max(0) / 2;
     let max_w = (rect.w - GAME_META_LIST_LEFT_PAD - GAME_META_CARD_PAD_X).max(0);
 
-    let (fav_icon, fav_label) = if favorite {
-        (favorite_rgba(), "Favorite")
+    let fav_texts = crate::i18n::favorite_action_texts(crate::i18n::UiLang::current());
+    let (fav_icon, fav_label) = if in_favorites {
+        // Vista Favorites: la acción quita el juego de la lista.
+        (unfavorite_rgba(), fav_texts.quit)
+    } else if favorite {
+        (favorite_rgba(), fav_texts.favorite)
     } else {
-        (unfavorite_rgba(), "Add")
+        (unfavorite_rgba(), fav_texts.add)
     };
     let first_row_y = y;
     draw_game_meta_row(
@@ -5512,6 +5507,7 @@ fn draw_favorites_screen(
             play_seconds,
             core_label,
             state.selected_has_saves,
+            true,
             now,
             state.marquee_started,
         );
@@ -5567,6 +5563,7 @@ fn draw_recent_screen(
             play_seconds,
             core_label,
             state.selected_has_saves,
+            false,
             now,
             state.marquee_started,
         );
@@ -6933,6 +6930,7 @@ fn draw_games_screen(
             play_seconds,
             core_label,
             state.selected_has_saves,
+            false,
             now,
             state.marquee_started,
         );
@@ -6979,6 +6977,7 @@ fn draw_all_games_screen(
             play_seconds,
             core_label,
             state.selected_has_saves,
+            false,
             now,
             state.marquee_started,
         );
@@ -8697,6 +8696,7 @@ mod tests {
             3661,
             "UnCorePersonalizadoExtremadamenteLargo",
             false,
+            false,
             Instant::now(),
             None,
         );
@@ -8732,7 +8732,7 @@ mod tests {
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
             draw_game_metadata_card(
-                &mut fb, &text, rect, false, platform, 3661, "Auto", false, now, None,
+                &mut fb, &text, rect, false, platform, 3661, "Auto", false, false, now, None,
             );
             fb
         };
@@ -8795,7 +8795,7 @@ mod tests {
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
             draw_game_metadata_card(
-                &mut fb, &text, rect, false, platform, 60, "Auto", has_saves, now, None,
+                &mut fb, &text, rect, false, platform, 60, "Auto", has_saves, false, now, None,
             );
             fb
         };
@@ -10241,7 +10241,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "UNFAV"
+                    action: "QUIT"
                 },
             ]
         );
@@ -10255,7 +10255,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "UNFAV"
+                    action: "QUIT"
                 },
             ]
         );

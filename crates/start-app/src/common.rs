@@ -1022,7 +1022,8 @@ impl Session {
             self.state.dirty = true;
             return Outcome::None;
         }
-        // Select + X: alterna favorito en las vistas de juegos.
+        // Select + X: en Favorites quita el favorito; en el resto de
+        // vistas de juegos solo agrega (nunca elimina un favorito hecho).
         if self.select_held
             && button == Button::X
             && matches!(
@@ -1031,11 +1032,21 @@ impl Session {
             )
         {
             if let Some(item) = self.selected_carousel_game() {
-                self.state.toggle_favorite(item);
-                if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
-                    log::warn!("cannot persist favorites: {error}");
+                let already = self.state.is_favorite(&item.system_tag, &item.rom_path);
+                if self.state.route == Route::Favorites || !already {
+                    self.state.toggle_favorite(item);
+                    if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
+                        log::warn!("cannot persist favorites: {error}");
+                    }
+                    self.state.normalize_carousel_route();
+                } else {
+                    // Ya favorito fuera de Favorites: se mantiene intacto
+                    // y se confirma con un toast localizado.
+                    let text =
+                        start_ui::i18n::favorite_action_texts(start_ui::i18n::UiLang::current())
+                            .favorite;
+                    self.state.toast(text, now, Duration::from_secs(2));
                 }
-                self.state.normalize_carousel_route();
                 self.state.dirty = true;
             }
             return Outcome::None;
@@ -4224,7 +4235,7 @@ mod tests {
     }
 
     #[test]
-    fn select_x_toggles_favorites_in_game_views() {
+    fn select_x_only_adds_favorites_outside_favorites_view() {
         let (_dir, mut session) = session();
         let now = Instant::now();
         let mut catalog = Catalog::default();
@@ -4249,8 +4260,16 @@ mod tests {
             PathBuf::from("/roms/NES/Game.rom")
         );
 
+        // Segunda pulsación fuera de Favorites: nunca elimina; queda
+        // intacto y muestra el feedback localizado.
         session.dispatch_press(Button::X, now + Duration::from_secs(1));
-        assert!(session.state.favorite_games.is_empty());
+        assert_eq!(session.state.favorite_games.len(), 1);
+        let expected =
+            start_ui::i18n::favorite_action_texts(start_ui::i18n::UiLang::current()).favorite;
+        assert_eq!(
+            session.state.active_toast(now + Duration::from_secs(1)),
+            Some(expected)
+        );
     }
 
     #[test]
