@@ -219,6 +219,15 @@ fn wait_for_initial_cover(session: &mut Session, timeout: Duration) -> bool {
     arrived
 }
 
+/// Presupuesto de frame ~60 Hz: tiempo restante hasta completar 16 ms
+/// desde el inicio del paso/iteración (saturado a 0 si ya se pasó). En
+/// H700 el `eglSwapInterval(1)` puede ser no-op sobre Mali+fbdev, así
+/// que el zoom y el bucle de asentamiento se espacian en software para
+/// no presentar en ráfaga contra el escaneo (tearing en la portada).
+fn frame_budget_sleep(elapsed: Duration) -> Duration {
+    Duration::from_millis(16).saturating_sub(elapsed)
+}
+
 pub fn run(
     config: Config,
     paths: ResolvedPaths,
@@ -331,6 +340,7 @@ pub fn run(
             0.0,
         );
         for step in 1..=BOOT_ZOOM_STEPS {
+            let step_start = Instant::now();
             cover_arrived_during_zoom |= session.cover_cache.poll();
             let t = start_player::transition::cubic_out(step as f32 / BOOT_ZOOM_STEPS as f32);
             let scale = 0.94 + 0.06 * t;
@@ -341,6 +351,9 @@ pub fn run(
                 scale,
                 t,
             );
+            if step < BOOT_ZOOM_STEPS {
+                std::thread::sleep(frame_budget_sleep(step_start.elapsed()));
+            }
         }
         g.present_framebuffer(
             session.fb.pixels(),
@@ -360,6 +373,8 @@ pub fn run(
     }
     session.state.dirty = false;
     log::info!("first frame presented directly over the bootlogo");
+    // Cadencia de presentación para el gating de asentamiento (abajo).
+    let mut last_present = Instant::now();
 
     // Calentamiento silencioso de la page-cache en segundo plano: con el
     // primer fotograma ya en pantalla, un hilo lee el juego reciente y
@@ -532,6 +547,7 @@ pub fn run(
                         session.last_input_at = Instant::now();
                         session.draw(Instant::now());
                         present(&mut gpu, &mut presenter, &session.fb)?;
+                        last_present = Instant::now();
                         session.state.dirty = false;
                     }
                     Err(error) => {
@@ -549,6 +565,7 @@ pub fn run(
                         session.last_input_at = Instant::now();
                         session.draw(Instant::now());
                         present(&mut gpu, &mut presenter, &session.fb)?;
+                        last_present = Instant::now();
                         session.state.dirty = false;
                     }
                 }
@@ -558,27 +575,37 @@ pub fn run(
 
         // Cambios de ruta y de juego: instantáneos, sin fundido; la
         // portada llega vía `CoverCache::poll` en `tick` (marca `dirty`).
-        // El BaseOS puede repintar el bootlogo tarde durante el arranque.
-        // Refrescamos sin entrada durante 1,2 s y mientras el OSD esté vigente.
+        // El BaseOS puede repintar el bootlogo tarde durante el arranque:
+        // refrescamos sin entrada durante 1,2 s, pero a cadencia de frame
+        // (~60 Hz): presentar en ráfaga contra el escaneo (swap interval
+        // no-op en Mali+fbdev) lacera la portada aunque el fondo, suave,
+        // ni se note. `dirty`/OSD/always_redraw siguen siendo inmediatos.
+        let settled_redraw = now < boot_settled_until
+            && now.saturating_duration_since(last_present) >= Duration::from_millis(16);
         if !session.suspended
             && (session.state.dirty
                 || session.config.ui.always_redraw
-                || now < boot_settled_until
+                || settled_redraw
                 || session.state.osd.visible(now).is_some())
         {
             session.draw(now);
             present(&mut gpu, &mut presenter, &session.fb)?;
+            last_present = now;
             session.state.dirty = false;
         }
 
         // Con portadas pendientes se sondea el trabajador cada 4 ms para
         // presentarlas en cuanto llegan; sin nada pendiente se ahorra CPU.
-        let sleep_ms = if session.cover_cache.has_pending() {
-            4
+        // Durante el asentamiento, presupuesto de iteración de 16 ms
+        // (desde el `now` de esta vuelta) para no girar en ráfaga.
+        let sleep = if now < boot_settled_until {
+            frame_budget_sleep(now.elapsed())
+        } else if session.cover_cache.has_pending() {
+            Duration::from_millis(4)
         } else {
-            10
+            Duration::from_millis(10)
         };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
+        std::thread::sleep(sleep);
     }
 
     Ok(())
@@ -753,6 +780,27 @@ mod tests {
     #[test]
     fn boot_zoom_steps_match_player_transition_rhythm() {
         assert_eq!(BOOT_ZOOM_STEPS, 6);
+    }
+
+    #[test]
+    fn frame_budget_sleep_caps_present_rate_at_60hz() {
+        assert_eq!(
+            frame_budget_sleep(Duration::ZERO),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            frame_budget_sleep(Duration::from_millis(10)),
+            Duration::from_millis(6)
+        );
+        assert_eq!(
+            frame_budget_sleep(Duration::from_millis(16)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            frame_budget_sleep(Duration::from_millis(40)),
+            Duration::ZERO,
+            "pasado el presupuesto no se duerme (saturado, sin panic)"
+        );
     }
 
     #[test]
