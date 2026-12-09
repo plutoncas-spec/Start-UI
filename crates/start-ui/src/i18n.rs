@@ -86,6 +86,9 @@ pub struct FavoriteActionTexts {
     pub add: &'static str,
     /// Dentro de `Favorites`: quitar de la lista.
     pub quit: &'static str,
+    /// Versión en MAYÚSCULAS de `quit` para las etiquetas de medallón
+    /// (`QUIT` / `QUITAR`), igual que el resto de acciones del footer.
+    pub quit_upper: &'static str,
 }
 
 /// Cadenas localizadas de la acción de favoritos.
@@ -95,11 +98,13 @@ pub const fn favorite_action_texts(lang: UiLang) -> FavoriteActionTexts {
             favorite: "Favorite",
             add: "Add",
             quit: "Quit",
+            quit_upper: "QUIT",
         },
         UiLang::Es => FavoriteActionTexts {
             favorite: "Favorito",
             add: "Agregar",
             quit: "Quitar",
+            quit_upper: "QUITAR",
         },
     }
 }
@@ -123,11 +128,15 @@ mod tests {
     fn favorite_action_texts_are_localized() {
         let en = favorite_action_texts(UiLang::En);
         assert_eq!((en.favorite, en.add, en.quit), ("Favorite", "Add", "Quit"));
+        assert_eq!(en.quit_upper, "QUIT");
+        assert_eq!(en.quit_upper, en.quit.to_ascii_uppercase());
         let es = favorite_action_texts(UiLang::Es);
         assert_eq!(
             (es.favorite, es.add, es.quit),
             ("Favorito", "Agregar", "Quitar")
         );
+        assert_eq!(es.quit_upper, "QUITAR");
+        assert_eq!(es.quit_upper, es.quit.to_ascii_uppercase());
     }
 
     #[test]

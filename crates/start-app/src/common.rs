@@ -1072,16 +1072,16 @@ impl Session {
             self.state.dirty = true;
             return Outcome::None;
         }
-        // Favoritos: `Y` pelado solo quita dentro de Favorites;
-        // `Select + X` solo agrega fuera de Favorites (nunca elimina un
-        // favorito hecho). `X`/`Y` pelados quedan libres en el resto.
-        if (!self.select_held && button == Button::Y && self.state.route == Route::Favorites)
-            || (self.select_held
-                && button == Button::X
-                && matches!(
-                    self.state.route,
-                    Route::Games | Route::AllGames | Route::RecentGames
-                ))
+        // Favoritos, unificados en capa 2 con `Select + X`: fuera de
+        // Favorites solo agrega (nunca elimina un favorito hecho) y
+        // dentro de Favorites quita el seleccionado. `X`/`Y` pelados
+        // quedan libres en todas las vistas, incluida Favorites.
+        if self.select_held
+            && button == Button::X
+            && matches!(
+                self.state.route,
+                Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
+            )
         {
             if let Some(item) = self.selected_carousel_game() {
                 let already = self.state.is_favorite(&item.system_tag, &item.rom_path);
@@ -1103,9 +1103,9 @@ impl Session {
             }
             return Outcome::None;
         }
-        // Y sin Select es inerte en el carrusel (en Favorites lo atiende
-        // el bloque de favoritos anterior): `PIN/UNPIN` sólo existe con
-        // Select. Evita que caiga en `Action::Y` (legacy Menu).
+        // Y sin Select es inerte en el carrusel: `PIN/UNPIN` y favoritos
+        // sólo existen en capa 2 con Select. Evita que caiga en
+        // `Action::Y` (legacy Menu).
         if button == Button::Y
             && !self.select_held
             && matches!(
@@ -1130,8 +1130,8 @@ impl Session {
             return self.launch_request(now, true);
         }
         // X pelado queda libre (sin acción) en las vistas de juegos; con
-        // Select solo agrega favoritos fuera de Favorites (bloque anterior,
-        // que ya retornó) y dentro de Favorites sigue siendo inerte.
+        // Select lo atiende el bloque de favoritos anterior en las cuatro
+        // vistas (agrega fuera de Favorites, quita dentro).
         if button == Button::X
             && matches!(
                 self.state.route,
@@ -4458,9 +4458,13 @@ mod tests {
         session.state.route = Route::Favorites;
         session.state.favorite_games.push(test_recent("fav"));
         session.state.favorite_sel = 0;
-        // Y (sin Select) es el único punto que quita favoritos, y solo
-        // desde Favorites.
+        // Capa 1: `Y` pelado ya no quita ni en Favorites.
         session.dispatch_press(Button::Y, Instant::now());
+        assert_eq!(session.state.favorite_games.len(), 1);
+        assert_eq!(session.state.route, Route::Favorites);
+        // Capa 2: `Select + X` es el único punto que quita favoritos.
+        session.select_held = true;
+        session.dispatch_press(Button::X, Instant::now());
 
         assert!(session.state.favorite_games.is_empty());
         assert_eq!(session.state.route, Route::AllGames);
@@ -4476,6 +4480,13 @@ mod tests {
         session.state.favorite_sel = 0;
 
         let outcome = session.dispatch_press(Button::X, now);
+        assert!(matches!(outcome, Outcome::None));
+        assert_eq!(session.state.favorite_games.len(), 1);
+        assert_eq!(session.state.route, Route::Favorites);
+
+        // `Y` pelado tampoco quita dentro de Favorites (capa 1 libre);
+        // quitar exige `Select + X`.
+        let outcome = session.dispatch_press(Button::Y, now);
         assert!(matches!(outcome, Outcome::None));
         assert_eq!(session.state.favorite_games.len(), 1);
         assert_eq!(session.state.route, Route::Favorites);

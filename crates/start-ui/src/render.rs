@@ -90,10 +90,13 @@ const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
 /// Estilo único de las etiquetas de acción de todos los medallones
 /// inferiores: el mismo de las etiquetas principales de `M`/`A`
 /// (`MENU`/`LAUNCH`), 16 px con contorno de 1 px. Lo usan capa 1 y
-/// capa 2 de todas las pantallas (`Fav`, `Quit`, `Back`, `Pin`,
+/// capa 2 de todas las pantallas (`FAV`, `QUIT`, `BACK`, `PIN`,
 /// `Unpin`, `Select`, …) sin variantes reducidas: así lo garantiza el
 /// test `every_medallion_label_uses_the_m_and_a_label_style`.
 const HINT_LABEL_STYLE: TextStyle = TextStyle::Body;
+/// Corazón de 20 px entre el medallón `X` y su etiqueta en capa 2
+/// (`FAV` vacío al agregar, `QUIT`/`QUITAR` relleno al quitar).
+const HINT_HEART_ICON_PX: i32 = 20;
 /// Estilo de las 4 etiquetas de la tarjeta superior de juegos: 24 px
 /// (`Title` directo; 24 px es múltiplo exacto 3× de la rejilla nativa
 /// de 8 px, sin necesidad del supersampling crisp de los 20 px),
@@ -332,7 +335,7 @@ fn footer_hints<'a>(
         Route::Games => {
             if select_held {
                 push("M", "MENU");
-                push("X", "Fav");
+                push("X", "FAV");
                 push("B", back);
             } else {
                 let has_resume = selected_game_has_resume(state, catalog);
@@ -344,7 +347,7 @@ fn footer_hints<'a>(
         Route::AllGames => {
             if select_held {
                 push("Y", pin_hint(state));
-                push("X", "Fav");
+                push("X", "FAV");
             } else {
                 let has_resume = selected_all_game_has_resume(state, catalog);
                 push("M", "MENU");
@@ -355,11 +358,13 @@ fn footer_hints<'a>(
             if state.favorite_games.is_empty() {
                 push("B", back);
             } else if select_held {
+                // `Select + X` quita el favorito: misma segunda capa y
+                // mismo medallón `X` que al agregar fuera de Favorites.
                 push("Y", pin_hint(state));
+                push("X", fav_texts.quit_upper);
             } else {
                 let has_resume = selected_favorite_has_resume(state);
                 push("M", "MENU");
-                push("Y", fav_texts.quit);
                 push("A", if has_resume { "RESUME" } else { "LAUNCH" });
             }
         }
@@ -372,7 +377,7 @@ fn footer_hints<'a>(
                 push("B", back);
             } else if select_held {
                 push("Y", pin_hint(state));
-                push("X", "Fav");
+                push("X", "FAV");
             } else {
                 let has_resume = selected_recent_has_resume(state);
                 push("M", "MENU");
@@ -3856,6 +3861,19 @@ fn draw_hints(fb: &mut Framebuffer, text: &TextRenderer, hints: &[Hint], layout:
     }
 }
 
+/// Corazón de la etiqueta de favoritos de capa 2: vacío para `FAV`
+/// (agregar fuera de Favorites) y relleno para `QUIT`/`QUITAR`
+/// (quitar dentro de Favorites). El resto de etiquetas no lleva icono.
+fn hint_heart_icon(action: &str) -> Option<&'static start_gfx::RgbaIcon> {
+    if action.eq_ignore_ascii_case("FAV") {
+        Some(unfavorite_rgba())
+    } else if action.eq_ignore_ascii_case("QUIT") || action.eq_ignore_ascii_case("QUITAR") {
+        Some(favorite_rgba())
+    } else {
+        None
+    }
+}
+
 /// Draws one medallion in an explicit cell. The Power screen needs `[B] BACK`
 /// at the far right and `[A] SELECT` immediately to its left, instead of the
 /// global A-first packing used by the rest of the UI.
@@ -3878,7 +3896,22 @@ fn draw_hint_in_cell(
     // `L | R SWITCH` usa exactamente el mismo espaciado que los medallones
     // individuales: el hueco depende del badge, no del tipo de pista.
     let gap = HINT_KEY_ACTION_GAP;
-    let max_label_w = (hint_cell_width_for(slot, layout) - badge_w - gap).max(0);
+    // Todas las etiquetas de medallón se dibujan en MAYÚSCULAS, igual que
+    // las principales de `M`/`A`: se normaliza aquí, en el único punto de
+    // dibujo, sin importar cómo venga la cadena de cada ruta.
+    let mut upper_buf = [0u8; 32];
+    let upper_len = hint.action.len().min(upper_buf.len());
+    for (dst, src) in upper_buf[..upper_len].iter_mut().zip(hint.action.bytes()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    let action = std::str::from_utf8(&upper_buf[..upper_len]).unwrap_or(hint.action);
+    let heart = hint_heart_icon(action);
+    let heart_w = if heart.is_some() {
+        HINT_HEART_ICON_PX + gap
+    } else {
+        0
+    };
+    let max_label_w = (hint_cell_width_for(slot, layout) - badge_w - gap - heart_w).max(0);
     let x = hint_cell_x(slot, layout);
     if is_pair {
         draw_key_badge_pair(fb, x, badge_y);
@@ -3889,14 +3922,27 @@ fn draw_hint_in_cell(
         draw_key_letter(fb, text, x, badge_y, hint.key);
     }
 
-    let label_x = x + badge_w + gap;
+    let mut label_x = x + badge_w + gap;
+    if let Some(icon) = heart {
+        let icon_y = badge_y + (BADGE_DIAMETER - HINT_HEART_ICON_PX) / 2;
+        draw_rgba_icon_outlined_scaled(
+            fb,
+            label_x,
+            icon_y,
+            icon,
+            theme::BADGE_LABEL,
+            HINT_HEART_ICON_PX,
+            HINT_HEART_ICON_PX,
+        );
+        label_x += HINT_HEART_ICON_PX + gap;
+    }
     draw_text_with_drop_shadow_truncated(
         fb,
         text,
         label_x,
         label_y,
         label_style,
-        hint.action,
+        action,
         theme::BADGE_LABEL,
         max_label_w,
     );
@@ -10139,11 +10185,55 @@ mod tests {
     }
 
     #[test]
+    fn medallion_labels_are_drawn_uppercase_and_layer2_hints_draw_a_heart() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let render_one = |action: &'static str| {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            draw_hints(&mut fb, &text, &[Hint { key: "X", action }], &layout);
+            fb
+        };
+        // La normalización a MAYÚSCULAS ocurre en el dibujo del medallón:
+        // una cadena mixta produce exactamente los mismos píxeles que su
+        // versión en mayúsculas.
+        assert_eq!(
+            render_one("Fav").pixels(),
+            render_one("FAV").pixels(),
+            "Fav must draw exactly as FAV"
+        );
+        assert_eq!(
+            render_one("Quit").pixels(),
+            render_one("QUIT").pixels(),
+            "Quit must draw exactly as QUIT"
+        );
+
+        // Corazón entre el medallón `X` y la etiqueta: vacío en `FAV`
+        // (tinta escasa) y relleno en `QUIT` (mucha más tinta blanca).
+        let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
+        let icon_x = hint_cell_x(HINT_CELLS - 1, &layout) + BADGE_DIAMETER + HINT_KEY_ACTION_GAP;
+        let icon_y = badge_y + (BADGE_DIAMETER - HINT_HEART_ICON_PX) / 2;
+        let heart_white = |fb: &Framebuffer| {
+            (icon_x..icon_x + HINT_HEART_ICON_PX)
+                .flat_map(|x| (icon_y..icon_y + HINT_HEART_ICON_PX).map(move |y| (x, y)))
+                .filter(|&(x, y)| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+                .count()
+        };
+        let outline = heart_white(&render_one("FAV"));
+        let filled = heart_white(&render_one("QUIT"));
+        assert!(outline > 0, "FAV must draw a heart icon next to X");
+        assert!(
+            filled > outline,
+            "QUIT heart must be filled ({filled}) vs outline FAV ({outline})"
+        );
+    }
+
+    #[test]
     fn every_medallion_label_uses_the_m_and_a_label_style() {
         // Referencia: las etiquetas principales de los medallones `M`/`A`
         // (`MENU`/`LAUNCH`) usan `Body` a 16 px vía `HINT_LABEL_STYLE`.
         // Todas las demás etiquetas de medallón —en cualquier pantalla y
-        // en capa 1 o 2 (`Fav`, `Quit`, `Back`, `Pin`, `Unpin`, `Select`,
+        // en capa 1 o 2 (`FAV`, `QUIT`, `BACK`, `PIN`, `UNPIN`, `SELECT`,
         // `Switch`, …)— salen del mismo `draw_hint_in_cell`, así que la
         // tinta de cada etiqueta debe medir exactamente lo mismo que la
         // referencia, sin variantes reducidas.
@@ -10159,8 +10249,15 @@ mod tests {
             } else {
                 BADGE_DIAMETER
             };
-            let label_x = hint_cell_x(slot, &layout) + badge_w + HINT_KEY_ACTION_GAP;
-            let max_w = (hint_cell_width_for(slot, &layout) - badge_w - HINT_KEY_ACTION_GAP).max(0);
+            let heart_extra = if hint_heart_icon(hint.action).is_some() {
+                HINT_HEART_ICON_PX + HINT_KEY_ACTION_GAP
+            } else {
+                0
+            };
+            let label_x = hint_cell_x(slot, &layout) + badge_w + HINT_KEY_ACTION_GAP + heart_extra;
+            let max_w =
+                (hint_cell_width_for(slot, &layout) - badge_w - HINT_KEY_ACTION_GAP - heart_extra)
+                    .max(0);
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
             draw_hint_in_cell(&mut fb, &text, hint, slot, &layout);
@@ -10486,13 +10583,14 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "Fav"
+                    action: "FAV"
                 },
             ]
         );
 
         state.route = Route::Favorites;
         state.favorite_games.push(recent_game("favorite"));
+        // Capa 1: `X`/`Y` libres también en Favorites (sin `QUIT`).
         assert_eq!(
             footer_hints(&state, &catalog, false, &mut buf),
             &[
@@ -10501,29 +10599,38 @@ mod tests {
                     action: "MENU"
                 },
                 Hint {
-                    key: "Y",
-                    action: "Quit"
-                },
-                Hint {
                     key: "A",
                     action: "LAUNCH"
                 },
             ]
         );
+        // Capa 2: `Select + X` quita, con el medallón `X` en mayúsculas.
         assert_eq!(
             footer_hints(&state, &catalog, true, &mut buf),
-            &[Hint {
-                key: "Y",
-                action: "PIN"
-            },]
+            &[
+                Hint {
+                    key: "Y",
+                    action: "PIN"
+                },
+                Hint {
+                    key: "X",
+                    action: "QUIT"
+                },
+            ]
         );
         state.pinned_route = Some(Route::Favorites);
         assert_eq!(
             footer_hints(&state, &catalog, true, &mut buf),
-            &[Hint {
-                key: "Y",
-                action: "UNPIN"
-            },]
+            &[
+                Hint {
+                    key: "Y",
+                    action: "UNPIN"
+                },
+                Hint {
+                    key: "X",
+                    action: "QUIT"
+                },
+            ]
         );
 
         state.route = Route::RecentGames;
@@ -10550,7 +10657,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "Fav"
+                    action: "FAV"
                 },
             ]
         );
@@ -10582,7 +10689,7 @@ mod tests {
                 },
                 Hint {
                     key: "X",
-                    action: "Fav"
+                    action: "FAV"
                 },
                 Hint {
                     key: "B",
