@@ -431,6 +431,21 @@ fn pcsx_video_hidden_key(key: &str) -> bool {
 /// ¿Es una opción de pcsx_rearmed declarada bajo la categoría `Input`
 /// del core? Toda esa categoría se oculta (tipos de pad, negcon,
 /// ajustes de guncon, sensibilidad, vibración…); sin forzar valores.
+/// ¿Es una opción de pcsx_rearmed declarada bajo la categoría
+/// `Compatibility Fixes` del core (`compat_hack`)? Toda esa categoría
+/// se oculta (hacks por juego: stalls, load delays, flags GTE…); sin
+/// forzar valores: mandan los defaults seguros del core.
+fn pcsx_compat_category_option(option: &CoreOption) -> bool {
+    option.key.starts_with("pcsx_rearmed_")
+        && (option.category_key.eq_ignore_ascii_case("compat_hack")
+            || option
+                .category_key
+                .eq_ignore_ascii_case("compatibility fixes")
+            || option
+                .category_desc
+                .eq_ignore_ascii_case("compatibility fixes"))
+}
+
 fn pcsx_input_category_option(option: &CoreOption) -> bool {
     option.key.starts_with("pcsx_rearmed_")
         && (option.category_key.eq_ignore_ascii_case("input")
@@ -486,6 +501,7 @@ impl CoreOptionTable {
                 || fceumm_hidden_extra_key(&option.key)
                 || fceumm_system_category_option(option)
                 || pcsx_input_category_option(option)
+                || pcsx_compat_category_option(option)
             {
                 option.hidden = true;
             }
@@ -718,6 +734,10 @@ impl CoreOptionTable {
                 .options
                 .iter()
                 .any(|option| option.key == key && pcsx_input_category_option(option))
+            || self
+                .options
+                .iter()
+                .any(|option| option.key == key && pcsx_compat_category_option(option))
         {
             return self.options.iter().any(|option| option.key == key);
         }
@@ -2259,7 +2279,7 @@ mod tests {
                     &["off", "on"],
                     "off",
                 ),
-                // System y Compat intactas (fuera de esta curaduría).
+                // System intacta; Compat oculta por su propia regla.
                 opt("pcsx_rearmed_psxclock", "system", &["100%"], "100%"),
                 opt(
                     "pcsx_rearmed_nostalls",
@@ -2300,17 +2320,12 @@ mod tests {
                     "Show Interlaced Video"
                 ),
                 (OptionRowKind::Category, "system", "System"),
-                (
-                    OptionRowKind::Category,
-                    "compat_hack",
-                    "Compatibility Fixes"
-                ),
             ]
         );
-        // Sin carpeta GPU Plugin ni Video residuales en la raíz.
+        // Sin carpeta GPU Plugin, Video ni Compatibility Fixes residuales.
         assert!(!rows
             .iter()
-            .any(|row| row.key == "gpu_neon" || row.key == "video"));
+            .any(|row| row.key == "gpu_neon" || row.key == "video" || row.key == "compat_hack"));
         // Ocultas sin forzar: defaults del core intactos.
         assert_eq!(table.get("pcsx_rearmed_rgb32_output"), Some("off"));
         assert_eq!(table.get("pcsx_rearmed_frameskip"), Some("off"));
@@ -2334,11 +2349,13 @@ mod tests {
                 );
             }
         }
-        // System/Compat siguen visibles en sus categorías.
+        // System sigue visible; Compatibility Fixes queda vacía y
+        // oculta, sin forzar el default declarado del core.
         let system = visible_rows(table.options(), table.categories(), Some("system"));
         assert!(system.iter().any(|row| row.key == "pcsx_rearmed_psxclock"));
         let compat = visible_rows(table.options(), table.categories(), Some("compat_hack"));
-        assert!(compat.iter().any(|row| row.key == "pcsx_rearmed_nostalls"));
+        assert!(compat.is_empty());
+        assert_eq!(table.get("pcsx_rearmed_nostalls"), Some("off"));
     }
     #[test]
     fn pcsx_input_category_is_fully_hidden_without_forcing() {
