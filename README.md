@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="Start-UI Logo" width="280"></p>
+
 # Start-UI
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white)
