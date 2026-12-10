@@ -102,7 +102,11 @@ fn run_with(parsed: Args) -> AppResult {
     let (early_presenter, splash_ms) =
         if parsed.device && parsed.probe.is_none() && parsed.screenshot.is_none() {
             let started = Instant::now();
-            let presenter = device::present_early_boot_splash(&paths);
+            // Con auto-resume válido se entra directo al juego: no se
+            // pinta la base de Splash (el bootlogo del kernel queda en
+            // pantalla hasta el primer frame de start-player).
+            let show_splash = !device::auto_resume_will_launch(&paths);
+            let presenter = device::present_early_boot_splash(&paths, show_splash);
             (presenter, started.elapsed().as_millis() as u64)
         } else {
             (None, 0)

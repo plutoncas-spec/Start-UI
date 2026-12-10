@@ -15,7 +15,7 @@ if [ ! -e "$COMPAT" ]; then
 fi
 mkdir -p "$COMPAT"
 
-mkdir -p "$SYS/userdata" "$SD/Bios" "$SD/Roms" "$SD/Saves" "$SD/logs"
+mkdir -p "$SYS/userdata" "$SD/Bios" "$SD/Roms" "$SD/Saves" "$SD/States" "$SD/logs"
 for system in \
     "Game Boy Advance (GBA)" \
     "Game Boy Color (GBC)" \
@@ -26,9 +26,18 @@ for system in \
     "Sega Genesis (SG)"; do
     mkdir -p "$SD/Roms/$system"
 done
+for tag in GB GBC GBA NES SNES MD PS N64 ARCADE; do
+    mkdir -p "$SD/Roms/$tag"
+done
 
 export SYSTEM_PATH=$SYS
 export USERDATA_PATH=$SYS/userdata
 export LD_LIBRARY_PATH=$SYS/lib:/usr/lib:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH:-}
+
+# Instalación/actualización: si hay un paquete en la raíz, instálalo y
+# vuelve a ejecutar este mismo launch.sh ya sin zip (Start-UI --device).
+if [ -f "$SD/StartUI.zip" ]; then
+    exec "$SYSTEM_PATH/bin/start-ui" --install "$SD/StartUI.zip"
+fi
 
 exec "$SYSTEM_PATH/bin/start-ui" --device >>"$SD/logs/start-ui.log" 2>&1

@@ -9,7 +9,7 @@ BIN="$ROOT/target/$TARGET/device/start-ui"
 NEXTUI=${NEXTUI:-$(CDPATH= cd -- "$ROOT/../NextUI" 2>/dev/null && pwd || printf '%s' "$ROOT/../NextUI")}
 NEXTUI_SYSTEM="$NEXTUI/build/SYSTEM/h700"
 NEXTUI_RES="$NEXTUI/build/SYSTEM/res"
-MENU_FONT="$ROOT/assets/fonts/PressStart2P-Regular.ttf"
+MENU_FONT="$ROOT/assets/fonts/Press Start 2P.ttf"
 # The only cores shipped are these six. Any other *_libretro.so or README in
 # the NextUI build tree or in a previous package is deliberately discarded.
 ALLOWED_CORES="gambatte_libretro.so fceumm_libretro.so mgba_libretro.so pcsx_rearmed_libretro.so picodrive_libretro.so snes9x_libretro.so"

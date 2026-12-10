@@ -1,7 +1,32 @@
-/target
-*.ppm
+# Artefactos de compilación Rust / zigbuild
+/target/
+
+# Temporales y respaldos de editor
 *.log
+*.tmp
+*.bak
+*.swp
+*.orig
+.DS_Store
+Thumbs.db
+
+# Paquetes generados localmente (raíz y releases en dist/)
+/*.zip
+/*.tar.gz
+/dist/*.zip
+
+# Salidas locales previas
+*.ppm
 /roms
 /config.toml
 /dev-sd
 /window
+
+# Tooling local de OpenCode (fuera del repo)
+/.opencode/
+
+# Salida del test de splash (se regenera en cada `cargo test`)
+/assets/Bootlogo/bootlogo_hardware.bmp
+
+# ROMs de usuario en el árbol de distribución (nunca subir comerciales)
+/dist/sdcard/Roms/*

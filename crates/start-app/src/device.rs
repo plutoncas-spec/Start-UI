@@ -172,11 +172,18 @@ fn present_splash_base_fbdev(presenter: &mut FbdevPresenter) -> Result<(), Box<d
 
 /// Apertura inmediata del vídeo para el primer frame. La llama `main`
 /// justo tras resolver rutas y **antes** de cargar la fuente de sesión,
-/// escanear ROMs o construir la sesión: si `boot_splash` está activo,
-/// presenta ya `render_splash_base` en fbdev. Devuelve el presenter abierto
-/// (sin limpiar nunca el framebuffer) para reutilizarlo en [`run`]; si la
-/// apertura falla devuelve `None` y `run` reintenta abriendo el dispositivo.
-pub fn present_early_boot_splash(paths: &ResolvedPaths) -> Option<FbdevPresenter> {
+/// escanear ROMs o construir la sesión: si `boot_splash` está activo y
+/// `show_splash` es `true`, presenta ya `render_splash_base` en fbdev.
+/// Con auto-resume válido (`show_splash == false`) se abre el presenter
+/// y se aplica el brillo, pero el bootlogo del kernel queda intacto en
+/// pantalla hasta el primer frame del juego. Devuelve el presenter
+/// abierto (sin limpiar nunca el framebuffer) para reutilizarlo en
+/// [`run`]; si la apertura falla devuelve `None` y `run` reintenta
+/// abriendo el dispositivo.
+pub fn present_early_boot_splash(
+    paths: &ResolvedPaths,
+    show_splash: bool,
+) -> Option<FbdevPresenter> {
     // Primera operación del arranque en dispositivo: leer el nivel
     // guardado (defecto 5) y aplicarlo por `/dev/disp` antes de abrir
     // fbdev/GPU, recortando el `disp_para=100` del bootloader. Solo se
@@ -189,7 +196,7 @@ pub fn present_early_boot_splash(paths: &ResolvedPaths) -> Option<FbdevPresenter
             return None;
         }
     };
-    if boot_splash_enabled(paths) {
+    if show_splash && boot_splash_enabled(paths) {
         if let Err(error) = present_splash_base_fbdev(&mut presenter) {
             log::warn!("cannot present the early splash: {error}");
         }
@@ -226,23 +233,28 @@ pub fn run(
     }
 
     // Vídeo primero, sesión después. `main` ya abrió fbdev y presentó la
-    // base de Splash antes de cargar fuentes/catálogo; si ese intento
-    // falló, se abre aquí y se presenta en el acto. Después se abre la GPU
-    // (sin swaps negros al abrir) y se le presenta la misma base de Splash
-    // de inmediato, antes de `Session::new` (ajustes/HAL, fondos, portadas).
-    // Así nunca hay un frame negro entre el bootlogo y Splash: la cadena es
-    // bootlogo → base por fbdev → base por GPU → Splash completo de sesión.
+    // base de Splash antes de cargar fuentes/catálogo (salvo auto-resume,
+    // donde dejó el bootlogo del kernel intacto); si ese intento falló, se
+    // abre aquí sin presentar nada todavía. El marcador de auto-resume se
+    // resuelve ahora, antes de cualquier otra presentación: con juego
+    // pendiente no se pinta ni la base por GPU ni el primer frame del
+    // launcher — la cadena es bootlogo del sistema → primer frame del
+    // juego. Sin pending, la cadena habitual sigue siendo bootlogo → base
+    // por fbdev → base por GPU → Splash completo de sesión.
     let boot_splash = boot_splash_enabled(&paths);
     let mut presenter = Some(match early_presenter {
         Some(presenter) => presenter,
-        None => {
-            let mut presenter = FbdevPresenter::open()?;
-            if boot_splash {
-                present_splash_base_fbdev(&mut presenter)?;
-            }
-            presenter
-        }
+        None => FbdevPresenter::open()?,
     });
+
+    // Auto-resume directo: resuelto antes de crear/pintar la UI del
+    // launcher y antes de presentar la base de Splash por GPU. Si hay
+    // marcador válido, el bucle consume el lanzamiento en su primera
+    // vuelta sin que se presente un solo píxel de Start-UI.
+    let mut pending_auto_resume = resolve_auto_resume(&config, &paths, &catalog);
+    if pending_auto_resume.is_some() {
+        log::info!("auto-resume: direct boot (system bootlogo kept, splash skipped)");
+    }
 
     // Motor gráfico unificado: abrir EGL/GLESv2 una sola vez y prestarlo a
     // start-player; FbdevPresenter se conserva como fallback. `gpu.is_some()`
@@ -250,19 +262,13 @@ pub fn run(
     let gpu_started = Instant::now();
     let mut gpu = start_player::gpu::Gpu::open().ok();
     let gpu_ms = gpu_started.elapsed().as_millis() as u64;
-    if boot_splash {
+    if boot_splash && pending_auto_resume.is_none() {
         if let Some(g) = gpu.as_mut() {
             let mut fb = Framebuffer::new(g.w.max(1), g.h.max(1));
             start_ui::render_splash_base(&mut fb, &text);
             g.present_framebuffer(fb.pixels(), fb.width(), fb.height(), 1.0);
         }
     }
-
-    // Auto-resume directo: se resuelve tras la base de splash ya en
-    // pantalla (nada negro) y antes de crear/pintar la UI del launcher.
-    // Si hay marcador válido, el primer frame de la UI ni se presenta:
-    // el bucle consume el lanzamiento en su primera vuelta.
-    let mut pending_auto_resume = resolve_auto_resume(&config, &paths, &catalog);
 
     let session_started = Instant::now();
     let mut session = Session::new(
@@ -275,10 +281,33 @@ pub fn run(
     );
     let session_ms = session_started.elapsed().as_millis() as u64;
     session.apply_startup_screen();
-    // Primer arranque forzado (reloj sin configurar): manda la pantalla
-    // de fecha/hora; el marcador se conserva para el siguiente boot.
-    if !session.settings.clock_set && session.state.status.year < 2020 {
+    // Reloj forzado (sin configurar + RTC muerto <2020) frente a
+    // auto-resume: un marcador válido manda — se entra directo al juego
+    // y la pantalla de reloj se difiere hasta volver al launcher; sin
+    // marcador, la pantalla de reloj forzado sigue mandando como siempre.
+    let forced_clock = !session.settings.clock_set && session.state.status.year < 2020;
+    let has_valid_marker = pending_auto_resume.is_some();
+    let mut deferred_forced_clock = false;
+    if forced_clock_blocks_auto_resume(forced_clock, has_valid_marker) {
+        log::info!(
+            "auto-resume: forced clock (year={}, clock_set=false) without valid marker; showing Date & Time instead of direct launch",
+            session.state.status.year
+        );
         pending_auto_resume = None;
+    } else if forced_clock && has_valid_marker {
+        log::info!(
+            "auto-resume: forced clock (year={}) bypassed by valid marker; direct launch, clock screen deferred until return to launcher",
+            session.state.status.year
+        );
+        deferred_forced_clock = true;
+        // `apply_startup_screen` ya encaminó a Date & Time (ruta Clock o
+        // destino del splash): se deshace solo el encaminado —el picker
+        // ya quedó sembrado— para que el primer bucle lance el juego.
+        if session.state.route == Route::Splash {
+            session.state.splash_destination = Route::Systems;
+        } else {
+            session.state.route = Route::Systems;
+        }
     }
     {
         let (w, h) = if let Some(g) = gpu.as_ref() {
@@ -301,7 +330,11 @@ pub fn run(
     } else {
         first + Duration::from_millis(1200)
     };
-    session.draw(first);
+    // Con auto-resume directo ni siquiera se dibuja el frame del launcher:
+    // el primer lanzamiento no lo necesita (entra con `ui_frame: None`).
+    if pending_auto_resume.is_none() {
+        session.draw(first);
+    }
     // La portada inicial ya viene resuelta síncronamente desde
     // `Session::new` (`CoverCache::prime_sync`), igual que el fondo: este
     // primer frame la lleva sin esperar al trabajador. El `poll()` por
@@ -371,7 +404,9 @@ pub fn run(
         present(&mut gpu, &mut presenter, &session.fb)?;
     }
     session.state.dirty = false;
-    log::info!("first frame presented directly over the bootlogo");
+    if pending_auto_resume.is_none() {
+        log::info!("first frame presented directly over the bootlogo");
+    }
     log::info!(
         "boot_timing splash_ms={} font_ms={} catalog_ms={} gpu_ms={} session_ms={} total_to_first_frame_ms={}",
         timings.splash_ms,
@@ -408,6 +443,7 @@ pub fn run(
         }
 
         let now = Instant::now();
+        let from_auto_resume = pending_auto_resume.is_some();
         let input_outcome = if let Some(req) = pending_auto_resume.take() {
             // Lanzamiento directo en curso: contar el intento antes de
             // entrar (anti-bootloop; el player lo borra al presentar).
@@ -528,7 +564,7 @@ pub fn run(
                     auto_power_off_mins: session.settings.auto_power_off_mins,
                     game_led: session.settings.game_led,
                 };
-                let ui_frame = session.fb.clone();
+                let ui_frame = launch_ui_frame(from_auto_resume, &session.fb);
                 // `gpu` prestado; NO se llama a `p.clear_all_black()`.
                 // El modificador M pertenece al juego mientras éste corre:
                 // no heredamos su estado al entrar ni al volver.
@@ -538,7 +574,7 @@ pub fn run(
                     &session.text,
                     &mut presenter,
                     &mut input,
-                    Some(ui_frame),
+                    ui_frame,
                     &mut gpu,
                 ) {
                     Ok(()) => {
@@ -550,6 +586,10 @@ pub fn run(
                             g.reset_gl_state_for_ui();
                         }
                         session.finish_launch_session(Instant::now());
+                        if deferred_forced_clock {
+                            deferred_forced_clock = false;
+                            show_deferred_forced_clock(&mut session);
+                        }
                         session.resync();
                         // Resetear last_input_at; dibujar; presentar vía `present`.
                         session.last_input_at = Instant::now();
@@ -568,6 +608,10 @@ pub fn run(
                         }
                         log::error!("start-player failed: {error}");
                         session.finish_launch_session(Instant::now());
+                        if deferred_forced_clock {
+                            deferred_forced_clock = false;
+                            show_deferred_forced_clock(&mut session);
+                        }
                         session.launch_failed(&error.to_string(), now);
                         session.resync();
                         session.last_input_at = Instant::now();
@@ -619,34 +663,122 @@ pub fn run(
     Ok(())
 }
 
-/// Resuelve el marcador de auto-resume a un lanzamiento directo. Opera
-/// antes de crear/pintar la UI del launcher: solo necesita config,
-/// rutas y catálogo. Marcador inválido (tag desconocido, ROM ausente o
-/// sin `resume.state` válido) o contador de intentos agotado ⇒ se
-/// limpia todo y `None` (arranque normal a la UI). El contador de
-/// intentos se incrementa al consumir el lanzamiento, no aquí.
-fn resolve_auto_resume(
-    config: &Config,
-    paths: &ResolvedPaths,
-    catalog: &Catalog,
-) -> Option<LaunchRequest> {
+/// ¿Debe el reloj forzado (sin configurar + RTC muerto <2020) vetar el
+/// auto-resume? Solo sin marcador válido: un marcador ya validado por
+/// [`resolve_auto_resume`] (ROM + `resume.state` presentes) prueba que
+/// hubo una sesión anterior, así que manda entrar directo al juego y
+/// el reloj forzado se difiere hasta volver al launcher.
+fn forced_clock_blocks_auto_resume(forced: bool, has_valid_marker: bool) -> bool {
+    forced && !has_valid_marker
+}
+
+/// Pantalla de reloj forzado diferida: al volver del juego lanzado por
+/// auto-resume, si el reloj sigue sin configurar y el año sigue <2020,
+/// se aterriza en Date & Time (el picker ya quedó sembrado en
+/// `apply_startup_screen`).
+fn show_deferred_forced_clock(session: &mut Session) {
+    if session.settings.clock_set || session.state.status.year >= 2020 {
+        return;
+    }
+    log::info!(
+        "auto-resume: back at launcher with clock still unset (year={}); showing forced Date & Time",
+        session.state.status.year
+    );
+    session.state.route = Route::Clock;
+    session.state.dirty = true;
+}
+
+/// Marcador de auto-resume **válido** para lanzamiento directo: existe,
+/// el tag es un sistema conocido, la ROM y su `resume.state` están en
+/// disco y el contador de intentos no se agotó. No limpia nada ni
+/// registra nada: es la sonda pura que comparten el arranque (para
+/// decidir si se pinta el Splash) y [`resolve_auto_resume`].
+fn valid_auto_resume_marker(paths: &ResolvedPaths) -> Option<(String, PathBuf)> {
     let sd = &paths.sdcard;
     let (system_tag, rom_path) = start_player::read_auto_resume(sd)?;
     let known_tag = start_core::systems::SYSTEMS
         .iter()
         .any(|spec| spec.tag.eq_ignore_ascii_case(&system_tag));
     if !known_tag || !start_player::validate_auto_resume(sd, &system_tag, &rom_path) {
-        start_player::clear_auto_resume(sd);
-        start_player::clear_auto_resume_attempts(sd);
         return None;
     }
     if start_player::read_auto_resume_attempts(sd) >= start_player::AUTO_RESUME_MAX_ATTEMPTS {
-        start_player::clear_auto_resume(sd);
-        start_player::clear_auto_resume_attempts(sd);
         return None;
     }
-    // Plan desde el catálogo si la ROM sigue escaneada; si no, plan
-    // sintético desde el marcador (tag conocido + ROM presente).
+    Some((system_tag, rom_path))
+}
+
+/// ¿Entrará este arranque directo al juego por auto-resume? Sonda
+/// temprana para `main`: con `true` no se presenta la base de Splash y
+/// el bootlogo del sistema queda en pantalla hasta el primer frame del
+/// juego. No muta el marcador (la limpieza con motivo la hace
+/// [`resolve_auto_resume`]).
+pub fn auto_resume_will_launch(paths: &ResolvedPaths) -> bool {
+    valid_auto_resume_marker(paths).is_some()
+}
+
+/// Frame de la UI que se entrega a `start-player` al lanzar un juego.
+/// En lanzamiento manual es el frame actual del launcher (la Fase A del
+/// player lo recoge con zoom-out); en lanzamiento directo por
+/// auto-resume es `None` para que no se presente ni un píxel de la UI:
+/// la pantalla pasa del bootlogo del sistema a la Fase B del juego.
+fn launch_ui_frame(from_auto_resume: bool, fb: &Framebuffer) -> Option<Framebuffer> {
+    if from_auto_resume {
+        None
+    } else {
+        Some(fb.clone())
+    }
+}
+
+/// Resuelve el marcador de auto-resume a un lanzamiento directo. Opera
+/// antes de crear/pintar la UI del launcher: solo necesita config,
+/// rutas y catálogo. Marcador inválido (tag desconocido, ROM ausente o
+/// sin `resume.state` válido) o contador de intentos agotado ⇒ se
+/// limpia todo y `None` (arranque normal a la UI). El contador de
+/// intentos se incrementa al consumir el lanzamiento, no aquí. Cada
+/// salida deja una línea `auto-resume: …` en el log para poder
+/// diagnosticar en dispositivo por qué se entró directo o no.
+fn resolve_auto_resume(
+    config: &Config,
+    paths: &ResolvedPaths,
+    catalog: &Catalog,
+) -> Option<LaunchRequest> {
+    let sd = &paths.sdcard;
+    let Some((system_tag, rom_path)) = valid_auto_resume_marker(paths) else {
+        // Marcador ausente o inválido: se clasifica el motivo para el
+        // log y se limpia todo (arranque normal a la UI).
+        match start_player::read_auto_resume(sd) {
+            None => log::info!("auto-resume: no marker; normal boot to launcher"),
+            Some((tag, rom)) => {
+                let known_tag = start_core::systems::SYSTEMS
+                    .iter()
+                    .any(|spec| spec.tag.eq_ignore_ascii_case(&tag));
+                let attempts = start_player::read_auto_resume_attempts(sd);
+                let reason = if !known_tag {
+                    "unknown system tag".to_string()
+                } else if !rom.is_file() {
+                    "ROM missing".to_string()
+                } else if attempts >= start_player::AUTO_RESUME_MAX_ATTEMPTS {
+                    format!(
+                        "attempts exhausted: {attempts} >= {}",
+                        start_player::AUTO_RESUME_MAX_ATTEMPTS
+                    )
+                } else {
+                    "resume.state missing or invalid".to_string()
+                };
+                log::info!(
+                    "auto-resume: marker discarded ({reason}): tag={tag} rom={}",
+                    rom.display()
+                );
+                start_player::clear_auto_resume(sd);
+                start_player::clear_auto_resume_attempts(sd);
+            }
+        }
+        return None;
+    };
+    // Nombre y tag canónicos desde el catálogo si la ROM sigue
+    // escaneada; si no, sintéticos desde el marcador (tag conocido +
+    // ROM presente). El plan en sí no depende del catálogo.
     let catalog_hit = catalog
         .systems
         .iter()
@@ -658,45 +790,48 @@ fn resolve_auto_resume(
                 .find(|game| game.path == rom_path)
                 .map(|game| (system, game))
         });
-    let (plan, game_name, tag) = match catalog_hit {
-        Some((system, game)) => {
-            let plan = start_launcher::resolve(config, paths, system, game).ok()?;
-            (plan, game.name.clone(), system.tag.clone())
-        }
+    let (game_name, tag) = match catalog_hit {
+        Some((system, game)) => (game.name.clone(), system.tag.clone()),
         None => {
             let name = rom_path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "game".to_string());
-            let system = start_core::System {
-                name: system_tag.clone(),
-                tag: system_tag.clone(),
-                dir: rom_path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| sd.clone()),
-                games: Vec::new(),
-            };
-            let game = start_core::Game {
-                name,
-                path: rom_path.clone(),
-            };
-            let plan = start_launcher::resolve(config, paths, &system, &game).ok()?;
-            (plan, game.name.clone(), system_tag.clone())
+            (name, system_tag.clone())
         }
     };
-    let core_name = match &plan {
-        start_launcher::LaunchPlan::Player { core, .. } => {
-            start_core::clean_core_name(&core.to_string_lossy())
-        }
-        start_launcher::LaunchPlan::Pak { script, .. } => {
-            start_core::clean_core_name(&script.to_string_lossy())
-        }
-        start_launcher::LaunchPlan::Mock { .. } => "MOCK".to_string(),
-        start_launcher::LaunchPlan::Command { program, .. } => {
-            start_core::clean_core_name(&program.to_string_lossy())
-        }
+    // Plan SIEMPRE nativo `Player` en device: jamás `Pak` aunque en la
+    // SD quede un resto MinUI (`Emus/<TAG>.pak/launch.sh`), porque el
+    // backend de device solo sabe lanzar `start-player` y rechazaría el
+    // plan quemando un intento. Núcleo: `[cores]` por tag, después el
+    // fallback global `launcher.core`, después el nombre derivado del
+    // tag — la misma cadena que `player_plan` en start-launcher.
+    let core_file_name = config
+        .core_for_tag(&tag)
+        .map(str::trim)
+        .filter(|core| !core.is_empty())
+        .or_else(|| {
+            let global = config.launcher.core.trim();
+            (!global.is_empty()).then_some(global)
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| tag.to_ascii_lowercase());
+    let core_file = if core_file_name.ends_with(".so") {
+        core_file_name
+    } else {
+        format!("{core_file_name}_libretro.so")
     };
+    let core = paths.cores.join(&core_file);
+    let plan = start_launcher::LaunchPlan::Player {
+        core: core.clone(),
+        rom: rom_path.clone(),
+    };
+    let core_name = start_core::clean_core_name(&core.to_string_lossy());
+    log::info!(
+        "auto-resume: direct launch tag={tag} rom={} core={}",
+        rom_path.display(),
+        core.display()
+    );
     Some(LaunchRequest {
         plan,
         env: Vec::new(),
@@ -942,6 +1077,103 @@ mod tests {
 
         assert!(resolve_auto_resume(&config, &paths, &catalog).is_none());
         assert!(!root.join(".system/h700/auto_resume.txt").exists());
+    }
+
+    #[test]
+    fn forced_clock_blocks_auto_resume_only_without_valid_marker() {
+        // Con marcador válido se entra directo al juego aunque el RTC
+        // haya despertado en 1970 (forced + marker ⇒ no bloquea).
+        assert!(!forced_clock_blocks_auto_resume(true, true));
+        // Sin marcador válido, el reloj forzado sigue mandando.
+        assert!(forced_clock_blocks_auto_resume(true, false));
+        // Sin forzado, nunca bloquea.
+        assert!(!forced_clock_blocks_auto_resume(false, true));
+        assert!(!forced_clock_blocks_auto_resume(false, false));
+    }
+
+    #[test]
+    fn auto_resume_ignores_leftover_pak_and_resolves_native_player() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (config, paths, catalog, rom) = auto_resume_fixture(root);
+        fs::write(&rom, b"rom").unwrap();
+        write_resume_state(root, &rom);
+        start_player::write_auto_resume(root, "GBA", &rom);
+        // Resto MinUI en la SD: el pak externo existe y, con la lógica
+        // anterior (`start_launcher::resolve` en modo Auto), el plan
+        // habría salido `Pak` y el backend de device lo habría
+        // rechazado quemando un intento.
+        let pak = root.join("Emus/GBA.pak/launch.sh");
+        fs::create_dir_all(pak.parent().unwrap()).unwrap();
+        fs::write(&pak, b"#!/bin/sh\n").unwrap();
+        assert!(pak.is_file());
+
+        let request = resolve_auto_resume(&config, &paths, &catalog)
+            .expect("marcador válido debe resolver pese al pak residual");
+        match &request.plan {
+            start_launcher::LaunchPlan::Player {
+                core,
+                rom: plan_rom,
+            } => {
+                assert_eq!(*core, paths.cores.join("mgba_libretro.so"));
+                assert_eq!(*plan_rom, rom);
+            }
+            other => panic!("el plan debe ser Player nativo, no {other:?}"),
+        }
+        assert_eq!(request.system, "GBA");
+        assert_eq!(request.rom_path, rom);
+    }
+
+    #[test]
+    fn auto_resume_will_launch_probe_covers_all_marker_states() {
+        // Marcador válido: sonda true y NO muta el marcador (la
+        // limpieza con motivo es trabajo de resolve_auto_resume).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_config, paths, _catalog, rom) = auto_resume_fixture(root);
+        assert!(!auto_resume_will_launch(&paths), "sin marcador: false");
+        fs::write(&rom, b"rom").unwrap();
+        write_resume_state(root, &rom);
+        start_player::write_auto_resume(root, "GBA", &rom);
+        assert!(auto_resume_will_launch(&paths), "marcador válido: true");
+        assert!(
+            root.join(".system/h700/auto_resume.txt").exists(),
+            "la sonda no limpia el marcador"
+        );
+
+        // Intentos agotados: false (sigue sin limpiar; resolve lo hará).
+        start_player::bump_auto_resume_attempts(root);
+        start_player::bump_auto_resume_attempts(root);
+        assert!(!auto_resume_will_launch(&paths), "attempts >= 2: false");
+        assert!(root.join(".system/h700/auto_resume.txt").exists());
+
+        // ROM borrada: false.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_config, paths, _catalog, rom) = auto_resume_fixture(root);
+        write_resume_state(root, &rom);
+        start_player::write_auto_resume(root, "GBA", &rom);
+        assert!(!auto_resume_will_launch(&paths), "ROM ausente: false");
+
+        // Sin resume.state: false.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_config, paths, _catalog, rom) = auto_resume_fixture(root);
+        fs::write(&rom, b"rom").unwrap();
+        start_player::write_auto_resume(root, "GBA", &rom);
+        assert!(!auto_resume_will_launch(&paths), "sin estado: false");
+    }
+
+    #[test]
+    fn launch_ui_frame_is_none_only_for_direct_auto_resume() {
+        let fb = Framebuffer::new(4, 3);
+        // Directo: ningún píxel de UI llega al player.
+        assert!(launch_ui_frame(true, &fb).is_none());
+        // Manual desde el launcher: frame actual clonado tal cual.
+        let manual = launch_ui_frame(false, &fb).expect("manual conserva frame");
+        assert_eq!(manual.width(), fb.width());
+        assert_eq!(manual.height(), fb.height());
+        assert_eq!(manual.pixels(), fb.pixels());
     }
 
     #[test]
