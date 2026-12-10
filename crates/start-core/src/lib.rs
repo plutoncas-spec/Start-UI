@@ -26,6 +26,7 @@ pub use osd::{Osd, OsdKind, OSD_DURATION};
 pub use power::{
     countdown_for, countdown_seconds, hold_reached, in_resume_guard, is_short_power_release,
     move_selection, PowerChoice, POWER_HOLD, POWER_OFF_COUNTDOWN_SECS, POWER_RELEASE_GUARD,
+    START_HOLD,
 };
 pub use resume::{clear_resume, has_resume, resume_state_path};
 pub use saves::game_has_saves;
@@ -39,17 +40,17 @@ pub use settings::{
 pub use state::{
     bt_device_kind, clean_core_name, format_play_seconds, menu_cell_active, sort_bt_devices,
     wifi_osk_layout, AppState, BluetoothUiState, BtDevice, BtDeviceKind, BtJobState, Effect,
-    Navigation, Overlay, Route, Toast, WifiJobState, WifiNetwork, WifiOskKey, WifiOskLayout,
-    WifiUiState, CUSTOMIZE_ROWS, MAX_RECENT_GAMES, MENU_ABOUT, MENU_BLUETOOTH, MENU_CELLS,
-    MENU_COLS, MENU_CUSTOMIZE, MENU_HELP, MENU_ITEMS, MENU_POWER_OFF, MENU_RESET, MENU_ROWS,
-    MENU_SETTINGS, MENU_WIFI, SPLASH_BLINK_INTERVAL, SPLASH_FADE_DURATION, WIFI_OSK_COLS,
-    WIFI_OSK_ROWS,
+    Navigation, Overlay, Route, StatsPanel, StatsPhase, Toast, WifiJobState, WifiNetwork,
+    WifiOskKey, WifiOskLayout, WifiUiState, CUSTOMIZE_ROWS, MAX_RECENT_GAMES, MENU_ABOUT,
+    MENU_BLUETOOTH, MENU_CELLS, MENU_COLS, MENU_CUSTOMIZE, MENU_HELP, MENU_ITEMS, MENU_POWER_OFF,
+    MENU_RESET, MENU_ROWS, MENU_SETTINGS, MENU_WIFI, SPLASH_BLINK_INTERVAL, SPLASH_FADE_DURATION,
+    WIFI_OSK_COLS, WIFI_OSK_ROWS,
 };
 pub use status::{PlatformSnapshot, WifiRadioState};
 pub use systems::{
-    ensure_base_folders, state_thumb_size, state_view_aspect, state_view_inner_width,
-    BASE_SD_FOLDERS, STATE_VIEW_BORDER, STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT,
-    STATE_VIEW_INNER_HEIGHT,
+    available_cores, by_tag, ensure_base_folders, state_thumb_size, state_view_aspect,
+    state_view_inner_width, BASE_SD_FOLDERS, STATE_VIEW_BORDER, STATE_VIEW_BOTTOM_BORDER,
+    STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
 pub use timezone::{
     set_process_timezone, step_timezone, timezone_by_index, timezone_by_name, timezone_by_offset,

@@ -1850,6 +1850,7 @@ dependencies = [
 name = "start-player"
 version = "0.1.0"
 dependencies = [
+ "image",
  "libc",
  "libloading",
  "serde",

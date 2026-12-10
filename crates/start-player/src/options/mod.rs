@@ -8,6 +8,7 @@ pub mod cht;
 pub mod config;
 pub mod core_options;
 pub mod navigation;
+pub mod overlay;
 pub mod shader_preset;
 
 pub use cht::{legacy_codes, Cheat, CheatFile, CheatState, CHEAT_TYPE_SET_TO_VALUE};
@@ -20,6 +21,10 @@ pub use navigation::{
     frontend_visible_items, is_handheld_system, is_portable_tag, FrontendValues,
     InGameOptionsState, OptionsScreen, SaveChangesAction, FRONTEND_ITEMS, FRONTEND_LABELS,
     SAVE_CHANGES_ITEMS,
+};
+pub use overlay::{
+    discover_overlay_entries_in, load_bezel, overlay_dir_for_rom, overlay_label, resolve_bezel,
+    BezelImage, BEZEL_HEIGHT, BEZEL_WIDTH,
 };
 pub use shader_preset::{
     discover as discover_shaders, display_value, load as load_shader, shader_roots, ShaderEntry,

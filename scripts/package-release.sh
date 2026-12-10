@@ -89,9 +89,27 @@ echo "==> generando dist/StartUI.zip"
 STAGE="$WORK/stage"
 mkdir -p "$STAGE"
 cp -rL "$CARD_TREE/.system" "$STAGE/.system"
+# Bezels por sistema (Roms/<Sistema>/Overlays/), sin ROMs de usuario.
+# Las entradas se acumulan en "$@" entrecomilladas: las rutas llevan
+# espacios (`Nintendo (NES)`) y el word-splitting las rompería.
+set -- .system
+for d in \
+    "Roms/Nintendo (NES)/Overlays" \
+    "Roms/Super Nintendo (SNES)/Overlays" \
+    "Roms/Sega Genesis (SG)/Overlays" \
+    "Roms/Play Station (PS)/Overlays" \
+    "Roms/Game Boy Advance (GBA)/Overlays" \
+    "Roms/Game Boy (GB)/Overlays" \
+    "Roms/Game Boy Color (GBC)/Overlays"; do
+    if [ -d "$CARD_TREE/$d" ]; then
+        mkdir -p "$STAGE/$(dirname "$d")"
+        cp -rL "$CARD_TREE/$d" "$STAGE/$d"
+        set -- "$@" "$d"
+    fi
+done
 install -m 0644 "$ROOT/assets/Bootlogo/bootlogo.bmp" "$STAGE/bootlogo.bmp"
 printf '%s\n%s\n' "$VERSION" "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)" > "$STAGE/version.txt"
-zip_entries "$DIST/StartUI.zip" "$STAGE" .system bootlogo.bmp version.txt
+zip_entries "$DIST/StartUI.zip" "$STAGE" "$@" bootlogo.bmp version.txt
 
 # --- 3. Release de instalación inicial para BaseOS 1.4.0 --------------------
 echo "==> generando dist/StartUI-$VERSION-baseos-h700.zip"
@@ -106,8 +124,6 @@ for folder in \
     "Roms/Game Boy Advance (GBA)" "Roms/Game Boy Color (GBC)" "Roms/Game Boy (GB)" \
     "Roms/Nintendo (NES)" "Roms/Super Nintendo (SNES)" "Roms/Play Station (PS)" \
     "Roms/Sega Genesis (SG)" \
-    "Roms/GB" "Roms/GBC" "Roms/GBA" "Roms/NES" "Roms/SNES" "Roms/MD" \
-    "Roms/PS" "Roms/N64" "Roms/ARCADE" \
     "Saves" "States" "Bios" "Cheats" "Wallpapers" "logs"; do
     mkdir -p "$REL/$folder"
 done
@@ -118,6 +134,26 @@ for f in "$ROOT"/assets/images/bg/*.png "$ROOT"/assets/images/bg/*.jpg "$ROOT"/a
     [ -f "$f" ] || continue
     [ "$(basename "$f")" = "bg.png" ] && continue
     install -m 0644 "$f" "$REL/Wallpapers/$(basename "$f")"
+done
+# Bezels del repo dentro de cada carpeta de sistema del paquete inicial.
+for pair in \
+    "NES|Nintendo (NES)" \
+    "SNES|Super Nintendo (SNES)" \
+    "SG|Sega Genesis (SG)" \
+    "PS|Play Station (PS)" \
+    "GBA|Game Boy Advance (GBA)" \
+    "GB|Game Boy (GB)" \
+    "GBC|Game Boy Color (GBC)"; do
+    tag=${pair%%|*}
+    long=${pair#*|}
+    src="$ROOT/assets/overlays/$tag"
+    [ -d "$src" ] || continue
+    dest="$REL/Roms/$long/Overlays"
+    mkdir -p "$dest"
+    for f in "$src"/*.png; do
+        [ -f "$f" ] || continue
+        install -m 0644 "$f" "$dest/$(basename "$f")"
+    done
 done
 cat > "$REL/README.txt" <<'EOF_README'
 Start-UI para Anbernic RG34XX (BaseOS 1.4.0)

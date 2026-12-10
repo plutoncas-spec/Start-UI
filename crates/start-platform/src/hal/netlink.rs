@@ -36,11 +36,11 @@ const IFLA_ADDRESS: u16 = 1;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const IFA_BROADCAST: u16 = 3;
-const RTA_OIF: u16 = 2;
-const RTA_GATEWAY: u16 = 4;
+const RTA_OIF: u16 = 4;
+const RTA_GATEWAY: u16 = 5;
 const IFF_UP: u32 = 0x01;
 const AF_INET: u8 = 2;
-const RT_TABLE_MAIN: u8 = 0;
+const RT_TABLE_MAIN: u8 = 254;
 const RTN_UNICAST: u8 = 1;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 const INTERFACE_ATTEMPTS: u32 = 100;
@@ -218,7 +218,7 @@ fn rtmsg() -> Vec<u8> {
 /// For `RTM_DELROUTE` the kernel must match any existing default route: type,
 /// protocol and scope stay unspecified (`ip route del default dev wlan0`).
 fn rtmsg_for_delete() -> Vec<u8> {
-    vec![AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    vec![AF_INET, 0, 0, 0, RT_TABLE_MAIN, 0, 0, 0, 0, 0, 0, 0]
 }
 
 /// Convert a dotted netmask such as `255.255.255.0` into a prefix length.
@@ -230,6 +230,13 @@ fn prefix_from_mask(mask: &str) -> Option<u8> {
         return None;
     }
     Some(32 - inverted.count_ones() as u8)
+}
+
+/// Primer IPv4 de un valor de entorno tipo lista (routers de BusyBox:
+/// uno o varios separados por espacio, posiblemente con espacios
+/// finales). Mismo criterio de troceo que `parse_dns_servers`.
+fn parse_first_ipv4(text: &str) -> Option<Ipv4Addr> {
+    text.split_whitespace().next()?.parse().ok()
 }
 
 fn parse_dns_servers(text: &str) -> Vec<Ipv4Addr> {
@@ -267,7 +274,7 @@ fn hook_interface() -> String {
 
 fn ignore_missing(error: io::Error) -> io::Result<()> {
     match error.raw_os_error() {
-        Some(libc::ENOENT | libc::ESRCH | libc::EADDRNOTAVAIL) => Ok(()),
+        Some(libc::ENOENT | libc::ESRCH | libc::EADDRNOTAVAIL | libc::ENODEV) => Ok(()),
         _ => Err(error),
     }
 }
@@ -368,10 +375,18 @@ pub fn apply_ipv4(
     }
     let _ = delete_default_route(index);
     add_address(index, address, prefix)?;
-    if let Some(gateway) = gateway {
-        add_default_route(index, gateway)?;
-    }
-    write_resolv_conf(dns)
+    // DNS antes que la ruta: si la ruta fallara, los nombres quedan
+    // publicados igualmente; ambos resultados se intentan siempre.
+    let resolv_result = write_resolv_conf(dns);
+    // Índice recién resuelto justo antes de enrutar (el driver puede
+    // recrear la interfaz entre la adición de la dirección y la ruta).
+    let route_index = interface_index(interface).unwrap_or(index);
+    let route_result = match gateway {
+        Some(gateway) => add_default_route(route_index, gateway),
+        None => Ok(()),
+    };
+    resolv_result?;
+    route_result
 }
 
 /// Remove the IPv4 address, default route and DNS entries on `deconfig`.
@@ -408,7 +423,7 @@ pub fn handle_dhcp_hook() -> bool {
                         .unwrap_or(24);
                     let gateway = std::env::var("router")
                         .ok()
-                        .and_then(|value| value.parse().ok());
+                        .and_then(|value| parse_first_ipv4(&value));
                     let dns = std::env::var("dns")
                         .map(|value| parse_dns_servers(&value))
                         .unwrap_or_default();
@@ -931,6 +946,36 @@ mod tests {
     }
 
     #[test]
+    fn route_messages_use_main_table_254() {
+        // El kernel del H700 rechaza la tabla 0 (UNSPEC) al crear la
+        // ruta por defecto: alta y borrado deben usar la 254 (main).
+        assert_eq!(RT_TABLE_MAIN, 254);
+        assert_eq!(rtmsg()[4], 254);
+        assert_eq!(rtmsg_for_delete()[4], 254);
+    }
+
+    #[test]
+    fn parse_first_ipv4_tolerates_lists_and_spaces() {
+        assert_eq!(
+            parse_first_ipv4("192.168.0.1"),
+            Some(Ipv4Addr::new(192, 168, 0, 1))
+        );
+        assert_eq!(
+            parse_first_ipv4("192.168.0.1 192.168.0.254"),
+            Some(Ipv4Addr::new(192, 168, 0, 1)),
+            "múltiples routers: vale el primero"
+        );
+        assert_eq!(
+            parse_first_ipv4("192.168.0.1 "),
+            Some(Ipv4Addr::new(192, 168, 0, 1)),
+            "espacio final tolerado"
+        );
+        assert_eq!(parse_first_ipv4(""), None);
+        assert_eq!(parse_first_ipv4("   "), None);
+        assert_eq!(parse_first_ipv4("no-es-ip"), None);
+    }
+
+    #[test]
     fn dhcp_lease_values_are_parsed_without_shell() {
         assert_eq!(prefix_from_mask("255.255.255.0"), Some(24));
         assert_eq!(prefix_from_mask("255.255.0.0"), Some(16));
@@ -950,7 +995,10 @@ mod tests {
     #[test]
     fn address_and_route_changes_use_netlink_messages() {
         assert_eq!(rtmsg_for_delete()[0], AF_INET);
-        assert!(rtmsg_for_delete()[1..].iter().all(|byte| *byte == 0));
+        // Todo a cero salvo la tabla principal (254) en el byte 4.
+        assert!(rtmsg_for_delete()[1..4].iter().all(|byte| *byte == 0));
+        assert_eq!(rtmsg_for_delete()[4], RT_TABLE_MAIN);
+        assert!(rtmsg_for_delete()[5..].iter().all(|byte| *byte == 0));
 
         let mut address = ifaddrmsg(24, 7);
         append_attr(&mut address, IFA_LOCAL, &[192, 168, 0, 22]);
@@ -982,6 +1030,23 @@ mod tests {
         assert_eq!(parsed[0].kind, RTM_NEWROUTE);
         assert!(parsed[0].flags & NLM_F_CREATE != 0);
         assert!(parsed[0].flags & NLM_F_REPLACE != 0);
+
+        // ABI real de rtnetlink (linux/rtnetlink.h): RTA_OIF=4 con el
+        // ifindex en u32 y RTA_GATEWAY=5 con los 4 octetos. Con los
+        // valores desplazados el kernel interpretaba la IP como
+        // ifindex y devolvía ENODEV al crear la ruta por defecto.
+        let payload = route_payload(7, Some(Ipv4Addr::new(192, 168, 0, 1)), false);
+        let attrs = parse_attributes(&payload[12..]);
+        let oif = attrs
+            .iter()
+            .find(|attr| attr.kind == 4)
+            .expect("attr RTA_OIF (4) presente");
+        assert_eq!(oif.value, &7_u32.to_ne_bytes(), "OIF lleva el ifindex");
+        let gateway = attrs
+            .iter()
+            .find(|attr| attr.kind == 5)
+            .expect("attr RTA_GATEWAY (5) presente");
+        assert_eq!(gateway.value, &[192, 168, 0, 1]);
     }
 
     #[test]

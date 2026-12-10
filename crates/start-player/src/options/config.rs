@@ -147,11 +147,13 @@ impl OptionsConfig {
         if let Some(mut config) = read_config(&game) {
             // TOMLs antiguos con modos eliminados (>=4) ⇒ Grid seguro.
             config.frontend.sanitize_screen_effect();
+            config.frontend.sanitize_overlay();
             return (config, ConfigSource::Game);
         }
         let console = Self::console_path(userdata, tag, core);
         if let Some(mut config) = read_config(&console) {
             config.frontend.sanitize_screen_effect();
+            config.frontend.sanitize_overlay();
             return (config, ConfigSource::Console);
         }
         (Self::defaults_for(tag), ConfigSource::Defaults)

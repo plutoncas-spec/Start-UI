@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 /// Hold needed to open the Power screen instead of suspending.
 pub const POWER_HOLD: Duration = Duration::from_millis(1500);
 
+/// Hold needed to toggle the stats-card contextual panel in game lists
+/// (long-press of `Start`). Short `Start` presses stay reserved no-ops.
+pub const START_HOLD: Duration = Duration::from_millis(600);
+
 /// Window after a real wake where the `Power` release (and any buffered
 /// echo) must not open the Power screen or suspend again.
 pub const POWER_RELEASE_GUARD: Duration = Duration::from_millis(1000);

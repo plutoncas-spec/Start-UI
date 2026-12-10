@@ -993,12 +993,32 @@ impl Hal for LinuxHal {
 
     fn set_timezone(&mut self, zone: Timezone) -> Result<(), HalError> {
         // El IANA zone gobierna `localtime_r`; el POSIX TZ se escribe aparte
-        // para las rootfs mínimas sin base de datos zoneinfo. Sin timedatectl.
+        // para las rootfs mínimas sin base de datos zoneinfo.
         set_process_timezone(&zone);
-        apply_zone(Path::new("/etc"), zone).map_err(|source| HalError::Io {
-            path: PathBuf::from("/etc"),
-            source,
-        })?;
+        // BaseOS: el shim persiste la zona en /data/timezone y enlaza
+        // /run/localtime al arrancar (rcS timedatectl apply), idéntico a
+        // StockOS. Solo si el shim no existe/falla se cae a apply_zone.
+        let delegated = timedatectl_present(Path::new(TIMEDATECTL))
+            && match run(TIMEDATECTL, &["set-timezone", zone.id]) {
+                Ok(()) => {
+                    ntp_trace(&format!("timedatectl set-timezone {} ok", zone.id));
+                    true
+                }
+                Err(error) => {
+                    log::warn!("timedatectl set-timezone failed: {error}");
+                    ntp_trace(&format!(
+                        "timedatectl set-timezone {} failed: {error}",
+                        zone.id
+                    ));
+                    false
+                }
+            };
+        if !delegated {
+            apply_zone(Path::new("/etc"), zone).map_err(|source| HalError::Io {
+                path: PathBuf::from("/etc"),
+                source,
+            })?;
+        }
         self.timezone = zone;
         Ok(())
     }
@@ -1012,6 +1032,17 @@ impl Hal for LinuxHal {
         if let Err(error) = disable_ntp(Path::new("/etc")) {
             log::warn!("cannot disable NTP via timesyncd.conf: {error}");
         }
+        // Simétrico en BaseOS: apagar el supervisor baseos-ntp/ntpd para
+        // que ningún daemon de fondo sobrescriba la hora manual ni el RTC.
+        if timedatectl_present(Path::new(TIMEDATECTL)) {
+            match timedatectl_set_ntp(false) {
+                Ok(()) => ntp_trace("timedatectl set-ntp false ok (manual clock)"),
+                Err(error) => {
+                    log::warn!("timedatectl set-ntp false failed: {error}");
+                    ntp_trace(&format!("timedatectl set-ntp false failed: {error}"));
+                }
+            }
+        }
         let zone = timezone_by_name(clock.zone)
             .copied()
             .unwrap_or(self.timezone);
@@ -1023,6 +1054,9 @@ impl Hal for LinuxHal {
         }
         if let Err(error) = run("hwclock", &["-u", "-w"]) {
             log::warn!("RTC write failed: {error}");
+            ntp_trace(&format!("hwclock -u -w after manual set failed: {error}"));
+        } else {
+            ntp_trace("hwclock -u -w after manual set ok");
         }
         Ok(())
     }
@@ -1042,6 +1076,24 @@ impl Hal for LinuxHal {
 /// Servidores SNTP del plan H700 (sin demonios: el rootfs RG34XX no trae
 /// systemd-timesyncd, y `timedatectl` solo se usa si ya existe en la imagen).
 const SNTP_SERVERS: [&str; 3] = ["time.google.com", "time.cloudflare.com", "pool.ntp.org"];
+/// IPs literales (Cloudflare/Google): respaldo sin DNS cuando hay
+/// ruta por defecto pero `resolv.conf` aún no tiene nameservers.
+const SNTP_LITERAL_SERVERS: [&str; 4] = [
+    "162.159.200.1",
+    "162.159.200.123",
+    "216.239.35.0",
+    "216.239.35.4",
+];
+
+/// Orden de la cascada: hostnames primero (resolución normal), luego
+/// las literales directas sin DNS, en cada ronda.
+fn sntp_server_order() -> Vec<&'static str> {
+    SNTP_SERVERS
+        .iter()
+        .chain(SNTP_LITERAL_SERVERS.iter())
+        .copied()
+        .collect()
+}
 const SNTP_TIMEOUT_SECS: u64 = 2;
 const SNTP_ATTEMPTS: usize = 2;
 const NTP_EPOCH_OFFSET: i64 = 2_208_988_800;
@@ -1061,8 +1113,25 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
                         publish_network_synced_utc(epoch);
                         if let Err(error) = run("hwclock", &["-u", "-w"]) {
                             log::warn!("RTC write failed after SNTP: {error}");
+                            ntp_trace(&format!("hwclock -u -w after SNTP failed: {error}"));
+                        } else {
+                            ntp_trace("hwclock -u -w after SNTP ok");
                         }
                         let _ = set_timesyncd_ntp(Path::new("/etc"), true);
+                        // BaseOS: activar además el supervisor continuo
+                        // (ntpd + notificador que refresca el RTC en cada
+                        // sincronización), igual que StockOS.
+                        if timedatectl_present(Path::new(TIMEDATECTL)) {
+                            match timedatectl_set_ntp(true) {
+                                Ok(()) => {
+                                    ntp_trace("timedatectl set-ntp true ok (baseos-ntp supervisor)")
+                                }
+                                Err(error) => {
+                                    log::warn!("timedatectl set-ntp true failed: {error}");
+                                    ntp_trace(&format!("timedatectl set-ntp true failed: {error}"));
+                                }
+                            }
+                        }
                         return Ok(());
                     }
                     Err(error) => {
@@ -1125,6 +1194,25 @@ pub(crate) fn set_system_time_utc(epoch_secs: i64) -> Result<(), HalError> {
     }
 }
 
+/// ¿Existe el shim `timedatectl` de BaseOS en `path`? ( delegación en
+/// `set-timezone`/`set-ntp` cuando está presente; fallback en caso contrario).
+fn timedatectl_present(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Traza libre al mismo log que el SNTP (`/tmp/start-ui-ntp.log`), para
+/// operaciones `timedatectl`/`hwclock` visibles también en dispositivo.
+fn ntp_trace(line: &str) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(NTP_LOG_PATH)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 fn ntp_log(before: i64, sntp: Option<i64>, delta: i64, result: &str) {
     use std::io::Write;
     let received = sntp.map_or_else(|| "none".to_string(), |e| e.to_string());
@@ -1143,7 +1231,7 @@ fn ntp_log(before: i64, sntp: Option<i64>, delta: i64, result: &str) {
 /// válida.
 fn sntp_query_cascade() -> Option<i64> {
     for _ in 0..SNTP_ATTEMPTS {
-        for server in SNTP_SERVERS {
+        for server in sntp_server_order() {
             if let Ok(Some(epoch)) = sntp_query_once(server) {
                 return Some(epoch);
             }
@@ -1443,6 +1531,40 @@ fn read_trim(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timedatectl_delegation_only_when_shim_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("timedatectl");
+        assert!(
+            !timedatectl_present(&shim),
+            "sin shim: fallback apply_zone/SNTP"
+        );
+        std::fs::write(&shim, b"#!/bin/sh\n").unwrap();
+        assert!(timedatectl_present(&shim), "con shim: delega en BaseOS");
+        // Un directorio con ese nombre no cuenta como ejecutable presente.
+        let dirpath = dir.path().join("timedatectl-dir");
+        std::fs::create_dir_all(&dirpath).unwrap();
+        assert!(!timedatectl_present(&dirpath));
+    }
+
+    #[test]
+    fn sntp_cascade_includes_literal_ips_after_hostnames() {
+        let order = sntp_server_order();
+        // Hostnames primero, literales después (respaldo sin DNS).
+        assert_eq!(&order[..SNTP_SERVERS.len()], &SNTP_SERVERS[..]);
+        assert_eq!(
+            &order[SNTP_SERVERS.len()..],
+            &SNTP_LITERAL_SERVERS[..],
+            "las literales cierran cada ronda"
+        );
+        for ip in SNTP_LITERAL_SERVERS {
+            assert!(
+                ip.parse::<std::net::IpAddr>().is_ok(),
+                "{ip} es una IP literal válida (sin DNS)"
+            );
+        }
+    }
 
     #[test]
     fn run_bounded_kills_a_hung_child_instead_of_blocking() {

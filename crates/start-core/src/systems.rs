@@ -15,6 +15,10 @@ pub struct SystemSpec {
     pub tag: &'static str,
     /// Core filename inside `.system/h700/cores/`.
     pub core: &'static str,
+    /// Alternative cores for this system (empty by default). Only those
+    /// physically present in the cores directory are offered in the
+    /// stats-card panel's Core row.
+    pub alt_cores: &'static [&'static str],
     /// ROM extensions accepted for this system (case-insensitive).
     pub extensions: &'static [&'static str],
 }
@@ -25,6 +29,7 @@ pub const SYSTEMS: [SystemSpec; 7] = [
         name: "Game Boy Advance",
         tag: "GBA",
         core: "mgba_libretro.so",
+        alt_cores: &[],
         extensions: &["gba", "zip"],
     },
     SystemSpec {
@@ -32,6 +37,7 @@ pub const SYSTEMS: [SystemSpec; 7] = [
         name: "Game Boy Color",
         tag: "GBC",
         core: "gambatte_libretro.so",
+        alt_cores: &[],
         extensions: &["gbc", "zip"],
     },
     SystemSpec {
@@ -39,6 +45,7 @@ pub const SYSTEMS: [SystemSpec; 7] = [
         name: "Game Boy",
         tag: "GB",
         core: "gambatte_libretro.so",
+        alt_cores: &[],
         extensions: &["gb", "zip"],
     },
     SystemSpec {
@@ -46,6 +53,7 @@ pub const SYSTEMS: [SystemSpec; 7] = [
         name: "Nintendo",
         tag: "NES",
         core: "fceumm_libretro.so",
+        alt_cores: &[],
         extensions: &["nes", "zip"],
     },
     SystemSpec {
@@ -53,6 +61,7 @@ pub const SYSTEMS: [SystemSpec; 7] = [
         name: "Super Nintendo",
         tag: "SNES",
         core: "snes9x_libretro.so",
+        alt_cores: &[],
         extensions: &["sfc", "smc", "zip"],
     },
     SystemSpec {
@@ -60,6 +69,7 @@ pub const SYSTEMS: [SystemSpec; 7] = [
         name: "Play Station",
         tag: "PS",
         core: "pcsx_rearmed_libretro.so",
+        alt_cores: &[],
         extensions: &["chd", "pbp", "cue", "bin", "iso", "m3u"],
     },
     SystemSpec {
@@ -67,29 +77,18 @@ pub const SYSTEMS: [SystemSpec; 7] = [
         name: "Sega Genesis",
         tag: "SG",
         core: "picodrive_libretro.so",
+        alt_cores: &[],
         extensions: &["md", "gen", "bin", "smd", "sms", "zip"],
     },
 ];
 
 /// Carpetas base que se crean idempotentemente en la raíz de la SD al
-/// instalar y al arrancar (primer arranque en una tarjeta vacía): tags
-/// cortos de sistema bajo `Roms/` más `Bios`/`Saves`/`States`. No
-/// sustituyen a las carpetas largas NextUI de [`SYSTEMS`], que sigue
-/// usando el escáner; solo garantizan la estructura visible al usuario.
-pub const BASE_SD_FOLDERS: &[&str] = &[
-    "Roms/GB",
-    "Roms/GBC",
-    "Roms/GBA",
-    "Roms/NES",
-    "Roms/SNES",
-    "Roms/MD",
-    "Roms/PS",
-    "Roms/N64",
-    "Roms/ARCADE",
-    "Bios",
-    "Saves",
-    "States",
-];
+/// instalar y al arrancar (primer arranque en una tarjeta vacía):
+/// `Bios`/`Saves`/`States`. Las carpetas de sistema son solo las largas
+/// NextUI de [`SYSTEMS`] (`Roms/Nintendo (NES)`, …) que usa el escáner;
+/// las cortas `Roms/<TAG>` ya no se crean (quedaban vacías e invisibles
+/// para el catálogo).
+pub const BASE_SD_FOLDERS: &[&str] = &["Bios", "Saves", "States"];
 
 /// Crea [`BASE_SD_FOLDERS`] bajo `sdcard` sin sobrescribir nada existente
 /// (`create_dir_all` es idempotente). Si la raíz no existe (p. ej. una
@@ -111,6 +110,39 @@ pub fn ensure_base_folders(sdcard: &std::path::Path) -> std::io::Result<()> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// Cores realmente disponibles para `tag`: el del sistema, el mapeado
+/// en `[cores]` (`config_core`) y los `alt_cores` declarados, solo si
+/// el fichero existe en `cores_dir`, sin duplicados y en ese orden.
+pub fn available_cores(
+    tag: &str,
+    config_core: Option<&str>,
+    cores_dir: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let mut names: Vec<&str> = Vec::new();
+    if let Some(spec) = by_tag(tag) {
+        names.push(spec.core);
+    }
+    if let Some(core) = config_core.map(str::trim).filter(|c| !c.is_empty()) {
+        names.push(core);
+    }
+    if let Some(spec) = by_tag(tag) {
+        names.extend(spec.alt_cores.iter().copied());
+    }
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for name in names {
+        let file = if name.ends_with(".so") {
+            name.to_string()
+        } else {
+            format!("{name}_libretro.so")
+        };
+        let path = cores_dir.join(&file);
+        if path.is_file() && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// Find a system by its ROM-folder tag, case-insensitively.
@@ -186,7 +218,7 @@ mod tests {
         let sdcard = tmp.path().join("sdcard");
         std::fs::create_dir_all(&sdcard).unwrap();
         // Contenido previo: nunca se sobrescribe ni se borra nada.
-        let rom = sdcard.join("Roms/GB");
+        let rom = sdcard.join("Roms/Game Boy (GB)");
         std::fs::create_dir_all(&rom).unwrap();
         std::fs::write(rom.join("keep.gb"), b"ROM").unwrap();
 
@@ -196,6 +228,15 @@ mod tests {
             assert!(sdcard.join(folder).is_dir(), "{folder} creado");
         }
         assert_eq!(std::fs::read(rom.join("keep.gb")).unwrap(), b"ROM");
+        // Las carpetas cortas Roms/<TAG> ya no se crean nunca.
+        for tag in [
+            "GB", "GBC", "GBA", "NES", "SNES", "MD", "PS", "N64", "ARCADE",
+        ] {
+            assert!(
+                !sdcard.join("Roms").join(tag).exists(),
+                "Roms/{tag} no debe crearse"
+            );
+        }
 
         // Sin raíz montada (host sin SD) es un no-op sin error.
         ensure_base_folders(&tmp.path().join("ausente")).unwrap();

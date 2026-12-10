@@ -14,8 +14,7 @@ MENU_FONT="$ROOT/assets/fonts/Press Start 2P.ttf"
 # the NextUI build tree or in a previous package is deliberately discarded.
 ALLOWED_CORES="gambatte_libretro.so fceumm_libretro.so mgba_libretro.so pcsx_rearmed_libretro.so picodrive_libretro.so snes9x_libretro.so"
 SYSTEM_FOLDERS="Game Boy Advance (GBA)|Game Boy Color (GBC)|Game Boy (GB)|Nintendo (NES)|Super Nintendo (SNES)|Play Station (PS)|Sega Genesis (SG)"
-# Carpetas cortas por tag que se crean junto a las largas NextUI.
-BASE_SYSTEM_TAGS="GB GBC GBA NES SNES MD PS N64 ARCADE"
+# Sin carpetas cortas Roms/<TAG>: solo las largas NextUI de arriba.
 
 for required in "$NEXTUI_SYSTEM/lib" \
     "$NEXTUI_SYSTEM/shaders" "$NEXTUI_RES" "$MENU_FONT"; do
@@ -92,6 +91,30 @@ for f in "$ROOT"/assets/images/bg/*.png "$ROOT"/assets/images/bg/*.jpg "$ROOT"/a
     [ "$(basename "$f")" = "bg.png" ] && continue
     dest="$DIST/Wallpapers/$(basename "$f")"
     [ -e "$dest" ] || install -m 0644 "$f" "$dest"
+done
+
+# Bezels shipped with the package (720x480 PNGs from the repo) live
+# inside each (long-named) system folder: Roms/<Sistema (TAG)>/Overlays/,
+# which is the only place the player searches (<rom_dir>/Overlays/).
+# The editable .psd sources are not shipped.
+for pair in \
+    "NES|Nintendo (NES)" \
+    "SNES|Super Nintendo (SNES)" \
+    "SG|Sega Genesis (SG)" \
+    "PS|Play Station (PS)" \
+    "GBA|Game Boy Advance (GBA)" \
+    "GB|Game Boy (GB)" \
+    "GBC|Game Boy Color (GBC)"; do
+    tag=${pair%%|*}
+    long=${pair#*|}
+    src="$ROOT/assets/overlays/$tag"
+    dest="$DIST/Roms/$long/Overlays"
+    mkdir -p "$dest"
+    [ -d "$src" ] || continue
+    for f in "$src"/*.png; do
+        [ -f "$f" ] || continue
+        install -m 0644 "$f" "$dest/$(basename "$f")"
+    done
 done
 
 # FAT32-safe copies: no symlinks from the NextUI build tree. lib/ is filled
@@ -200,9 +223,16 @@ for needed in $(cat "$NEEDED_LIST"); do
 done
 echo "==> readelf: $(wc -l < "$NEEDED_LIST" | tr -d ' ') dynamic dependencies resolved"
 
-# Create the short base ROM folders (Roms/<tag>) even when empty.
-for tag in $BASE_SYSTEM_TAGS; do
-    mkdir -p "$DIST/Roms/$tag"
+# Limpieza de vestigios del árbol previo: carpetas cortas Roms/<TAG>
+# restauradas desde paquetes anteriores solo se retiran si no contienen
+# nada salvo una subcarpeta Overlays/ (nunca ROMs del usuario).
+for tag in GB GBC GBA NES SNES MD PS N64 ARCADE; do
+    d="$DIST/Roms/$tag"
+    [ -d "$d" ] || continue
+    if [ -z "$(find "$d" -type f ! -path '*/Overlays/*' ! -path '*/overlays/*' -print -quit)" ]; then
+        rm -rf "$d/Overlays" "$d/overlays"
+        rmdir "$d" 2>/dev/null || true
+    fi
 done
 
 # Create the seven supported ROM folders even when the package starts empty.
@@ -244,8 +274,10 @@ for system in \
     "Sega Genesis (SG)"; do
     mkdir -p "$SD/Roms/$system"
 done
+# Vestigios legacy: carpetas cortas vacías de instalaciones anteriores.
+# rmdir solo retira directorios completamente vacíos (nunca con ROMs).
 for tag in GB GBC GBA NES SNES MD PS N64 ARCADE; do
-    mkdir -p "$SD/Roms/$tag"
+    rmdir "$SD/Roms/$tag" 2>/dev/null || true
 done
 
 export SYSTEM_PATH=$SYS

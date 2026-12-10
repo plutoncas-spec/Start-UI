@@ -820,12 +820,21 @@ pub fn start_dhcp() -> io::Result<()> {
     {
         return Ok(());
     }
+    // El stderr del cliente (y de su hook, que hereda el descriptor) va
+    // al log de la consola: los fallos de DHCP quedan registrados en vez
+    // de perderse en /dev/null. Fallback a null si no se puede abrir.
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/mnt/sdcard/logs/start-ui.log")
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
     let child = Command::new("udhcpc")
         .args(["-i", IFACE, "-b", "-s"])
         .arg(hook_script())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()?;
     *guard = Some(child.id());
     Ok(())

@@ -127,7 +127,7 @@ pub fn read_auto_resume(sdcard: &std::path::Path) -> Option<(String, PathBuf)> {
 use crate::gpu::OsdOverlay;
 use start_core::{
     countdown_for, countdown_seconds, in_resume_guard, is_short_power_release, move_selection,
-    state_view_inner_width, BatteryPercentage, Button, ClockVisibility, Osd, OsdKind,
+    state_view_inner_width, utc_minutes, BatteryPercentage, Button, ClockVisibility, Osd, OsdKind,
     PlatformSnapshot, PowerChoice, ScreenTimeout, UserSettings, BRIGHTNESS_MAX, POWER_HOLD,
 };
 use start_gfx::TextRenderer;
@@ -173,9 +173,9 @@ use crate::host::{default_dirs, LibretroCore};
 use crate::input::{button_name, ControlValues, Pad, MAPPING_SLOTS, MAX_VOLUME};
 use crate::options::{
     discover_shaders, frontend_visible_items, load_shader, next_value, shader_roots, visible_rows,
-    Cheat, CheatFile, CheatState, ConfigSource, FrontendValues, InGameOptionsState, OptionRowKind,
-    OptionsConfig, OptionsScreen, SaveChangesAction, ShaderEntry, ShaderPreset, ShaderState,
-    FRONTEND_ITEMS, FRONTEND_LABELS, MAX_SHADER_PASSES, SAVE_CHANGES_ITEMS,
+    BezelImage, Cheat, CheatFile, CheatState, ConfigSource, FrontendValues, InGameOptionsState,
+    OptionRowKind, OptionsConfig, OptionsScreen, SaveChangesAction, ShaderEntry, ShaderPreset,
+    ShaderState, FRONTEND_ITEMS, FRONTEND_LABELS, MAX_SHADER_PASSES, SAVE_CHANGES_ITEMS,
 };
 use crate::persist::{png_rgb, Store};
 use crate::{PlayerResult, RetroCore};
@@ -702,6 +702,11 @@ struct Ui {
     /// Navegación y valores del menú `Options` (Fases A/B).
     pub(crate) options: InGameOptionsState,
     pub(crate) frontend: FrontendValues,
+    /// Bezel/superposición decodificado para el tag actual (si lo hay).
+    pub(crate) bezel: Option<BezelImage>,
+    /// PNG válidos de `<sdcard>/Overlays/` descubiertos al entrar
+    /// (entradas del selector dinámico de `Frontend -> Overlay`).
+    pub(crate) overlay_entries: Vec<PathBuf>,
     pub(crate) shortcuts: ShortcutValues,
     /// Trucos del `.cht` cargado y su estado activo (Fase F).
     pub(crate) cheats: CheatFile,
@@ -759,6 +764,8 @@ impl Ui {
             menu_prefs: None,
             options: InGameOptionsState::default(),
             frontend: FrontendValues::default(),
+            bezel: None,
+            overlay_entries: Vec::new(),
             shortcuts: ShortcutValues::default(),
             cheats: CheatFile::default(),
             shaders: ShaderState::default(),
@@ -1088,6 +1095,10 @@ pub fn run(
     reload_shader_preset(&mut ui, &sdcard, system_path.as_deref());
     ui.options.loaded_from = loaded.1;
     apply_frontend_live(&ui.frontend, gpu, &launch.system);
+    ui.overlay_entries = crate::options::discover_overlay_entries_in(
+        &crate::options::overlay_dir_for_rom(&launch.rom),
+    );
+    refresh_bezel(&mut ui, gpu);
     apply_shader_live(&ui, gpu, true);
     // Sin segunda `apply_controller_devices`: la llamada útil es la de
     // tras `retro_load_game`; es idempotente (fija los mismos puertos
@@ -1556,6 +1567,7 @@ pub fn run(
                     eprintln!(
                         "start-player: auto power off tras Sleep; apagando sin despertar display"
                     );
+                    refresh_rtc_before_power(&mut ui);
                     match system::perform(
                         start_platform::system::PowerAction::PowerOff,
                         &sdcard_root,
@@ -1628,6 +1640,7 @@ pub fn run(
                         "start-player: power screen: {} selected; saved resume.state and .sav",
                         action.as_str()
                     );
+                    refresh_rtc_before_power(&mut ui);
                     match system::perform(action, &sdcard_root) {
                         Ok(()) => eprintln!(
                             "start-player: {} accepted; waiting for init",
@@ -1899,6 +1912,19 @@ pub fn run(
             let shortcut_values: Vec<String> = (0..SHORTCUT_ITEMS.len())
                 .map(|index| ui.shortcuts.label(index))
                 .collect();
+            let frontend_values: Vec<String> = if ui.options.screen == OptionsScreen::Frontend {
+                frontend_visible_items(&options_ctx.system)
+                    .iter()
+                    .map(|&i| {
+                        frontend_value_label(
+                            &ui,
+                            crate::options::navigation::frontend_field_index(i),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let (cheat_labels, cheat_values) = cheats_rows(&ui.cheats);
             let (shader_labels, shader_values) = shaders_rows(&ui);
             let param_rows = ui.shader_preset.parameter_rows();
@@ -1948,13 +1974,7 @@ pub fn run(
                 OptionsScreen::ShaderParameters => {
                     shader_param_values.iter().map(String::as_str).collect()
                 }
-                OptionsScreen::Frontend => frontend_visible_items(&options_ctx.system)
-                    .iter()
-                    .map(|&i| {
-                        ui.frontend
-                            .label(crate::options::navigation::frontend_field_index(i))
-                    })
-                    .collect(),
+                OptionsScreen::Frontend => frontend_values.iter().map(String::as_str).collect(),
                 OptionsScreen::Shortcuts => shortcut_values.iter().map(String::as_str).collect(),
                 OptionsScreen::Emulator => emulator_rows
                     .iter()
@@ -2576,6 +2596,52 @@ fn apply_frontend_live(values: &FrontendValues, gpu: &mut Option<crate::gpu::Gpu
     }
 }
 
+/// Etiqueta visible de un campo Frontend. El campo Overlay (7) es
+/// dinámico: `None`/nombre del fichero elegido en
+/// `<rom_dir>/Overlays/` (índice >=2; si ya no existe, `None`).
+fn frontend_value_label(ui: &Ui, field_index: usize) -> String {
+    if field_index == 7 {
+        return match ui.frontend.overlay {
+            0 | 1 => "None".to_string(),
+            n => ui
+                .overlay_entries
+                .get((n - 2) as usize)
+                .map(|path| crate::options::overlay_label(path))
+                .unwrap_or_else(|| "None".to_string()),
+        };
+    }
+    ui.frontend.label(field_index).to_string()
+}
+
+/// Re-resuelve el bezel para el tag/selección actuales y lo instala en
+/// GPU. Solo `<rom_dir>/Overlays/`; decodifica cuando cambia el fichero
+/// y la subida a GPU se deduplica por identidad en `Gpu::set_bezel`.
+fn refresh_bezel(ui: &mut Ui, gpu: &mut Option<crate::gpu::Gpu>) {
+    let next_path = match ui.frontend.overlay {
+        // 1 = antiguo `Auto` eliminado: se trata como None.
+        0 | 1 => None,
+        n => ui.overlay_entries.get((n - 2) as usize).cloned(),
+    };
+    let unchanged = match (&next_path, &ui.bezel) {
+        (Some(path), Some(current)) => &current.path == path,
+        (None, None) => true,
+        _ => false,
+    };
+    if !unchanged {
+        ui.bezel = next_path.as_deref().and_then(crate::options::load_bezel);
+    }
+    if let Some(g) = gpu.as_mut() {
+        g.set_bezel(ui.bezel.as_ref().map(|bezel| {
+            (
+                bezel.rgba.as_slice(),
+                crate::options::BEZEL_WIDTH,
+                crate::options::BEZEL_HEIGHT,
+                bezel.upload_id(),
+            )
+        }));
+    }
+}
+
 fn is_repeatable(button: Button) -> bool {
     matches!(
         button,
@@ -2587,6 +2653,30 @@ fn is_repeatable(button: Button) -> bool {
 /// El valor se muestra en el OSD y se persiste en `settings.toml` del launcher.
 /// Persiste UNA vez en disco los ajustes sucios (brillo/volumen/temperatura),
 /// reemplazando el `UserSettings::load`+`save` síncrono por evento.
+/// Escribe al RTC hardware el mejor instante UTC conocido antes de
+/// cortar corriente (best-effort: nunca bloquea el apagado).
+fn refresh_rtc_before_power(ui: &mut Ui) {
+    let status = &ui.status;
+    let now_utc = utc_minutes(
+        status.year,
+        status.month,
+        status.day,
+        status.hour,
+        status.minute,
+        status.tz_offset,
+    ) * 60;
+    let best = now_utc.max(start_platform::network_synced_utc());
+    if best <= 0 {
+        return;
+    }
+    let zone = start_core::timezone_by_name(status.timezone)
+        .unwrap_or_else(|| start_core::timezone_by_offset(status.tz_offset));
+    let clock = start_core::ClockSettings::from_utc_secs(best, zone);
+    if let Err(error) = ui.hal.set_clock(clock) {
+        eprintln!("start-player: RTC refresh before power failed: {error}");
+    }
+}
+
 fn persist_settings_dirty(ui: &mut Ui, userdata: &Path) {
     if !ui.settings_dirty {
         return;
@@ -2997,6 +3087,7 @@ fn handle_settings_action(
                             ui.options.loaded_from = ConfigSource::Defaults;
                             ui.options.dirty = false;
                             apply_frontend_live(&ui.frontend, gpu, &ctx.system);
+                            refresh_bezel(ui, gpu);
                             apply_shader_live(ui, gpu, true);
                         }
                         removed
@@ -3024,11 +3115,26 @@ fn handle_settings_action(
                 let index = crate::options::navigation::frontend_field_index(item);
                 let current = ui.frontend.raw(index);
                 let delta = if button == Button::Left { -1 } else { 1 };
-                let next = ui
-                    .options
-                    .step_value(delta, FRONTEND_LABELS[index].len(), current);
-                ui.frontend.set(index, next);
+                // Overlay (7): posiciones visibles None + ficheros; el
+                // valor guardado es 0 (None) o posición+1 (>=2 fichero).
+                let (current, count) = if index == 7 {
+                    let pos = match ui.frontend.raw(7) {
+                        0 | 1 => 0,
+                        n => n - 1,
+                    };
+                    (pos, 1 + ui.overlay_entries.len())
+                } else {
+                    (current, FRONTEND_LABELS[index].len())
+                };
+                let next_pos = ui.options.step_value(delta, count, current);
+                let stored = if index == 7 && next_pos > 0 {
+                    next_pos + 1
+                } else {
+                    next_pos
+                };
+                ui.frontend.set(index, stored);
                 apply_frontend_live(&ui.frontend, gpu, &ctx.system);
+                refresh_bezel(ui, gpu);
             }
             Button::A | Button::Left | Button::Right
                 if ui.options.screen == OptionsScreen::Cheats =>
@@ -3444,6 +3550,27 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
 mod tests {
     use super::*;
     use start_core::hold_reached;
+
+    #[test]
+    fn frontend_overlay_label_lists_none_auto_and_discovered_files() {
+        let mut ui = make_test_ui(5);
+        ui.overlay_entries = vec![
+            PathBuf::from("/x/Roms/NES/Overlays/nes overlay.png"),
+            PathBuf::from("/x/Roms/NES/Overlays/snes overlay.png"),
+        ];
+        ui.frontend.overlay = 0;
+        assert_eq!(frontend_value_label(&ui, 7), "None");
+        // El antiguo 1 = Auto (eliminado) se muestra/trata como None.
+        ui.frontend.overlay = 1;
+        assert_eq!(frontend_value_label(&ui, 7), "None");
+        ui.frontend.overlay = 2;
+        assert_eq!(frontend_value_label(&ui, 7), "nes overlay");
+        ui.frontend.overlay = 3;
+        assert_eq!(frontend_value_label(&ui, 7), "snes overlay");
+        // Índice guardado de un fichero ya borrado: cae a None visible.
+        ui.frontend.overlay = 9;
+        assert_eq!(frontend_value_label(&ui, 7), "None");
+    }
 
     #[test]
     fn osd_overlay_extracts_pill_with_real_alpha() {
@@ -3934,6 +4061,8 @@ mod tests {
             menu_prefs: None,
             options: InGameOptionsState::default(),
             frontend: FrontendValues::default(),
+            bezel: None,
+            overlay_entries: Vec::new(),
             shortcuts: ShortcutValues::default(),
             cheats: CheatFile::default(),
             shaders: ShaderState::default(),

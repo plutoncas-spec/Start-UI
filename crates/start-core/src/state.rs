@@ -149,6 +149,14 @@ pub enum Effect {
     WifiOskBackspace,
     WifiOskConfirm,
     WifiForget,
+    /// Confirmado en el panel de estadísticas: alternar favorito del
+    /// juego seleccionado (lo aplica y persiste la sesión).
+    StatsToggleFavorite,
+    /// Confirmado en el panel de estadísticas: tiempo de juego a 0.
+    StatsResetPlaytime,
+    /// Core elegido en el panel de estadísticas para este juego
+    /// (nombre de fichero `.so`).
+    StatsSetCore(String),
 }
 
 /// Entrada persistente de Juegos Recientes / metadatos por juego.
@@ -720,6 +728,44 @@ pub struct Toast {
     pub until: Instant,
 }
 
+/// Fase del panel contextual de la tarjeta de estadísticas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsPhase {
+    /// Lista de opciones (Favorito / Reset / Core).
+    Options,
+    /// Confirmación de alternar favorito.
+    ConfirmFavorite,
+    /// Confirmación de resetear el tiempo de juego.
+    ConfirmReset,
+    /// Lista de cores disponibles del sistema.
+    CoreList,
+}
+
+/// Panel contextual dentro de la tarjeta de estadísticas, abierto con
+/// un long-press de `Start` sobre un juego. Bloquea la navegación de
+/// la lista hasta cerrarlo con otro long-press de `Start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatsPanel {
+    /// Fila activa en la fase `Options` (0 favorito, 1 reset, 2 core).
+    pub selected: usize,
+    pub phase: StatsPhase,
+    /// Ficheros de core disponibles para el sistema (solo presenten en
+    /// disco); la fila Core existe solo si hay más de uno.
+    pub cores: Vec<String>,
+    /// Core preseleccionado en la fase `CoreList`.
+    pub core_sel: usize,
+    /// Selector horizontal de confirmación: `false` = No (defecto
+    /// seguro), `true` = Yes. Left elige Yes, Right elige No.
+    pub confirm_yes: bool,
+}
+
+impl StatsPanel {
+    /// Opciones visibles según haya o no fila de Core.
+    pub fn option_count(&self) -> usize {
+        2 + usize::from(self.cores.len() > 1)
+    }
+}
+
 /// All mutable UI state. Owned by the event loop and borrowed by the renderer.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -817,6 +863,9 @@ pub struct AppState {
     /// Pantalla de apagado: `Some(selected)` while the modal is visible.
     /// Navigation is deliberately untouched so Back returns exactly where it was.
     pub power_modal: Option<usize>,
+    /// Panel contextual de la tarjeta de estadísticas (long-press de
+    /// `Start`); `None` en el uso normal de listas.
+    pub stats_panel: Option<StatsPanel>,
 }
 
 impl AppState {
@@ -878,6 +927,7 @@ impl AppState {
             marquee_key: None,
             marquee_started: None,
             power_modal: None,
+            stats_panel: None,
             selected_has_saves: false,
             saves_cache_key: None,
         }
@@ -1457,6 +1507,216 @@ impl AppState {
         }
     }
 
+    /// Abre el panel contextual de estadísticas sobre el juego actual.
+    pub fn open_stats_panel(&mut self, cores: Vec<String>, current_core: usize) {
+        let core_sel = if cores.is_empty() {
+            0
+        } else {
+            current_core.min(cores.len() - 1)
+        };
+        self.stats_panel = Some(StatsPanel {
+            selected: 0,
+            phase: StatsPhase::Options,
+            cores,
+            core_sel,
+            confirm_yes: false,
+        });
+    }
+
+    /// Cierra el panel contextual (long-press de `Start` de nuevo).
+    pub fn close_stats_panel(&mut self) {
+        self.stats_panel = None;
+    }
+
+    /// Juego sobre el que actúa el panel según la ruta actual.
+    fn panel_selected_game(&self, catalog: &Catalog) -> Option<(String, PathBuf)> {
+        match self.route {
+            Route::Games => {
+                let system = catalog.systems.get(self.system_sel)?;
+                let game = system.games.get(self.game_sel)?;
+                Some((system.tag.clone(), game.path.clone()))
+            }
+            Route::AllGames => self
+                .selected_all_game(catalog)
+                .map(|(system, game)| (system.tag.clone(), game.path.clone())),
+            Route::Favorites => self
+                .favorite_games
+                .get(self.favorite_sel)
+                .map(|g| (g.system_tag.clone(), g.rom_path.clone())),
+            Route::RecentGames => self
+                .selected_recent()
+                .map(|g| (g.system_tag.clone(), g.rom_path.clone())),
+            _ => None,
+        }
+    }
+
+    /// Navegación dentro del panel de estadísticas. Solo existe cuando
+    /// `stats_panel.is_some()`; no toca selección de juego ni rutas.
+    /// `B` en Options no hace nada: el panel solo se cierra con `Start`
+    /// (pulsación simple o long-press, gestionado en la sesión).
+    fn handle_stats_panel(&mut self, action: Action, catalog: &Catalog) -> Effect {
+        // Datos del juego seleccionado, antes de tomar el panel mutable.
+        let panel_game = self.panel_selected_game(catalog);
+        let panel_is_favorite = panel_game
+            .as_ref()
+            .is_some_and(|(tag, rom)| self.is_favorite(tag, rom));
+        let panel_play_seconds = panel_game
+            .as_ref()
+            .and_then(|(tag, rom)| self.game_meta(tag, rom))
+            .map(|g| g.play_seconds)
+            .unwrap_or(0);
+        let Some(panel) = self.stats_panel.as_mut() else {
+            return Effect::None;
+        };
+        match panel.phase {
+            StatsPhase::Options => match action {
+                Action::Up => {
+                    panel.selected = wrap(panel.selected, -1, panel.option_count());
+                    Effect::None
+                }
+                Action::Down => {
+                    panel.selected = wrap(panel.selected, 1, panel.option_count());
+                    Effect::None
+                }
+                Action::Confirm => {
+                    let selected = panel.selected;
+                    match selected {
+                        // Añadir es inmediato; quitar pide confirmación.
+                        0 if panel_is_favorite => {
+                            panel.phase = StatsPhase::ConfirmFavorite;
+                            panel.confirm_yes = false;
+                            Effect::None
+                        }
+                        0 => Effect::StatsToggleFavorite,
+                        // Reset deshabilitado con el tiempo ya a 0.
+                        1 => {
+                            if panel_play_seconds == 0 {
+                                Effect::None
+                            } else {
+                                panel.phase = StatsPhase::ConfirmReset;
+                                panel.confirm_yes = false;
+                                Effect::None
+                            }
+                        }
+                        _ => {
+                            panel.phase = StatsPhase::CoreList;
+                            Effect::None
+                        }
+                    }
+                }
+                _ => Effect::None,
+            },
+            StatsPhase::ConfirmFavorite | StatsPhase::ConfirmReset => {
+                let phase = panel.phase;
+                match action {
+                    // Selector horizontal: Left = Yes, Right = No.
+                    Action::Left => {
+                        panel.confirm_yes = true;
+                        Effect::None
+                    }
+                    Action::Right => {
+                        panel.confirm_yes = false;
+                        Effect::None
+                    }
+                    Action::Confirm => {
+                        let yes = panel.confirm_yes;
+                        panel.phase = StatsPhase::Options;
+                        panel.confirm_yes = false;
+                        if !yes {
+                            return Effect::None;
+                        }
+                        if phase == StatsPhase::ConfirmFavorite {
+                            Effect::StatsToggleFavorite
+                        } else {
+                            Effect::StatsResetPlaytime
+                        }
+                    }
+                    Action::Back => {
+                        panel.phase = StatsPhase::Options;
+                        panel.confirm_yes = false;
+                        Effect::None
+                    }
+                    _ => Effect::None,
+                }
+            }
+            StatsPhase::CoreList => match action {
+                Action::Up => {
+                    if !panel.cores.is_empty() {
+                        panel.core_sel = wrap(panel.core_sel, -1, panel.cores.len());
+                    }
+                    Effect::None
+                }
+                Action::Down => {
+                    if !panel.cores.is_empty() {
+                        panel.core_sel = wrap(panel.core_sel, 1, panel.cores.len());
+                    }
+                    Effect::None
+                }
+                Action::Confirm => {
+                    panel.phase = StatsPhase::Options;
+                    match panel.cores.get(panel.core_sel).cloned() {
+                        Some(core) => Effect::StatsSetCore(core),
+                        None => Effect::None,
+                    }
+                }
+                Action::Back => {
+                    panel.phase = StatsPhase::Options;
+                    Effect::None
+                }
+                _ => Effect::None,
+            },
+        }
+    }
+
+    /// Pone a cero el tiempo de juego en recientes, favoritos y stats.
+    pub fn reset_play_seconds(&mut self, system_tag: &str, rom_path: &Path) {
+        let matches =
+            |g: &RecentGame| g.system_tag == system_tag && g.rom_path.as_path() == rom_path;
+        for game in self
+            .recent_games
+            .iter_mut()
+            .chain(self.favorite_games.iter_mut())
+            .chain(self.game_stats.iter_mut())
+        {
+            if matches(game) {
+                game.play_seconds = 0;
+            }
+        }
+    }
+
+    /// Guarda el core elegido para un juego en los tres almacenes de
+    /// metadatos (misma forma que `record_play_session`).
+    pub fn set_game_core(&mut self, system_tag: &str, rom_path: &Path, core: &str) {
+        let clean = clean_core_name(core);
+        let existing = self.game_meta(system_tag, rom_path).cloned();
+        let name = existing
+            .as_ref()
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let play_seconds = existing.as_ref().map(|g| g.play_seconds).unwrap_or(0);
+        let matches =
+            |g: &RecentGame| g.system_tag == system_tag && g.rom_path.as_path() == rom_path;
+        for game in self
+            .recent_games
+            .iter_mut()
+            .chain(self.favorite_games.iter_mut())
+            .chain(self.game_stats.iter_mut())
+        {
+            if matches(game) {
+                game.core = Some(clean.clone());
+            }
+        }
+        if !self.game_stats.iter().any(matches) {
+            self.game_stats.push(RecentGame {
+                system_tag: system_tag.to_string(),
+                rom_path: rom_path.to_path_buf(),
+                name,
+                play_seconds,
+                core: Some(clean),
+            });
+        }
+    }
+
     /// Busca metadatos persistidos (tiempo/core) para un juego.
     pub fn game_meta(&self, system_tag: &str, rom_path: &Path) -> Option<&RecentGame> {
         self.game_stats
@@ -1620,6 +1880,13 @@ impl AppState {
             Action::Y if !matches!(self.route, Route::Wifi | Route::WifiPassword) => Action::Menu,
             a => a,
         };
+
+        // Panel de estadísticas abierto: captura toda la navegación de
+        // las vistas de juegos (lista bloqueada hasta long-press Start).
+        if self.stats_panel.is_some() {
+            let effect = self.handle_stats_panel(action, catalog);
+            return self.apply_effect(effect);
+        }
 
         let effect = match self.route {
             Route::Splash => self.handle_splash(action, now),
@@ -3583,6 +3850,255 @@ mod tests {
         assert_eq!(fresh.system_sel, 1);
         assert_eq!(fresh.game_sel, 1);
         assert_eq!(fresh.selected_game(&catalog).unwrap().name, "Game 1");
+    }
+
+    #[test]
+    fn stats_panel_options_confirm_cancel_and_core_flow() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.open_stats_panel(
+            vec!["mgba_libretro.so".into(), "gpsp_libretro.so".into()],
+            0,
+        );
+        // Back en Options no hace nada: el panel solo se cierra con
+        // Start (sesión); la ruta tampoco cambia.
+        state.route = Route::Games;
+        assert_eq!(
+            state.handle(Action::Back, &Catalog::default(), Instant::now()),
+            Effect::None
+        );
+        assert!(state.stats_panel.is_some(), "B en Options no cierra");
+        assert_eq!(state.route, Route::Games);
+        // Down recorre las 3 opciones con wrap.
+        state.handle(Action::Down, &Catalog::default(), Instant::now());
+        assert_eq!(state.stats_panel.as_ref().unwrap().selected, 1);
+        state.handle(Action::Down, &Catalog::default(), Instant::now());
+        assert_eq!(state.stats_panel.as_ref().unwrap().selected, 2);
+        state.handle(Action::Down, &Catalog::default(), Instant::now());
+        assert_eq!(state.stats_panel.as_ref().unwrap().selected, 0);
+        state.handle(Action::Up, &Catalog::default(), Instant::now());
+        assert_eq!(state.stats_panel.as_ref().unwrap().selected, 2);
+        // A en Core abre la lista; B cancela sin efecto.
+        state.handle(Action::Confirm, &Catalog::default(), Instant::now());
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::CoreList
+        );
+        assert_eq!(
+            state.handle(Action::Back, &Catalog::default(), Instant::now()),
+            Effect::None
+        );
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::Options
+        );
+        // A en Core + A en la lista guarda el core y vuelve a Options.
+        state.handle(Action::Confirm, &Catalog::default(), Instant::now());
+        state.handle(Action::Down, &Catalog::default(), Instant::now());
+        let effect = state.handle(Action::Confirm, &Catalog::default(), Instant::now());
+        assert_eq!(effect, Effect::StatsSetCore("gpsp_libretro.so".into()));
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::Options
+        );
+        // Favorito sin favorito: A añade al instante, sin confirmación.
+        state.stats_panel.as_mut().unwrap().selected = 0;
+        let effect = state.handle(Action::Confirm, &Catalog::default(), Instant::now());
+        assert_eq!(effect, Effect::StatsToggleFavorite);
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::Options
+        );
+        // Con el juego ya favorito: A abre confirmación Yes/No.
+        state.route = Route::Games;
+        state.system_sel = 0;
+        state.game_sel = 0;
+        let seeded = RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("Nintendo (NES)/Game 0.rom"),
+            name: "Game 0".into(),
+            play_seconds: 90,
+            core: None,
+        };
+        state.favorite_games.push(seeded.clone());
+        state.game_stats.push(seeded);
+        let catalog = catalog();
+        state.handle(Action::Confirm, &catalog, Instant::now());
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::ConfirmFavorite
+        );
+        assert!(
+            !state.stats_panel.as_ref().unwrap().confirm_yes,
+            "defecto No"
+        );
+        // Right = No, Left = Yes; B cancela sin tocar favoritos.
+        state.handle(Action::Right, &catalog, Instant::now());
+        assert!(!state.stats_panel.as_ref().unwrap().confirm_yes);
+        state.handle(Action::Left, &catalog, Instant::now());
+        assert!(state.stats_panel.as_ref().unwrap().confirm_yes);
+        assert_eq!(
+            state.handle(Action::Back, &catalog, Instant::now()),
+            Effect::None
+        );
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::Options
+        );
+        // Reabrir: sigue en No por defecto; Left + A ejecuta.
+        state.handle(Action::Confirm, &catalog, Instant::now());
+        assert!(!state.stats_panel.as_ref().unwrap().confirm_yes);
+        state.handle(Action::Left, &catalog, Instant::now());
+        let effect = state.handle(Action::Confirm, &catalog, Instant::now());
+        assert_eq!(effect, Effect::StatsToggleFavorite);
+        // Reset con tiempo > 0: confirmación y Left + A ejecuta.
+        state.stats_panel.as_mut().unwrap().selected = 1;
+        state.handle(Action::Confirm, &catalog, Instant::now());
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::ConfirmReset
+        );
+        state.handle(Action::Left, &catalog, Instant::now());
+        let effect = state.handle(Action::Confirm, &catalog, Instant::now());
+        assert_eq!(effect, Effect::StatsResetPlaytime);
+    }
+
+    #[test]
+    fn stats_panel_back_cancels_confirmations_without_changes() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::Games;
+        let entry = RecentGame {
+            system_tag: "NES".into(),
+            rom_path: PathBuf::from("Nintendo (NES)/Game 0.rom"),
+            name: "Game 0".into(),
+            play_seconds: 100,
+            core: None,
+        };
+        state.recent_games = vec![entry.clone()];
+        state.favorite_games = vec![entry.clone()];
+        state.game_stats = vec![entry];
+        state.open_stats_panel(vec!["mgba_libretro.so".into()], 0);
+        state.system_sel = 0;
+        state.game_sel = 0;
+        let catalog = catalog();
+
+        // ConfirmReset + B: vuelve a Options sin tocar el tiempo.
+        state.stats_panel.as_mut().unwrap().selected = 1;
+        state.handle(Action::Confirm, &catalog, Instant::now());
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::ConfirmReset
+        );
+        assert_eq!(
+            state.handle(Action::Back, &catalog, Instant::now()),
+            Effect::None
+        );
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::Options
+        );
+        assert_eq!(state.recent_games[0].play_seconds, 100);
+        assert_eq!(state.favorite_games[0].play_seconds, 100);
+        assert_eq!(state.game_stats[0].play_seconds, 100);
+
+        // ConfirmFavorite + B: vuelve a Options sin tocar favoritos.
+        state.stats_panel.as_mut().unwrap().selected = 0;
+        state.handle(Action::Confirm, &catalog, Instant::now());
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::ConfirmFavorite
+        );
+        assert_eq!(
+            state.handle(Action::Back, &catalog, Instant::now()),
+            Effect::None
+        );
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::Options
+        );
+        assert!(state.is_favorite("NES", Path::new("Nintendo (NES)/Game 0.rom")));
+
+        // B en Options: bloqueado (el panel no se cierra con B; solo
+        // con Start en la sesión) y sin salir de la ruta Games.
+        assert_eq!(
+            state.handle(Action::Back, &catalog, Instant::now()),
+            Effect::None
+        );
+        assert!(state.stats_panel.is_some());
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().phase,
+            StatsPhase::Options
+        );
+        assert_eq!(state.route, Route::Games);
+    }
+
+    #[test]
+    fn stats_panel_hides_core_row_with_single_core() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.open_stats_panel(vec!["mgba_libretro.so".into()], 0);
+        assert_eq!(state.stats_panel.as_ref().unwrap().option_count(), 2);
+        state.handle(Action::Down, &Catalog::default(), Instant::now());
+        assert_eq!(state.stats_panel.as_ref().unwrap().selected, 1);
+        state.handle(Action::Down, &Catalog::default(), Instant::now());
+        assert_eq!(
+            state.stats_panel.as_ref().unwrap().selected,
+            0,
+            "wrap sin fila Core"
+        );
+    }
+
+    #[test]
+    fn reset_play_seconds_zeroes_all_three_stores() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        let entry = |play_seconds| RecentGame {
+            system_tag: "GBA".into(),
+            rom_path: PathBuf::from("game.gba"),
+            name: "Game".into(),
+            play_seconds,
+            core: None,
+        };
+        state.recent_games = vec![entry(120)];
+        state.favorite_games = vec![entry(120)];
+        state.game_stats = vec![entry(120)];
+        state.reset_play_seconds("GBA", Path::new("game.gba"));
+        assert_eq!(state.recent_games[0].play_seconds, 0);
+        assert_eq!(state.favorite_games[0].play_seconds, 0);
+        assert_eq!(state.game_stats[0].play_seconds, 0);
+        // Otro juego no se toca.
+        state.game_stats.push(RecentGame {
+            system_tag: "GBA".into(),
+            rom_path: PathBuf::from("other.gba"),
+            name: "Other".into(),
+            play_seconds: 30,
+            core: None,
+        });
+        state.reset_play_seconds("GBA", Path::new("game.gba"));
+        assert_eq!(state.game_stats[1].play_seconds, 30);
+    }
+
+    #[test]
+    fn set_game_core_updates_all_stores_and_creates_stat_entry() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        let entry = RecentGame {
+            system_tag: "SNES".into(),
+            rom_path: PathBuf::from("game.smc"),
+            name: "Game".into(),
+            play_seconds: 42,
+            core: None,
+        };
+        state.recent_games = vec![entry.clone()];
+        state.favorite_games = vec![entry];
+        state.set_game_core("SNES", Path::new("game.smc"), "bsnes_libretro.so");
+        assert_eq!(
+            state.recent_games[0].core.as_deref(),
+            Some("bsnes"),
+            "nombre limpio persistido"
+        );
+        assert_eq!(state.favorite_games[0].core.as_deref(), Some("bsnes"));
+        let stat = state
+            .game_meta("SNES", Path::new("game.smc"))
+            .expect("stat");
+        assert_eq!(stat.core.as_deref(), Some("bsnes"));
+        assert_eq!(stat.play_seconds, 42, "no pierde el tiempo acumulado");
     }
 
     #[test]

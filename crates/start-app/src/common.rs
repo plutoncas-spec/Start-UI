@@ -13,7 +13,7 @@ use start_core::{
     BatteryPercentage, Button, Catalog, ClockAdjustment, ClockSettings, ClockVisibility, Config,
     Effect, Navigation, OsdKind, PowerChoice, Repeat, ResolvedPaths, Route, ScreenTimeout,
     UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, CONTRAST_MAX, DEFAULT_BRIGHTNESS,
-    SATURATION_MAX, VOLUME_MAX,
+    SATURATION_MAX, START_HOLD, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
@@ -101,6 +101,9 @@ pub struct Session {
     /// Power hold-to-open state. A short release now suspends; the 1.5 s hold
     /// opens the modal and its release is ignored.
     pub power_pressed_at: Option<Instant>,
+    /// Long-press de `Start` (600 ms): alterna el panel contextual de
+    /// la tarjeta de estadísticas en las vistas de juegos.
+    pub start_pressed_at: Option<Instant>,
     pub power_modal_triggered: bool,
     /// Deadline of the five-second countdown while `Power Off` is focused.
     pub power_countdown: Option<Instant>,
@@ -454,6 +457,7 @@ impl Session {
             select_held: false,
             active_launch: None,
             power_pressed_at: None,
+            start_pressed_at: None,
             power_modal_triggered: false,
             power_countdown: None,
             resume_tick: None,
@@ -772,6 +776,52 @@ impl Session {
                 log::info!("power held for 1.5s; opening the power screen");
                 return self.handle_power_modal(now);
             }
+            // Long-press de Start (600 ms): alterna el panel contextual
+            // de la tarjeta de estadísticas en las vistas de juegos.
+            if self
+                .start_pressed_at
+                .is_some_and(|since| now.duration_since(since) >= START_HOLD)
+            {
+                self.start_pressed_at = None;
+                if self.state.stats_panel.is_some() {
+                    self.state.close_stats_panel();
+                } else if matches!(
+                    self.state.route,
+                    Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
+                ) {
+                    if let Some(item) = self.selected_carousel_game() {
+                        let available = start_core::available_cores(
+                            &item.system_tag,
+                            self.config.core_for_tag(&item.system_tag),
+                            &self.paths.cores,
+                        );
+                        let cores: Vec<String> = available
+                            .iter()
+                            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                            .collect();
+                        let active = self
+                            .state
+                            .game_meta(&item.system_tag, &item.rom_path)
+                            .and_then(|g| g.core.clone())
+                            .unwrap_or_else(|| {
+                                start_core::clean_core_name(
+                                    self.config
+                                        .core_for_tag(&item.system_tag)
+                                        .unwrap_or_default(),
+                                )
+                            });
+                        let current_idx = cores
+                            .iter()
+                            .position(|f| start_core::clean_core_name(f) == active)
+                            .unwrap_or(0);
+                        self.state.open_stats_panel(cores, current_idx);
+                    }
+                }
+                self.state.dirty = true;
+                self.input.clear();
+                self.repeat.clear();
+                return Outcome::None;
+            }
         }
 
         if self.state.power_modal.is_some() {
@@ -793,6 +843,22 @@ impl Session {
         for index in 0..len {
             let (button, pressed) = self.input[index];
             if button == Button::Power {
+                continue;
+            }
+            if button == Button::Start {
+                if pressed {
+                    if self.start_pressed_at.is_none() {
+                        self.start_pressed_at = Some(now);
+                    }
+                } else if self.start_pressed_at.take().is_some() && self.state.stats_panel.is_some()
+                {
+                    // Pulsación simple de Start con el panel abierto:
+                    // cierre inmediato (el long-press ya alternó antes
+                    // de soltar y limpió la marca, así que no hay doble
+                    // toggle al soltar tras un hold).
+                    self.state.close_stats_panel();
+                    self.state.dirty = true;
+                }
                 continue;
             }
             if button == Button::Select && self.select_held != pressed {
@@ -831,6 +897,24 @@ impl Session {
                         outcome = self.dispatch_menu_combo(button.action(), now);
                     }
                 } else {
+                    self.repeat.release(button);
+                }
+                continue;
+            }
+            // Panel de estadísticas abierto: lista bloqueada. Solo
+            // Arriba/Abajo/A/B llegan al estado; el resto se consume.
+            if self.state.stats_panel.is_some()
+                && !matches!(
+                    button,
+                    Button::Up
+                        | Button::Down
+                        | Button::Left
+                        | Button::Right
+                        | Button::A
+                        | Button::B
+                )
+            {
+                if !pressed {
                     self.repeat.release(button);
                 }
                 continue;
@@ -1025,7 +1109,10 @@ impl Session {
             return Outcome::None;
         }
         // Raíces del carrusel: B no hace nada; el cambio se hace con L1/R1.
+        // Excepción: con el panel de estadísticas abierto, B debe llegar
+        // al estado (cancela confirmaciones y cierra el panel).
         if button == Button::B
+            && self.state.stats_panel.is_none()
             && matches!(
                 self.state.route,
                 Route::AllGames | Route::Favorites | Route::RecentGames
@@ -1073,8 +1160,9 @@ impl Session {
             return Outcome::None;
         }
         // Favoritos, unificados en capa 2 con `Select + X`: fuera de
-        // Favorites solo agrega (nunca elimina un favorito hecho) y
-        // dentro de Favorites quita el seleccionado. `X`/`Y` pelados
+        // Favorites solo agrega (nunca elimina un favorito hecho). En
+        // Favorites la capa 2 es inerte: quitar se hace desde el panel
+        // de la tarjeta (Start) con confirmación Yes/No. `X`/`Y` pelados
         // quedan libres en todas las vistas, incluida Favorites.
         if self.select_held
             && button == Button::X
@@ -1083,9 +1171,12 @@ impl Session {
                 Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
             )
         {
+            if self.state.route == Route::Favorites {
+                return Outcome::None;
+            }
             if let Some(item) = self.selected_carousel_game() {
                 let already = self.state.is_favorite(&item.system_tag, &item.rom_path);
-                if self.state.route == Route::Favorites || !already {
+                if !already {
                     self.state.toggle_favorite(item);
                     if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
                         log::warn!("cannot persist favorites: {error}");
@@ -1958,6 +2049,42 @@ impl Session {
                 self.wifi_forget();
                 Outcome::None
             }
+            Effect::StatsToggleFavorite => {
+                if let Some(item) = self.selected_carousel_game() {
+                    self.state.toggle_favorite(item);
+                    if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
+                        log::warn!("cannot persist favorites: {error}");
+                    }
+                    self.state.normalize_carousel_route();
+                }
+                self.state.dirty = true;
+                Outcome::None
+            }
+            Effect::StatsResetPlaytime => {
+                if let Some(item) = self.selected_carousel_game() {
+                    self.state
+                        .reset_play_seconds(&item.system_tag, &item.rom_path);
+                    if let Err(error) = self.state.save_recent(&self.paths.userdata) {
+                        log::warn!("cannot persist play stats: {error}");
+                    }
+                    if let Err(error) = self.state.save_favorites(&self.paths.userdata) {
+                        log::warn!("cannot persist favorites: {error}");
+                    }
+                }
+                self.state.dirty = true;
+                Outcome::None
+            }
+            Effect::StatsSetCore(core) => {
+                if let Some(item) = self.selected_carousel_game() {
+                    self.state
+                        .set_game_core(&item.system_tag, &item.rom_path, &core);
+                    if let Err(error) = self.state.save_recent(&self.paths.userdata) {
+                        log::warn!("cannot persist game core choice: {error}");
+                    }
+                }
+                self.state.dirty = true;
+                Outcome::None
+            }
             Effect::Wallpaper(choice) => {
                 // `AppState::handle_customize` ya sincroniza `state.wallpaper`.
                 self.state.wallpaper = choice.clone();
@@ -2638,6 +2765,15 @@ impl Session {
         if best > self.settings.last_known_utc.unwrap_or(0) {
             self.settings.last_known_utc = Some(best);
         }
+        // Refrescar el RTC hardware (PCF8563) con el mejor instante
+        // conocido antes de cortar: al reiniciar, `hwclock -u -s` de
+        // BaseOS cargará la hora correcta sin esperar a la sesión.
+        if best > 0 {
+            let clock = ClockSettings::from_utc_secs(best, self.settings.timezone());
+            if let Err(error) = self.hal.set_clock(clock) {
+                log::warn!("cannot refresh RTC before power: {error}");
+            }
+        }
         self.save_navigation_now();
         self.save_settings();
     }
@@ -2672,6 +2808,44 @@ impl Session {
                 .cloned(),
             Route::RecentGames => self.state.selected_recent().cloned(),
             _ => None,
+        }
+    }
+
+    /// Si el juego guarda un core elegido en el panel de estadísticas
+    /// y ese fichero está entre los cores disponibles del sistema, el
+    /// plan `Player` lo usa en vez del mapeo por tag de la configuración.
+    fn apply_core_override(
+        &self,
+        plan: LaunchPlan,
+        system: &start_core::System,
+        game: &start_core::Game,
+    ) -> LaunchPlan {
+        let LaunchPlan::Player { core, rom } = &plan else {
+            return plan;
+        };
+        let Some(meta_core) = self
+            .state
+            .game_meta(&system.tag, &game.path)
+            .and_then(|g| g.core.clone())
+        else {
+            return plan;
+        };
+        let available = start_core::available_cores(
+            &system.tag,
+            self.config.core_for_tag(&system.tag),
+            &self.paths.cores,
+        );
+        let found = available.iter().find(|path| {
+            path.file_name()
+                .map(|name| start_core::clean_core_name(&name.to_string_lossy()))
+                .is_some_and(|clean| clean == meta_core)
+        });
+        match found {
+            Some(path) if path != core => LaunchPlan::Player {
+                core: path.clone(),
+                rom: rom.clone(),
+            },
+            _ => plan,
         }
     }
 
@@ -2735,6 +2909,7 @@ impl Session {
 
         match resolve(&self.config, &self.paths, &system, &game) {
             Ok(plan) => {
+                let plan = self.apply_core_override(plan, &system, &game);
                 let core_name = match &plan {
                     LaunchPlan::Player { core, .. } => {
                         start_core::clean_core_name(&core.to_string_lossy())
@@ -2826,6 +3001,128 @@ mod tests {
         let (_dir, session) = session();
         assert_eq!(session.settings.brightness, DEFAULT_BRIGHTNESS);
         assert_eq!(DEFAULT_BRIGHTNESS, 5);
+    }
+
+    #[test]
+    fn start_hold_600ms_toggles_stats_panel_and_locks_navigation() {
+        let (_dir, mut session) = session();
+        session.catalog.systems.push(start_core::System {
+            name: "Game Boy Advance".into(),
+            tag: "GBA".into(),
+            dir: std::path::PathBuf::from("gba"),
+            games: vec![
+                start_core::Game {
+                    name: "Alpha".into(),
+                    path: std::path::PathBuf::from("alpha.gba"),
+                },
+                start_core::Game {
+                    name: "Beta".into(),
+                    path: std::path::PathBuf::from("beta.gba"),
+                },
+            ],
+        });
+        session.state.route = Route::Games;
+        session.state.system_sel = 0;
+        session.state.game_sel = 0;
+
+        let t0 = Instant::now();
+        session.input.push((Button::Start, true));
+        session.handle_input(t0);
+        assert!(session.state.stats_panel.is_none(), "pulsar no abre");
+        session.handle_input(t0 + Duration::from_millis(599));
+        assert!(session.state.stats_panel.is_none(), "aun no: <600 ms");
+        session.handle_input(t0 + Duration::from_millis(600));
+        assert!(session.state.stats_panel.is_some(), "abre a los 600 ms");
+        session.input.push((Button::Start, false));
+
+        // Con el panel abierto, Down mueve el cursor del panel y el
+        // juego seleccionado no cambia (numerador bloqueado).
+        session.input.push((Button::Down, true));
+        session.handle_input(t0 + Duration::from_millis(700));
+        session.input.push((Button::Down, false));
+        session.handle_input(t0 + Duration::from_millis(750));
+        assert_eq!(session.state.game_sel, 0, "el juego no cambia");
+        assert_eq!(session.state.stats_panel.as_ref().unwrap().selected, 1);
+
+        // Segundo long-press de Start: cierra el panel.
+        let t1 = t0 + Duration::from_millis(900);
+        session.input.push((Button::Start, true));
+        session.handle_input(t1);
+        session.handle_input(t1 + START_HOLD);
+        assert!(session.state.stats_panel.is_none(), "segundo hold cierra");
+    }
+
+    #[test]
+    fn physical_b_cancels_and_closes_stats_panel_in_allgames() {
+        // Regresión: el guard de `B` en raíces carrusel no debe impedir
+        // cancelar/cerrar el panel en AllGames (ni Favorites/Recent).
+        let (_dir, mut session) = session();
+        session.catalog.systems.push(start_core::System {
+            name: "Game Boy Advance".into(),
+            tag: "GBA".into(),
+            dir: std::path::PathBuf::from("gba"),
+            games: vec![start_core::Game {
+                name: "Alpha".into(),
+                path: std::path::PathBuf::from("alpha.gba"),
+            }],
+        });
+        session.state.route = Route::AllGames;
+        session.state.allgame_sel = 0;
+        session.state.game_stats = vec![start_core::state::RecentGame {
+            system_tag: "GBA".into(),
+            rom_path: std::path::PathBuf::from("alpha.gba"),
+            name: "Alpha".into(),
+            play_seconds: 60,
+            core: None,
+        }];
+        session.state.open_stats_panel(vec![], 0);
+        session.state.stats_panel.as_mut().unwrap().phase = start_core::StatsPhase::ConfirmReset;
+
+        let now = Instant::now();
+        // B físico en ConfirmReset: cancela a Options, tiempo intacto.
+        session.input.push((Button::B, true));
+        session.handle_input(now);
+        session.input.push((Button::B, false));
+        session.handle_input(now);
+        let panel = session.state.stats_panel.as_ref().expect("sigue abierto");
+        assert_eq!(panel.phase, start_core::StatsPhase::Options);
+        assert_eq!(session.state.game_stats[0].play_seconds, 60);
+        assert_eq!(session.state.route, Route::AllGames);
+
+        // B físico en Options: no hace nada (solo cierra Start).
+        session.input.push((Button::B, true));
+        session.handle_input(now);
+        session.input.push((Button::B, false));
+        session.handle_input(now);
+        assert!(
+            session.state.stats_panel.is_some(),
+            "B no cierra en Options"
+        );
+        assert_eq!(session.state.route, Route::AllGames);
+        // Pulsación simple de Start: cierra el panel al instante.
+        session.input.push((Button::Start, true));
+        session.handle_input(now);
+        session.input.push((Button::Start, false));
+        session.handle_input(now);
+        assert!(session.state.stats_panel.is_none(), "Start simple cierra");
+        assert_eq!(session.state.route, Route::AllGames);
+    }
+
+    #[test]
+    fn save_before_power_persists_best_known_utc_for_rtc() {
+        let (_dir, mut session) = session();
+        // Fecha conocida y posterior a cualquier last_known previo.
+        session.state.status.year = 2026;
+        session.state.status.month = 12;
+        session.state.status.day = 10;
+        session.state.status.hour = 3;
+        session.state.status.minute = 37;
+        session.state.status.tz_offset = -300;
+        session.settings.last_known_utc = Some(1_700_000_000);
+        session.save_before_power();
+        let saved = UserSettings::load(&session.paths.userdata).unwrap();
+        let expected = utc_minutes(2026, 12, 10, 3, 37, -300) * 60;
+        assert_eq!(saved.last_known_utc, Some(expected));
     }
 
     #[test]
@@ -4462,10 +4759,17 @@ mod tests {
         session.dispatch_press(Button::Y, Instant::now());
         assert_eq!(session.state.favorite_games.len(), 1);
         assert_eq!(session.state.route, Route::Favorites);
-        // Capa 2: `Select + X` es el único punto que quita favoritos.
+        // Capa 2: `Select + X` es inerte en Favorites (quitar solo
+        // desde el panel de la tarjeta con confirmación Yes/No).
         session.select_held = true;
         session.dispatch_press(Button::X, Instant::now());
+        assert_eq!(session.state.favorite_games.len(), 1);
+        assert_eq!(session.state.route, Route::Favorites);
 
+        // Al quitar el último favorito (vía panel), la ruta se oculta.
+        let item = session.state.favorite_games[0].clone();
+        session.state.toggle_favorite(item);
+        session.state.normalize_carousel_route();
         assert!(session.state.favorite_games.is_empty());
         assert_eq!(session.state.route, Route::AllGames);
         assert!(!session.state.carousel_routes().contains(&Route::Favorites));
@@ -4485,7 +4789,7 @@ mod tests {
         assert_eq!(session.state.route, Route::Favorites);
 
         // `Y` pelado tampoco quita dentro de Favorites (capa 1 libre);
-        // quitar exige `Select + X`.
+        // ni `Select + X` quita ya en Favorites.
         let outcome = session.dispatch_press(Button::Y, now);
         assert!(matches!(outcome, Outcome::None));
         assert_eq!(session.state.favorite_games.len(), 1);

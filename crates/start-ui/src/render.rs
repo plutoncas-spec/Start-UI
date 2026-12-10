@@ -243,12 +243,30 @@ fn footer_hints<'a>(
     buf: &'a mut [Hint; 5],
 ) -> &'a [Hint] {
     let back = "BACK";
-    let fav_texts = crate::i18n::favorite_action_texts(crate::i18n::UiLang::current());
     let mut n = 0usize;
     let mut push = |k: &'static str, a: &'static str| {
         buf[n] = Hint { key: k, action: a };
         n += 1;
     };
+
+    // Panel contextual de estadísticas abierto: medallones por fase.
+    if let Some(panel) = state.stats_panel.as_ref() {
+        match panel.phase {
+            start_core::StatsPhase::Options => {
+                push("START", "CLOSE");
+                push("A", "SELECT");
+            }
+            start_core::StatsPhase::ConfirmFavorite | start_core::StatsPhase::ConfirmReset => {
+                push("B", back);
+                push("A", "CONFIRM");
+            }
+            start_core::StatsPhase::CoreList => {
+                push("B", back);
+                push("A", "SELECT");
+            }
+        }
+        return &buf[..n];
+    }
 
     match state.route {
         Route::Menu => {
@@ -357,10 +375,9 @@ fn footer_hints<'a>(
             if state.favorite_games.is_empty() {
                 push("B", back);
             } else if select_held {
-                // `Select + X` quita el favorito: misma segunda capa y
-                // mismo medallón `X` que al agregar fuera de Favorites.
+                // Capa 2 sin `X FAV`: en Favorites solo se quita desde
+                // el panel de la tarjeta (Start) con confirmación.
                 push("Y", pin_hint(state));
-                push("X", fav_texts.quit_upper);
             } else {
                 let has_resume = selected_favorite_has_resume(state);
                 push("M", "MENU");
@@ -3963,12 +3980,13 @@ fn empty_state_gamepad_icon() -> &'static start_gfx::RgbaIcon {
 }
 
 /// Envuelve `msg` por palabras a `max_w` px en `style` (sin recortar con
-/// `...`: la instrucción del estado vacío debe leerse completa).
-fn wrap_empty_instruction(text: &TextRenderer, msg: &str, max_w: i32) -> Vec<String> {
+/// `...`: el texto debe leerse completo, en tantas líneas como haga
+/// falta; las palabras más largas que la línea se trocean por caracteres).
+fn wrap_text_lines(text: &TextRenderer, style: TextStyle, msg: &str, max_w: i32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     for word in msg.split_whitespace() {
-        if text.measure(TextStyle::Body, word) > max_w {
+        if text.measure(style, word) > max_w {
             // Palabra más larga que la línea: trocearla por caracteres.
             if !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
@@ -3977,7 +3995,7 @@ fn wrap_empty_instruction(text: &TextRenderer, msg: &str, max_w: i32) -> Vec<Str
             for ch in word.chars() {
                 let mut candidate = piece.clone();
                 candidate.push(ch);
-                if text.measure(TextStyle::Body, &candidate) > max_w && !piece.is_empty() {
+                if text.measure(style, &candidate) > max_w && !piece.is_empty() {
                     lines.push(std::mem::take(&mut piece));
                 }
                 piece.push(ch);
@@ -3990,7 +4008,7 @@ fn wrap_empty_instruction(text: &TextRenderer, msg: &str, max_w: i32) -> Vec<Str
         } else {
             format!("{current} {word}")
         };
-        if text.measure(TextStyle::Body, &candidate) <= max_w {
+        if text.measure(style, &candidate) <= max_w {
             current = candidate;
         } else {
             lines.push(std::mem::take(&mut current));
@@ -4017,7 +4035,7 @@ fn draw_empty_games_card(fb: &mut Framebuffer, text: &TextRenderer, layout: &Lay
     let icon = empty_state_gamepad_icon();
     let card_w = 480.min((layout.width - 2 * theme::PAD).max(1));
     let inner_w = (card_w - 48).max(1);
-    let lines = wrap_empty_instruction(text, texts.instruction, inner_w);
+    let lines = wrap_text_lines(text, TextStyle::Body, texts.instruction, inner_w);
     let icon_h = icon.height as i32;
     let line_h = 20;
     let card_h = 18
@@ -5001,8 +5019,9 @@ fn draw_game_position_counter(
     card: Rect,
     selected: usize,
     total: usize,
+    dimmed: bool,
 ) {
-    draw_game_counter_card(fb, text, card, selected, total);
+    draw_game_counter_card(fb, text, card, selected, total, dimmed);
 }
 
 /// Tarjeta contador (`372×64` en 720×480, mismo ancho simétrico que
@@ -5058,6 +5077,7 @@ fn draw_game_counter_card(
     card: Rect,
     selected: usize,
     total: usize,
+    dimmed: bool,
 ) {
     if total == 0 {
         return;
@@ -5067,11 +5087,18 @@ fn draw_game_counter_card(
     let panel_w = card.w;
     // Mismo x/w que TARJETA; separación vertical `GAME_CARDS_GAP_PX`.
     let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
+    // Panel de estadísticas abierto: tarjeta gris atenuada y sin
+    // flechas (el cambio de juego está bloqueado).
+    let tint = if dimmed {
+        [80, 80, 80, 190]
+    } else {
+        FROSTED_TINT_RGBA
+    };
     draw_blurred_card_bg_with_ring(
         fb,
         Rect::new(panel_x, panel_y, panel_w, panel_h),
         FROSTED_BLUR_RADIUS_REDUCED,
-        FROSTED_TINT_RGBA,
+        tint,
         GAME_CARD_RING_WIDTH_PX,
         GAME_CARD_RING_MAX_ALPHA,
     );
@@ -5098,8 +5125,15 @@ fn draw_game_counter_card(
         text_x,
         text_y,
         label.as_str(),
-        theme::BADGE_LABEL,
+        if dimmed {
+            theme::MUTED
+        } else {
+            theme::BADGE_LABEL
+        },
     );
+    if dimmed {
+        return;
+    }
 
     let arrow_color_up = if selected > 0 {
         theme::BADGE_LABEL
@@ -5358,6 +5392,7 @@ fn draw_game_meta_row(
     row_h: i32,
     max_w: i32,
     label: &str,
+    color: Color,
     now: Instant,
     marquee_started: Option<Instant>,
 ) {
@@ -5371,7 +5406,7 @@ fn draw_game_meta_row(
     // centro vertical del icono (`centered_text_y` sobre su caja de 24 px).
     let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
     draw_icon_drop_shadow(fb, row_x, icon_y, icon, 0);
-    draw_rgba_icon(fb, row_x, icon_y, icon, theme::SELECTED);
+    draw_rgba_icon(fb, row_x, icon_y, icon, color);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
     let icon_rect = Rect::new(
         row_x,
@@ -5387,7 +5422,7 @@ fn draw_game_meta_row(
         text_y,
         text_max_w,
         label,
-        theme::SELECTED,
+        color,
         now,
         marquee_started,
     );
@@ -5448,6 +5483,7 @@ fn draw_game_metadata_card(
     in_favorites: bool,
     now: Instant,
     marquee_started: Option<Instant>,
+    panel: Option<&start_core::StatsPanel>,
 ) {
     draw_blurred_card_bg_with_ring(
         fb,
@@ -5457,6 +5493,23 @@ fn draw_game_metadata_card(
         GAME_CARD_RING_WIDTH_PX,
         GAME_CARD_RING_MAX_ALPHA,
     );
+
+    // Panel contextual (long-press de Start): sustituye el contenido
+    // de la tarjeta manteniendo fondo/anillo exactos.
+    if let Some(panel) = panel {
+        draw_stats_panel_card(
+            fb,
+            text,
+            rect,
+            favorite,
+            play_seconds,
+            core_label,
+            panel,
+            now,
+            marquee_started,
+        );
+        return;
+    }
 
     // Bloque 4 filas centrado horiz/vertical; justificación izquierda (`x` fijo, sin centrado por fila).
     let row_h = GAME_META_ROW_H_PX;
@@ -5485,6 +5538,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         fav_label,
+        theme::SELECTED,
         now,
         marquee_started,
     );
@@ -5519,6 +5573,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         platform_label,
+        theme::SELECTED,
         now,
         marquee_started,
     );
@@ -5534,6 +5589,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         &played,
+        theme::SELECTED,
         now,
         marquee_started,
     );
@@ -5548,9 +5604,209 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         core_label,
+        theme::SELECTED,
         now,
         marquee_started,
     );
+}
+
+/// Contenido del panel contextual cuando está abierto: mismas filas y
+/// geometría que la tarjeta de metadatos, con cursor de flecha sobre la
+/// fila activa (blanco) y el resto en gris.
+#[allow(clippy::too_many_arguments)]
+fn draw_stats_panel_card(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    rect: Rect,
+    favorite: bool,
+    play_seconds: u64,
+    core_label: &str,
+    panel: &start_core::StatsPanel,
+    now: Instant,
+    marquee_started: Option<Instant>,
+) {
+    let fav_texts = crate::i18n::favorite_action_texts(crate::i18n::UiLang::current());
+    let row_h = GAME_META_ROW_H_PX;
+    let gap = GAME_META_ROW_GAP;
+    let arrow = arrow_right_rgba();
+    let arrow_w = arrow.width as i32;
+    let x0 = rect.x + GAME_META_LIST_LEFT_PAD;
+    let content_x = x0 + arrow_w + GAME_META_ICON_GAP;
+    let max_w = (rect.w - GAME_META_LIST_LEFT_PAD - GAME_META_CARD_PAD_X).max(0);
+    let draw_arrow = |fb: &mut Framebuffer, y: i32| {
+        let ay = y + (row_h - arrow.height as i32) / 2;
+        draw_icon_drop_shadow(fb, x0, ay, arrow, 0);
+        draw_rgba_icon(fb, x0, ay, arrow, theme::SELECTED);
+    };
+
+    match panel.phase {
+        start_core::StatsPhase::ConfirmFavorite | start_core::StatsPhase::ConfirmReset => {
+            let msg = if panel.phase == start_core::StatsPhase::ConfirmFavorite {
+                if favorite {
+                    fav_texts.confirm_remove
+                } else {
+                    fav_texts.confirm_add
+                }
+            } else {
+                fav_texts.confirm_reset
+            };
+            // Multilínea con word-wrap dentro del ancho interior de la
+            // tarjeta (14 px de padding por lado), bloque centrado
+            // vertical y horizontalmente, sin truncar con `...`.
+            let pad = 14;
+            let max_w = (rect.w - 2 * pad).max(1);
+            let lines = wrap_text_lines(text, GAME_META_LABEL_STYLE, msg, max_w);
+            let line_h = text.line_height(GAME_META_LABEL_STYLE);
+            let gap = 6;
+            let msg_h =
+                (lines.len() as i32 * line_h) + (lines.len().saturating_sub(1) as i32) * gap;
+            // Zona superior: el bloque del mensaje, centrado vertical
+            // y horizontalmente dentro de la mitad superior de la
+            // tarjeta (con padding superior cómodo).
+            let upper_h = rect.h / 2;
+            let mut ly = rect.y + ((upper_h - msg_h) / 2).max(8).min(upper_h);
+            for line in &lines {
+                let tw = text.measure(GAME_META_LABEL_STYLE, line);
+                text.draw_plain(
+                    fb,
+                    GAME_META_LABEL_STYLE,
+                    rect.x + (rect.w - tw) / 2,
+                    ly,
+                    line,
+                    theme::SELECTED,
+                );
+                ly += line_h + gap;
+            }
+            // Zona inferior: Yes/No en dos columnas simétricas
+            // (centros a 1/4 y 3/4 del ancho), fila anclada abajo con
+            // margen limpio; flecha a la izquierda de la elegida.
+            let sel_y = rect.bottom() - 16 - row_h;
+            let tw_yes = text.measure(GAME_META_LABEL_STYLE, fav_texts.yes);
+            let tw_no = text.measure(GAME_META_LABEL_STYLE, fav_texts.no);
+            for (center_x, label, tw, chosen) in [
+                (
+                    rect.x + rect.w / 4,
+                    fav_texts.yes,
+                    tw_yes,
+                    panel.confirm_yes,
+                ),
+                (
+                    rect.x + (rect.w * 3) / 4,
+                    fav_texts.no,
+                    tw_no,
+                    !panel.confirm_yes,
+                ),
+            ] {
+                let tx = center_x - tw / 2;
+                if chosen {
+                    let arrow_y = sel_y + (row_h - arrow.height as i32) / 2;
+                    let arrow_x = tx - arrow_w - GAME_META_ICON_GAP;
+                    draw_icon_drop_shadow(fb, arrow_x, arrow_y, arrow, 0);
+                    draw_rgba_icon(fb, arrow_x, arrow_y, arrow, theme::SELECTED);
+                }
+                let ty = centered_text_y(
+                    text,
+                    GAME_META_LABEL_STYLE,
+                    label,
+                    Rect::new(tx, sel_y, tw, row_h),
+                );
+                text.draw_plain(
+                    fb,
+                    GAME_META_LABEL_STYLE,
+                    tx,
+                    ty,
+                    label,
+                    if chosen {
+                        theme::SELECTED
+                    } else {
+                        theme::MUTED
+                    },
+                );
+            }
+        }
+        start_core::StatsPhase::Options => {
+            let mut rows: Vec<(&start_gfx::RgbaIcon, &str)> = vec![
+                (
+                    if favorite {
+                        favorite_rgba()
+                    } else {
+                        unfavorite_rgba()
+                    },
+                    if favorite {
+                        fav_texts.unfavorite
+                    } else {
+                        fav_texts.favorite
+                    },
+                ),
+                (clock_meta_rgba(), fav_texts.reset),
+            ];
+            if panel.cores.len() > 1 {
+                rows.push((core_rgba(), core_label));
+            }
+            let total_h = (rows.len() as i32) * row_h + (rows.len().saturating_sub(1) as i32) * gap;
+            let mut y = rect.y + (rect.h - total_h).max(0) / 2;
+            for (i, (icon, label)) in rows.iter().enumerate() {
+                let selected = i == panel.selected;
+                // Reset con el tiempo ya a 0: fila deshabilitada (gris
+                // oscuro) aunque el cursor pase por ella.
+                let row_color = if i == 1 && play_seconds == 0 {
+                    theme::DIM
+                } else if selected {
+                    theme::SELECTED
+                } else {
+                    theme::MUTED
+                };
+                if selected {
+                    draw_arrow(fb, y);
+                }
+                draw_game_meta_row(
+                    fb,
+                    text,
+                    icon,
+                    content_x,
+                    y,
+                    row_h,
+                    max_w - arrow_w - GAME_META_ICON_GAP,
+                    label,
+                    row_color,
+                    now,
+                    marquee_started,
+                );
+                y += row_h + gap;
+            }
+        }
+        start_core::StatsPhase::CoreList => {
+            let total_h = (panel.cores.len() as i32) * row_h
+                + (panel.cores.len().saturating_sub(1) as i32) * gap;
+            let mut y = rect.y + (rect.h - total_h).max(0) / 2;
+            for (i, core) in panel.cores.iter().enumerate() {
+                let selected = i == panel.core_sel;
+                if selected {
+                    draw_arrow(fb, y);
+                }
+                let label = start_core::clean_core_name(core);
+                let ty = centered_text_y(
+                    text,
+                    GAME_META_LABEL_STYLE,
+                    &label,
+                    Rect::new(content_x, y, max_w, row_h),
+                );
+                text.draw_plain(
+                    fb,
+                    GAME_META_LABEL_STYLE,
+                    content_x,
+                    ty,
+                    &label,
+                    if selected {
+                        theme::SELECTED
+                    } else {
+                        theme::MUTED
+                    },
+                );
+                y += row_h + gap;
+            }
+        }
+    }
 }
 
 fn uppercase_ascii<'a>(src: &str, buf: &'a mut [u8; 64]) -> &'a str {
@@ -5713,8 +5969,16 @@ fn draw_favorites_screen(
             true,
             now,
             state.marquee_started,
+            state.stats_panel.as_ref(),
         );
-        draw_game_position_counter(fb, text, card, state.favorite_sel, favorites.len());
+        draw_game_position_counter(
+            fb,
+            text,
+            card,
+            state.favorite_sel,
+            favorites.len(),
+            state.stats_panel.is_some(),
+        );
     }
 }
 
@@ -5770,8 +6034,16 @@ fn draw_recent_screen(
             false,
             now,
             state.marquee_started,
+            state.stats_panel.as_ref(),
         );
-        draw_game_position_counter(fb, text, card, state.recent_sel, recents.len());
+        draw_game_position_counter(
+            fb,
+            text,
+            card,
+            state.recent_sel,
+            recents.len(),
+            state.stats_panel.is_some(),
+        );
     }
 }
 /// Pantalla Date & Time (Route::Clock): filas del `ClockPicker` de core con
@@ -7137,8 +7409,16 @@ fn draw_games_screen(
             false,
             now,
             state.marquee_started,
+            state.stats_panel.as_ref(),
         );
-        draw_game_position_counter(fb, text, card, state.game_sel, games.len());
+        draw_game_position_counter(
+            fb,
+            text,
+            card,
+            state.game_sel,
+            games.len(),
+            state.stats_panel.is_some(),
+        );
     }
 }
 
@@ -7185,8 +7465,16 @@ fn draw_all_games_screen(
             false,
             now,
             state.marquee_started,
+            state.stats_panel.as_ref(),
         );
-        draw_game_position_counter(fb, text, card, state.allgame_sel, total);
+        draw_game_position_counter(
+            fb,
+            text,
+            card,
+            state.allgame_sel,
+            total,
+            state.stats_panel.is_some(),
+        );
     }
 }
 
@@ -7851,6 +8139,7 @@ mod tests {
                 false,
                 in_favorites,
                 Instant::now(),
+                None,
                 None,
             );
             fb
@@ -8754,7 +9043,7 @@ mod tests {
         fb.clear(Color::BLACK);
         // selected=0 de 3: arriba deshabilitada (llevá contorno), abajo
         // habilitada/seleccionada (limpia en blanco puro, sin contorno).
-        draw_game_counter_card(&mut fb, &text, card, 0, 3);
+        draw_game_counter_card(&mut fb, &text, card, 0, 3, false);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
         let outline = Color::rgb(0x5A, 0x62, 0x70).0;
         let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
@@ -8817,7 +9106,7 @@ mod tests {
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(background);
         let card = Rect::new(14, 100, 372, 216);
-        draw_game_position_counter(&mut fb, &text, card, 0, 2);
+        draw_game_position_counter(&mut fb, &text, card, 0, 2, false);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
         let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
         let center_x = card.x + card.w / 2;
@@ -8986,6 +9275,7 @@ mod tests {
             false,
             Instant::now(),
             None,
+            None,
         );
 
         let interior_right = rect.x + rect.w - GAME_META_CARD_PAD_X;
@@ -9019,7 +9309,7 @@ mod tests {
             let mut fb = Framebuffer::new(720, 480);
             fb.clear(Color::BLACK);
             draw_game_metadata_card(
-                &mut fb, &text, rect, false, platform, 3661, "Auto", false, false, now, None,
+                &mut fb, &text, rect, false, platform, 3661, "Auto", false, false, now, None, None,
             );
             fb
         };
@@ -9090,6 +9380,7 @@ mod tests {
             fb.clear(Color::BLACK);
             draw_game_metadata_card(
                 &mut fb, &text, rect, false, platform, 60, "Auto", has_saves, false, now, None,
+                None,
             );
             fb
         };
@@ -10677,33 +10968,21 @@ mod tests {
                 },
             ]
         );
-        // Capa 2: `Select + X` quita, con el medallón `X` en mayúsculas.
+        // Capa 2 en Favorites: sin `X FAV` (quitar solo desde el panel).
         assert_eq!(
             footer_hints(&state, &catalog, true, &mut buf),
-            &[
-                Hint {
-                    key: "Y",
-                    action: "PIN"
-                },
-                Hint {
-                    key: "X",
-                    action: "QUIT"
-                },
-            ]
+            &[Hint {
+                key: "Y",
+                action: "PIN"
+            },]
         );
         state.pinned_route = Some(Route::Favorites);
         assert_eq!(
             footer_hints(&state, &catalog, true, &mut buf),
-            &[
-                Hint {
-                    key: "Y",
-                    action: "UNPIN"
-                },
-                Hint {
-                    key: "X",
-                    action: "QUIT"
-                },
-            ]
+            &[Hint {
+                key: "Y",
+                action: "UNPIN"
+            },]
         );
 
         state.route = Route::RecentGames;
@@ -11074,6 +11353,351 @@ mod tests {
             "RecentGames empty keeps B BACK"
         );
         assert!(!hints.iter().any(|h| h.key == "A"));
+    }
+
+    #[test]
+    fn stats_panel_footer_hints_follow_phase() {
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Games;
+        let keys = |state: &AppState, buf: &mut [Hint; 5]| {
+            footer_hints(state, &Catalog::default(), false, buf)
+                .iter()
+                .map(|h| (h.key, h.action))
+                .collect::<Vec<_>>()
+        };
+        state.stats_panel = Some(start_core::StatsPanel {
+            selected: 0,
+            phase: start_core::StatsPhase::Options,
+            cores: vec!["mgba_libretro.so".into()],
+            core_sel: 0,
+            confirm_yes: false,
+        });
+        assert_eq!(
+            keys(&state, &mut buf),
+            [("START", "CLOSE"), ("A", "SELECT")],
+            "Options: START cierra, A selecciona"
+        );
+        state.stats_panel.as_mut().unwrap().phase = start_core::StatsPhase::ConfirmReset;
+        assert_eq!(
+            keys(&state, &mut buf),
+            [("B", "BACK"), ("A", "CONFIRM")],
+            "Confirmación: B cancela, A confirma"
+        );
+        state.stats_panel.as_mut().unwrap().phase = start_core::StatsPhase::CoreList;
+        assert_eq!(
+            keys(&state, &mut buf),
+            [("B", "BACK"), ("A", "SELECT")],
+            "CoreList: B cancela, A elige"
+        );
+    }
+
+    #[test]
+    fn stats_panel_card_cursor_white_active_gray_inactive() {
+        let text = TextRenderer::embedded().unwrap();
+        let rect = Rect::new(10, 10, 372, 180);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        let panel = start_core::StatsPanel {
+            selected: 1,
+            phase: start_core::StatsPhase::Options,
+            cores: vec!["mgba_libretro.so".into()],
+            core_sel: 0,
+            confirm_yes: false,
+        };
+        draw_game_metadata_card(
+            &mut fb,
+            &text,
+            rect,
+            false,
+            "GBA",
+            60,
+            "mgba",
+            false,
+            false,
+            Instant::now(),
+            None,
+            Some(&panel),
+        );
+        // Dos filas (sin Core con un solo core): bloque centrado.
+        let total_h = 2 * GAME_META_ROW_H_PX + GAME_META_ROW_GAP;
+        let y0 = rect.y + (rect.h - total_h).max(0) / 2;
+        let arrow_x0 = rect.x + GAME_META_LIST_LEFT_PAD;
+        let arrow_w = arrow_right_rgba().width as i32;
+        let count_color = |x0: i32, x1: i32, y0: i32, y1: i32, color: u32| {
+            (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|&(x, y)| fb.pixels()[(y * 720 + x) as usize] == color)
+                .count()
+        };
+        // Fila activa (Reset, índice 1): flecha blanca a su izquierda.
+        assert!(
+            count_color(
+                arrow_x0,
+                arrow_x0 + arrow_w,
+                y0 + GAME_META_ROW_H_PX + GAME_META_ROW_GAP,
+                y0 + 2 * GAME_META_ROW_H_PX + GAME_META_ROW_GAP,
+                theme::SELECTED.0,
+            ) > 0,
+            "cursor blanco en la fila activa"
+        );
+        // Fila inactiva (favorito): sin flecha blanca y con gris MUTED.
+        assert_eq!(
+            count_color(
+                arrow_x0,
+                arrow_x0 + arrow_w,
+                y0,
+                y0 + GAME_META_ROW_H_PX,
+                theme::SELECTED.0,
+            ),
+            0,
+            "sin cursor en la fila inactiva"
+        );
+        assert!(
+            count_color(
+                rect.x,
+                rect.right(),
+                y0,
+                y0 + GAME_META_ROW_H_PX,
+                theme::MUTED.0,
+            ) > 0,
+            "texto inactivo en gris"
+        );
+    }
+
+    #[test]
+    fn wrap_text_lines_wraps_without_truncation() {
+        let text = TextRenderer::embedded().unwrap();
+        // Mensaje de confirmación típico en el ancho interior (372-28).
+        let msg = "Remove from favorites?";
+        let max_w = 372 - 28;
+        let lines = wrap_text_lines(&text, GAME_META_LABEL_STYLE, msg, max_w);
+        assert!(lines.len() >= 2, "debe ocupar varias líneas: {lines:?}");
+        for line in &lines {
+            assert!(
+                text.measure(GAME_META_LABEL_STYLE, line) <= max_w,
+                "línea fuera del ancho interior: {line:?}"
+            );
+            assert!(!line.contains("..."), "sin truncar: {line:?}");
+        }
+        assert_eq!(lines.join(" "), msg, "sin perder palabras");
+        // Palabra más larga que la línea: corte duro, sin `...`.
+        let long = "A".repeat(40);
+        let lines = wrap_text_lines(&text, GAME_META_LABEL_STYLE, &long, 120);
+        assert!(lines.len() > 1);
+        for line in &lines {
+            assert!(text.measure(GAME_META_LABEL_STYLE, line) <= 120);
+            assert!(!line.contains("..."));
+        }
+        assert_eq!(lines.concat(), long);
+    }
+
+    #[test]
+    fn confirmation_message_wraps_inside_card_without_truncation() {
+        let text = TextRenderer::embedded().unwrap();
+        let rect = Rect::new(10, 10, 372, 180);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        let panel = start_core::StatsPanel {
+            selected: 0,
+            phase: start_core::StatsPhase::ConfirmFavorite,
+            cores: vec!["mgba_libretro.so".into()],
+            core_sel: 0,
+            confirm_yes: false,
+        };
+        draw_game_metadata_card(
+            &mut fb,
+            &text,
+            rect,
+            false,
+            "GBA",
+            60,
+            "mgba",
+            false,
+            false,
+            Instant::now(),
+            None,
+            Some(&panel),
+        );
+        let mid_y = rect.y + rect.h / 2;
+        let mut white_top = 0usize;
+        let mut white_bottom = 0usize;
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
+                if fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0 {
+                    if y < mid_y {
+                        white_top += 1;
+                    } else {
+                        white_bottom += 1;
+                    }
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert!(white_top > 0 && white_bottom > 0, "mensaje en varias filas");
+        assert!(
+            min_x >= rect.x + 10 && max_x < rect.right() - 10,
+            "tinta dentro del padding interior: [{min_x}, {max_x}] en [{}..{}]",
+            rect.x,
+            rect.right()
+        );
+    }
+
+    #[test]
+    fn confirmation_selector_moves_cursor_between_yes_and_no() {
+        let text = TextRenderer::embedded().unwrap();
+        let rect = Rect::new(10, 10, 372, 180);
+        let draw = |confirm_yes: bool| {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            let panel = start_core::StatsPanel {
+                selected: 0,
+                phase: start_core::StatsPhase::ConfirmFavorite,
+                cores: vec!["mgba_libretro.so".into()],
+                core_sel: 0,
+                confirm_yes,
+            };
+            draw_game_metadata_card(
+                &mut fb,
+                &text,
+                rect,
+                true,
+                "GBA",
+                60,
+                "mgba",
+                false,
+                true,
+                Instant::now(),
+                None,
+                Some(&panel),
+            );
+            fb
+        };
+        // Banda del selector: fila inferior anclada (margen inferior 16).
+        let sel_y = rect.bottom() - 16 - GAME_META_ROW_H_PX;
+        let mid_x = rect.x + rect.w / 2;
+        let analyze = |fb: &Framebuffer| {
+            let mut msg_bottom = i32::MIN;
+            let mut sel_sum_x = 0i64;
+            let mut sel_white = 0i64;
+            let mut sel_gray = 0i64;
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    let px = fb.pixels()[(y * 720 + x) as usize];
+                    if px == theme::SELECTED.0 && y < sel_y {
+                        msg_bottom = msg_bottom.max(y);
+                    }
+                    if y >= sel_y {
+                        if px == theme::SELECTED.0 {
+                            sel_sum_x += i64::from(x);
+                            sel_white += 1;
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                        } else if px == theme::MUTED.0 {
+                            sel_gray += 1;
+                        }
+                    }
+                }
+            }
+            (msg_bottom, sel_sum_x, sel_white, sel_gray, min_x, max_x)
+        };
+        let fb_no = draw(false);
+        let (msg_bottom, sum_no, white_no, gray_no, min_no, max_no) = analyze(&fb_no);
+        let fb_yes = draw(true);
+        let (_, sum_yes, white_yes, gray_yes, min_yes, max_yes) = analyze(&fb_yes);
+        // Zona superior: mensaje por encima del selector, con separación.
+        assert!(msg_bottom > rect.y, "mensaje presente en la zona superior");
+        assert!(
+            msg_bottom < sel_y,
+            "mensaje y selector separados: mensaje hasta {msg_bottom}, selector en {sel_y}"
+        );
+        // Columnas simétricas: Yes a la izquierda, No a la derecha.
+        assert!(white_no > 0 && white_yes > 0, "opción elegida en blanco");
+        assert!(
+            sum_no / white_no > i64::from(mid_x),
+            "con No por defecto el blanco queda a la derecha"
+        );
+        assert!(
+            sum_yes / white_yes < i64::from(mid_x),
+            "con Yes el blanco queda a la izquierda"
+        );
+        assert!(gray_no > 0 && gray_yes > 0, "la otra opción en gris");
+        // Todo dentro de la tarjeta con margen.
+        assert!(min_no >= rect.x + 4 && max_no < rect.right() - 4);
+        assert!(min_yes >= rect.x + 4 && max_yes < rect.right() - 4);
+    }
+
+    #[test]
+    fn reset_row_is_dimmed_when_play_seconds_zero() {
+        let text = TextRenderer::embedded().unwrap();
+        let rect = Rect::new(10, 10, 372, 180);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        let panel = start_core::StatsPanel {
+            selected: 1,
+            phase: start_core::StatsPhase::Options,
+            cores: vec!["mgba_libretro.so".into()],
+            core_sel: 0,
+            confirm_yes: false,
+        };
+        draw_game_metadata_card(
+            &mut fb,
+            &text,
+            rect,
+            false,
+            "GBA",
+            0,
+            "mgba",
+            false,
+            false,
+            Instant::now(),
+            None,
+            Some(&panel),
+        );
+        // Fila Reset (índice 1) con 2 filas: banda inferior del bloque.
+        let total_h = 2 * GAME_META_ROW_H_PX + GAME_META_ROW_GAP;
+        let y0 = rect.y + (rect.h - total_h).max(0) / 2;
+        let row_y = y0 + GAME_META_ROW_H_PX + GAME_META_ROW_GAP;
+        let arrow_w = arrow_right_rgba().width as i32;
+        let content_x = rect.x + GAME_META_LIST_LEFT_PAD + arrow_w + GAME_META_ICON_GAP;
+        let count_in_row = |color: u32| {
+            (row_y..row_y + GAME_META_ROW_H_PX)
+                .flat_map(|y| (content_x..rect.right()).map(move |x| (x, y)))
+                .filter(|&(x, y)| fb.pixels()[(y * 720 + x) as usize] == color)
+                .count()
+        };
+        assert!(count_in_row(theme::DIM.0) > 0, "Reset a 0 en gris oscuro");
+        assert_eq!(
+            count_in_row(theme::SELECTED.0),
+            0,
+            "sin blanco en Reset a 0"
+        );
+    }
+
+    #[test]
+    fn dimmed_counter_hides_white_arrows_and_numbers() {
+        let text = TextRenderer::embedded().unwrap();
+        let card = Rect::new(10, 100, 372, 180);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_game_counter_card(&mut fb, &text, card, 0, 3, true);
+        let panel_y = card.bottom() + GAME_CARDS_GAP_PX;
+        let whites = (panel_y..panel_y + GAME_POSITION_COUNTER_HEIGHT)
+            .flat_map(|y| (card.x..card.right()).map(move |x| (x, y)))
+            .filter(|&(x, y)| fb.pixels()[(y * 720 + x) as usize] == theme::SELECTED.0)
+            .count();
+        assert_eq!(
+            whites, 0,
+            "atenuado: sin blanco (flechas ocultas, texto gris)"
+        );
     }
 
     #[test]

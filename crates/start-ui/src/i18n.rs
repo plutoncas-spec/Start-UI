@@ -89,6 +89,22 @@ pub struct FavoriteActionTexts {
     /// Versión en MAYÚSCULAS de `quit` para las etiquetas de medallón
     /// (`QUIT` / `QUITAR`), igual que el resto de acciones del footer.
     pub quit_upper: &'static str,
+    /// Acción del panel contextual cuando el juego ya es favorito.
+    pub unfavorite: &'static str,
+    /// Opción de reset de tiempo de juego del panel contextual.
+    pub reset: &'static str,
+    /// Opción de core del panel contextual.
+    pub core: &'static str,
+    /// Confirmación al añadir a favoritos desde el panel.
+    pub confirm_add: &'static str,
+    /// Confirmación al quitar de favoritos desde el panel.
+    pub confirm_remove: &'static str,
+    /// Confirmación al resetear el tiempo de juego.
+    pub confirm_reset: &'static str,
+    /// Selector horizontal de confirmación: aceptar.
+    pub yes: &'static str,
+    /// Selector horizontal de confirmación: cancelar.
+    pub no: &'static str,
 }
 
 /// Cadenas localizadas de la acción de favoritos.
@@ -99,12 +115,28 @@ pub const fn favorite_action_texts(lang: UiLang) -> FavoriteActionTexts {
             add: "Add",
             quit: "Quit",
             quit_upper: "QUIT",
+            unfavorite: "Unfavorite",
+            reset: "Reset",
+            core: "Core",
+            confirm_add: "Add to favorites?",
+            confirm_remove: "Remove from favorites?",
+            confirm_reset: "Reset play time?",
+            yes: "Yes",
+            no: "No",
         },
         UiLang::Es => FavoriteActionTexts {
             favorite: "Favorito",
             add: "Agregar",
             quit: "Quitar",
             quit_upper: "QUITAR",
+            unfavorite: "Quitar de favoritos",
+            reset: "Restablecer",
+            core: "Core",
+            confirm_add: "¿Añadir a favoritos?",
+            confirm_remove: "¿Quitar de favoritos?",
+            confirm_reset: "¿Restablecer el tiempo?",
+            yes: "Sí",
+            no: "No",
         },
     }
 }
@@ -137,6 +169,30 @@ mod tests {
         );
         assert_eq!(es.quit_upper, "QUITAR");
         assert_eq!(es.quit_upper, es.quit.to_ascii_uppercase());
+        assert_eq!(
+            (en.unfavorite, en.reset, en.core),
+            ("Unfavorite", "Reset", "Core")
+        );
+        assert_eq!((en.yes, en.no), ("Yes", "No"));
+        assert_eq!((es.yes, es.no), ("Sí", "No"));
+        assert_eq!(
+            (
+                es.unfavorite,
+                es.reset,
+                es.core,
+                es.confirm_add,
+                es.confirm_remove,
+                es.confirm_reset
+            ),
+            (
+                "Quitar de favoritos",
+                "Restablecer",
+                "Core",
+                "¿Añadir a favoritos?",
+                "¿Quitar de favoritos?",
+                "¿Restablecer el tiempo?"
+            )
+        );
     }
 
     #[test]

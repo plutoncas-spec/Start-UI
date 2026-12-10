@@ -26,8 +26,10 @@ for system in \
     "Sega Genesis (SG)"; do
     mkdir -p "$SD/Roms/$system"
 done
+# Vestigios legacy: carpetas cortas vacías de instalaciones anteriores.
+# rmdir solo retira directorios completamente vacíos (nunca con ROMs).
 for tag in GB GBC GBA NES SNES MD PS N64 ARCADE; do
-    mkdir -p "$SD/Roms/$tag"
+    rmdir "$SD/Roms/$tag" 2>/dev/null || true
 done
 
 export SYSTEM_PATH=$SYS

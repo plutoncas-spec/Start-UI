@@ -157,6 +157,15 @@ pub struct Gpu {
     osd_tex: GLuint,
     osd_tex_w: u32,
     osd_tex_h: u32,
+    /// Textura dedicada del bezel (slot separado del OSD: subida única
+    /// por selección, nunca por frame).
+    bezel_tex: GLuint,
+    bezel_tex_w: u32,
+    bezel_tex_h: u32,
+    /// Identidad de la imagen ya subida (`0` = ninguna).
+    bezel_id: u64,
+    /// Si hay bezel activo dibujado tras el juego y antes del OSD.
+    bezel_active: bool,
     prog: GLuint,
     a_pos: GLint,
     a_uv: GLint,
@@ -517,6 +526,24 @@ impl Gpu {
                 GL_UNSIGNED_BYTE,
                 zero_tex.as_ptr().cast(),
             );
+            let mut bezel_tex = 0u32;
+            gl_gen_textures(1, &mut bezel_tex);
+            gl_bind_texture(GL_TEXTURE_2D, bezel_tex);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl_tex_image_2d(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as GLint,
+                2,
+                2,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                zero_tex.as_ptr().cast(),
+            );
             let mut osd_tex = 0u32;
             gl_gen_textures(1, &mut osd_tex);
             gl_bind_texture(GL_TEXTURE_2D, osd_tex);
@@ -676,6 +703,11 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 osd_tex,
                 osd_tex_w: 0,
                 osd_tex_h: 0,
+                bezel_tex,
+                bezel_tex_w: 0,
+                bezel_tex_h: 0,
+                bezel_id: 0,
+                bezel_active: false,
                 prog,
                 a_pos,
                 a_uv,
@@ -1161,6 +1193,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                         if check_fb(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
                             bind_fb(GL_FRAMEBUFFER, 0);
                             (self.gl_use_program)(self.prog);
+                            self.draw_bezel_quad();
                             if let Some(ov) = overlay {
                                 self.draw_osd_quad(ov);
                             }
@@ -1304,6 +1337,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 );
                 (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
             }
+            self.draw_bezel_quad();
             if let Some(ov) = overlay {
                 self.draw_osd_quad(ov);
             }
@@ -1453,6 +1487,100 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
             (self.gl_disable)(GL_BLEND);
             // Restaurar el modo normal: el shader vuelve a emitir alpha 1.
+            (self.gl_uniform1f)(self.u_osd_alpha, 0.0);
+        }
+    }
+
+    /// Instala (o retira) el bezel a pantalla completa. La textura se
+    /// sube una sola vez por identidad (`id`): reaplicar la misma imagen
+    /// es gratis. `rgba` viene en B,G,R,A como el OSD.
+    pub fn set_bezel(&mut self, bezel: Option<(&[u8], u32, u32, u64)>) {
+        let Some((rgba, w, h, id)) = bezel else {
+            self.bezel_active = false;
+            self.bezel_id = 0;
+            return;
+        };
+        if id == 0 || w == 0 || h == 0 || rgba.len() < (w as usize * h as usize * 4) {
+            self.bezel_active = false;
+            self.bezel_id = 0;
+            return;
+        }
+        if self.bezel_active && self.bezel_id == id {
+            return;
+        }
+        unsafe {
+            (self.gl_bind_texture)(GL_TEXTURE_2D, self.bezel_tex);
+            (self.gl_tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as GLint,
+                w as GLsizei,
+                h as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                rgba.as_ptr().cast(),
+            );
+        }
+        self.bezel_tex_w = w;
+        self.bezel_tex_h = h;
+        self.bezel_id = id;
+        self.bezel_active = true;
+    }
+
+    /// Dibuja el bezel a pantalla completa sobre el frame actual, con
+    /// mezcla alpha, antes del OSD. Sin subida por frame: la textura ya
+    /// está en GPU desde `set_bezel`.
+    fn draw_bezel_quad(&mut self) {
+        if !self.bezel_active || self.bezel_tex_w == 0 || self.bezel_tex_h == 0 {
+            return;
+        }
+        let verts: [f32; 16] = [
+            -1., -1., 0., 1., //
+            1., -1., 1., 1., //
+            -1., 1., 0., 0., //
+            1., 1., 1., 0.,
+        ];
+        unsafe {
+            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
+            (self.gl_enable)(GL_BLEND);
+            (self.gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.gl_use_program)(self.prog);
+            (self.gl_uniform1f)(self.u_temp, 0.0);
+            (self.gl_uniform1f)(self.u_saturation, 0.0);
+            (self.gl_uniform1f)(self.u_contrast, 0.0);
+            (self.gl_uniform1f)(self.u_effect, 0.0);
+            (self.gl_uniform1f)(self.u_bright, 1.0);
+            (self.gl_uniform1f)(self.u_osd_alpha, 1.0);
+            (self.gl_active_texture)(GL_TEXTURE0);
+            (self.gl_bind_texture)(GL_TEXTURE_2D, self.bezel_tex);
+            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+            (self.gl_buffer_data)(
+                GL_ARRAY_BUFFER,
+                (verts.len() * 4) as isize,
+                verts.as_ptr().cast(),
+                GL_STATIC_DRAW,
+            );
+            (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
+            (self.gl_vertex_attrib_pointer)(
+                self.a_pos as GLuint,
+                2,
+                GL_FLOAT,
+                GL_FALSE,
+                16,
+                ptr::null(),
+            );
+            (self.gl_enable_vertex_attrib_array)(self.a_uv as GLuint);
+            (self.gl_vertex_attrib_pointer)(
+                self.a_uv as GLuint,
+                2,
+                GL_FLOAT,
+                GL_FALSE,
+                16,
+                UV_ATTRIB_OFFSET as *const c_void,
+            );
+            (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (self.gl_disable)(GL_BLEND);
             (self.gl_uniform1f)(self.u_osd_alpha, 0.0);
         }
     }
@@ -1676,6 +1804,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
         unsafe {
             (self.gl_delete_textures)(1, &self.tex);
             (self.gl_delete_textures)(1, &self.osd_tex);
+            (self.gl_delete_textures)(1, &self.bezel_tex);
             (self.gl_delete_buffers)(1, &self.vbo);
             (self.egl_make_current)(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             (self.egl_terminate)(self.display);

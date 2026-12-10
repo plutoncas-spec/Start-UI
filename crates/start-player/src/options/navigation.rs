@@ -73,16 +73,17 @@ pub const SAVE_CHANGES_ITEMS: [&str; 3] = ["Save for console", "Save for game", 
 /// Frontend curado por defecto (esenciales del jugador). `debug_hud` sigue
 /// serializado en `FrontendValues` (`#[serde(default)]`) aunque su fila esté
 /// oculta; `FRONTEND_LABELS` se mantiene para `set`/`raw`/`label`.
-pub const FRONTEND_ITEMS: [&str; 5] = [
+pub const FRONTEND_ITEMS: [&str; 6] = [
     "Screen Scaling",
     "Screen Effect",
+    "Overlay",
     "Max FF Speed",
     "CPU Speed",
     "Rewind",
 ];
 
 /// Etiquetas visibles, una por opción y valor, ya resueltas para el render.
-pub type FrontendLabels = [&'static [&'static str]; 7];
+pub type FrontendLabels = [&'static [&'static str]; 8];
 
 pub const FRONTEND_LABELS: FrontendLabels = [
     // Screen Scaling: Original = 1:1, Aspect = mantener proporción, Cropped =
@@ -95,6 +96,9 @@ pub const FRONTEND_LABELS: FrontendLabels = [
     &["Off", "On"],
     &["Auto", "Performance", "Power Save"],
     &["Off", "On"],
+    // Overlay (índice 7): solo None estático; los nombres de fichero
+    // reales los resuelve la sesión desde `<rom_dir>/Overlays/`.
+    &["None"],
 ];
 
 /// Fotografía de un nivel de la pila de navegación de `Options`: al
@@ -283,6 +287,17 @@ pub struct FrontendValues {
     pub cpu_speed: u8,
     /// Rewind real (anillo `serialize`/`unserialize`); `#[serde(default)]`.
     pub rewind: u8,
+    /// Bezel/superposición: 0 = `None` (defecto), `>=2` = índice en la
+    /// lista descubierta de `<rom_dir>/Overlays/`. El antiguo `1`
+    /// (`Auto`, eliminado) se migra a `None` al cargar (ver
+    /// `sanitize_overlay`).
+    #[serde(default = "default_overlay")]
+    pub overlay: u8,
+}
+
+/// Defecto de `overlay` para TOML antiguos sin el campo: `None`.
+fn default_overlay() -> u8 {
+    0
 }
 
 impl Default for FrontendValues {
@@ -295,6 +310,7 @@ impl Default for FrontendValues {
             debug_hud: 0,        // Off
             cpu_speed: 1,        // Performance en juego
             rewind: 0,           // Off
+            overlay: 0,          // None
         }
     }
 }
@@ -349,6 +365,14 @@ impl FrontendValues {
         }
     }
 
+    /// Migra el antiguo `overlay = 1` (`Auto`, eliminado) a `None` (0)
+    /// sin romper la carga; el siguiente guardado ya persiste el 0.
+    pub fn sanitize_overlay(&mut self) {
+        if self.overlay == 1 {
+            self.overlay = 0;
+        }
+    }
+
     pub fn label(&self, index: usize) -> &'static str {
         let values = [
             self.screen_scaling as usize,
@@ -358,6 +382,7 @@ impl FrontendValues {
             self.debug_hud as usize,
             self.cpu_speed as usize,
             self.rewind as usize,
+            self.overlay as usize,
         ];
         FRONTEND_LABELS
             .get(index)
@@ -386,11 +411,19 @@ impl FrontendValues {
             self.debug_hud,
             self.cpu_speed,
             self.rewind,
+            self.overlay,
         ];
         raw.get(index).copied().unwrap_or(0) as usize
     }
 
     pub fn set(&mut self, index: usize, value: usize) {
+        // Overlay (7) es dinámico: su lista real (None/Auto + ficheros
+        // de `<sdcard>/Overlays/`) la conoce la sesión; aquí solo se
+        // acota a u8 útil sin el clamp de las etiquetas estáticas.
+        if index == 7 {
+            self.overlay = value.min(254) as u8;
+            return;
+        }
         let clamped = value.min(FRONTEND_LABELS[index].len() - 1) as u8;
         match index {
             0 => self.screen_scaling = clamped,
@@ -400,11 +433,12 @@ impl FrontendValues {
             4 => self.debug_hud = clamped,
             5 => self.cpu_speed = clamped,
             6 => self.rewind = clamped,
+            7 => self.overlay = clamped,
             _ => {}
         }
     }
 
-    pub fn indices(&self) -> [usize; 7] {
+    pub fn indices(&self) -> [usize; 8] {
         [
             self.screen_scaling as usize,
             self.screen_sharpness as usize,
@@ -413,6 +447,7 @@ impl FrontendValues {
             self.debug_hud as usize,
             self.cpu_speed as usize,
             self.rewind as usize,
+            self.overlay as usize,
         ]
     }
 }
@@ -422,9 +457,10 @@ pub fn frontend_field_index(item: usize) -> usize {
     match item {
         0 => 0, // Screen Scaling
         1 => 2, // Screen Effect
-        2 => 3, // Max FF Speed
-        3 => 5, // CPU Speed
-        4 => 6, // Rewind
+        2 => 7, // Overlay
+        3 => 3, // Max FF Speed
+        4 => 5, // CPU Speed
+        5 => 6, // Rewind
         _ => 0,
     }
 }
@@ -515,6 +551,7 @@ mod tests {
             [
                 "Screen Scaling",
                 "Screen Effect",
+                "Overlay",
                 "Max FF Speed",
                 "CPU Speed",
                 "Rewind",
@@ -526,9 +563,10 @@ mod tests {
         // mapa a índices reales de `FrontendValues`.
         assert_eq!(frontend_field_index(0), 0);
         assert_eq!(frontend_field_index(1), 2);
-        assert_eq!(frontend_field_index(2), 3);
-        assert_eq!(frontend_field_index(3), 5);
-        assert_eq!(frontend_field_index(4), 6);
+        assert_eq!(frontend_field_index(2), 7);
+        assert_eq!(frontend_field_index(3), 3);
+        assert_eq!(frontend_field_index(4), 5);
+        assert_eq!(frontend_field_index(5), 6);
         // `debug_hud` sigue en TOML; TOML viejo sin él carga.
         let old = "screen_scaling=1
 screen_sharpness=0
@@ -553,13 +591,28 @@ max_ff_speed=3
 debug_hud=0
 cpu_speed=1
 ";
-        let values: FrontendValues = toml::from_str(old).unwrap();
+        let mut values: FrontendValues = toml::from_str(old).unwrap();
         assert_eq!(values.rewind, 0);
         assert_eq!(values.debug_hud, 0); // Debug HUD sigue serializado
         assert_eq!(values.label(6), "Off");
+        // TOML viejo sin `overlay`: defecto `None` (0), serializado.
+        assert_eq!(values.overlay, 0);
+        assert_eq!(values.label(7), "None");
+        assert!(!FRONTEND_LABELS[7].contains(&"Auto"), "Auto ya no existe");
+        // TOML con el antiguo `overlay = 1` (Auto): migra a None.
+        let legacy: FrontendValues = toml::from_str("overlay=1\n").unwrap();
+        let mut legacy = legacy;
+        legacy.sanitize_overlay();
+        assert_eq!(legacy.overlay, 0);
+        // Selección dinámica (>=2): `set` no la clampea a las etiquetas
+        // estáticas; la sesión resuelve el nombre real del fichero.
+        values.set(7, 3);
+        assert_eq!(values.raw(7), 3);
+        assert_eq!(values.indices()[7], 3);
         // `debug_hud` se conserva en el esquema (no se borra).
         let round = toml::to_string(&values).unwrap();
         assert!(round.contains("debug_hud"));
+        assert!(round.contains("overlay"));
     }
 
     #[test]
