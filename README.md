@@ -43,8 +43,8 @@ no shell handoff, and no NextUI runtime on the card: BaseOS executes
 <p align="center">
 <table align="center">
 <tr>
-<td align="center"><img src="assets/screenshots/ui-menu.png" alt="Main Menu" width="360"><br><em>Main Menu</em></td>
-<td align="center"><img src="assets/screenshots/games-list.png" alt="Game Library &amp; Cover Art" width="360"><br><em>Game Library &amp; Cover Art</em></td>
+<td align="center"><img src="assets/screenshots/main-menu.png" alt="Main Menu" width="360"><br><em>Main Menu</em></td>
+<td align="center"><img src="assets/screenshots/game-detail.png" alt="Game Detail" width="360"><br><em>Game Detail</em></td>
 </tr>
 </table>
 </p>
