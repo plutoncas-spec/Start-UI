@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="Start-UI Logo" width="280"></p>
+<p align="center"><img src="assets/Bootlogo/start-pixel.png" alt="Start-UI Logo" width="320"></p>
 
 # Start-UI
 
