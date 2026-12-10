@@ -38,6 +38,17 @@ no shell handoff, and no NextUI runtime on the card: BaseOS executes
   (no launcher detour, and no dependence on an RTC battery, which the
   H700 lacks). Includes clean suspend and power-off flows.
 
+## Screenshots
+
+<p align="center">
+<table align="center">
+<tr>
+<td align="center"><img src="assets/screenshots/launcher.png" alt="Main Launcher" width="360"><br><em>Main Launcher</em></td>
+<td align="center"><img src="assets/screenshots/games-list.png" alt="Game Library &amp; Cover Art" width="360"><br><em>Game Library &amp; Cover Art</em></td>
+</tr>
+</table>
+</p>
+
 ## Workspace structure
 
 | Crate | Responsibility |
