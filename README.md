@@ -28,11 +28,51 @@ no shell handoff, and no NextUI runtime on the card: BaseOS executes
 - **Exact PAL (50 Hz) & NTSC (60 Hz) pacing** — dynamic clock sync and 48 kHz
   audio DRC keep European PAL and NTSC games in sync, with no crackling or
   A/V drift.
+- **Supported systems up to PlayStation 1** — the official catalogue is
+  deliberately limited to classic 2D/32-bit systems (no N64, Dreamcast,
+  PSP or NDS):
+
+  | Folder under `Roms/` | Tag | Core |
+  | --- | --- | --- |
+  | `Game Boy (GB)` | `GB` | `gambatte` |
+  | `Game Boy Color (GBC)` | `GBC` | `gambatte` |
+  | `Game Boy Advance (GBA)` | `GBA` | `mgba` |
+  | `Nintendo (NES)` | `NES` | `fceumm` |
+  | `Super Nintendo (SNES)` | `SNES` | `snes9x` |
+  | `Sega Genesis (SG)` | `SG` | `picodrive` (Genesis/Master System/Game Gear/Sega CD family, grouped under this single folder) |
+  | `Play Station (PS)` | `PS` | `pcsx_rearmed` |
+
 - **Curated core options** — clean, safe, preconfigured emulator menus for
-  **GB/GBC (`gambatte`)**, **GBA (`mgba`)**, **NES (`fceumm`)**,
-  **SNES (`snes9x`)**, **PlayStation 1 (`pcsx_rearmed`)** and
-  **Sega Genesis / SMS / GG / Sega CD (`picodrive`**). Risky or confusing
-  options are hidden or forced to safe values underneath.
+  every system above. Risky or confusing options are hidden or forced to
+  safe values underneath.
+- **Stats-card contextual panel** — long-press `Start` (600 ms) on a
+  selected game opens an in-place panel on its stats card, without
+  leaving the list. From there you can add a favorite (immediate),
+  remove a favorite or reset the play time (both ask for confirmation
+  with a horizontal `Yes`/`No` selector, defaulting to `No`), and —
+  when more than one core file is available for that system — choose an
+  alternative core for the game. Reset is disabled while play time is 0.
+- **Per-system overlays & bezels** — drop 720×480 PNG bezels into
+  `Roms/<System (TAG)>/Overlays/` (for example
+  `Roms/Nintendo (NES)/Overlays/`; a lowercase `overlays/` folder is
+  also tolerated) and pick one in `Settings → Frontend → Overlay`.
+  There is no global overlay folder: each bezel lives next to the ROMs
+  of its own system, and release packages create that folder per system.
+- **Screenshots with bottom OSD pill** — the `Screenshot` shortcut saves
+  the current frame asynchronously (it never stalls the audio/video
+  loop) to `Screenshots/<game>_<YYYYMMDD_HHMMSS>.png` in the SD root,
+  creating the folder if needed. A bottom-centred OSD pill — mirroring
+  the top pill's geometry and margin — confirms `Screenshot saved` /
+  `Captura guardada` (or the matching failure message) for about
+  1.8 seconds with a fade-out.
+- **Flexible controls & Shortcuts (NextUI style)** — in
+  `Settings → Controls`, remap buttons and toggle `Turbo A/B/X/Y`
+  directly. In `Settings → Shortcuts`, press `A` for live capture
+  (`Press button...`): a plain press binds the button directly, holding
+  `M` while pressing binds `M + Button`, pressing `M` alone does
+  nothing, `B` cancels the capture and `X` clears the binding
+  (`X CLEAR`). Factory defaults are only seeded when no saved shortcut
+  configuration exists.
 - **Instant auto-resume & power management** — the game state is saved
   automatically on power-off, and boot resumes directly into the game
   (no launcher detour, and no dependence on an RTC battery, which the
@@ -149,7 +189,11 @@ adb shell 'tail -80 /mnt/sdcard/logs/start-ui.log'
 /mnt/sdcard/
 ├── Bios/
 ├── Roms/
+│   └── <System (TAG)>/            # e.g. Nintendo (NES), Play Station (PS)
+│       ├── <roms…>
+│       └── Overlays/              # optional 720×480 PNG bezels for this system
 ├── Saves/
+├── Screenshots/                   # <game>_<YYYYMMDD_HHMMSS>.png (created on first capture)
 ├── States/
 ├── Wallpapers/
 ├── logs/
@@ -165,6 +209,10 @@ adb shell 'tail -80 /mnt/sdcard/logs/start-ui.log'
         ├── userdata/
         └── paks/MinUI.pak/launch.sh
 ```
+
+System folders must use the long `Name (TAG)` form above — the scanner
+does not recognize short `Roms/<TAG>` folders, and they are no longer
+created.
 
 ## Configuration
 
