@@ -227,6 +227,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// Nombre seguro del juego (componente para rutas de captura).
+    pub fn stem(&self) -> &str {
+        &self.stem
+    }
+
     pub fn new(root: impl AsRef<Path>, system: &str, stem: &str) -> Self {
         Self {
             root: root.as_ref().to_path_buf(),

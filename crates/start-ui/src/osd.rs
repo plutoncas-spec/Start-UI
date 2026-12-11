@@ -226,6 +226,47 @@ pub fn draw_osd_in_game(
     draw_osd_content_at(fb, rect, kind, value);
 }
 
+/// Rectángulo de la píldora inferior de notificación (captura de
+/// pantalla): mismo alto y estilo que el OSD superior, ancho según el
+/// texto, centrada en horizontal y con el margen inferior igual al
+/// margen superior de la píldora superior (`osd_rect().y`).
+pub fn screenshot_pill_rect(
+    layout: &crate::layout::Layout,
+    text: &TextRenderer,
+    msg: &str,
+) -> Rect {
+    let top = osd_rect(layout);
+    // Texto a 16 px (Body): la píldora se ajusta a ese ancho medido.
+    let tw = text.measure(TextStyle::Body, msg);
+    let w = tw + 2 * (osd_content_pad_x() + TEXT_OUTLINE_PX);
+    let h = top.h;
+    let x = (layout.width - w) / 2;
+    let y = layout.height - top.y - h;
+    Rect::new(x, y, w, h)
+}
+
+/// Píldora inferior in-game (variante oscurecida sin sombra exterior,
+/// mismo fondo que `draw_osd_in_game`) con el mensaje centrado.
+pub fn draw_screenshot_pill_in_game(
+    fb: &mut Framebuffer,
+    layout: &crate::layout::Layout,
+    text: &TextRenderer,
+    msg: &str,
+) {
+    let rect = screenshot_pill_rect(layout, text, msg);
+    draw_frosted_card_bg_in_game(fb, rect);
+    // Mensaje a 16 px (Body), centrado en la píldora.
+    let ty = rect.y + (rect.h - text.line_height(TextStyle::Body)) / 2;
+    text.draw_centered(
+        fb,
+        TextStyle::Body,
+        layout.width / 2,
+        ty,
+        msg,
+        theme::SELECTED,
+    );
+}
+
 /// Icono (con su sombra interna) y barra (con la suya) centrados en
 /// `rect`; el fondo lo pone quien llama.
 fn draw_osd_content_at(fb: &mut Framebuffer, rect: Rect, kind: OsdKind, value: u8) {
@@ -282,6 +323,20 @@ mod tests {
         assert_eq!(start_gfx::ICON_NATIVE_HEIGHT, 24);
         assert_eq!(icon_scale(), 1);
         assert_eq!(icon_outline(), TEXT_OUTLINE_PX);
+    }
+
+    #[test]
+    fn screenshot_pill_mirrors_top_osd_margin_and_centers() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = crate::layout::Layout::new(720, 480);
+        let top = osd_rect(&layout);
+        let rect = screenshot_pill_rect(&layout, &text, "Screenshot saved");
+        // Margen inferior idéntico al superior de la píldora OSD.
+        assert_eq!(layout.height - rect.bottom(), top.y);
+        assert_eq!(rect.h, top.h, "misma altura que el OSD superior");
+        // Centrada en horizontal sobre 720 px.
+        assert!((rect.x + rect.w / 2 - layout.width / 2).abs() <= 1);
+        assert!(rect.x >= 0 && rect.right() <= layout.width);
     }
 
     #[test]

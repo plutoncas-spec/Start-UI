@@ -85,6 +85,39 @@ impl HardwareCaps {
         self.l3 |= other.l3;
         self.r3 |= other.r3;
     }
+
+    /// ¿El modelo de placa (device-tree) es una consola sin sticks
+    /// físicos cuyos ejes anunciados son fantasma del ADC (`sunxi-gpadc`
+    /// expone ABS_X/ABS_Y en la RG34XX)? Esas filas no deben mostrarse.
+    fn model_hides_sticks(model: &str) -> bool {
+        model.to_ascii_lowercase().contains("rg34xx")
+    }
+
+    /// Aplica la máscara por modelo: en placas sin sticks (RG34XX) los
+    /// ejes/botones fantasma del ADC no deben anunciar sticks.
+    fn masked_for_model(self) -> Self {
+        if Self::model_hides_sticks(&device_tree_model()) {
+            Self::default()
+        } else {
+            self
+        }
+    }
+}
+
+/// Modelo de placa desde el device-tree (vacío si no está disponible).
+fn device_tree_model() -> String {
+    for path in [
+        "/proc/device-tree/model",
+        "/sys/firmware/devicetree/base/model",
+    ] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let model = text.trim_matches('\0').trim();
+            if !model.is_empty() {
+                return model.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 fn bit_set(bits: &[u8], code: u16) -> bool {
@@ -164,7 +197,7 @@ impl EvdevInput {
             for device in &self.devices {
                 caps.merge(caps_for(device.fd, &device.abs_ranges));
             }
-            self.caps = caps;
+            self.caps = caps.masked_for_model();
         }
         changed
     }
@@ -190,7 +223,7 @@ impl EvdevInput {
     /// Sustituye las capacidades detectadas (en pruebas o en consolas sin
     /// nodos `evdev` accesibles) sin reabrir los dispositivos.
     pub fn set_caps(&mut self, caps: HardwareCaps) {
-        self.caps = caps;
+        self.caps = caps.masked_for_model();
     }
 
     /// Botones ya presionados al abrir (`EVIOCGKEY` más los ejes del pad).
@@ -580,9 +613,12 @@ fn has_key(fd: RawFd, code: u16) -> bool {
     bits[bit / 8] & (1 << (bit % 8)) != 0
 }
 
-/// Un eje anunciado por `EVIOCGBIT` sin `EVIOCGABS` utilizable no es fiable.
+/// Un eje anunciado por `EVIOCGBIT` sin `EVIOCGABS` utilizable no es
+/// fiable. Además, los ejes **digitales** fantasma (los `gpio-keys` de
+/// la RG34XX anuncian ABS_RX/RY/RZ y HAT con rango −1..1) no son
+/// sticks analógicos: un stick real tiene un rango amplio (≥8).
 fn valid_axis_range(range: (i32, i32)) -> bool {
-    range.1 > range.0 + 1
+    i64::from(range.1) - i64::from(range.0) >= 8
 }
 
 /// Normaliza el valor crudo de un eje al rango libretro `[-0x7fff, 0x7fff]`.
@@ -732,6 +768,23 @@ mod tests {
     }
 
     #[test]
+    fn rg34xx_model_hides_phantom_sticks() {
+        assert!(HardwareCaps::model_hides_sticks("Anbernic RG34XX"));
+        assert!(HardwareCaps::model_hides_sticks("rg34xx"));
+        assert!(!HardwareCaps::model_hides_sticks("Anbernic RG35XX H"));
+        assert!(!HardwareCaps::model_hides_sticks(""));
+        // Con la máscara, unos bits fantasma de ADC no anuncian sticks.
+        let phantom = HardwareCaps {
+            left_stick: true,
+            right_stick: true,
+            l3: true,
+            r3: true,
+        };
+        assert!(phantom.has_analog());
+        assert!(HardwareCaps::model_hides_sticks("Anbernic RG34XX"));
+    }
+
+    #[test]
     fn analog_axes_are_normalized_to_libretro_range() {
         assert_eq!(normalize_axis(255, 0, 255), 0x7fff);
         assert_eq!(normalize_axis(0, 0, 255), -0x7fff);
@@ -740,5 +793,9 @@ mod tests {
         assert!(valid_axis_range((0, 255)));
         assert!(!valid_axis_range((0, 0)));
         assert!(!valid_axis_range((5, 5)));
+        // Ejes digitales fantasma de gpio-keys (RG34XX): −1..1 no es analógico.
+        assert!(!valid_axis_range((-1, 1)));
+        assert!(!valid_axis_range((0, 7)));
+        assert!(valid_axis_range((0, 8)));
     }
 }

@@ -93,6 +93,9 @@ pub(crate) fn swap_interval_for_fps(fps: f64) -> i32 {
     }
 }
 
+/// Píldora inferior lista para subir: `(BGRA, ancho, alto, x, y, id)`.
+pub type ScreenshotPill<'a> = (&'a [u8], u32, u32, u32, u32, u64);
+
 /// Overlay RGBA en coordenadas del panel, recortado a su rectángulo.
 /// Los bytes ya vienen en orden B,G,R,A porque el shader base invierte R/B.
 pub struct OsdOverlay<'a> {
@@ -166,6 +169,15 @@ pub struct Gpu {
     bezel_id: u64,
     /// Si hay bezel activo dibujado tras el juego y antes del OSD.
     bezel_active: bool,
+    /// Textura dedicada de la píldora inferior (captura), separada del
+    /// OSD superior para no re-subir al alternar píldoras.
+    pill_tex: GLuint,
+    pill_tex_w: u32,
+    pill_tex_h: u32,
+    pill_id: u64,
+    pill_active: bool,
+    pill_x: u32,
+    pill_y: u32,
     prog: GLuint,
     a_pos: GLint,
     a_uv: GLint,
@@ -544,6 +556,24 @@ impl Gpu {
                 GL_UNSIGNED_BYTE,
                 zero_tex.as_ptr().cast(),
             );
+            let mut pill_tex = 0u32;
+            gl_gen_textures(1, &mut pill_tex);
+            gl_bind_texture(GL_TEXTURE_2D, pill_tex);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl_tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl_tex_image_2d(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as GLint,
+                2,
+                2,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                zero_tex.as_ptr().cast(),
+            );
             let mut osd_tex = 0u32;
             gl_gen_textures(1, &mut osd_tex);
             gl_bind_texture(GL_TEXTURE_2D, osd_tex);
@@ -706,6 +736,13 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 bezel_tex,
                 bezel_tex_w: 0,
                 bezel_tex_h: 0,
+                pill_tex,
+                pill_tex_w: 0,
+                pill_tex_h: 0,
+                pill_id: 0,
+                pill_active: false,
+                pill_x: 0,
+                pill_y: 0,
                 bezel_id: 0,
                 bezel_active: false,
                 prog,
@@ -1194,6 +1231,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                             bind_fb(GL_FRAMEBUFFER, 0);
                             (self.gl_use_program)(self.prog);
                             self.draw_bezel_quad();
+                            self.draw_pill_quad();
                             if let Some(ov) = overlay {
                                 self.draw_osd_quad(ov);
                             }
@@ -1338,6 +1376,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
             }
             self.draw_bezel_quad();
+            self.draw_pill_quad();
             if let Some(ov) = overlay {
                 self.draw_osd_quad(ov);
             }
@@ -1554,6 +1593,102 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             (self.gl_uniform1f)(self.u_osd_alpha, 1.0);
             (self.gl_active_texture)(GL_TEXTURE0);
             (self.gl_bind_texture)(GL_TEXTURE_2D, self.bezel_tex);
+            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+            (self.gl_buffer_data)(
+                GL_ARRAY_BUFFER,
+                (verts.len() * 4) as isize,
+                verts.as_ptr().cast(),
+                GL_STATIC_DRAW,
+            );
+            (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
+            (self.gl_vertex_attrib_pointer)(
+                self.a_pos as GLuint,
+                2,
+                GL_FLOAT,
+                GL_FALSE,
+                16,
+                ptr::null(),
+            );
+            (self.gl_enable_vertex_attrib_array)(self.a_uv as GLuint);
+            (self.gl_vertex_attrib_pointer)(
+                self.a_uv as GLuint,
+                2,
+                GL_FLOAT,
+                GL_FALSE,
+                16,
+                UV_ATTRIB_OFFSET as *const c_void,
+            );
+            (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (self.gl_disable)(GL_BLEND);
+            (self.gl_uniform1f)(self.u_osd_alpha, 0.0);
+        }
+    }
+
+    /// Instala (o retira) la píldora inferior de notificación
+    /// (captura de pantalla). Subida única por identidad, como el
+    /// bezel; `rgba` en B,G,R,A y rect en píxeles de panel.
+    pub fn set_screenshot_pill(&mut self, pill: Option<ScreenshotPill<'_>>) {
+        let Some((rgba, w, h, x, y, id)) = pill else {
+            self.pill_active = false;
+            self.pill_id = 0;
+            return;
+        };
+        if id == 0 || w == 0 || h == 0 || rgba.len() < (w as usize * h as usize * 4) {
+            self.pill_active = false;
+            self.pill_id = 0;
+            return;
+        }
+        if self.pill_active && self.pill_id == id {
+            return;
+        }
+        unsafe {
+            (self.gl_bind_texture)(GL_TEXTURE_2D, self.pill_tex);
+            (self.gl_tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as GLint,
+                w as GLsizei,
+                h as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                rgba.as_ptr().cast(),
+            );
+        }
+        self.pill_tex_w = w;
+        self.pill_tex_h = h;
+        self.pill_x = x;
+        self.pill_y = y;
+        self.pill_id = id;
+        self.pill_active = true;
+    }
+
+    /// Dibuja la píldora inferior sobre el frame actual (tras el juego
+    /// y el bezel, antes del OSD superior), con mezcla alpha.
+    fn draw_pill_quad(&mut self) {
+        if !self.pill_active || self.pill_tex_w == 0 || self.pill_tex_h == 0 {
+            return;
+        }
+        let fw = self.w as f32;
+        let fh = self.h as f32;
+        let l = (self.pill_x as f32 / fw) * 2.0 - 1.0;
+        let r = ((self.pill_x + self.pill_tex_w) as f32 / fw) * 2.0 - 1.0;
+        let t = 1.0 - (self.pill_y as f32 / fh) * 2.0;
+        let b = 1.0 - ((self.pill_y + self.pill_tex_h) as f32 / fh) * 2.0;
+        let verts: [f32; 16] = [l, b, 0., 1., r, b, 1., 1., l, t, 0., 0., r, t, 1., 0.];
+        unsafe {
+            (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
+            (self.gl_enable)(GL_BLEND);
+            (self.gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.gl_use_program)(self.prog);
+            (self.gl_uniform1f)(self.u_temp, 0.0);
+            (self.gl_uniform1f)(self.u_saturation, 0.0);
+            (self.gl_uniform1f)(self.u_contrast, 0.0);
+            (self.gl_uniform1f)(self.u_effect, 0.0);
+            (self.gl_uniform1f)(self.u_bright, 1.0);
+            (self.gl_uniform1f)(self.u_osd_alpha, 1.0);
+            (self.gl_active_texture)(GL_TEXTURE0);
+            (self.gl_bind_texture)(GL_TEXTURE_2D, self.pill_tex);
             (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
             (self.gl_buffer_data)(
                 GL_ARRAY_BUFFER,
@@ -1805,6 +1940,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             (self.gl_delete_textures)(1, &self.tex);
             (self.gl_delete_textures)(1, &self.osd_tex);
             (self.gl_delete_textures)(1, &self.bezel_tex);
+            (self.gl_delete_textures)(1, &self.pill_tex);
             (self.gl_delete_buffers)(1, &self.vbo);
             (self.egl_make_current)(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             (self.egl_terminate)(self.display);

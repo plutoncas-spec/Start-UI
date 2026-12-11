@@ -1058,6 +1058,17 @@ impl Hal for LinuxHal {
         } else {
             ntp_trace("hwclock -u -w after manual set ok");
         }
+        // Testigo en el RTC interno sunxi (rtc1): sigue contando con la
+        // consola apagada, así que al encender permite recuperar el
+        // tiempo transcurrido aunque el PCF8563 (rtc0) se haya congelado.
+        if Path::new(RTC1_PATH).exists() {
+            if let Err(error) = run("hwclock", &["-f", RTC1_PATH, "-u", "-w"]) {
+                log::warn!("RTC1 witness write failed: {error}");
+                ntp_trace(&format!("hwclock -f {RTC1_PATH} -u -w failed: {error}"));
+            } else {
+                ntp_trace("hwclock -f /dev/rtc1 -u -w ok (witness)");
+            }
+        }
         Ok(())
     }
 
@@ -1098,6 +1109,7 @@ const SNTP_TIMEOUT_SECS: u64 = 2;
 const SNTP_ATTEMPTS: usize = 2;
 const NTP_EPOCH_OFFSET: i64 = 2_208_988_800;
 const NTP_LOG_PATH: &str = "/tmp/start-ui-ntp.log";
+const RTC1_PATH: &str = "/dev/rtc1";
 const TIMEDATECTL: &str = "/usr/bin/timedatectl";
 
 fn apply_network_time(on: bool) -> Result<(), HalError> {
@@ -1192,6 +1204,92 @@ pub(crate) fn set_system_time_utc(epoch_secs: i64) -> Result<(), HalError> {
     } else {
         Ok(())
     }
+}
+
+/// Convierte un broken-down UTC a epoch (algoritmo days-from-civil).
+/// `None` fuera de rangos saneados (mes/día/hora/min/seg imposibles).
+fn rtc_time_to_epoch(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Option<u64> {
+    if !(1970..=2199).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let y_adj = if month <= 2 { year - 1 } else { year };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = if month > 2 {
+        (month - 3) as u64
+    } else {
+        (month + 9) as u64
+    };
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe as i64 - 719468;
+    let epoch = days * 86400 + hour * 3600 + minute * 60 + second;
+    if epoch < 0 {
+        None
+    } else {
+        Some(epoch as u64)
+    }
+}
+
+/// Lee el instante UTC del testigo `sunxi-rtc` (`/dev/rtc1`) vía ioctl
+/// `RTC_RD_TIME`. `None` si el dispositivo no existe o la lectura falla.
+pub fn read_rtc1_utc() -> Option<u64> {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct RtcTime {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+    }
+    const RTC_RD_TIME: libc::c_ulong = 0x8024_7009;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(RTC1_PATH)
+        .ok()?;
+    let mut tm = RtcTime {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+    };
+    // SAFETY: `tm` es memoria válida para el tamaño del ioctl y el fd es
+    // el de /dev/rtc1 recién abierto.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), RTC_RD_TIME, &mut tm) };
+    if rc != 0 {
+        return None;
+    }
+    rtc_time_to_epoch(
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
+        i64::from(tm.tm_mday),
+        i64::from(tm.tm_hour),
+        i64::from(tm.tm_min),
+        i64::from(tm.tm_sec),
+    )
 }
 
 /// ¿Existe el shim `timedatectl` de BaseOS en `path`? ( delegación en
@@ -1564,6 +1662,22 @@ mod tests {
                 "{ip} es una IP literal válida (sin DNS)"
             );
         }
+    }
+
+    #[test]
+    fn rtc_time_to_epoch_known_values() {
+        assert_eq!(rtc_time_to_epoch(1970, 1, 1, 0, 0, 0), Some(0));
+        assert_eq!(rtc_time_to_epoch(2000, 1, 1, 0, 0, 0), Some(946_684_800));
+        assert_eq!(
+            rtc_time_to_epoch(2024, 2, 29, 12, 0, 0),
+            Some(1_709_208_000),
+            "día bisiesto"
+        );
+        assert_eq!(rtc_time_to_epoch(2026, 13, 1, 0, 0, 0), None);
+        assert_eq!(rtc_time_to_epoch(2026, 1, 1, 24, 0, 0), None);
+        assert_eq!(rtc_time_to_epoch(1969, 12, 31, 23, 59, 59), None);
+        // Sin /dev/rtc1 (host de test) devuelve None sin panic.
+        let _ = read_rtc1_utc();
     }
 
     #[test]

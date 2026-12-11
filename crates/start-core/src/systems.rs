@@ -196,6 +196,13 @@ mod tests {
     #[test]
     fn exactly_seven_systems_and_six_cores() {
         assert_eq!(SYSTEMS.len(), 7);
+        // Curaduría oficial: solo clásicas 2D/32-bit hasta PS1. Nada por
+        // encima (N64/Dreamcast/PSP/NDS) ni sistemas no soportados.
+        let tags: Vec<&str> = SYSTEMS.iter().map(|spec| spec.tag).collect();
+        assert_eq!(tags, ["GBA", "GBC", "GB", "NES", "SNES", "PS", "SG"]);
+        for heavy in ["N64", "PSP", "DC", "DREAMCAST", "NDS", "ARCADE"] {
+            assert!(!tags.contains(&heavy), "{heavy} fuera de la lista oficial");
+        }
         let mut cores: Vec<&str> = SYSTEMS.iter().map(|spec| spec.core).collect();
         cores.sort_unstable();
         cores.dedup();
@@ -229,9 +236,7 @@ mod tests {
         }
         assert_eq!(std::fs::read(rom.join("keep.gb")).unwrap(), b"ROM");
         // Las carpetas cortas Roms/<TAG> ya no se crean nunca.
-        for tag in [
-            "GB", "GBC", "GBA", "NES", "SNES", "MD", "PS", "N64", "ARCADE",
-        ] {
+        for tag in ["GB", "GBC", "GBA", "NES", "SNES", "MD", "PS"] {
             assert!(
                 !sdcard.join("Roms").join(tag).exists(),
                 "Roms/{tag} no debe crearse"
@@ -262,7 +267,7 @@ mod tests {
         assert_eq!(state_view_aspect("GBA"), (3, 2));
         assert_eq!(state_view_aspect("GB"), (10, 9));
         assert_eq!(state_view_aspect("gbc"), (10, 9));
-        for tag in ["NES", "SNES", "PS", "SG", "ARCADE"] {
+        for tag in ["NES", "SNES", "PS", "SG"] {
             assert_eq!(state_view_aspect(tag), (4, 3), "{tag}");
         }
         assert_eq!(STATE_VIEW_INNER_HEIGHT, 220);

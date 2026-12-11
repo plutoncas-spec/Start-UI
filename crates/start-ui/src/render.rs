@@ -1668,6 +1668,9 @@ pub enum InGameOptionRowKind {
     Value,
     Category,
     Text,
+    /// Valor limpio sin flechas laterales (p.ej. bindings de Shortcuts,
+    /// que se capturan en vivo en vez de ciclarse con Izq/Der).
+    PlainValue,
 }
 
 /// Vista de datos de `Frontend`/`Emulator`/`Shortcuts`/`Cheats`/`Save Changes`.
@@ -1718,6 +1721,22 @@ const HINTS_BACK_ONLY: &[Hint] = &[Hint {
     key: "B",
     action: "BACK",
 }];
+
+/// Medallones de la subpantalla `Shortcuts`: X borra el binding.
+const HINTS_SHORTCUTS: &[Hint] = &[
+    Hint {
+        key: "B",
+        action: "BACK",
+    },
+    Hint {
+        key: "X",
+        action: "CLEAR",
+    },
+    Hint {
+        key: "A",
+        action: "SELECT",
+    },
+];
 
 /// Medallones de la subpantalla `Settings` y de la pantalla de mapeo.
 const HINTS_SUBSCREEN: &[Hint] = &[
@@ -1944,6 +1963,7 @@ fn render_options(
     let row_value_width = |kind: InGameOptionRowKind, value: &str| -> i32 {
         match kind {
             InGameOptionRowKind::Category => arrow_w,
+            InGameOptionRowKind::PlainValue => text.measure(style, value),
             _ => text.measure(style, value) + left_arrow_w + arrow_w + 2 * arrow_gap,
         }
     };
@@ -1965,7 +1985,9 @@ fn render_options(
             });
         if matches!(
             kind,
-            InGameOptionRowKind::Category | InGameOptionRowKind::Value
+            InGameOptionRowKind::Category
+                | InGameOptionRowKind::Value
+                | InGameOptionRowKind::PlainValue
         ) {
             needed = needed.max(text.measure(style, label) + 20 + row_value_width(kind, value));
         }
@@ -2007,7 +2029,9 @@ fn render_options(
                     text.draw(fb, style, x, text_y, label, color);
                 }
             }
-            InGameOptionRowKind::Category | InGameOptionRowKind::Value => {
+            InGameOptionRowKind::Category
+            | InGameOptionRowKind::Value
+            | InGameOptionRowKind::PlainValue => {
                 // Bordes de la columna uniforme calculada arriba; el ancho
                 // del valor es el mismo total que dibuja
                 // `draw_adjustable_value` (flecha + hueco + texto + …).
@@ -2031,6 +2055,17 @@ fn render_options(
                     text.draw(fb, style, left, label_y, label_fit, color);
                 }
                 match kind {
+                    InGameOptionRowKind::PlainValue => {
+                        // Valor limpio alineado a la derecha, sin flechas.
+                        let tw = text.measure(style, value);
+                        let value_y = centered_text_y(text, style, value, strip_rect);
+                        let vx = right - tw;
+                        if selected {
+                            text.draw_selected(fb, style, vx, value_y, value, color);
+                        } else {
+                            text.draw(fb, style, vx, value_y, value, color);
+                        }
+                    }
                     InGameOptionRowKind::Category => {
                         draw_arrow_icon(
                             fb,
@@ -2082,7 +2117,11 @@ fn in_game_view_has_selectable(view: Option<&InGameOptionsView<'_>>) -> bool {
         return true;
     };
     (0..view.labels.len()).any(|index| match view.kinds.get(index) {
-        Some(InGameOptionRowKind::Value | InGameOptionRowKind::Category) => true,
+        Some(
+            InGameOptionRowKind::Value
+            | InGameOptionRowKind::Category
+            | InGameOptionRowKind::PlainValue,
+        ) => true,
         Some(InGameOptionRowKind::Text) => false,
         None => !view.values.get(index).copied().unwrap_or("").is_empty(),
     })
@@ -2211,7 +2250,9 @@ pub fn render_in_game(
         HINT_DELETE,
     ];
     let hints = if menu.settings_mode || menu.controls_mode {
-        if in_game_view_has_selectable(menu.options) {
+        if menu.options.is_some_and(|view| view.screen == "Shortcuts") {
+            HINTS_SHORTCUTS
+        } else if in_game_view_has_selectable(menu.options) {
             HINTS_SUBSCREEN
         } else {
             HINTS_BACK_ONLY

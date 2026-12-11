@@ -219,6 +219,32 @@ fn plugin_id(route: Route) -> Option<&'static str> {
     }
 }
 
+/// Instante UTC a restaurar al arrancar, si procede.
+///
+/// El PCF8563 (rtc0) se congela al apagar, así que al encender suele
+/// mostrar la hora del apagado. El testigo `sunxi-rtc` (rtc1) sigue
+/// contando apagado: si su instante va por delante del reloj cargado
+/// y es consistente con el último instante conocido (no más de un
+/// año por delante), se recupera el tiempo exacto transcurrido.
+/// Sin testigo útil, respaldo offline: el último instante guardado
+/// si el reloj cargado quedó por detrás de él.
+pub(crate) fn compute_restored_utc(
+    now_utc: i64,
+    last_known_utc: Option<i64>,
+    rtc1_utc: Option<u64>,
+) -> Option<u64> {
+    if let (Some(last), Some(rtc1)) = (last_known_utc, rtc1_utc) {
+        let rtc1 = rtc1 as i64;
+        if rtc1 > now_utc + 2 && rtc1 >= last && rtc1 - last <= 365 * 86_400 {
+            return Some(rtc1 as u64);
+        }
+    }
+    match last_known_utc {
+        Some(last) if last > 0 && now_utc < last => Some(last as u64),
+        _ => None,
+    }
+}
+
 impl Session {
     pub fn new(
         config: Config,
@@ -254,10 +280,11 @@ impl Session {
             if let Err(error) = hal.set_bluetooth(settings.bluetooth) {
                 log::warn!("cannot restore Bluetooth: {error}");
             }
-            // H700 sin batería de RTC: si el reloj del sistema quedó por
-            // detrás del último instante conocido guardado, se adelanta
-            // antes del primer frame para nunca amanecer en 1970.
-            if let Some(last) = settings.last_known_utc {
+            // El PCF8563 (rtc0) se congela al apagar: al encender
+            // puede mostrar la hora del apagado. El testigo sunxi-rtc
+            // (rtc1) sigue contando apagado y permite recuperar el
+            // tiempo exacto transcurrido, incluso sin Wi-Fi.
+            {
                 let now_utc = utc_minutes(
                     state.status.year,
                     state.status.month,
@@ -266,10 +293,19 @@ impl Session {
                     state.status.minute,
                     state.status.tz_offset,
                 ) * 60;
-                if now_utc < last {
-                    let clock = ClockSettings::from_utc_secs(last, settings.timezone());
-                    if let Err(error) = hal.set_clock(clock) {
-                        log::warn!("cannot restore last known time: {error}");
+                let rtc1_utc = start_platform::read_rtc1_utc();
+                if let Some(target) =
+                    compute_restored_utc(now_utc, settings.last_known_utc, rtc1_utc)
+                {
+                    let clock = ClockSettings::from_utc_secs(target as i64, settings.timezone());
+                    match hal.set_clock(clock) {
+                        Ok(()) => log::info!(
+                            "boot clock restored to {target} (now={now_utc}, rtc1={rtc1_utc:?}, last_known={:?})",
+                            settings.last_known_utc
+                        ),
+                        Err(error) => {
+                            log::warn!("cannot restore boot time: {error}");
+                        }
                     }
                 }
             }
@@ -3001,6 +3037,70 @@ mod tests {
         let (_dir, session) = session();
         assert_eq!(session.settings.brightness, DEFAULT_BRIGHTNESS);
         assert_eq!(DEFAULT_BRIGHTNESS, 5);
+    }
+
+    #[test]
+    fn compute_restored_utc_prefers_rtc1_witness_then_last_known() {
+        let last = 1_700_000_100i64;
+        // rtc1 avanzó 2 h con la consola apagada (rtc0 congelado en
+        // `last`): se recupera el instante exacto transcurrido.
+        assert_eq!(
+            compute_restored_utc(last, Some(last), Some((last + 7200) as u64)),
+            Some((last + 7200) as u64)
+        );
+        // Sin testigo: respaldo al último instante conocido.
+        assert_eq!(
+            compute_restored_utc(last - 3600, Some(last), None),
+            Some(last as u64)
+        );
+        // Reloj ya al día y sin testigo útil: nada que restaurar.
+        assert_eq!(compute_restored_utc(last + 10, Some(last), None), None);
+        // Testigo corrupto (futuro lejano > 365 días): se ignora y
+        // manda el respaldo `last_known`.
+        assert_eq!(
+            compute_restored_utc(last - 3600, Some(last), Some((last + 400 * 86_400) as u64)),
+            Some(last as u64)
+        );
+        // Testigo por detrás de `last_known`: no retrocede el reloj.
+        assert_eq!(
+            compute_restored_utc(last - 3600, Some(last), Some((last - 100) as u64)),
+            Some(last as u64)
+        );
+        // Apenas 1 s por delante: dentro de la tolerancia, sin testigo.
+        assert_eq!(
+            compute_restored_utc(last, Some(last), Some((last + 1) as u64)),
+            None
+        );
+        // Sin último instante guardado no hay restauración posible.
+        assert_eq!(compute_restored_utc(last, None, Some(1_800_000_000)), None);
+    }
+
+    #[test]
+    fn boot_arms_network_time_when_enabled_in_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let settings = UserSettings {
+            network_time: true,
+            ..UserSettings::default()
+        };
+        settings.save(dir.path()).unwrap();
+        let paths = config.resolved();
+        let mock = start_platform::MockHal::new();
+        let probe = mock.network_time.clone();
+        let _session = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(mock),
+            "test",
+        );
+        assert_eq!(
+            *probe.lock().unwrap(),
+            Some(true),
+            "con network_time activo, el arranque arma SNTP/supervisor"
+        );
     }
 
     #[test]

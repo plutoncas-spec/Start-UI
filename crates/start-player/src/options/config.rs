@@ -548,7 +548,7 @@ mod tests {
         assert_eq!(loaded.shaders.file, "Shaders/console.glsl");
         assert_eq!(loaded.cheats.file, "console.cht");
         assert_eq!(loaded.controls.deadzone, 3);
-        assert_eq!(loaded.shortcuts.label(0), "M + A");
+        assert_eq!(loaded.shortcuts.label(0), "M + R1");
 
         let (loaded, source) = OptionsConfig::load(userdata, "GB", "gambatte", "Other");
         assert_eq!(source, ConfigSource::Defaults);

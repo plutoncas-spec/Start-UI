@@ -226,7 +226,7 @@ echo "==> readelf: $(wc -l < "$NEEDED_LIST" | tr -d ' ') dynamic dependencies re
 # Limpieza de vestigios del árbol previo: carpetas cortas Roms/<TAG>
 # restauradas desde paquetes anteriores solo se retiran si no contienen
 # nada salvo una subcarpeta Overlays/ (nunca ROMs del usuario).
-for tag in GB GBC GBA NES SNES MD PS N64 ARCADE; do
+for tag in GB GBC GBA NES SNES MD PS; do
     d="$DIST/Roms/$tag"
     [ -d "$d" ] || continue
     if [ -z "$(find "$d" -type f ! -path '*/Overlays/*' ! -path '*/overlays/*' -print -quit)" ]; then
@@ -276,7 +276,7 @@ for system in \
 done
 # Vestigios legacy: carpetas cortas vacías de instalaciones anteriores.
 # rmdir solo retira directorios completamente vacíos (nunca con ROMs).
-for tag in GB GBC GBA NES SNES MD PS N64 ARCADE; do
+for tag in GB GBC GBA NES SNES MD PS; do
     rmdir "$SD/Roms/$tag" 2>/dev/null || true
 done
 

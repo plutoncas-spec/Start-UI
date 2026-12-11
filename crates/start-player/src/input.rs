@@ -193,8 +193,20 @@ impl ControlValues {
         self.mappings.map(|mapping| mapping.logical)
     }
 
+    /// El valor efectivo de «D-Pad as Left Stick» solo puede ser
+    /// `true` en sistemas con stick analógico (hoy solo PS1): en
+    /// sistemas puramente digitales se fuerza a `false` para no
+    /// alterar la cruceta por accidente (p. ej. TOML heredado).
+    pub fn sanitize_for_tag(&mut self, tag: &str) {
+        if !tag.eq_ignore_ascii_case("PS") {
+            self.dpad_as_left_stick = false;
+        }
+    }
+
     pub fn visible_slots(&self, caps: HardwareCaps) -> usize {
-        if caps.has_stick_buttons() {
+        // Sin ejes analógicos (RG34XX) no hay L3/R3 que exponer: el
+        // driver puede anunciar los botones aunque no haya sticks.
+        if caps.has_analog() {
             MAPPING_SLOTS
         } else {
             14
@@ -593,6 +605,49 @@ mod tests {
         assert_eq!(pad.mask(), ButtonMask::A);
         pad.apply_event(Button::Menu, false);
         assert_eq!(pad.mask(), ButtonMask::default());
+    }
+
+    #[test]
+    fn visible_slots_hide_stick_buttons_without_analog_axes() {
+        let no_axes = crate::input::HardwareCaps {
+            left_stick: false,
+            right_stick: false,
+            l3: true,
+            r3: true,
+        };
+        assert_eq!(
+            ControlValues::default().visible_slots(no_axes),
+            14,
+            "RG34XX: sin ejes no hay L3/R3 aunque el driver anuncie los botones"
+        );
+        let with_axes = crate::input::HardwareCaps {
+            left_stick: true,
+            right_stick: false,
+            l3: true,
+            r3: true,
+        };
+        assert_eq!(
+            ControlValues::default().visible_slots(with_axes),
+            MAPPING_SLOTS
+        );
+    }
+
+    #[test]
+    fn sanitize_for_tag_clears_dpad_stick_off_ps() {
+        let mut controls = ControlValues {
+            dpad_as_left_stick: true,
+            ..ControlValues::default()
+        };
+        controls.sanitize_for_tag("GBA");
+        assert!(!controls.dpad_as_left_stick, "GBA fuerza false");
+        controls.dpad_as_left_stick = true;
+        controls.sanitize_for_tag("SG");
+        assert!(!controls.dpad_as_left_stick, "SG fuerza false");
+        controls.dpad_as_left_stick = true;
+        controls.sanitize_for_tag("PS");
+        assert!(controls.dpad_as_left_stick, "PS conserva el valor");
+        controls.sanitize_for_tag("ps");
+        assert!(controls.dpad_as_left_stick, "case-insensitive");
     }
 
     #[test]

@@ -22,7 +22,14 @@ pub use hal::{
 };
 
 #[cfg(feature = "device")]
+pub use hal::linux::read_rtc1_utc;
+#[cfg(feature = "device")]
 pub use hal::{apply_brightness_now, LinuxHal};
+/// Sin feature `device` no hay `/dev/rtc1` accesible: sin testigo.
+#[cfg(not(feature = "device"))]
+pub fn read_rtc1_utc() -> Option<u64> {
+    None
+}
 
 /// Errors from a window, framebuffer or input backend.
 #[derive(Debug, thiserror::Error)]

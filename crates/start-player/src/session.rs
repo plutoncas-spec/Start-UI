@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -131,7 +131,7 @@ use start_core::{
     PlatformSnapshot, PowerChoice, ScreenTimeout, UserSettings, BRIGHTNESS_MAX, POWER_HOLD,
 };
 use start_gfx::TextRenderer;
-use start_gfx::{Color, Framebuffer};
+use start_gfx::{Color, Framebuffer, Rect};
 use start_platform::device::{EvdevInput, FbdevPresenter, HardwareCaps};
 use start_platform::governor::{self, CpuMode};
 use start_platform::system::{self, PowerAction};
@@ -142,7 +142,10 @@ use start_ui::{
     VALUE_ON,
 };
 
-use crate::combo::{ComboEngine, ShortcutAction, ShortcutValues, SHORTCUT_ITEMS};
+use crate::combo::{
+    shortcut_internal_index, ComboEngine, ShortcutAction, ShortcutValues, SHORTCUT_DISPLAY_ORDER,
+    SHORTCUT_ITEMS,
+};
 use crate::core::ButtonMask;
 use crate::emu::{load_slot, save_resume, save_slot};
 
@@ -182,15 +185,15 @@ use crate::{PlayerResult, RetroCore};
 
 /// Filas de `Controls`, derivadas de las capacidades reales del hardware:
 /// las consolas sin sticks no muestran ni sus ejes ni `L3`/`R3`.
-fn controls_rows(controls: &ControlValues, caps: HardwareCaps) -> Vec<(&'static str, String)> {
+fn controls_rows(
+    controls: &ControlValues,
+    caps: HardwareCaps,
+    tag: &str,
+) -> Vec<(&'static str, String)> {
     use crate::input::default_mappings;
     let defaults = default_mappings();
-    let visible = if caps.has_stick_buttons() {
-        MAPPING_SLOTS
-    } else {
-        14
-    };
-    let mut rows = Vec::with_capacity(visible + 4);
+    let visible = if caps.has_analog() { MAPPING_SLOTS } else { 14 };
+    let mut rows = Vec::with_capacity(visible + 8);
     for (index, default) in defaults.iter().enumerate().take(visible) {
         let mapping = controls.mappings[index];
         let mut value = button_name(mapping.logical).to_owned();
@@ -202,6 +205,23 @@ fn controls_rows(controls: &ControlValues, caps: HardwareCaps) -> Vec<(&'static 
         }
         rows.push((button_name(default.physical), value));
     }
+    // Turbo directo por botón principal (slots A/B/X/Y = 0..3).
+    for (label, slot) in [
+        ("Turbo A", 0),
+        ("Turbo B", 1),
+        ("Turbo X", 2),
+        ("Turbo Y", 3),
+    ] {
+        rows.push((
+            label,
+            if controls.mappings[slot].turbo {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_owned(),
+        ));
+    }
     if caps.has_analog() {
         rows.push((
             "Left Stick",
@@ -212,7 +232,9 @@ fn controls_rows(controls: &ControlValues, caps: HardwareCaps) -> Vec<(&'static 
             if controls.right_stick { "On" } else { "Off" }.to_owned(),
         ));
         rows.push(("Deadzone", controls.deadzone.to_string()));
-    } else {
+    } else if tag.eq_ignore_ascii_case("PS") {
+        // Sin sticks físicos, el dpad-como-stick solo tiene sentido en
+        // PS1 (único sistema soportado con stick analógico).
         rows.push((
             "D-Pad as Left Stick",
             if controls.dpad_as_left_stick {
@@ -228,7 +250,7 @@ fn controls_rows(controls: &ControlValues, caps: HardwareCaps) -> Vec<(&'static 
 }
 
 fn refresh_controls(ui: &mut Ui, pad: &Pad) {
-    ui.controls = controls_rows(pad.controls(), pad.caps());
+    ui.controls = controls_rows(pad.controls(), pad.caps(), &ui.system_tag);
 }
 
 /// Los cheats RAM se reescriben inmediatamente antes de cada `retro_run`,
@@ -542,6 +564,9 @@ struct RewindState {
     counter: u32,
     /// Activado (Frontend → Rewind + shortcut `Rewind`).
     enabled: bool,
+    /// Toggle activo: sigue retrocediendo cada frame hasta volver a
+    /// pulsar el atajo `Toggle Rewind`.
+    toggle: bool,
     /// Evita re-capturar justo después de restaurar.
     rewinding: bool,
 }
@@ -554,6 +579,7 @@ impl RewindState {
             every: 4,
             counter: 0,
             enabled,
+            toggle: false,
             rewinding: false,
         }
     }
@@ -704,9 +730,17 @@ struct Ui {
     pub(crate) frontend: FrontendValues,
     /// Bezel/superposición decodificado para el tag actual (si lo hay).
     pub(crate) bezel: Option<BezelImage>,
+    /// Tag del sistema de la partida en curso (gobierna qué filas de
+    /// Controls se muestran, p. ej. `D-Pad as Left Stick` solo en PS).
+    pub(crate) system_tag: String,
     /// PNG válidos de `<sdcard>/Overlays/` descubiertos al entrar
     /// (entradas del selector dinámico de `Frontend -> Overlay`).
     pub(crate) overlay_entries: Vec<PathBuf>,
+    /// Escritura de captura en curso (hilo escritor): al completar se
+    /// muestra la píldora inferior con el resultado.
+    pub(crate) screenshot_job: Option<std::sync::mpsc::Receiver<std::io::Result<PathBuf>>>,
+    pub(crate) screenshot_pill: Option<ScreenshotPillState>,
+    pub(crate) screenshot_pill_seq: u64,
     pub(crate) shortcuts: ShortcutValues,
     /// Trucos del `.cht` cargado y su estado activo (Fase F).
     pub(crate) cheats: CheatFile,
@@ -747,7 +781,7 @@ impl Ui {
             controls_mode: false,
             controls_selected: 0,
             capturing: false,
-            controls: controls_rows(&ControlValues::default(), HardwareCaps::default()),
+            controls: controls_rows(&ControlValues::default(), HardwareCaps::default(), ""),
             preview_key: None,
             preview: None,
             delete_armed: None,
@@ -765,6 +799,10 @@ impl Ui {
             options: InGameOptionsState::default(),
             frontend: FrontendValues::default(),
             bezel: None,
+            system_tag: String::new(),
+            screenshot_job: None,
+            screenshot_pill: None,
+            screenshot_pill_seq: 0,
             overlay_entries: Vec::new(),
             shortcuts: ShortcutValues::default(),
             cheats: CheatFile::default(),
@@ -1069,6 +1107,7 @@ pub fn run(
     let mut pad = Pad::empty();
     pad.sync_volume();
     pad.set_caps(caps);
+    controls.sanitize_for_tag(&launch.system);
     pad.set_controls(controls);
     let mut ui = Ui::new(
         pad.volume(),
@@ -1084,6 +1123,7 @@ pub fn run(
         ui.status.brightness = brightness;
         let _ = ui.hal.set_brightness(brightness);
     }
+    ui.system_tag = launch.system.clone();
     // Estado inicial del LED al entrar en la partida (primera escritura).
     ui.update_work_led();
     refresh_controls(&mut ui, &pad);
@@ -1365,6 +1405,29 @@ pub fn run(
                     }
                 }
                 continue;
+            }
+
+            // Captura de atajo en vivo: con la fila en captura, la
+            // pulsación se asigna (con M sostenido = `M + botón`, sin M
+            // = botón directo) y se consume aquí, antes que el motor de
+            // combos pueda disparar el atajo anterior.
+            if ui.menu && ui.capturing && ui.options.screen == OptionsScreen::Shortcuts && *down {
+                // `M` solo se ignora (queda como modificador para la
+                // siguiente pulsación); `B` cancela la captura.
+                if *button == Button::B {
+                    ui.capturing = false;
+                    continue;
+                }
+                if crate::combo::BINDABLE_BUTTONS.contains(button) {
+                    let index = shortcut_internal_index(ui.options.selected);
+                    ui.shortcuts.assign(index, *button, combos.modifier_held());
+                    combos.set_values(ui.shortcuts.clone());
+                    ui.options.dirty = true;
+                    ui.capturing = false;
+                    let label = ui.shortcuts.label(index);
+                    ui.set_message(label, now);
+                    continue;
+                }
             }
 
             // Cualquier combinación con M se consume aquí: ni llega al core ni
@@ -1909,8 +1972,19 @@ pub fn run(
             } else {
                 Vec::new()
             };
-            let shortcut_values: Vec<String> = (0..SHORTCUT_ITEMS.len())
-                .map(|index| ui.shortcuts.label(index))
+            let shortcut_values: Vec<String> = SHORTCUT_DISPLAY_ORDER
+                .iter()
+                .enumerate()
+                .map(|(display, &index)| {
+                    if ui.capturing
+                        && ui.options.screen == OptionsScreen::Shortcuts
+                        && display == ui.options.selected.min(SHORTCUT_ITEMS.len() - 1)
+                    {
+                        "Press button...".to_owned()
+                    } else {
+                        ui.shortcuts.label(index)
+                    }
+                })
                 .collect();
             let frontend_values: Vec<String> = if ui.options.screen == OptionsScreen::Frontend {
                 frontend_visible_items(&options_ctx.system)
@@ -1958,7 +2032,10 @@ pub fn run(
                     .iter()
                     .map(|&item| FRONTEND_ITEMS[item])
                     .collect(),
-                OptionsScreen::Shortcuts => SHORTCUT_ITEMS.to_vec(),
+                OptionsScreen::Shortcuts => SHORTCUT_DISPLAY_ORDER
+                    .iter()
+                    .map(|&i| SHORTCUT_ITEMS[i])
+                    .collect(),
                 OptionsScreen::SaveChanges => SAVE_CHANGES_ITEMS.to_vec(),
                 OptionsScreen::Emulator if emulator_rows.is_empty() => {
                     vec!["This core has no options."]
@@ -2010,6 +2087,9 @@ pub fn run(
                             start_ui::InGameOptionRowKind::Value
                         }
                     })
+                    .collect(),
+                OptionsScreen::Shortcuts => (0..SHORTCUT_ITEMS.len())
+                    .map(|_| start_ui::InGameOptionRowKind::PlainValue)
                     .collect(),
                 _ => Vec::new(),
             };
@@ -2110,6 +2190,9 @@ pub fn run(
             }
             // Rewind: captura `core.serialize()` periódica si activado.
             rewind.enabled = ui.frontend.rewind == 1 && !ui.menu;
+            if rewind.toggle && rewind.enabled && rewind.rewind_one(&mut core) {
+                core.audio_sink().ring().clear();
+            }
             rewind.capture(&mut core);
             let t1 = Instant::now();
             // Debug HUD: frametime + FPS reales (no toca Pacer).
@@ -2165,6 +2248,57 @@ pub fn run(
             // Persistir UNA vez al expirar el OSD (no por tecla).
             if ui.settings_dirty && ui.osd.visible(now).is_none() {
                 persist_settings_dirty(&mut ui, &launch.userdata);
+            }
+            // Captura terminada (hilo escritor): píldora inferior con
+            // el resultado; fade final y expiración a las ~1,8 s.
+            {
+                let texts = start_ui::i18n::screenshot_texts(start_ui::i18n::UiLang::current());
+                let mut pill_msg: Option<String> = None;
+                if let Some(rx) = ui.screenshot_job.as_ref() {
+                    match rx.try_recv() {
+                        Ok(Ok(_path)) => {
+                            ui.screenshot_job = None;
+                            pill_msg = Some(texts.saved.to_string());
+                        }
+                        Ok(Err(error)) => {
+                            ui.screenshot_job = None;
+                            eprintln!("start-player: screenshot failed: {error}");
+                            pill_msg = Some(texts.failed.to_string());
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            ui.screenshot_job = None;
+                        }
+                    }
+                }
+                if let Some(msg) = pill_msg {
+                    show_screenshot_pill(&mut ui, text, &layout, msg, now);
+                }
+                let mut pill_expired = false;
+                if let Some(pill) = ui.screenshot_pill.as_mut() {
+                    if now >= pill.until {
+                        pill_expired = true;
+                    } else {
+                        let scale = screenshot_pill_alpha_scale(pill.until.duration_since(now));
+                        if scale != pill.last_alpha {
+                            let mut scaled = pill.base_rgba.clone();
+                            scale_rgba_alpha(&mut scaled, scale);
+                            pill.last_alpha = scale;
+                            let id = (pill.id_base << 8) | u64::from(scale);
+                            if let Some(g) = gpu.as_mut() {
+                                g.set_screenshot_pill(Some((
+                                    &scaled, pill.w, pill.h, pill.x, pill.y, id,
+                                )));
+                            }
+                        }
+                    }
+                }
+                if pill_expired {
+                    ui.screenshot_pill = None;
+                    if let Some(g) = gpu.as_mut() {
+                        g.set_screenshot_pill(None);
+                    }
+                }
             }
             let osd = ui.osd.visible(now);
             if let Some(g) = gpu.as_mut() {
@@ -2421,15 +2555,17 @@ struct OptionsContext {
     game_stem: String,
 }
 
-/// Captura PNG del frame actual del core. Codificador propio en `persist.rs`:
-/// ni `screenshot` de NextUI ni procesos externos.
-fn save_screenshot(
-    core: &impl RetroCore,
+/// Escribe la captura PNG en `<sdcard>/Screenshots/<stem>_<stamp>.png`
+/// (lo ejecuta el hilo escritor lanzado por el atajo Screenshot; el
+/// bucle de juego no se congela). Codificador propio en `persist.rs`.
+fn write_screenshot_png(
+    pixels: &[u32],
+    width: u32,
+    height: u32,
     sdcard: &Path,
-    system: &str,
-    now: Instant,
+    stem: &str,
+    stamp: &str,
 ) -> std::io::Result<PathBuf> {
-    let (pixels, width, height) = RetroCore::video(core);
     let mut rgb = Vec::with_capacity(pixels.len() * 3);
     for pixel in pixels {
         rgb.push((*pixel >> 16) as u8);
@@ -2437,15 +2573,77 @@ fn save_screenshot(
         rgb.push(*pixel as u8);
     }
     let png = png_rgb(width, height, &rgb);
-    let dir = sdcard.join(".system/h700/screenshots");
+    let dir = sdcard.join("Screenshots");
     std::fs::create_dir_all(&dir)?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::from_secs(now.elapsed().as_secs()))
-        .as_millis();
-    let path = dir.join(format!("{}-{stamp}.png", crate::persist::safe_name(system)));
+    let path = dir.join(format!("{}_{stamp}.png", crate::persist::safe_name(stem)));
     crate::persist::atomic_write(&path, &png)?;
     Ok(path)
+}
+
+/// Sello `YYYYMMDD_HHMMSS` en hora local para el nombre de la captura.
+fn screenshot_stamp(epoch_utc: i64, tz_offset_min: i16) -> String {
+    let (y, mo, d, h, mi, sec) = civil_from_epoch(epoch_utc + i64::from(tz_offset_min) * 60);
+    format!("{y:04}{mo:02}{d:02}_{h:02}{mi:02}{sec:02}")
+}
+
+/// Segundos desde epoch → fecha civil UTC (inverso de days-from-civil).
+fn civil_from_epoch(epoch_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs = epoch_secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        year,
+        m,
+        d,
+        (secs / 3600) as u32,
+        ((secs % 3600) / 60) as u32,
+        (secs % 60) as u32,
+    )
+}
+
+/// Vida de la píldora de captura y ventana de fundido final.
+const SCREENSHOT_PILL_TTL: Duration = Duration::from_millis(1800);
+const SCREENSHOT_PILL_FADE: Duration = Duration::from_millis(500);
+
+/// Alfa de la píldora según el tiempo restante (255 hasta el fundido,
+/// rampa lineal cuantizada en pasos de 16 para no re-subir por frame).
+fn screenshot_pill_alpha_scale(remaining: Duration) -> u8 {
+    if remaining > SCREENSHOT_PILL_FADE {
+        return 255;
+    }
+    let raw = (remaining.as_millis() as u32 * 255 / SCREENSHOT_PILL_FADE.as_millis() as u32) as u8;
+    raw & 0xF0
+}
+
+/// Escala el canal alfa de un buffer BGRA in-place.
+fn scale_rgba_alpha(rgba: &mut [u8], scale: u8) {
+    if scale == 255 {
+        return;
+    }
+    for px in rgba.chunks_exact_mut(4) {
+        px[3] = (u32::from(px[3]) * u32::from(scale) / 255) as u8;
+    }
+}
+
+/// Estado visible de la píldora inferior de captura.
+struct ScreenshotPillState {
+    until: Instant,
+    base_rgba: Vec<u8>,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    last_alpha: u8,
+    id_base: u64,
 }
 
 /// Ejecuta un atajo `M + botón`. Devuelve `true` cuando hay que salir del juego
@@ -2550,22 +2748,45 @@ fn apply_shortcut(
         }
         ShortcutAction::Screenshot => {
             if pressed {
-                match save_screenshot(core, sdcard, system, now) {
-                    Ok(path) => ui.set_message(
-                        format!(
-                            "Saved {}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                        now,
-                    ),
-                    Err(error) => ui.set_message(format!("Screenshot failed: {error}"), now),
-                }
+                // Copia del frame y escritura en un hilo: el bucle de
+                // juego/audio no se congela; la píldora inferior se
+                // muestra al completar (éxito o error reales).
+                let (pixels, fw, fh) = RetroCore::video(core);
+                let owned = pixels.to_vec();
+                let stem = store.stem().to_string();
+                let epoch = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let stamp = screenshot_stamp(epoch, ui.status.tz_offset);
+                let sd = sdcard.to_path_buf();
+                let (tx, rx) = std::sync::mpsc::channel();
+                ui.screenshot_job = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(write_screenshot_png(&owned, fw, fh, &sd, &stem, &stamp));
+                });
             }
         }
         ShortcutAction::Rewind => {
             if pressed && rewind.enabled && rewind.rewind_one(core) {
                 core.audio_sink().ring().clear();
                 ui.set_message("Rewind", now);
+            }
+        }
+        ShortcutAction::ToggleRewind => {
+            if pressed && rewind.enabled {
+                rewind.toggle = !rewind.toggle;
+                if rewind.toggle && rewind.rewind_one(core) {
+                    core.audio_sink().ring().clear();
+                }
+                ui.set_message(
+                    if rewind.toggle {
+                        "Rewind on"
+                    } else {
+                        "Rewind off"
+                    },
+                    now,
+                );
             }
         }
         ShortcutAction::None => {
@@ -2653,6 +2874,30 @@ fn is_repeatable(button: Button) -> bool {
 /// El valor se muestra en el OSD y se persiste en `settings.toml` del launcher.
 /// Persiste UNA vez en disco los ajustes sucios (brillo/volumen/temperatura),
 /// reemplazando el `UserSettings::load`+`save` síncrono por evento.
+/// Muestra la píldora inferior de notificación de captura (extracción
+/// doble pase una sola vez; el fade posterior solo re-escala el alfa).
+fn show_screenshot_pill(
+    ui: &mut Ui,
+    text: &TextRenderer,
+    layout: &Layout,
+    msg: String,
+    now: Instant,
+) {
+    if let Some(ov) = screenshot_pill_overlay(&msg, text, layout) {
+        ui.screenshot_pill_seq += 1;
+        ui.screenshot_pill = Some(ScreenshotPillState {
+            until: now + SCREENSHOT_PILL_TTL,
+            base_rgba: ov.rgba.clone(),
+            x: ov.x,
+            y: ov.y,
+            w: ov.w,
+            h: ov.h,
+            last_alpha: 0,
+            id_base: ui.screenshot_pill_seq,
+        });
+    }
+}
+
 /// Escribe al RTC hardware el mejor instante UTC conocido antes de
 /// cortar corriente (best-effort: nunca bloquea el apagado).
 fn refresh_rtc_before_power(ui: &mut Ui) {
@@ -3238,19 +3483,20 @@ fn handle_settings_action(
                     );
                 }
             }
-            Button::A | Button::Left | Button::Right
-                if ui.options.screen == OptionsScreen::Shortcuts =>
-            {
-                let index = ui.options.selected.min(SHORTCUT_ITEMS.len() - 1);
-                let delta = match button {
-                    Button::Left => -1,
-                    Button::Right | Button::A => 1,
-                    _ => 0,
-                };
-                ui.shortcuts.cycle(index, delta);
+            Button::A if ui.options.screen == OptionsScreen::Shortcuts => {
+                // Captura en vivo: la siguiente pulsación se asigna
+                // (con M = `M + botón`, sin M = botón directo).
+                ui.capturing = true;
+                ui.set_message("Press button (hold M for MOD)", now);
+            }
+            Button::X if ui.options.screen == OptionsScreen::Shortcuts => {
+                let index = shortcut_internal_index(ui.options.selected);
+                ui.shortcuts.unbind(index);
                 combos.set_values(ui.shortcuts.clone());
                 ui.options.dirty = true;
             }
+            // Izquierda/Derecha no ciclan en Shortcuts: la asignación
+            // es por captura en vivo con A (sin flechas < > en pantalla).
             _ => {}
         }
         return Ok(false);
@@ -3338,6 +3584,10 @@ fn cycle_control_option(controls: &mut ControlValues, label: &str, delta: i32) -
         *value = !*value;
     };
     match label {
+        "Turbo A" => toggle(&mut controls.mappings[0].turbo),
+        "Turbo B" => toggle(&mut controls.mappings[1].turbo),
+        "Turbo X" => toggle(&mut controls.mappings[2].turbo),
+        "Turbo Y" => toggle(&mut controls.mappings[3].turbo),
         "D-Pad as Left Stick" => toggle(&mut controls.dpad_as_left_stick),
         "Left Stick" => toggle(&mut controls.left_stick),
         "Right Stick" => toggle(&mut controls.right_stick),
@@ -3461,12 +3711,15 @@ impl OsdOverlayOwned {
     }
 }
 
-pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverlayOwned> {
+fn extract_pill_overlay(
+    layout: &Layout,
+    rect: Rect,
+    draw: &dyn Fn(&mut Framebuffer),
+) -> Option<OsdOverlayOwned> {
     // El overlay incluye el anillo exterior traslúcido de la píldora
     // (3 px, el mismo grosor que la portada y las tarjetas de juegos):
     // sin este margen el anillo quedaría recortado en el overlay GPU.
     const RING_MARGIN_PX: i32 = 3;
-    let rect = start_ui::osd::osd_rect(layout);
     let x = (rect.x - RING_MARGIN_PX).clamp(0, layout.width);
     let y = (rect.y - RING_MARGIN_PX).clamp(0, layout.height);
     let right = (rect.right() + RING_MARGIN_PX).clamp(0, layout.width);
@@ -3493,10 +3746,10 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
     // fuera del anillo); icono/barra y sus sombras internas intactos.
     let mut fb_black = Framebuffer::new(layout.width as u32, layout.height as u32);
     fb_black.clear(Color::BLACK);
-    start_ui::osd::draw_osd_in_game(&mut fb_black, layout, kind, value);
+    draw(&mut fb_black);
     let mut fb_white = Framebuffer::new(layout.width as u32, layout.height as u32);
     fb_white.clear(Color(0xFFFFFF));
-    start_ui::osd::draw_osd_in_game(&mut fb_white, layout, kind, value);
+    draw(&mut fb_white);
     let black_full = fb_black.pixels();
     let white_full = fb_white.pixels();
     let stride = layout.width as usize;
@@ -3546,6 +3799,25 @@ pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverl
     Some(OsdOverlayOwned { x, y, w, h, rgba })
 }
 
+pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverlayOwned> {
+    extract_pill_overlay(layout, start_ui::osd::osd_rect(layout), &|fb| {
+        start_ui::osd::draw_osd_in_game(fb, layout, kind, value)
+    })
+}
+
+/// Píldora inferior de notificación (captura de pantalla): misma
+/// extracción doble pase que el OSD superior, sobre su rect inferior.
+pub fn screenshot_pill_overlay(
+    msg: &str,
+    text: &TextRenderer,
+    layout: &Layout,
+) -> Option<OsdOverlayOwned> {
+    let rect = start_ui::osd::screenshot_pill_rect(layout, text, msg);
+    extract_pill_overlay(layout, rect, &|fb| {
+        start_ui::osd::draw_screenshot_pill_in_game(fb, layout, text, msg)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3570,6 +3842,62 @@ mod tests {
         // Índice guardado de un fichero ya borrado: cae a None visible.
         ui.frontend.overlay = 9;
         assert_eq!(frontend_value_label(&ui, 7), "None");
+    }
+
+    #[test]
+    fn screenshot_stamp_and_civil_conversion() {
+        assert_eq!(screenshot_stamp(0, 0), "19700101_000000");
+        assert_eq!(screenshot_stamp(0, -300), "19691231_190000");
+        assert_eq!(screenshot_stamp(946_684_800, 0), "20000101_000000");
+        assert_eq!(screenshot_stamp(1_709_208_000, 60), "20240229_130000");
+    }
+
+    #[test]
+    fn pill_alpha_scale_fades_in_last_half_second() {
+        assert_eq!(
+            screenshot_pill_alpha_scale(Duration::from_millis(1800)),
+            255
+        );
+        assert_eq!(screenshot_pill_alpha_scale(Duration::from_millis(501)), 255);
+        assert_eq!(
+            screenshot_pill_alpha_scale(Duration::from_millis(250)),
+            112,
+            "mitad del fundido, cuantizado a pasos de 16"
+        );
+        assert_eq!(screenshot_pill_alpha_scale(Duration::ZERO), 0);
+        let mut rgba = vec![10, 20, 30, 200, 40, 50, 60, 255];
+        scale_rgba_alpha(&mut rgba, 128);
+        assert_eq!(rgba[3], 100);
+        assert_eq!(rgba[7], 128);
+        assert_eq!(&rgba[..3], &[10, 20, 30], "RGB intacto");
+    }
+
+    #[test]
+    fn write_screenshot_png_creates_clean_named_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = [0x00FF0000u32, 0x0000FF00];
+        let path = write_screenshot_png(
+            &pixels,
+            2,
+            1,
+            dir.path(),
+            "Metroid Zero Mission",
+            "20261210_120000",
+        )
+        .unwrap();
+        assert_eq!(
+            path,
+            dir.path()
+                .join("Screenshots/Metroid_Zero_Mission_20261210_120000.png")
+        );
+        let img = image::ImageReader::open(&path)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(img.dimensions(), (2, 1));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255], "rojo sin invertir");
+        assert_eq!(img.get_pixel(1, 0).0, [0, 255, 0, 255], "verde");
     }
 
     #[test]
@@ -3877,7 +4205,7 @@ mod tests {
     #[test]
     fn rg34xx_controls_hide_analog_stick_rows_keep_buttons_remap_turbo() {
         let caps = HardwareCaps::default(); // no sticks/L3/R3 (RG34XX)
-        let rows = controls_rows(&ControlValues::default(), caps);
+        let rows = controls_rows(&ControlValues::default(), caps, "GBA");
         let labels: Vec<&str> = rows.iter().map(|(l, _)| *l).collect();
         // analog rows hidden
         assert!(!labels.contains(&"Left Stick"));
@@ -3892,7 +4220,7 @@ mod tests {
 
     #[test]
     fn controls_rows_follow_detected_analog_hardware() {
-        let plain = controls_rows(&ControlValues::default(), HardwareCaps::default());
+        let plain = controls_rows(&ControlValues::default(), HardwareCaps::default(), "PS");
         assert!(plain
             .iter()
             .any(|(label, _)| *label == "D-Pad as Left Stick"));
@@ -3911,7 +4239,7 @@ mod tests {
             l3: true,
             r3: true,
         };
-        let analog = controls_rows(&ControlValues::default(), caps);
+        let analog = controls_rows(&ControlValues::default(), caps, "GBA");
         assert!(analog.iter().any(|(label, _)| *label == "L3"));
         assert!(analog.iter().any(|(label, _)| *label == "R3"));
         assert!(analog.iter().any(|(label, _)| *label == "Deadzone"));
@@ -4010,18 +4338,86 @@ mod tests {
     }
 
     #[test]
-    fn controls_rows_show_stick_buttons_without_analog_axes() {
+    fn controls_rows_hide_stick_buttons_without_analog_axes() {
         let caps = HardwareCaps {
             left_stick: false,
             right_stick: false,
             l3: true,
             r3: true,
         };
-        let rows = controls_rows(&ControlValues::default(), caps);
-        assert!(rows.iter().any(|(label, _)| *label == "L3"));
-        assert!(rows.iter().any(|(label, _)| *label == "R3"));
+        let rows = controls_rows(&ControlValues::default(), caps, "GBA");
+        // Sin ejes analógicos (RG34XX): L3/R3 ocultos aunque el driver
+        // anuncie los botones; quedan los 14 físicos reales + Turbo.
+        assert!(!rows.iter().any(|(label, _)| *label == "L3"));
+        assert!(!rows.iter().any(|(label, _)| *label == "R3"));
         assert!(!rows.iter().any(|(label, _)| *label == "Deadzone"));
         assert!(!rows.iter().any(|(label, _)| *label == "Left Stick"));
+        assert!(!rows.iter().any(|(label, _)| *label == "Right Stick"));
+        for turbo in ["Turbo A", "Turbo B", "Turbo X", "Turbo Y"] {
+            assert!(
+                rows.iter()
+                    .any(|(label, value)| *label == turbo && value == "Off"),
+                "{turbo} visible y en Off por defecto"
+            );
+        }
+    }
+
+    #[test]
+    fn dpad_as_left_stick_row_only_on_ps() {
+        let caps = HardwareCaps::default(); // sin analógicos (RG34XX)
+        let controls = ControlValues {
+            dpad_as_left_stick: true,
+            ..ControlValues::default()
+        };
+        for tag in ["GB", "GBC", "GBA", "NES", "SNES", "SG"] {
+            let rows = controls_rows(&controls, caps, tag);
+            assert!(
+                !rows
+                    .iter()
+                    .any(|(label, _)| *label == "D-Pad as Left Stick"),
+                "{tag} oculta la fila"
+            );
+        }
+        let rows = controls_rows(&controls, caps, "PS");
+        assert!(
+            rows.iter()
+                .any(|(label, value)| *label == "D-Pad as Left Stick" && value == "On"),
+            "PS muestra la fila"
+        );
+        // Con sticks físicos la fila tampoco aparece (está Left Stick).
+        let analog = HardwareCaps {
+            left_stick: true,
+            ..HardwareCaps::default()
+        };
+        let rows = controls_rows(&controls, analog, "PS");
+        assert!(!rows
+            .iter()
+            .any(|(label, _)| *label == "D-Pad as Left Stick"));
+        assert!(rows.iter().any(|(label, _)| *label == "Left Stick"));
+    }
+
+    #[test]
+    fn controls_rows_expose_turbo_abxy_toggles() {
+        let caps = HardwareCaps::default();
+        let mut controls = ControlValues::default();
+        controls.mappings[0].turbo = true; // A
+        controls.mappings[2].turbo = true; // X
+        let rows = controls_rows(&controls, caps, "GBA");
+        let turbo = |label: &str| {
+            rows.iter()
+                .find(|(row_label, _)| *row_label == label)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(turbo("Turbo A"), Some("On"));
+        assert_eq!(turbo("Turbo B"), Some("Off"));
+        assert_eq!(turbo("Turbo X"), Some("On"));
+        assert_eq!(turbo("Turbo Y"), Some("Off"));
+        // Al alternar vía la opción se persiste en el mapeo (TOML lo
+        // serializa dentro de ControlValues).
+        assert!(cycle_control_option(&mut controls, "Turbo B", 1));
+        assert!(controls.mappings[1].turbo);
+        assert!(cycle_control_option(&mut controls, "Turbo A", -1));
+        assert!(!controls.mappings[0].turbo);
     }
 
     fn make_test_ui(brightness: u8) -> Ui {
@@ -4044,7 +4440,7 @@ mod tests {
             controls_mode: false,
             controls_selected: 0,
             capturing: false,
-            controls: controls_rows(&ControlValues::default(), HardwareCaps::default()),
+            controls: controls_rows(&ControlValues::default(), HardwareCaps::default(), ""),
             preview_key: None,
             preview: None,
             delete_armed: None,
@@ -4062,6 +4458,10 @@ mod tests {
             options: InGameOptionsState::default(),
             frontend: FrontendValues::default(),
             bezel: None,
+            system_tag: String::new(),
+            screenshot_job: None,
+            screenshot_pill: None,
+            screenshot_pill_seq: 0,
             overlay_entries: Vec::new(),
             shortcuts: ShortcutValues::default(),
             cheats: CheatFile::default(),

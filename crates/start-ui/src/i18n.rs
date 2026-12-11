@@ -141,6 +141,27 @@ pub const fn favorite_action_texts(lang: UiLang) -> FavoriteActionTexts {
     }
 }
 
+/// Textos de la notificación de captura de pantalla (píldora inferior).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenshotTexts {
+    pub saved: &'static str,
+    pub failed: &'static str,
+}
+
+/// Cadenas localizadas de la notificación de captura.
+pub const fn screenshot_texts(lang: UiLang) -> ScreenshotTexts {
+    match lang {
+        UiLang::En => ScreenshotTexts {
+            saved: "Screenshot saved",
+            failed: "Screenshot failed",
+        },
+        UiLang::Es => ScreenshotTexts {
+            saved: "Captura guardada",
+            failed: "Error en la captura",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +174,20 @@ mod tests {
         assert_eq!(
             (es.label, es.on, es.off),
             ("LED en juego", "Activado", "Desactivado")
+        );
+    }
+
+    #[test]
+    fn screenshot_texts_are_localized() {
+        let en = screenshot_texts(UiLang::En);
+        assert_eq!(
+            (en.saved, en.failed),
+            ("Screenshot saved", "Screenshot failed")
+        );
+        let es = screenshot_texts(UiLang::Es);
+        assert_eq!(
+            (es.saved, es.failed),
+            ("Captura guardada", "Error en la captura")
         );
     }
 
