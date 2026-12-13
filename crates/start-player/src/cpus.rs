@@ -24,6 +24,8 @@ pub enum Place {
     Emu,
     Video,
     Rest,
+    /// Todos los CPUs online del plan (máscara ancha del hilo emu).
+    All,
 }
 
 impl Plan {
@@ -48,6 +50,7 @@ impl Plan {
             Place::Emu => vec![self.emu],
             Place::Video => vec![self.video],
             Place::Rest => self.rest.clone(),
+            Place::All => self.all(),
         }
     }
 
@@ -76,10 +79,20 @@ pub const EMU_RT_PRIO: i32 = 10;
 
 /// Dónde va un hilo del host y su nice (None deja el suyo). El hilo principal
 /// corre los frames y los dibuja. El hilo `emu` no cede a nadie en su CPU.
+/// El hilo real de emulación `start-emu` va con la máscara ANCHA de todos
+/// los CPUs online (aplicada vía `place_current_on_all_cpus` al nacer, no
+/// por escaneo de esta tabla): los hilos auxiliares que el core crea dentro
+/// de `retro_run` (dynarec, GPU con `gpu_thread_rendering=auto`) heredan la
+/// máscara del hilo que los crea, y confinados a un solo CPU se serializaban
+/// entre sí mientras los demás núcleos quedaban vacíos (en NextUI/minarch
+/// el hilo principal no tiene afinidad fijada en H700 y Linux los reparte).
 /// Escritores de traza y el propio colocador ceden a todo.
 pub fn host_thread(main: bool, comm: &str) -> (Place, Option<i32>) {
     match comm {
         _ if main => (Place::Emu, Some(-10)),
+        // Hilo real de emulación (`Emu::spawn` en `emu.rs`): máscara ancha
+        // sobre todos los CPUs online; sin SCHED_RR (ver `thread_policy`).
+        "start-emu" => (Place::All, Some(-10)),
         "emu" => (Place::Emu, Some(-10)),
         // El hilo de audio real de Start-UI se llama "start-audio"
         // (`Sink::open` en `audio.rs`); los otros dos son nombres
@@ -144,7 +157,7 @@ pub fn plan() -> Option<Plan> {
 }
 
 #[cfg(target_os = "linux")]
-pub use os::{confine_slot, place_host, place_named_thread, Confined};
+pub use os::{confine_slot, place_current_on_all_cpus, place_host, place_named_thread, Confined};
 
 #[cfg(target_os = "linux")]
 mod os {
@@ -316,6 +329,30 @@ mod os {
         }
     }
 
+    /// Ensancha la afinidad del hilo ACTUAL a todos los CPUs online del
+    /// plan y le fija nice -10 (`comm` solo etiqueta los fallos en el log).
+    /// Lo llaman el hilo que va a ejecutar `retro_run` antes de abrir el
+    /// core: `Emu::spawn` en su propio hilo `start-emu`, y el bucle de
+    /// sesión en el hilo principal (que es quien realmente corre
+    /// `run_frame` en `session.rs`). Nace heredando la máscara confinada
+    /// (un solo CPU) de `place_host`/`confine_slot`, y desde dentro se
+    /// recoloca antes del primer `retro_run`. Así, todos los hilos que el
+    /// core crea después (dynarec, cdrom, GPU con
+    /// `gpu_thread_rendering=auto`) heredan la máscara ancha y Linux los
+    /// reparte entre los 4 núcleos, igual que en NextUI/minarch, en lugar
+    /// de serializarlos en el CPU del emu (verificado en device:
+    /// pcsxr-drc/-cdrom/-gpu todos en CPU 3 antes de este ensanche). Sin
+    /// SCHED_RR (los hijos del core heredarían su política) y sin tocar a
+    /// ningún otro hilo. Sin plan (<4 CPUs o `*_CPUS=off`) no hace nada;
+    /// los errores de afinidad/nice se loguean dentro de `place` (tid 0 =
+    /// hilo actual) y nunca se propagan.
+    pub fn place_current_on_all_cpus(comm: &str) {
+        let Some(plan) = super::plan() else {
+            return;
+        };
+        place(0, comm, &plan.all(), Some(-10), &mut Vec::new());
+    }
+
     /// Aplica la política de [`thread_policy`] (hilo no principal) a
     /// todo hilo cuyo `comm` coincida exactamente con `comm`, buscando
     /// una sola vez en `/proc/self/task`. Pensado para hilos que nacen
@@ -403,6 +440,30 @@ mod tests {
             (Place::Rest, Some(10))
         );
         assert_eq!(host_thread(false, "worker"), (Place::Rest, None));
+        // El hilo real de emulación (`Emu::spawn`) va con máscara ancha.
+        assert_eq!(host_thread(false, "start-emu"), (Place::All, Some(-10)));
+    }
+
+    #[test]
+    fn start_emu_gets_every_online_cpu_while_frames_and_audio_keep_their_place() {
+        let plan = Plan::for_cpus(&[0, 1, 2, 3]).unwrap();
+        // start-emu: todos los CPUs online del plan (0..=3 en la H700),
+        // para que los hilos auxiliares del core creados dentro de
+        // `retro_run` hereden la máscara ancha y Linux los reparta.
+        let (place, nice) = host_thread(false, "start-emu");
+        assert_eq!((place, nice), (Place::All, Some(-10)));
+        assert_eq!(plan.cpus(place), vec![0, 1, 2, 3]);
+        assert_eq!(plan.cpus(place), plan.all());
+        // Sin SCHED_RR: un emu en RT con máscara ancha (y los hijos del
+        // core heredando su política) ahogaría al resto de hilos.
+        assert_eq!(
+            thread_policy(false, "start-emu"),
+            (Place::All, Some(-10), None)
+        );
+        // Frames y audio conservan su colocación de siempre.
+        assert_eq!(plan.cpus(Place::Video), vec![2]);
+        assert_eq!(host_thread(false, "start-audio"), (Place::Rest, Some(-10)));
+        assert_eq!(plan.cpus(host_thread(false, "start-audio").0), vec![0, 1]);
     }
 
     #[test]

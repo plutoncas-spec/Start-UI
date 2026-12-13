@@ -1432,6 +1432,17 @@ pub fn run(
     let _ = loaded.0.cheats.apply_to(&mut cheats);
 
     let t0 = Instant::now();
+    // El bucle de sesión corre en ESTE hilo (el principal) y es quien
+    // ejecuta `retro_run`: ensanchar su propia afinidad a todos los CPUs
+    // online ANTES de abrir el core, para que los hilos que pcsx_rearmed
+    // crea dentro (drc/cdrom/gpu) hereden la máscara ancha y Linux los
+    // reparta entre los 4 núcleos, igual que en NextUI/minarch (donde el
+    // hilo principal no tiene afinidad fijada en H700). Sin esto,
+    // `place_host` lo había confinado al CPU 3 y el core se serializaba
+    // en un único núcleo (verificado en device: pcsxr-drc/-cdrom/-gpu
+    // todos con Cpus_allowed_list=3).
+    #[cfg(target_os = "linux")]
+    crate::cpus::place_current_on_all_cpus("session");
     // Los defaults del core y sus overrides guardados se siembran dentro de
     // `open`, siempre antes de `retro_load_game`: GET_VARIABLE nunca ve null.
     let mut core = unsafe {

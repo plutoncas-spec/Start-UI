@@ -39,7 +39,6 @@ const START_WATERMARK_FRAMES: usize = drc_target(RING_CAPACITY_FRAMES);
 /// siempre con el PCM cerrado.
 const START_OPEN_FALLBACK_PERIODS: usize = 10;
 const LATENCY_US: c_uint = 40_000;
-const RELEASE_AFTER: Duration = Duration::from_secs(3);
 /// Espera máxima al hilo de audio al cerrar el Sink. Tras
 /// `snd_pcm_drop` el hilo debería salir al instante; si sigue bloqueado
 /// más allá de este límite se deja desacoplado (con log) en vez de
@@ -673,29 +672,6 @@ impl Alsa {
     }
 }
 
-struct Silence {
-    heard: Duration,
-    after: Duration,
-}
-
-impl Silence {
-    fn quiet(after: Duration) -> Self {
-        Self {
-            heard: after,
-            after,
-        }
-    }
-
-    fn hear(&mut self, samples: &[i16], span: Duration) -> bool {
-        if samples.iter().all(|&s| s == 0) {
-            self.heard = self.heard.saturating_add(span);
-        } else {
-            self.heard = Duration::ZERO;
-        }
-        self.heard < self.after
-    }
-}
-
 struct Playback {
     alsa: Alsa,
     pcm: Option<*mut c_void>,
@@ -799,7 +775,6 @@ impl Playback {
     fn run(&mut self, ring: &Ring, stop: &AtomicBool) {
         let mut buf = vec![0i16; PERIOD_FRAMES * CHANNELS];
         let span = Duration::from_secs_f64(PERIOD_FRAMES as f64 / self.rate as f64);
-        let mut silence = Silence::quiet(RELEASE_AFTER);
         let mut next = Instant::now();
         let mut nonzero_periods = 0usize;
         while !stop.load(Ordering::Relaxed) {
@@ -825,14 +800,14 @@ impl Playback {
                         self.pcm = Some(pcm);
                         self.failing = false;
                         nonzero_periods = 0;
-                        // Re-armar el detector al abrir por watermark: si
-                        // el primer periodo es silencio (frames a cero ya
-                        // encolados), la semilla quiet cerraría el PCM en
-                        // el acto sin escribirlo y la puerta lo reabriría
-                        // en bucle cada periodo. Con `heard` a cero el
-                        // release sigue llegando tras RELEASE_AFTER de
-                        // silencio, contado desde la apertura.
-                        silence.heard = Duration::ZERO;
+                        // El PCM queda abierto toda la sesión (sin
+                        // auto-suspensión por silencio, como en
+                        // NextUI/minarch): solo se libera al parar el Sink
+                        // o si una escritura ALSA falla sin recuperación.
+                        // Cerrarlo tras unos segundos de silencio apagaba
+                        // y reencendía el codec con un pop cíclico audible
+                        // en las pantallas silenciosas (verificado en
+                        // device: reaperturas continuas en el log).
                     }
                     Err(e) => {
                         if !self.failing {
@@ -849,11 +824,9 @@ impl Playback {
                 }
             }
             ring.fill(&mut buf);
-            let hold = silence.hear(&buf, span);
-            if let (Some(_), false) = (self.pcm, hold) {
-                self.release();
-                nonzero_periods = 0;
-            }
+            // Con el anillo vacío `buf` se escribe a cero y el stream no
+            // se detiene nunca en silencio: el codec permanece encendido
+            // sin ciclos de apagado/encendido ni pops.
             if let Some(pcm) = self.pcm {
                 if !self.write(pcm, &buf, ring) {
                     self.release();
@@ -1119,6 +1092,133 @@ mod tests {
         // El fallback solo abre al alcanzar el nuevo umbral mayor que 3.
         assert!(should_open_pcm(10, 3_200, 10));
         assert!(should_open_pcm(10, 3_200, 11));
+    }
+
+    // --- ALSA falso para el bucle de reproducción ---
+    // Contadores de las funciones fake (ningún otro test usa estos
+    // símbolos; los tests corren en paralelo entre sí).
+    static FAKE_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static FAKE_WRITES_FRAMES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static FAKE_NONZERO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static FAKE_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static FAKE_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn fake_open(
+        pcm: *mut *mut c_void,
+        _name: *const c_char,
+        _stream: c_int,
+        _mode: c_int,
+    ) -> c_int {
+        FAKE_OPENS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `pcm` es el puntero de salida que ALSA debe rellenar.
+        unsafe { *pcm = std::ptr::dangling_mut::<c_void>() };
+        0
+    }
+
+    unsafe extern "C" fn fake_set_params(
+        _pcm: *mut c_void,
+        _format: c_int,
+        _access: c_int,
+        _channels: c_uint,
+        _rate: c_uint,
+        _soft: c_int,
+        _buffer_time: c_uint,
+    ) -> c_int {
+        0
+    }
+
+    unsafe extern "C" fn fake_writei(_pcm: *mut c_void, buf: *const c_void, frames: u64) -> i64 {
+        // SAFETY: el llamante pasa `frames * CHANNELS` muestras i16
+        // válidas en `buf`.
+        let samples =
+            unsafe { std::slice::from_raw_parts(buf.cast::<i16>(), (frames as usize) * CHANNELS) };
+        FAKE_NONZERO.fetch_add(
+            samples.iter().filter(|&&s| s != 0).count(),
+            Ordering::Relaxed,
+        );
+        FAKE_WRITES_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
+        frames as i64
+    }
+
+    unsafe extern "C" fn fake_recover(_pcm: *mut c_void, _err: c_int, _silent: c_int) -> c_int {
+        0
+    }
+
+    unsafe extern "C" fn fake_drop(_pcm: *mut c_void) -> c_int {
+        FAKE_DROPS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    unsafe extern "C" fn fake_close(_pcm: *mut c_void) -> c_int {
+        FAKE_CLOSES.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    unsafe extern "C" fn fake_strerror(_err: c_int) -> *const c_char {
+        c"fake".as_ptr()
+    }
+
+    #[test]
+    fn prolonged_silence_never_releases_the_open_pcm() {
+        for counter in [
+            &FAKE_OPENS,
+            &FAKE_WRITES_FRAMES,
+            &FAKE_NONZERO,
+            &FAKE_DROPS,
+            &FAKE_CLOSES,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+        let ring = Arc::new(Ring::new(RING_CAPACITY_FRAMES));
+        // Watermark completo de ceros: el PCM abre como en una pantalla
+        // silenciosa del juego; el anillo no vuelve a recibir nada.
+        ring.push(&vec![0i16; START_WATERMARK_FRAMES * CHANNELS]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_ring = Arc::clone(&ring);
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut playback = Playback {
+                alsa: Alsa {
+                    // SAFETY: `libc.so.6` es la libc del propio proceso; el
+                    // handle solo mantiene la biblioteca cargada.
+                    _lib: unsafe { Library::new("libc.so.6") }.unwrap(),
+                    open: fake_open,
+                    set_params: fake_set_params,
+                    writei: fake_writei,
+                    recover: fake_recover,
+                    drop: fake_drop,
+                    close: fake_close,
+                    strerror: fake_strerror,
+                },
+                pcm: None,
+                failing: false,
+                // Span ficticio minúsculo por periodo: recorrer el
+                // antiguo umbral de liberación por silencio (3 s =
+                // 28000 periodos a 48000 Hz) equivale a 30000 periodos.
+                rate: 4_800_000,
+                bt_pcm: None,
+                slot: Arc::new(PcmSlot::new()),
+            };
+            playback.run(&thread_ring, &thread_stop);
+        });
+        let target = 30_000 * PERIOD_FRAMES;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while FAKE_WRITES_FRAMES.load(Ordering::Relaxed) < target {
+            assert!(Instant::now() < deadline, "el bucle de audio no avanzó");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Una sola apertura, ninguna liberación por silencio, y todos
+        // los periodos escritos a cero limpio.
+        assert_eq!(FAKE_OPENS.load(Ordering::Relaxed), 1);
+        assert_eq!(FAKE_DROPS.load(Ordering::Relaxed), 0);
+        assert_eq!(FAKE_CLOSES.load(Ordering::Relaxed), 0);
+        assert_eq!(FAKE_NONZERO.load(Ordering::Relaxed), 0);
+        // Al parar, el hilo sale y `Playback` libera el PCM una sola vez.
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert_eq!(FAKE_DROPS.load(Ordering::Relaxed), 1);
+        assert_eq!(FAKE_CLOSES.load(Ordering::Relaxed), 1);
     }
 
     #[test]

@@ -353,6 +353,16 @@ impl Emu {
         let thread = thread::Builder::new()
             .name("start-emu".to_owned())
             .spawn(move || {
+                // Recolocarse a sí mismo sobre todos los CPUs online antes
+                // del primer `retro_run`: este hilo nace con la máscara
+                // confinada a un solo CPU del hilo principal que lo crea, y
+                // los hilos auxiliares del core (dynarec, GPU) creados
+                // dentro de `retro_run` heredan esa máscara. Confinados se
+                // serializaban en ese núcleo (RUN de pcsx_rearmed al límite
+                // incluso a 1512 MHz); con la máscara ancha Linux los
+                // reparte como en NextUI/minarch.
+                #[cfg(target_os = "linux")]
+                crate::cpus::place_current_on_all_cpus("start-emu");
                 while drain_commands(&rx, &mut core, &store, &thread_shared) {
                     if thread_shared.paused() {
                         thread::sleep(Duration::from_millis(8));

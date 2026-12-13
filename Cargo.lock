@@ -1785,6 +1785,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "gilrs",
+ "libc",
  "log",
  "start-core",
  "start-gfx",

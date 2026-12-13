@@ -40,6 +40,18 @@ pub(crate) struct BootTimings {
 }
 
 fn main() {
+    // Paridad con NextUI/minarch (`workspace/all/minarch/minarch.c:145-150`):
+    // limitar a 2 las arenas glibc por hilo ANTES de crear ningún hilo, para
+    // mantener arenas y stacks fuera del rango de direcciones que necesita
+    // la caché JIT de los cores con dynarec AArch64 (pcsx_rearmed). Sin esto,
+    // cada hilo nuevo del proceso pide su arena de 64 MB y el `mmap` del
+    // dynarec compite por huecos en esa ventana de VA.
+    #[cfg(target_os = "linux")]
+    // SAFETY: `mallopt` con una constante y un valor válidos de glibc
+    // (M_ARENA_MAX=2, el mismo uso de minarch); el retorno 0 se reporta.
+    if unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) } == 0 {
+        eprintln!("start-ui: mallopt(M_ARENA_MAX, 2) no aplicado");
+    }
     // `udhcpc -s <this binary>` re-execs us with `bound`/`renew`/`deconfig`
     // and exports the lease in the environment. Dispatch before touching the
     // logger, config, framebuffer or window system: no shell script involved.
