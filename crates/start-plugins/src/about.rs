@@ -7,6 +7,10 @@ use crate::registry::{Module, ModuleCtx};
 use crate::rows::{block_y, draw_key_value, StackBuf, ROW_HEIGHT};
 
 pub const ABOUT_ITEMS: usize = 5;
+/// Versión visible en About: única fuente `version` del workspace
+/// (`Cargo.toml` raíz, heredada por todos los crates), leída en
+/// compilación vía `CARGO_PKG_VERSION` — sin textos fijos a mano.
+pub const ABOUT_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const LABELS: [&str; ABOUT_ITEMS] = ["Version", "Platform", "Battery", "Systems", "ROMs"];
 
 /// Pantalla About: logo START-UI + info de solo lectura.
@@ -58,7 +62,7 @@ impl Module for AboutModule {
         for (index, label) in LABELS.iter().enumerate() {
             let mut value = StackBuf::<128>::new();
             let value: &str = match index {
-                0 => "v1.0.0",
+                0 => ABOUT_VERSION,
                 1 => "H700 / RG34XX",
                 2 => match ctx.state.status.battery_percent {
                     Some(percent) if ctx.state.status.charging => {
@@ -95,6 +99,8 @@ mod tests {
 
     #[test]
     fn about_shows_readonly_info() {
+        assert_eq!(ABOUT_VERSION, concat!("v", env!("CARGO_PKG_VERSION")));
+        assert_eq!(ABOUT_VERSION, "v0.1.0");
         assert_eq!(
             LABELS,
             ["Version", "Platform", "Battery", "Systems", "ROMs"]
