@@ -1604,6 +1604,83 @@ pub const POWER_COUNTDOWN_Y: i32 = 16;
 /// Separación bajo las opciones del aviso `Powering off in Ns` (2x = 16 px).
 const POWER_NOTICE_GAP: i32 = 16;
 
+/// Tipo de transición de energía que se muestra antes de cortar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerTransition {
+    Shutdown,
+    Reboot,
+}
+
+static POWER_ICON_4X: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+static RESET_ICON_4X: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+
+/// Icono de menú (48×48) ampliado al doble (96×96) con vecino más cercano.
+fn upscale_rgba_icon_2x(icon: &start_gfx::RgbaIcon) -> start_gfx::RgbaIcon {
+    let width = icon.width.saturating_mul(2);
+    let height = icon.height.saturating_mul(2);
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let si = (((y / 2) * icon.width + x / 2) * 4) as usize;
+            let di = ((y * width + x) * 4) as usize;
+            if si + 4 <= icon.rgba.len() && di + 4 <= rgba.len() {
+                rgba[di..di + 4].copy_from_slice(&icon.rgba[si..si + 4]);
+            }
+        }
+    }
+    let leaked: &'static mut [u8] = Box::leak(rgba.into_boxed_slice());
+    start_gfx::RgbaIcon {
+        rgba: leaked,
+        width,
+        height,
+    }
+}
+
+fn power_transition_icon(shutdown: bool) -> &'static start_gfx::RgbaIcon {
+    if shutdown {
+        POWER_ICON_4X.get_or_init(|| upscale_rgba_icon_2x(menu_power_icon()))
+    } else {
+        RESET_ICON_4X.get_or_init(|| upscale_rgba_icon_2x(menu_reset_icon()))
+    }
+}
+
+/// Pantalla limpia de apagado/reinicio: fondo negro, icono a 2× del
+/// tamaño de menú (96×96, con sombra difuminada y contorno negro puro)
+/// y mensaje localizado a 24 px debajo, con el bloque completo
+/// (icono + separación + texto) centrado en la pantalla. Se presenta
+/// antes del guardado final para que el mensaje permanezca visible
+/// durante todo el guardado en la SD.
+pub fn draw_power_transition(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    kind: PowerTransition,
+    lang: crate::i18n::UiLang,
+) {
+    fb.clear(Color::BLACK);
+    let texts = crate::i18n::power_texts(lang);
+    let (message, menu_icon) = match kind {
+        PowerTransition::Shutdown => (texts.shutting_down, menu_power_icon()),
+        PowerTransition::Reboot => (texts.restarting, menu_reset_icon()),
+    };
+    let icon = power_transition_icon(kind == PowerTransition::Shutdown);
+    let icon_px = icon.width as i32;
+    let gap = 20;
+    let text_h = text.line_height(TextStyle::Title);
+    let block_h = icon_px + gap + text_h;
+    let x = (fb.width() as i32 - icon_px) / 2;
+    let y = (fb.height() as i32 - block_h) / 2;
+    draw_icon_drop_shadow(fb, x, y, icon, 0);
+    draw_rgba_icon_outlined_scaled(fb, x, y, menu_icon, Color::WHITE, icon_px, icon_px);
+    text.draw_centered(
+        fb,
+        TextStyle::Title,
+        fb.width() as i32 / 2,
+        y + icon_px + gap,
+        message,
+        Color::WHITE,
+    );
+}
+
 /// Pantalla de apagado: se compone sobre el fondo ya presente en el
 /// framebuffer (fondo de Start-UI o frame pausado del juego). Número y opciones
 /// usan `TextStyle::Power` a 4x (32 px), con separación vertical holgada y
@@ -11542,6 +11619,53 @@ mod tests {
                 !ink_in_badge_band,
                 "scroll {scroll}: ninguna línea debe pisar los medallones (y>=424)"
             );
+        }
+    }
+
+    #[test]
+    fn power_transition_centers_double_icon_and_24px_text() {
+        let text = TextRenderer::embedded().unwrap();
+        assert_eq!(text.line_height(TextStyle::Title), 24);
+        for kind in [PowerTransition::Shutdown, PowerTransition::Reboot] {
+            for lang in [crate::i18n::UiLang::En, crate::i18n::UiLang::Es] {
+                let mut fb = Framebuffer::new(720, 480);
+                draw_power_transition(&mut fb, &text, kind, lang);
+                let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+                // Caja de tinta total no vacía y centrada vertical (±14 px).
+                let (mut top, mut bottom) = (i32::MAX, i32::MIN);
+                for y in 0..480 {
+                    for x in 0..720 {
+                        if px(x, y) != Color::BLACK.0 {
+                            top = top.min(y);
+                            bottom = bottom.max(y);
+                        }
+                    }
+                }
+                assert!(bottom >= top, "{kind:?}:{lang:?} sin tinta");
+                let center = (top + bottom) / 2;
+                assert!(
+                    (center - 240).abs() <= 14,
+                    "{kind:?}:{lang:?} bloque centrado: {top}..{bottom}"
+                );
+                // Icono a 2×: su tinta en la mitad superior mide >= 72 px
+                // de alto (a 1× de menú serían ~40 px).
+                let icon_top = (0..300)
+                    .find(|&y| (300..420).any(|x| px(x, y) != Color::BLACK.0))
+                    .expect("icon ink");
+                let icon_bottom = (0..300)
+                    .rev()
+                    .find(|&y| (300..420).any(|x| px(x, y) != Color::BLACK.0))
+                    .expect("icon ink");
+                assert!(
+                    icon_bottom - icon_top + 1 >= 72,
+                    "{kind:?}:{lang:?} icono 2x: {} px",
+                    icon_bottom - icon_top + 1
+                );
+                // Texto blanco puro bajo el icono.
+                let text_white =
+                    (icon_bottom + 4..480).any(|y| (0..720).any(|x| px(x, y) == Color::WHITE.0));
+                assert!(text_white, "{kind:?}:{lang:?} texto blanco bajo el icono");
+            }
         }
     }
 

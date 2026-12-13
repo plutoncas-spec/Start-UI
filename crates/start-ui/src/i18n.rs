@@ -226,6 +226,27 @@ pub const fn help_lines(lang: UiLang) -> &'static [&'static str] {
     }
 }
 
+/// Textos de la pantalla limpia de apagado/reinicio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerTexts {
+    pub shutting_down: &'static str,
+    pub restarting: &'static str,
+}
+
+/// Cadenas localizadas de la pantalla de apagado/reinicio.
+pub const fn power_texts(lang: UiLang) -> PowerTexts {
+    match lang {
+        UiLang::En => PowerTexts {
+            shutting_down: "Shutting down device...",
+            restarting: "Restarting device...",
+        },
+        UiLang::Es => PowerTexts {
+            shutting_down: "Apagando el dispositivo...",
+            restarting: "Reiniciando el dispositivo...",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +281,16 @@ mod tests {
         );
         assert!(!en_text.contains("abc"), "EN sin teclas del OSK");
         assert!(!es_text.contains("abc"), "ES sin teclas del OSK");
+    }
+
+    #[test]
+    fn power_texts_are_localized() {
+        let en = power_texts(UiLang::En);
+        assert_eq!(en.shutting_down, "Shutting down device...");
+        assert_eq!(en.restarting, "Restarting device...");
+        let es = power_texts(UiLang::Es);
+        assert_eq!(es.shutting_down, "Apagando el dispositivo...");
+        assert_eq!(es.restarting, "Reiniciando el dispositivo...");
     }
 
     #[test]

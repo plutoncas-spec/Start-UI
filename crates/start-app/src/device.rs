@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use start_core::{Catalog, Config, ResolvedPaths, Route, UserSettings, DEFAULT_BRIGHTNESS};
-use start_gfx::{Color, Framebuffer, TextRenderer};
+#[cfg(test)]
+use start_gfx::Color;
+use start_gfx::{Framebuffer, TextRenderer};
 use start_platform::device::{EvdevInput, FbdevPresenter};
 use start_platform::system::{self, PowerAction};
 use start_platform::LinuxHal;
@@ -927,22 +929,36 @@ fn run_power_action(
     action: PowerAction,
 ) -> Result<(), Box<dyn Error>> {
     log::info!(
-        "{} selected; blacking the framebuffer and acting",
+        "{} selected; showing the power transition and acting",
         action.as_str()
     );
-    // Antes de cortar: el guardado diferido de la última partida debe
-    // haber aterrizado en disco (acotado), y después última pantalla/
-    // contexto y pin a disco (atómico); `system::perform` hace el `sync`
-    // final antes de reiniciar/apagar.
+    // Pantalla limpia de apagado/reinicio ANTES de guardar: el icono y el
+    // mensaje permanecen visibles durante todo el guardado final en la
+    // SD (unir el guardado diferido y persistir ajustes/pin), en lugar
+    // de una pantalla negra vacía.
+    {
+        let kind = match action {
+            PowerAction::PowerOff => start_ui::PowerTransition::Shutdown,
+            PowerAction::Reset => start_ui::PowerTransition::Reboot,
+        };
+        start_ui::draw_power_transition(
+            &mut session.fb,
+            &session.text,
+            kind,
+            start_ui::i18n::UiLang::current(),
+        );
+        if let Err(error) = present(gpu, presenter, &session.fb) {
+            log::warn!(
+                "cannot present the power transition frame before {}: {error}",
+                action.as_str()
+            );
+        }
+    }
+    // Después: el guardado diferido de la última partida debe haber
+    // aterrizado en disco (acotado), y última pantalla/contexto y pin a
+    // disco (atómico); `system::perform` hace el `sync` final.
     start_player::flush_pending_saves(std::time::Duration::from_secs(10));
     session.save_before_power();
-    session.fb.clear(Color::BLACK);
-    if let Err(error) = present(gpu, presenter, &session.fb) {
-        log::warn!(
-            "cannot present the black frame before {}: {error}",
-            action.as_str()
-        );
-    }
     match system::perform(action, &session.paths.sdcard) {
         Ok(()) => std::process::exit(0),
         Err(error) => {
