@@ -1460,6 +1460,51 @@ impl AppState {
         }
     }
 
+    /// Elimina de recientes y favoritos las entradas cuyo ROM ya no existe
+    /// en disco (p. ej. borrado en caliente) y acota las selecciones de
+    /// ambas listas al nuevo tamaño. Devuelve `true` si quitó algo.
+    pub fn prune_missing_roms(&mut self) -> bool {
+        let before = (self.recent_games.len(), self.favorite_games.len());
+        self.recent_games.retain(|g| g.rom_path.exists());
+        self.favorite_games.retain(|g| g.rom_path.exists());
+        if self.recent_games.is_empty() {
+            self.recent_sel = 0;
+            self.recent_scroll = 0;
+        } else {
+            self.recent_sel = self.recent_sel.min(self.recent_games.len() - 1);
+            if self.recent_scroll > self.recent_sel {
+                self.recent_scroll = self.recent_sel;
+            }
+        }
+        self.clamp_favorites();
+        let changed = (self.recent_games.len(), self.favorite_games.len()) != before;
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Acota los índices de selección de las listas del catálogo (sistemas,
+    /// juegos del sistema y lista global) al tamaño actual tras un rescan:
+    /// `len - 1` como máximo, o `0` cuando la lista queda vacía.
+    pub fn clamp_selections(&mut self, catalog: &Catalog) {
+        self.system_sel = self.system_sel.min(catalog.systems.len().saturating_sub(1));
+        if self.system_scroll > self.system_sel {
+            self.system_scroll = self.system_sel;
+        }
+        let games = catalog.games(self.system_sel).len();
+        self.game_sel = self.game_sel.min(games.saturating_sub(1));
+        if self.game_scroll > self.game_sel {
+            self.game_scroll = self.game_sel;
+        }
+        self.allgame_sel = self
+            .allgame_sel
+            .min(catalog.total_games().saturating_sub(1));
+        if self.allgame_scroll > self.allgame_sel {
+            self.allgame_scroll = self.allgame_sel;
+        }
+    }
+
     pub fn push_recent(&mut self, system_tag: &str, rom_path: &Path, name: &str) {
         let existing = self
             .recent_games
@@ -4654,6 +4699,71 @@ name = "Pokemon"
         assert_eq!(wrap.games[0].play_seconds, 0);
         assert_eq!(wrap.games[0].core, None);
         assert!(wrap.game_stats.is_empty());
+    }
+
+    #[test]
+    fn prune_missing_roms_drops_deleted_entries_and_clamps_selections() {
+        let temp = tempfile::tempdir().unwrap();
+        let keep = temp.path().join("Keep.nes");
+        let gone = temp.path().join("Gone.nes");
+        std::fs::write(&keep, b"x").unwrap();
+        std::fs::write(&gone, b"x").unwrap();
+        let entry = |path: &Path| RecentGame {
+            system_tag: "NES".to_string(),
+            rom_path: path.to_path_buf(),
+            name: path.file_stem().unwrap().to_string_lossy().into_owned(),
+            play_seconds: 0,
+            core: None,
+        };
+
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.recent_games = vec![entry(&gone), entry(&keep)];
+        state.recent_sel = 1;
+        state.recent_scroll = 1;
+        state.favorite_games = vec![entry(&gone), entry(&keep), entry(&gone)];
+        state.favorite_sel = 2;
+
+        std::fs::remove_file(&gone).unwrap();
+        assert!(state.prune_missing_roms());
+        assert_eq!(state.recent_games.len(), 1);
+        assert_eq!(state.recent_games[0].rom_path, keep);
+        assert_eq!(state.recent_sel, 0);
+        assert_eq!(state.favorite_games.len(), 1);
+        assert_eq!(state.favorite_sel, 0);
+        assert_eq!(state.favorite_scroll, 0);
+        assert!(!state.prune_missing_roms(), "second prune is a no-op");
+
+        // Catalog selections clamp to the last valid index, 0 when empty.
+        let mut catalog = Catalog::default();
+        catalog.systems.push(System {
+            name: "Nintendo".to_string(),
+            tag: "NES".to_string(),
+            dir: temp.path().to_path_buf(),
+            games: vec![
+                Game {
+                    name: "Keep".to_string(),
+                    path: keep.clone(),
+                },
+                Game {
+                    name: "Extra".to_string(),
+                    path: keep.clone(),
+                },
+            ],
+        });
+        state.system_sel = 9;
+        state.game_sel = 9;
+        state.allgame_sel = 9;
+        state.clamp_selections(&catalog);
+        assert_eq!(
+            (state.system_sel, state.game_sel, state.allgame_sel),
+            (0, 1, 1)
+        );
+
+        state.clamp_selections(&Catalog::default());
+        assert_eq!(
+            (state.system_sel, state.game_sel, state.allgame_sel),
+            (0, 0, 0)
+        );
     }
 
     #[test]

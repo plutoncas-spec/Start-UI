@@ -11,4 +11,4 @@ pub mod process;
 pub mod scan;
 
 pub use plan::{resolve, LaunchError, LaunchPlan};
-pub use scan::{scan, ScanOptions};
+pub use scan::{rescan_system_dirs, scan, RomTreeChanges, RomTreeSignature, ScanOptions};

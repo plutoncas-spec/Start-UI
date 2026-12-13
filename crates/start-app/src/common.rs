@@ -16,7 +16,7 @@ use start_core::{
     DEFAULT_BRIGHTNESS, SATURATION_MAX, START_HOLD, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
-use start_launcher::{resolve, LaunchPlan};
+use start_launcher::{resolve, LaunchPlan, RomTreeSignature, ScanOptions};
 use start_platform::Hal;
 use start_plugins::{AboutModule, ModuleCtx, Registry, SettingsModule};
 use start_ui::backdrop::list_general_backgrounds;
@@ -176,6 +176,17 @@ pub struct Session {
     pub cover_cache: CoverCache,
     /// Última selección buscada en `.media`; evita `read_dir` en cada frame.
     cover_lookup_key: Option<(Route, usize, usize, usize)>,
+    /// Opciones del escaneo inicial, reutilizadas en los rescans en caliente
+    /// cuando cambia el árbol `Roms/` (ROMs añadidas/borradas sin reiniciar).
+    scan_options: ScanOptions,
+    /// Firma `mtime` (raíz + carpetas de sistema) contra la que se compara
+    /// el árbol `Roms/`; solo `fs::metadata` por comprobación.
+    roms_signature: RomTreeSignature,
+    /// Próxima comprobación periódica del árbol (cada 1,5 s en primer plano).
+    next_rom_check: Option<Instant>,
+    /// Ruta en la que se hizo la última comprobación: cambiar de ruta
+    /// (entrar en una pestaña de biblioteca) fuerza una inmediata.
+    rom_check_route: Option<Route>,
     /// Última pantalla/contexto ya volcado a `navigation.toml`.
     last_saved_navigation: Navigation,
     /// Desde cuándo `navigation()` difiere de lo guardado (debounce 500 ms
@@ -627,6 +638,20 @@ impl Session {
             config.ui.font.to_string_lossy().into_owned()
         };
 
+        // Misma derivación que `load_catalog`: los rescans en caliente
+        // reutilizan exactamente las opciones del escaneo de arranque. La
+        // firma se captura tras `ensure_base_folders`, con las carpetas
+        // esqueleto ya creadas.
+        let scan_options = ScanOptions {
+            roms: paths.roms.clone(),
+            emus: paths.emus.clone(),
+            system: paths.system.clone(),
+            platform: paths.platform.clone(),
+            system_order: config.cores.keys().cloned().collect(),
+            strict: config.launcher.strict_systems,
+        };
+        let roms_signature = RomTreeSignature::capture(&scan_options.roms);
+
         Self {
             launch_mode: config.launcher.mode.to_string(),
             config,
@@ -638,6 +663,10 @@ impl Session {
             backdrops,
             cover_cache,
             cover_lookup_key,
+            scan_options,
+            roms_signature,
+            next_rom_check: None,
+            rom_check_route: None,
             last_saved_navigation,
             navigation_change_since,
             next_marquee_paint,
@@ -1798,7 +1827,88 @@ impl Session {
         }
     }
 
+    /// Vigila el árbol `Roms/` por `mtime`: fuerza la comprobación al
+    /// cambiar de ruta (entrar en una pestaña de biblioteca, volver de un
+    /// juego) y la repite cada 1,5 s en primer plano. En cada cadencia solo
+    /// se hacen `fs::metadata` sobre la raíz y las carpetas conocidas.
+    fn maybe_refresh_rom_tree(&mut self, now: Instant) {
+        if self.catalog.demo {
+            return;
+        }
+        let forced = self.rom_check_route != Some(self.state.route);
+        if !forced && self.next_rom_check.is_some_and(|next| now < next) {
+            return;
+        }
+        self.next_rom_check = Some(now + Duration::from_millis(1500));
+        self.rom_check_route = Some(self.state.route);
+        self.refresh_rom_tree();
+    }
+
+    /// Si el `mtime` de `Roms/` o de alguna carpeta de sistema cambió,
+    /// rescanear (lista completa si cambió la raíz; solo las carpetas
+    /// tocadas en caso contrario), podar recientes/favoritos de ROMs ya
+    /// borradas y acotar selecciones para que ningún índice quede fuera.
+    fn refresh_rom_tree(&mut self) {
+        if self.catalog.demo {
+            return;
+        }
+        let changes = self.roms_signature.check(&self.scan_options.roms);
+        if !changes.any() {
+            return;
+        }
+        let refreshed = if changes.root_changed {
+            match start_launcher::scan(&self.scan_options) {
+                Ok(fresh) => {
+                    self.catalog.set_systems(fresh.systems);
+                    true
+                }
+                Err(error) => {
+                    log::warn!("rom tree rescan failed: {error}");
+                    false
+                }
+            }
+        } else {
+            match start_launcher::scan::rescan_system_dirs(
+                &self.scan_options,
+                &mut self.catalog,
+                &changes.changed_dirs,
+            ) {
+                Ok(()) => true,
+                Err(error) => {
+                    log::warn!("rom folder rescan failed: {error}");
+                    false
+                }
+            }
+        };
+        if !refreshed {
+            // Conservar la firma vieja: el próximo intervalo lo reintenta.
+            return;
+        }
+        self.roms_signature = RomTreeSignature::capture(&self.scan_options.roms);
+        let pruned = self.state.prune_missing_roms();
+        self.state.clamp_selections(&self.catalog);
+        // La selección visible puede ser ahora otro juego con el mismo
+        // índice: forzar la resolución de portada y guardados desde cero.
+        self.cover_lookup_key = None;
+        self.nudge_selection_key = None;
+        self.nudge_selection_index = None;
+        self.nudge_systems_index = None;
+        self.state.saves_cache_key = None;
+        self.state.dirty = true;
+        log::info!(
+            "rom tree changed (root_changed={}, folders={}, pruned={}): {} systems, {} games",
+            changes.root_changed,
+            changes.changed_dirs.len(),
+            pruned,
+            self.catalog.systems.len(),
+            self.catalog.total_games()
+        );
+    }
+
     pub fn tick(&mut self, now: Instant) {
+        // ROMs añadidas/borradas en `Roms/` sin reiniciar: comprobación
+        // ligera (solo `metadata`) al cambiar de ruta y cada 1,5 s.
+        self.maybe_refresh_rom_tree(now);
         let prev_route = self.state.route;
         self.state.tick(now);
         // Micro-rebote: avanza `(dx, dy)` sin bloquear el bucle; marca
@@ -3618,6 +3728,88 @@ mod tests {
         let (_dir, session) = session();
         assert_eq!(session.settings.brightness, DEFAULT_BRIGHTNESS);
         assert_eq!(DEFAULT_BRIGHTNESS, 5);
+    }
+
+    #[test]
+    fn rom_tree_refresh_picks_up_added_and_deleted_roms() {
+        let dir = tempfile::tempdir().unwrap();
+        let nes = dir.path().join("Roms/Nintendo (NES)");
+        std::fs::create_dir_all(&nes).unwrap();
+        let game = nes.join("Game.nes");
+        let other = nes.join("Other.nes");
+        std::fs::write(&game, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+
+        let mut config = Config::default();
+        config.paths.sdcard = dir.path().to_path_buf();
+        config.paths.userdata = dir.path().join("userdata");
+        let paths = config.resolved();
+        let options = ScanOptions {
+            roms: paths.roms.clone(),
+            emus: paths.emus.clone(),
+            system: paths.system.clone(),
+            platform: paths.platform.clone(),
+            system_order: config.cores.keys().cloned().collect(),
+            strict: false,
+        };
+        let catalog = start_launcher::scan(&options).unwrap();
+        assert_eq!(catalog.total_games(), 2);
+
+        let mut session = Session::new(
+            config,
+            paths,
+            catalog,
+            TextRenderer::embedded().unwrap(),
+            Box::new(MockHal::new()),
+            "test",
+        );
+        session.wifi_startup_pending = false;
+        session.state.route = Route::Games;
+
+        let entry = |path: &std::path::Path, name: &str| RecentGame {
+            system_tag: "NES".to_string(),
+            rom_path: path.to_path_buf(),
+            name: name.to_string(),
+            play_seconds: 0,
+            core: None,
+        };
+
+        // Alta en caliente: la ROM nueva aparece sin reiniciar.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(nes.join("New.nes"), b"x").unwrap();
+        session.refresh_rom_tree();
+        assert_eq!(session.catalog.total_games(), 3);
+        let names: Vec<&str> = session
+            .catalog
+            .games(0)
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(names, ["Game", "New", "Other"]);
+
+        // Seleccionada y referenciada en recientes/favoritos: `Other`.
+        session.state.game_sel = 2;
+        session.state.recent_games = vec![entry(&game, "Game"), entry(&other, "Other")];
+        session.state.recent_sel = 1;
+        session.state.favorite_games = vec![entry(&other, "Other")];
+        session.state.favorite_sel = 0;
+
+        // Baja en caliente: desaparece de la lista, se podan recientes y
+        // favoritos, y los índices quedan acotados sin pánico.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::remove_file(&other).unwrap();
+        session.refresh_rom_tree();
+        assert_eq!(session.catalog.total_games(), 2);
+        assert_eq!(session.state.game_sel, 1);
+        assert_eq!(
+            session.state.selected_game(&session.catalog).unwrap().name,
+            "New"
+        );
+        assert_eq!(session.state.recent_games.len(), 1);
+        assert_eq!(session.state.recent_games[0].rom_path, game);
+        assert_eq!(session.state.recent_sel, 0);
+        assert!(session.state.favorite_games.is_empty());
+        assert_eq!(session.state.favorite_sel, 0);
     }
 
     #[test]

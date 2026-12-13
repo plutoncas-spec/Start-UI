@@ -1,7 +1,10 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use start_core::systems::SystemSpec;
 use start_core::{systems, Catalog, Game, System};
 
 use crate::names;
@@ -34,33 +37,9 @@ pub fn scan(options: &ScanOptions) -> io::Result<Catalog> {
         if !path.is_dir() {
             continue;
         }
-        let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Some((display, tag, spec)) = recognized_system(options, &path) else {
             continue;
         };
-        if names::is_hidden(dir_name) {
-            continue;
-        }
-        // Bezels y portadas viven en `<sistema>/Overlays/` y en
-        // `<sistema>/Covers|Imgs/`; nunca son un sistema (ni siquiera
-        // con forma `Overlays (TAG)` / `Covers (TAG)`).
-        if dir_name.split([' ', '(']).next().is_some_and(|word| {
-            word.eq_ignore_ascii_case("overlays")
-                || word.eq_ignore_ascii_case("covers")
-                || word.eq_ignore_ascii_case("imgs")
-        }) {
-            continue;
-        }
-        let Some((display, tag)) = names::split_system(dir_name) else {
-            continue;
-        };
-        // Only the seven configured systems are exposed, whatever else is
-        // left on the SD card by an older package.
-        let Some(spec) = systems::by_tag(&tag) else {
-            continue;
-        };
-        if options.strict && !emulator_exists(options, &tag) {
-            continue;
-        }
 
         let games = read_games(&path, spec.extensions)?;
         // Empty folders stay configured, but only systems with at least one
@@ -77,7 +56,45 @@ pub fn scan(options: &ScanOptions) -> io::Result<Catalog> {
         });
     }
 
-    // Follow the tag order from `[cores]` rather than sorting alphabetically.
+    sort_systems(options, &mut systems);
+    catalog.systems = systems;
+    Ok(catalog)
+}
+
+/// (display name, tag, spec) when `path` is a configured system folder:
+/// visible `Name (TAG)` directory of one of the seven systems, never an
+/// auxiliary `Overlays`/`Covers`/`Imgs` folder, and — in strict mode —
+/// only when its emulator pak exists.
+fn recognized_system<'a>(
+    options: &ScanOptions,
+    path: &Path,
+) -> Option<(String, String, &'a SystemSpec)> {
+    let dir_name = path.file_name().and_then(|n| n.to_str())?;
+    if names::is_hidden(dir_name) {
+        return None;
+    }
+    // Bezels y portadas viven en `<sistema>/Overlays/` y en
+    // `<sistema>/Covers|Imgs/`; nunca son un sistema (ni siquiera
+    // con forma `Overlays (TAG)` / `Covers (TAG)`).
+    if dir_name.split([' ', '(']).next().is_some_and(|word| {
+        word.eq_ignore_ascii_case("overlays")
+            || word.eq_ignore_ascii_case("covers")
+            || word.eq_ignore_ascii_case("imgs")
+    }) {
+        return None;
+    }
+    let (display, tag) = names::split_system(dir_name)?;
+    // Only the seven configured systems are exposed, whatever else is
+    // left on the SD card by an older package.
+    let spec = systems::by_tag(&tag)?;
+    if options.strict && !emulator_exists(options, &tag) {
+        return None;
+    }
+    Some((display, tag, spec))
+}
+
+/// Follow the tag order from `[cores]` rather than sorting alphabetically.
+fn sort_systems(options: &ScanOptions, systems: &mut [System]) {
     let rank = |tag: &str| {
         options
             .system_order
@@ -90,8 +107,114 @@ pub fn scan(options: &ScanOptions) -> io::Result<Catalog> {
             .cmp(&rank(&b.tag))
             .then_with(|| names::natural_cmp(&a.name, &b.name))
     });
-    catalog.systems = systems;
-    Ok(catalog)
+}
+
+/// Lightweight `mtime` signature of the ROM tree for hot rescans: the
+/// root plus every immediate subdirectory (system folders, including the
+/// empty configured ones). Capturing it reads only the root listing;
+/// `check` is pure `fs::metadata` on the stored paths — no directory
+/// traversal per tick, mirroring `invalidate_changed_media_dirs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RomTreeSignature {
+    root: Option<SystemTime>,
+    dirs: BTreeMap<PathBuf, SystemTime>,
+}
+
+/// What changed between a captured signature and the tree right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RomTreeChanges {
+    /// Root `mtime` moved: a system folder was created/deleted/renamed —
+    /// only a full `scan` can reconcile the system list.
+    pub root_changed: bool,
+    /// Per-folder `mtime`s that moved (or vanished): rescan just these
+    /// folders' game lists.
+    pub changed_dirs: Vec<PathBuf>,
+}
+
+impl RomTreeChanges {
+    pub fn any(&self) -> bool {
+        self.root_changed || !self.changed_dirs.is_empty()
+    }
+}
+
+fn dir_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+impl RomTreeSignature {
+    pub fn capture(roms: &Path) -> Self {
+        let mut dirs = BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(roms) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(mtime) = dir_mtime(&path) {
+                        dirs.insert(path, mtime);
+                    }
+                }
+            }
+        }
+        Self {
+            root: dir_mtime(roms),
+            dirs,
+        }
+    }
+
+    /// Compare against the stored signature with `fs::metadata` only.
+    pub fn check(&self, roms: &Path) -> RomTreeChanges {
+        let changed_dirs = self
+            .dirs
+            .iter()
+            .filter(|(dir, mtime)| dir_mtime(dir) != Some(**mtime))
+            .map(|(dir, _)| dir.clone())
+            .collect();
+        RomTreeChanges {
+            root_changed: dir_mtime(roms) != self.root,
+            changed_dirs,
+        }
+    }
+}
+
+/// Rescan only the given system folders and splice the results into the
+/// catalog: games are replaced in place, a folder that emptied (or was
+/// deleted) drops its system, and a previously empty folder that gained
+/// ROMs joins the list. Order follows `[cores]` again afterwards.
+pub fn rescan_system_dirs(
+    options: &ScanOptions,
+    catalog: &mut Catalog,
+    dirs: &[PathBuf],
+) -> io::Result<()> {
+    for dir in dirs {
+        let Some((display, tag, spec)) = recognized_system(options, dir) else {
+            continue;
+        };
+        let games = if dir.is_dir() {
+            read_games(dir, spec.extensions)?
+        } else {
+            Vec::new()
+        };
+        match catalog.systems.iter().position(|s| &s.dir == dir) {
+            Some(index) if games.is_empty() => {
+                catalog.systems.remove(index);
+            }
+            Some(index) => {
+                catalog.systems[index].games = games;
+            }
+            None if !games.is_empty() => {
+                catalog.systems.push(System {
+                    name: display,
+                    tag,
+                    dir: dir.clone(),
+                    games,
+                });
+            }
+            None => {}
+        }
+    }
+    sort_systems(options, &mut catalog.systems);
+    let systems = std::mem::take(&mut catalog.systems);
+    catalog.set_systems(systems);
+    Ok(())
 }
 
 fn read_games(dir: &std::path::Path, extensions: &[&str]) -> io::Result<Vec<Game>> {
@@ -374,5 +497,112 @@ mod tests {
 
         let tags: Vec<&str> = catalog.systems.iter().map(|s| s.tag.as_str()).collect();
         assert_eq!(tags, ["SNES", "GBA", "NES", "PS", "GB", "GBC", "SG"]);
+    }
+
+    fn test_options(temp: &std::path::Path) -> ScanOptions {
+        ScanOptions {
+            roms: temp.join("Roms"),
+            emus: temp.join("Emus/h700"),
+            system: temp.join(".system/h700"),
+            platform: "h700".into(),
+            system_order: vec![],
+            strict: false,
+        }
+    }
+
+    fn settle() {
+        // Cross any coarse timestamp granularity before mutating a folder.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    #[test]
+    fn signature_detects_added_and_removed_roms_in_a_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let roms = temp.path().join("Roms");
+        let nes = roms.join("Nintendo (NES)");
+        touch(&nes.join("Game.nes"));
+        let options = test_options(temp.path());
+        let mut catalog = scan(&options).unwrap();
+        assert_eq!(catalog.systems[0].games.len(), 1);
+
+        let signature = RomTreeSignature::capture(&roms);
+        assert!(!signature.check(&roms).any(), "unchanged tree is clean");
+
+        // Alta en caliente: cambia la carpeta, no la raíz.
+        settle();
+        touch(&nes.join("Other.nes"));
+        let changes = signature.check(&roms);
+        assert!(!changes.root_changed);
+        assert_eq!(changes.changed_dirs, vec![nes.clone()]);
+        rescan_system_dirs(&options, &mut catalog, &changes.changed_dirs).unwrap();
+        let names: Vec<&str> = catalog.systems[0]
+            .games
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(names, ["Game", "Other"]);
+
+        // Baja en caliente: al vaciar la carpeta desaparece el sistema.
+        let signature = RomTreeSignature::capture(&roms);
+        settle();
+        fs::remove_file(nes.join("Other.nes")).unwrap();
+        let changes = signature.check(&roms);
+        assert_eq!(changes.changed_dirs, vec![nes.clone()]);
+        rescan_system_dirs(&options, &mut catalog, &changes.changed_dirs).unwrap();
+        assert_eq!(catalog.systems[0].games.len(), 1);
+
+        let signature = RomTreeSignature::capture(&roms);
+        settle();
+        fs::remove_file(nes.join("Game.nes")).unwrap();
+        let changes = signature.check(&roms);
+        rescan_system_dirs(&options, &mut catalog, &changes.changed_dirs).unwrap();
+        assert!(catalog.is_empty(), "emptied folder leaves the catalog");
+    }
+
+    #[test]
+    fn signature_detects_new_and_removed_system_folders_at_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let roms = temp.path().join("Roms");
+        touch(&roms.join("Nintendo (NES)/Game.nes"));
+        let options = test_options(temp.path());
+        assert_eq!(scan(&options).unwrap().systems.len(), 1);
+
+        // Crear una carpeta de sistema mueve el mtime de la raíz.
+        let signature = RomTreeSignature::capture(&roms);
+        settle();
+        touch(&roms.join("Game Boy (GB)/Game.gb"));
+        let changes = signature.check(&roms);
+        assert!(changes.root_changed);
+        assert_eq!(scan(&options).unwrap().systems.len(), 2);
+
+        // Borrarla también.
+        let signature = RomTreeSignature::capture(&roms);
+        settle();
+        fs::remove_dir_all(roms.join("Game Boy (GB)")).unwrap();
+        let changes = signature.check(&roms);
+        assert!(changes.root_changed);
+        assert_eq!(scan(&options).unwrap().systems.len(), 1);
+    }
+
+    #[test]
+    fn rescan_adds_a_previously_empty_system_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let roms = temp.path().join("Roms");
+        touch(&roms.join("Nintendo (NES)/Game.nes"));
+        // Carpeta configurada vacía: existe en disco pero no en el catálogo.
+        fs::create_dir_all(roms.join("Game Boy (GB)")).unwrap();
+        let options = test_options(temp.path());
+        let mut catalog = scan(&options).unwrap();
+        assert_eq!(catalog.systems.len(), 1);
+
+        let signature = RomTreeSignature::capture(&roms);
+        settle();
+        touch(&roms.join("Game Boy (GB)/Game.gb"));
+        let changes = signature.check(&roms);
+        assert!(!changes.root_changed);
+        rescan_system_dirs(&options, &mut catalog, &changes.changed_dirs).unwrap();
+
+        assert_eq!(catalog.systems.len(), 2);
+        assert!(catalog.systems.iter().any(|s| s.tag == "GB"));
     }
 }

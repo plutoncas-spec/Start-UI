@@ -115,6 +115,14 @@ impl Catalog {
     pub fn is_empty(&self) -> bool {
         self.systems.is_empty()
     }
+
+    /// Replace the systems (hot rescan after ROMs change on disk) and drop
+    /// the lazily built flat index, whose (system, game) pairs would point
+    /// at the old lists.
+    pub fn set_systems(&mut self, systems: Vec<System>) {
+        self.systems = systems;
+        self.all_games = OnceLock::new();
+    }
 }
 
 #[cfg(test)]
