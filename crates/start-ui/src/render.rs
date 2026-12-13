@@ -10734,7 +10734,7 @@ mod tests {
         // asertos siguientes; el relleno en sí es blanco puro.)
         assert_eq!(
             fb.pixels()[(100 * 720 + 111) as usize],
-            Color::rgb(255, 176, 147).0,
+            Color::rgb(217, 108, 68).0,
             "badge outline must use the Coral badge ink"
         );
         // Divisor central de la píldora `L | R`: trazo badge_ink del
@@ -10746,7 +10746,7 @@ mod tests {
         let divider_y = 100 + BADGE_DIAMETER / 2;
         assert_eq!(
             fb.pixels()[(divider_y * 720 + divider_x) as usize],
-            Color::rgb(255, 176, 147).0,
+            Color::rgb(217, 108, 68).0,
             "LR divider must use the Coral badge ink"
         );
 
