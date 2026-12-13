@@ -65,20 +65,10 @@ pub const HEADER_DEFAULT: Color = Color::rgb(176, 176, 180);
 /// cuando el acento activo es `Default`: el mismo tono que la cabecera.
 pub const BADGE_LABEL_DEFAULT: Color = Color::rgb(176, 176, 180);
 
-/// Proporción del color de acento en el trazo de los medallones
-/// (`badge_ink`), mezclado sobre el gris medio-oscuro `rgb(52, 52, 58)`
-/// para que el color luzca con viveza sobre el relleno blanco sin
-/// verse casi negro: al 82 % Amber/Cyan bajaban a 2,8-3,2:1 sobre
-/// blanco; al 72 % los 7 acentos conservan ≥3,2:1 (trazos gruesos de
-/// interfaz), con el peor caso (Amber) en ~3,3:1.
-pub const ACCENT_BADGE_INK_PCT: u8 = 72;
-/// Base gris medio-oscura sobre la que se mezcla el acento para
-/// `badge_ink`.
-const BADGE_INK_BASE: Color = Color::rgb(52, 52, 58);
-
 /// Tintes derivados del acento elegido: niveles principal y de marcos
-/// por mezcla desde blanco puro, más el trazo oscuro `badge_ink` de los
-/// medallones (contorno, divisor `L | R` y glifo). Con
+/// por mezcla desde blanco puro, más el trazo `badge_ink` (el color
+/// puro del acento, sin oscurecer) de los medallones (contorno, divisor
+/// `L | R` y glifo). Con
 /// `AccentColor::Default` ([`AccentTints::WHITE`]) los niveles son
 /// blanco puro y el trazo es el gris neutro `rgb(84, 84, 88)`. Se
 /// calcula una vez por frame/sitio, nunca píxel a píxel.
@@ -107,7 +97,7 @@ pub fn accent_tints(accent: AccentColor) -> AccentTints {
     AccentTints {
         medium: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_MEDIUM_PCT),
         strong: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_STRONG_PCT),
-        badge_ink: Color::tint_white(BADGE_INK_BASE, accent_color, ACCENT_BADGE_INK_PCT),
+        badge_ink: accent_color,
     }
 }
 
@@ -148,29 +138,36 @@ mod tests {
         (luminance(color) + 0.05) / 0.05
     }
 
-    fn contrast_on_white(color: Color) -> f32 {
-        1.05 / (luminance(color) + 0.05)
-    }
-
     #[test]
     fn accent_tints_match_the_curated_table() {
         assert_eq!(accent_tints(AccentColor::Default), AccentTints::WHITE);
         let coral = accent_tints(AccentColor::Coral);
         assert_eq!(coral.medium, Color::rgb(255, 176, 147));
         assert_eq!(coral.strong, Color::rgb(255, 155, 119));
-        assert_eq!(coral.badge_ink, Color::rgb(198, 106, 74));
+        assert_eq!(coral.badge_ink, Color::rgb(255, 127, 80));
         let cobalt = accent_tints(AccentColor::Cobalt);
         assert_eq!(cobalt.medium, Color::rgb(97, 141, 203));
         assert_eq!(cobalt.strong, Color::rgb(56, 111, 189));
-        assert_eq!(cobalt.badge_ink, Color::rgb(15, 66, 139));
+        assert_eq!(cobalt.badge_ink, Color::rgb(0, 71, 171));
+        // `badge_ink` es el color puro del acento en los 7 colores
+        // (sin oscurecer); `Default` conserva su gris neutro.
+        for accent in AccentColor::ALL {
+            let [r, g, b] = accent.rgb();
+            let expected = if accent == AccentColor::Default {
+                Color::rgb(84, 84, 88)
+            } else {
+                Color::rgb(r, g, b)
+            };
+            assert_eq!(accent_tints(accent).badge_ink, expected, "{accent:?}");
+        }
     }
 
     #[test]
     fn accent_tints_keep_wcag_contrast_on_black() {
         // Peor caso teórico: Cobalt en ambos niveles de tinte
         // (principal ≈6,2:1, marcos ≈4,2:1 sobre negro; marcos es
-        // decorativo) y Amber en `badge_ink` (≈3,3:1 sobre blanco,
-        // trazos gruesos de interfaz). Los umbrales dejan margen.
+        // decorativo). `badge_ink` es el color puro del acento, sin
+        // garantía de contraste sobre blanco (decisión de diseño).
         for accent in AccentColor::ALL {
             let tints = accent_tints(accent);
             assert!(
@@ -180,10 +177,6 @@ mod tests {
             assert!(
                 contrast_on_black(tints.strong) >= 4.0,
                 "{accent:?} strong contrast"
-            );
-            assert!(
-                contrast_on_white(tints.badge_ink) >= 3.2,
-                "{accent:?} badge_ink contrast on white"
             );
         }
     }
