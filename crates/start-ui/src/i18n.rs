@@ -166,17 +166,12 @@ pub const fn screenshot_texts(lang: UiLang) -> ScreenshotTexts {
 /// en orden de lectura. Deben caber a 16 px en 672 px de ancho útil.
 const HELP_EN: &[&str] = &[
     "LAUNCHER",
-    "D-Pad Up/Down - Move (hold repeats)",
     "L1/R1 - Tab / page in lists",
-    "A - Open / confirm",
-    "B - Back",
-    "M - Menu",
     "SELECT + X - Favorite game",
     "SELECT + Y - Pin current tab",
     "Hold SELECT - Alternate hints",
     "Hold START on a game - Stats panel",
     "Stats: favorite, core, reset play time",
-    "Vol+/Vol- - Volume (hold ramps)",
     "Tap Power - Sleep · hold 1.5s - Off",
     "IN GAME",
     "M - In-game menu",
@@ -186,26 +181,16 @@ const HELP_EN: &[&str] = &[
     "M + Up/Down - Brightness",
     "M + Left/Right - Color temp",
     "Turbo rows - Triggers in Controls",
-    "WI-FI KEYBOARD",
-    "A - Type key · B - Delete",
-    "X - Connect · Y/M - Cancel",
-    "SELECT - abc / ABC / 123 mode",
-    "D-Pad - Move (wraps around)",
 ];
 
 const HELP_ES: &[&str] = &[
     "LANZADOR",
-    "Cruceta Arriba/Abajo - Mover (repite)",
     "L1/R1 - Pestaña / página en listas",
-    "A - Abrir / confirmar",
-    "B - Atrás",
-    "M - Menú",
     "SELECT + X - Juego favorito",
     "SELECT + Y - Fijar pestaña actual",
     "Mantener SELECT - Ayudas alternas",
     "Mantener START en juego - Panel",
     "Restablecer el tiempo de juego: panel",
-    "Vol+/Vol- - Volumen (mantener sube/baja)",
     "Toque Power - Suspender · 1,5 s - Apagar",
     "EN JUEGO",
     "M - Menú del juego",
@@ -215,12 +200,15 @@ const HELP_ES: &[&str] = &[
     "M + Arriba/Abajo - Brillo",
     "M + Izq./Der. - Temperatura de color",
     "Turbo A/B/X/Y - En Controles",
-    "TECLADO WI-FI",
-    "A - Escribir tecla · B - Borrar",
-    "X - Conectar · Y/M - Cancelar",
-    "SELECT - Modo abc / ABC / 123",
-    "Cruceta - Moverse (con wrap)",
 ];
+
+/// Línea discreta de plataforma bajo las filas de About.
+pub const fn about_baseos_text(lang: UiLang) -> &'static str {
+    match lang {
+        UiLang::En => "Runs on BaseOS",
+        UiLang::Es => "Corre sobre BaseOS",
+    }
+}
 
 /// Líneas de atajos de la pantalla Help en el idioma visible.
 pub const fn help_lines(lang: UiLang) -> &'static [&'static str] {
@@ -241,14 +229,7 @@ mod tests {
         assert_eq!(en.len(), es.len(), "EN/ES deben tener las mismas filas");
         let en_text = en.join("\n").to_ascii_lowercase();
         let es_text = es.join("\n").to_ascii_lowercase();
-        for needle in [
-            "hold start",
-            "reset play time",
-            "m + y",
-            "select + y",
-            "vol+/vol-",
-            "select - abc / abc / 123 mode",
-        ] {
+        for needle in ["hold start", "reset play time", "m + y", "select + y"] {
             assert!(en_text.contains(needle), "EN missing {needle:?}");
         }
         for needle in [
@@ -256,11 +237,23 @@ mod tests {
             "restablecer el tiempo de juego",
             "m + y",
             "select + y",
-            "vol+/vol-",
-            "select - modo abc / abc / 123",
         ] {
             assert!(es_text.contains(needle), "ES missing {needle:?}");
         }
+        // Depurada: fuera lo obvio (volumen, navegación básica, OSK ya
+        // rotulado en sus medallones).
+        assert!(
+            !en_text.contains("vol+"),
+            "EN sin línea de volumen repetible"
+        );
+        assert!(
+            !es_text.contains("vol+"),
+            "ES sin línea de volumen repetible"
+        );
+        assert!(!en_text.contains("abc"), "EN sin teclas del OSK");
+        assert!(!es_text.contains("abc"), "ES sin teclas del OSK");
+        assert_eq!(about_baseos_text(UiLang::En), "Runs on BaseOS");
+        assert_eq!(about_baseos_text(UiLang::Es), "Corre sobre BaseOS");
     }
 
     #[test]

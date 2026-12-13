@@ -176,7 +176,9 @@ fn widened_area(area: Rect, fb_w: i32, text: &TextRenderer, label: &str, value: 
     Rect::new((fb_w - w) / 2, area.y, w, area.h)
 }
 
-/// A crisp 16 px label on the left and its muted value on the right.
+/// A crisp 16 px label on the left and its value on the right, both in
+/// the normal foreground white (`theme::FG`) with the usual text outline:
+/// solo lectura informativa (About), sin estado de foco que resaltar.
 pub fn draw_key_value(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -187,16 +189,19 @@ pub fn draw_key_value(
     selected: bool,
 ) {
     let area = widened_area(area, fb.width() as i32, text, label, value);
-    draw_label(fb, text, area, y, label, selected, false);
-    draw_value(
+    let max_label = (area.w / 2 - 16).max(0);
+    let row_rect = ListLayout::for_font_size(16).strip_rect(y, area.x, area.right());
+    let label_y = centered_text_y(text, TextStyle::Body, label, row_rect);
+    text.draw_truncated(
         fb,
-        text,
-        area,
-        y,
-        value,
-        theme::focus_color(selected, false),
-        selected,
+        TextStyle::Body,
+        area.x,
+        label_y,
+        max_label,
+        label,
+        theme::FG,
     );
+    draw_value(fb, text, area, y, value, theme::FG, selected);
 }
 
 /// Etiqueta y valor con selector para una fila ajustable con Izquierda/Derecha.
