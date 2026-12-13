@@ -10725,13 +10725,11 @@ mod tests {
             fb.pixels().contains(&Color::WHITE.0),
             "badge fill must be pure white"
         );
-        assert!(
-            !fb.pixels().contains(&medium.0),
-            "badge fill must not be tinted"
-        );
+        // (El contorno y el divisor usan `medium`/`badge_ink`: ver los
+        // asertos siguientes; el relleno en sí es blanco puro.)
         assert_eq!(
             fb.pixels()[(100 * 720 + 111) as usize],
-            Color::rgb(255, 127, 80).0,
+            Color::rgb(255, 176, 147).0,
             "badge outline must use the Coral badge ink"
         );
 
@@ -10744,7 +10742,7 @@ mod tests {
         let divider_y = 100 + BADGE_DIAMETER / 2;
         assert_eq!(
             fb.pixels()[(divider_y * 720 + divider_x) as usize],
-            Color::rgb(255, 127, 80).0,
+            Color::rgb(255, 176, 147).0,
             "LR divider must use the Coral badge ink"
         );
 

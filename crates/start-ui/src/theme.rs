@@ -66,8 +66,9 @@ pub const HEADER_DEFAULT: Color = Color::rgb(176, 176, 180);
 pub const BADGE_LABEL_DEFAULT: Color = Color::rgb(176, 176, 180);
 
 /// Tintes derivados del acento elegido: niveles principal y de marcos
-/// por mezcla desde blanco puro, más el trazo `badge_ink` (el color
-/// puro del acento, sin oscurecer) de los medallones (contorno, divisor
+/// por mezcla desde blanco puro, más el trazo `badge_ink` (el mismo
+/// tono `medium` de la cabecera y las etiquetas) de los medallones
+/// (contorno, divisor
 /// `L | R` y glifo). Con
 /// `AccentColor::Default` ([`AccentTints::WHITE`]) los niveles son
 /// blanco puro y el trazo es el gris neutro `rgb(84, 84, 88)`. Se
@@ -94,10 +95,11 @@ pub fn accent_tints(accent: AccentColor) -> AccentTints {
     }
     let [r, g, b] = accent.rgb();
     let accent_color = Color::rgb(r, g, b);
+    let medium = Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_MEDIUM_PCT);
     AccentTints {
-        medium: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_MEDIUM_PCT),
+        medium,
         strong: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_STRONG_PCT),
-        badge_ink: accent_color,
+        badge_ink: medium,
     }
 }
 
@@ -144,21 +146,21 @@ mod tests {
         let coral = accent_tints(AccentColor::Coral);
         assert_eq!(coral.medium, Color::rgb(255, 176, 147));
         assert_eq!(coral.strong, Color::rgb(255, 155, 119));
-        assert_eq!(coral.badge_ink, Color::rgb(255, 127, 80));
+        assert_eq!(coral.badge_ink, Color::rgb(255, 176, 147));
         let cobalt = accent_tints(AccentColor::Cobalt);
         assert_eq!(cobalt.medium, Color::rgb(97, 141, 203));
         assert_eq!(cobalt.strong, Color::rgb(56, 111, 189));
-        assert_eq!(cobalt.badge_ink, Color::rgb(0, 71, 171));
-        // `badge_ink` es el color puro del acento en los 7 colores
-        // (sin oscurecer); `Default` conserva su gris neutro.
+        assert_eq!(cobalt.badge_ink, Color::rgb(97, 141, 203));
+        // `badge_ink` comparte el tono `medium` de la cabecera y las
+        // etiquetas en los 7 colores; `Default` conserva su gris neutro.
         for accent in AccentColor::ALL {
-            let [r, g, b] = accent.rgb();
+            let tints = accent_tints(accent);
             let expected = if accent == AccentColor::Default {
                 Color::rgb(84, 84, 88)
             } else {
-                Color::rgb(r, g, b)
+                tints.medium
             };
-            assert_eq!(accent_tints(accent).badge_ink, expected, "{accent:?}");
+            assert_eq!(tints.badge_ink, expected, "{accent:?}");
         }
     }
 
@@ -166,8 +168,8 @@ mod tests {
     fn accent_tints_keep_wcag_contrast_on_black() {
         // Peor caso teórico: Cobalt en ambos niveles de tinte
         // (principal ≈6,2:1, marcos ≈4,2:1 sobre negro; marcos es
-        // decorativo). `badge_ink` es el color puro del acento, sin
-        // garantía de contraste sobre blanco (decisión de diseño).
+        // decorativo). `badge_ink` vale `medium` en los acentos, así
+        // que hereda su contraste sobre negro ya verificado arriba.
         for accent in AccentColor::ALL {
             let tints = accent_tints(accent);
             assert!(
