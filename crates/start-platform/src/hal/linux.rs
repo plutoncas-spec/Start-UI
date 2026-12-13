@@ -79,6 +79,10 @@ pub struct LinuxHal {
     volume: u8,
     bluetooth: Option<bool>,
     timezone: Timezone,
+    /// Hora de red activa según el último `set_network_time`: mientras está
+    /// a `true`, ningún `set_clock` automático (restauración de arranque,
+    /// `save_before_power`) apaga el supervisor NTP de BaseOS/timesyncd.
+    network_time_on: bool,
     backlight: Option<PathBuf>,
     battery_capacity: PathBuf,
     battery_voltage: PathBuf,
@@ -113,6 +117,7 @@ impl LinuxHal {
             volume: 12,
             bluetooth: None,
             timezone: Self::system_timezone(),
+            network_time_on: false,
             backlight,
             battery_capacity: PathBuf::from(BATTERY_CAPACITY),
             battery_voltage: PathBuf::from(BATTERY_VOLTAGE),
@@ -1027,19 +1032,24 @@ impl Hal for LinuxHal {
         if !clock.valid() {
             return Err(HalError::Device("invalid clock settings".into()));
         }
-        // A manually chosen date must not be overwritten by NTP on the next
-        // sync. Native config edit replaces `timedatectl set-ntp false`.
-        if let Err(error) = disable_ntp(Path::new("/etc")) {
-            log::warn!("cannot disable NTP via timesyncd.conf: {error}");
-        }
-        // Simétrico en BaseOS: apagar el supervisor baseos-ntp/ntpd para
-        // que ningún daemon de fondo sobrescriba la hora manual ni el RTC.
-        if timedatectl_present(Path::new(TIMEDATECTL)) {
-            match timedatectl_set_ntp(false) {
-                Ok(()) => ntp_trace("timedatectl set-ntp false ok (manual clock)"),
-                Err(error) => {
-                    log::warn!("timedatectl set-ntp false failed: {error}");
-                    ntp_trace(&format!("timedatectl set-ntp false failed: {error}"));
+        // Una hora fijada manualmente no debe ser sobrescrita por NTP en la
+        // siguiente sincronización: apagar el supervisor (config nativa +
+        // BaseOS) SOLO cuando la hora de red está desactivada. Con
+        // `network_time == true` los caminos automáticos (restauración de
+        // arranque, `save_before_power`) dejan el supervisor encendido: el
+        // SNTP propio + el supervisor externo corrigen el reloj tras
+        // conectar, en lugar de condenarlo al último epoch guardado.
+        if !self.network_time_on {
+            if let Err(error) = disable_ntp(Path::new("/etc")) {
+                log::warn!("cannot disable NTP via timesyncd.conf: {error}");
+            }
+            if timedatectl_present(Path::new(TIMEDATECTL)) {
+                match timedatectl_set_ntp(false) {
+                    Ok(()) => ntp_trace("timedatectl set-ntp false ok (manual clock)"),
+                    Err(error) => {
+                        log::warn!("timedatectl set-ntp false failed: {error}");
+                        ntp_trace(&format!("timedatectl set-ntp false failed: {error}"));
+                    }
                 }
             }
         }
@@ -1061,18 +1071,12 @@ impl Hal for LinuxHal {
         // Testigo en el RTC interno sunxi (rtc1): sigue contando con la
         // consola apagada, así que al encender permite recuperar el
         // tiempo transcurrido aunque el PCF8563 (rtc0) se haya congelado.
-        if Path::new(RTC1_PATH).exists() {
-            if let Err(error) = run("hwclock", &["-f", RTC1_PATH, "-u", "-w"]) {
-                log::warn!("RTC1 witness write failed: {error}");
-                ntp_trace(&format!("hwclock -f {RTC1_PATH} -u -w failed: {error}"));
-            } else {
-                ntp_trace("hwclock -f /dev/rtc1 -u -w ok (witness)");
-            }
-        }
+        write_rtc1_witness();
         Ok(())
     }
 
     fn set_network_time(&mut self, on: bool) -> Result<(), HalError> {
+        self.network_time_on = on;
         // Como en slot: el trabajo de red corre en su propio hilo; el hilo
         // de UI nunca espera a DNS/UDP ni a timedatectl.
         std::thread::spawn(move || {
@@ -1112,6 +1116,20 @@ const NTP_LOG_PATH: &str = "/tmp/start-ui-ntp.log";
 const RTC1_PATH: &str = "/dev/rtc1";
 const TIMEDATECTL: &str = "/usr/bin/timedatectl";
 
+/// Escribe el reloj actual en el RTC testigo sunxi (rtc1, sigue contando
+/// apagado). Lo comparten `set_clock` y el SNTP exitoso: ambos dejan el
+/// testigo alineado con la hora aplicada, nunca con un epoch viejo.
+fn write_rtc1_witness() {
+    if Path::new(RTC1_PATH).exists() {
+        if let Err(error) = run("hwclock", &["-f", RTC1_PATH, "-u", "-w"]) {
+            log::warn!("RTC1 witness write failed: {error}");
+            ntp_trace(&format!("hwclock -f {RTC1_PATH} -u -w failed: {error}"));
+        } else {
+            ntp_trace("hwclock -f /dev/rtc1 -u -w ok (witness)");
+        }
+    }
+}
+
 fn apply_network_time(on: bool) -> Result<(), HalError> {
     if on {
         match sntp_query_cascade() {
@@ -1129,6 +1147,10 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
                         } else {
                             ntp_trace("hwclock -u -w after SNTP ok");
                         }
+                        // Simetría de testigos: el rtc1 también queda con el
+                        // epoch SNTP, o el siguiente arranque lo aceptaría
+                        // como testigo adelantado frente al reloj corregido.
+                        write_rtc1_witness();
                         let _ = set_timesyncd_ntp(Path::new("/etc"), true);
                         // BaseOS: activar además el supervisor continuo
                         // (ntpd + notificador que refresca el RTC en cada
@@ -1158,10 +1180,17 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
                 log::warn!("SNTP sin respuesta; fallback a timedatectl");
             }
         }
-        // Fallback solo si el SNTP propio no pudo aplicar la hora: nunca
-        // cortocircuitar la sincronía real con un `set-ntp yes` vacío.
-        if Path::new(TIMEDATECTL).is_file() {
-            return timedatectl_set_ntp(true);
+        // Fallback solo si el SNTP propio no pudo aplicar ningún epoch: se
+        // deja el supervisor externo encendido (best-effort, para que
+        // baseos-ntp corrija por su cuenta si tiene red), pero el resultado
+        // es SIEMPRE error — un `set-ntp yes` sin epoch aplicado no es una
+        // sincronización, así que la UI reintenta con backoff en vez de
+        // dar la hora por corregida.
+        let _ = set_timesyncd_ntp(Path::new("/etc"), true);
+        if timedatectl_present(Path::new(TIMEDATECTL)) {
+            if let Err(error) = timedatectl_set_ntp(true) {
+                log::warn!("timedatectl set-ntp true (fallback) failed: {error}");
+            }
         }
         Err(HalError::Device(
             "SNTP sin aplicar (sin respuesta o clock_settime falló)".into(),
@@ -1339,15 +1368,11 @@ fn sntp_query_cascade() -> Option<i64> {
 }
 
 fn timedatectl_set_ntp(on: bool) -> Result<(), HalError> {
+    // Sin cortocircuito por «ya está como se pide»: un NTP=yes declarado no
+    // prueba sincronía alguna, y este helper ya no se usa como señal de
+    // éxito en sí (el éxito lo da aplicar un epoch SNTP real). Ejecutar
+    // siempre el comando es idempotente y mantiene el shim honesto.
     let want = if on { "yes" } else { "no" };
-    let now = Command::new(TIMEDATECTL)
-        .args(["show", "-p", "NTP", "--value"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    if now.as_deref() == Some(want) {
-        return Ok(());
-    }
     let status = Command::new(TIMEDATECTL)
         .args(["set-ntp", want])
         .status()

@@ -369,6 +369,14 @@ impl ApplicationHandler for App {
         if self.session.cover_cache.has_pending() {
             next = next.min(now + Duration::from_millis(16));
         }
+        // Micro-zoom de carátula: despertar a ritmo de frame y cerrar el
+        // estado exactamente en su vencimiento (120 ms), igual que el pin.
+        if self.session.tab_entrance_active() {
+            next = next.min(now + Duration::from_millis(16));
+        }
+        if let Some(deadline) = self.session.tab_entrance_deadline() {
+            next = next.min(deadline);
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
 }

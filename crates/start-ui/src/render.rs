@@ -505,6 +505,40 @@ pub fn render(
     select_held: bool,
     now: Instant,
 ) {
+    render_with_content_nudge(
+        fb,
+        text,
+        state,
+        catalog,
+        layout,
+        backdrops,
+        cover,
+        select_held,
+        now,
+        0,
+        0,
+    )
+}
+
+/// Como [`render`], pero la portada/carátula (y su marco/sombra) y las
+/// tarjetas de las vistas de juegos se dibujan desplazadas
+/// `(nudge_dx, nudge_dy)` durante su micro-rebote elástico de 100 ms.
+/// Todo lo demás —fondo, textos/título, cabecera y medallones— se dibuja
+/// siempre en su sitio, desplazado o no el contenido.
+#[allow(clippy::too_many_arguments)]
+pub fn render_with_content_nudge(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    state: &AppState,
+    catalog: &Catalog,
+    layout: &Layout,
+    backdrops: &Backdrops,
+    cover: Option<&crate::backdrop::CoverImage>,
+    select_held: bool,
+    now: Instant,
+    nudge_dx: i32,
+    nudge_dy: i32,
+) {
     // Splash sustituye por completo al shell: ni fondo general, ni cabecera,
     // ni pie. Así el primer frame empalma 1:1 con el bootlogo del hardware.
     if state.route == Route::Splash {
@@ -523,13 +557,23 @@ pub fn render(
     );
     match state.route {
         Route::Menu => draw_menu_screen(fb, text, state, layout, now),
-        Route::Systems => draw_systems_screen(fb, text, state, catalog, layout, now),
-        Route::Games => draw_games_screen(fb, text, state, catalog, layout, cover, now),
-        Route::AllGames => draw_all_games_screen(fb, text, state, catalog, layout, cover, now),
+        Route::Systems => {
+            draw_systems_screen(fb, text, state, catalog, layout, now, nudge_dx, nudge_dy)
+        }
+        Route::Games => draw_games_screen(
+            fb, text, state, catalog, layout, cover, now, nudge_dx, nudge_dy,
+        ),
+        Route::AllGames => draw_all_games_screen(
+            fb, text, state, catalog, layout, cover, now, nudge_dx, nudge_dy,
+        ),
         Route::Customize => draw_customize_screen(fb, text, state, layout),
         Route::Help => draw_help_screen(fb, text, layout),
-        Route::RecentGames => draw_recent_screen(fb, text, state, catalog, layout, cover, now),
-        Route::Favorites => draw_favorites_screen(fb, text, state, catalog, layout, cover, now),
+        Route::RecentGames => draw_recent_screen(
+            fb, text, state, catalog, layout, cover, now, nudge_dx, nudge_dy,
+        ),
+        Route::Favorites => draw_favorites_screen(
+            fb, text, state, catalog, layout, cover, now, nudge_dx, nudge_dy,
+        ),
         Route::Clock => draw_clock_screen(fb, text, state, layout),
         Route::Bluetooth => draw_bluetooth_screen(fb, text, state, layout, now),
         Route::Wifi => draw_wifi_screen(fb, text, state, layout, now),
@@ -4078,7 +4122,13 @@ pub const EMPTY_STATE_INSTRUCTION_COLOR: Color = Color::rgb(0xF5, 0xF7, 0xFA);
 /// exterior traslúcido de vidrio que la portada y las tarjetas de juego
 /// (3 px, alfa 62), icono de mando, título localizado e instrucción para
 /// copiar ROMs y reiniciar. Devuelve el rectángulo dibujado.
-fn draw_empty_games_card(fb: &mut Framebuffer, text: &TextRenderer, layout: &Layout) -> Rect {
+fn draw_empty_games_card(
+    fb: &mut Framebuffer,
+    text: &TextRenderer,
+    layout: &Layout,
+    nudge_dx: i32,
+    nudge_dy: i32,
+) -> Rect {
     let texts = crate::i18n::empty_state_texts(crate::i18n::UiLang::current());
     let icon = empty_state_gamepad_icon();
     let card_w = 480.min((layout.width - 2 * theme::PAD).max(1));
@@ -4096,8 +4146,8 @@ fn draw_empty_games_card(fb: &mut Framebuffer, text: &TextRenderer, layout: &Lay
     let area_top = layout.header.bottom();
     let area_h = (layout.footer.y - area_top).max(1);
     let card = Rect::new(
-        (layout.width - card_w) / 2,
-        area_top + ((area_h - card_h) / 2).max(0),
+        (layout.width - card_w) / 2 + nudge_dx,
+        area_top + ((area_h - card_h) / 2).max(0) + nudge_dy,
         card_w,
         card_h,
     );
@@ -4144,6 +4194,7 @@ fn draw_empty_games_card(fb: &mut Framebuffer, text: &TextRenderer, layout: &Lay
 }
 
 /// Screen 1: every system in one full-width column, just its name.
+#[allow(clippy::too_many_arguments)]
 fn draw_systems_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -4151,12 +4202,14 @@ fn draw_systems_screen(
     catalog: &Catalog,
     layout: &Layout,
     now: Instant,
+    nudge_dx: i32,
+    nudge_dy: i32,
 ) {
     // The header already shows both the view name and its item count.
     // Primer arranque sin juegos en la SD (lista vacía o sistemas sin
     // ROMs todavía): tarjeta guía central; Menu sigue abriendo normal.
     if catalog.total_games() == 0 {
-        draw_empty_games_card(fb, text, layout);
+        draw_empty_games_card(fb, text, layout, 0, 0);
         return;
     }
 
@@ -4166,14 +4219,20 @@ fn draw_systems_screen(
     let block_y = metrics.block_strip_top(end - start);
     for (visible, index) in (start..end).enumerate() {
         let system = &catalog.systems[index];
-        let y = block_y + visible as i32 * metrics.row_step;
-        let row = Rect::new(layout.list.x, y, layout.list.w, metrics.strip_height);
         let selected = index == state.system_sel;
+        // Micro-rebote en Systems, separado por ejes: el horizontal
+        // (`nudge_dx`, al entrar cambiando de pestaña) desplaza TODAS las
+        // filas visibles; el vertical (`nudge_dy`, al subir/bajar) solo la
+        // seleccionada. El resto queda en su sitio exacto.
+        let row_dx = nudge_dx;
+        let row_dy = if selected { nudge_dy } else { 0 };
+        let y = block_y + visible as i32 * metrics.row_step + row_dy;
+        let row = Rect::new(layout.list.x, y, layout.list.w, metrics.strip_height);
 
         // 32 px names centred on the full screen; the focus keeps the text at
         // this exact X and only adds the triangle to its left. El texto se
         // centra por su tinta en el rect virtual de 56 px de su fila.
-        let text_x = layout.width / 2 - text.measure(TextStyle::Display, &system.name) / 2;
+        let text_x = layout.width / 2 - text.measure(TextStyle::Display, &system.name) / 2 + row_dx;
         let max_w = (row.w - 2 * theme::ROW_TEXT_PAD).max(0);
         let text_y = centered_text_y(
             text,
@@ -4197,7 +4256,7 @@ fn draw_systems_screen(
             selected,
             now,
             state.marquee_started,
-            layout.width / 2 - max_w / 2,
+            layout.width / 2 - max_w / 2 + row_dx,
         );
     }
 }
@@ -5978,6 +6037,8 @@ fn draw_favorites_screen(
     layout: &Layout,
     cover: Option<&crate::backdrop::CoverImage>,
     now: Instant,
+    nudge_dx: i32,
+    nudge_dy: i32,
 ) {
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let list_y = game_list_content_top(layout, text);
@@ -5995,14 +6056,16 @@ fn draw_favorites_screen(
     }
 
     let shown = shown_cover(cover, true);
-    let cover_rect =
-        shown.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
+    let cover_rect = shown.map(|img| {
+        game_cover_rect(layout, text, img.width as i32, img.height as i32)
+            .offset(nudge_dx, nudge_dy)
+    });
     if let (Some(img), Some(rect)) = (shown, cover_rect) {
         draw_cover_with_shadow(fb, img, rect);
     }
 
     if let Some(game) = favorites.get(state.favorite_sel) {
-        let card = game_meta_card_rect(layout, text);
+        let card = game_meta_card_rect(layout, text).offset(nudge_dx, nudge_dy);
         let meta = state.game_meta(&game.system_tag, &game.rom_path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
         let core_label = meta.and_then(|g| g.core.as_deref()).unwrap_or("Auto");
@@ -6041,6 +6104,8 @@ fn draw_recent_screen(
     layout: &Layout,
     cover: Option<&crate::backdrop::CoverImage>,
     now: Instant,
+    nudge_dx: i32,
+    nudge_dy: i32,
 ) {
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let _list_y = game_list_content_top(layout, text);
@@ -6058,14 +6123,16 @@ fn draw_recent_screen(
     }
 
     let shown = shown_cover(cover, true);
-    let cover_rect =
-        shown.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
+    let cover_rect = shown.map(|img| {
+        game_cover_rect(layout, text, img.width as i32, img.height as i32)
+            .offset(nudge_dx, nudge_dy)
+    });
     if let (Some(img), Some(rect)) = (shown, cover_rect) {
         draw_cover_with_shadow(fb, img, rect);
     }
 
     if let Some(game) = recents.get(state.recent_sel) {
-        let card = game_meta_card_rect(layout, text);
+        let card = game_meta_card_rect(layout, text).offset(nudge_dx, nudge_dy);
         let favorite = state.is_favorite(&game.system_tag, &game.rom_path);
         let meta = state
             .game_meta(&game.system_tag, &game.rom_path)
@@ -7407,13 +7474,17 @@ fn draw_games_screen(
     layout: &Layout,
     cover: Option<&crate::backdrop::CoverImage>,
     now: Instant,
+    nudge_dx: i32,
+    nudge_dy: i32,
 ) {
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let list_y = game_list_content_top(layout, text);
     let games = catalog.games(state.system_sel);
     let shown = shown_cover(cover, !games.is_empty());
-    let cover_rect =
-        shown.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
+    let cover_rect = shown.map(|img| {
+        game_cover_rect(layout, text, img.width as i32, img.height as i32)
+            .offset(nudge_dx, nudge_dy)
+    });
     if let (Some(img), Some(r)) = (shown, cover_rect) {
         draw_cover_with_shadow(fb, img, r);
     }
@@ -7443,7 +7514,7 @@ fn draw_games_screen(
     if let (Some(game), Some(system)) =
         (games.get(state.game_sel), catalog.system(state.system_sel))
     {
-        let card = game_meta_card_rect(layout, text);
+        let card = game_meta_card_rect(layout, text).offset(nudge_dx, nudge_dy);
         let favorite = state.is_favorite(&system.tag, &game.path);
         let meta = state.game_meta(&system.tag, &game.path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
@@ -7484,23 +7555,27 @@ fn draw_all_games_screen(
     layout: &Layout,
     cover: Option<&crate::backdrop::CoverImage>,
     now: Instant,
+    nudge_dx: i32,
+    nudge_dy: i32,
 ) {
     draw_game_title_strip(fb, text, state, catalog, layout, now);
     let total = catalog.all_games().len();
     if total == 0 {
         // Sin juegos en toda la SD: misma tarjeta guía que en Systems.
-        draw_empty_games_card(fb, text, layout);
+        draw_empty_games_card(fb, text, layout, nudge_dx, nudge_dy);
         return;
     }
     let shown = shown_cover(cover, true);
-    let cover_rect =
-        shown.map(|img| game_cover_rect(layout, text, img.width as i32, img.height as i32));
+    let cover_rect = shown.map(|img| {
+        game_cover_rect(layout, text, img.width as i32, img.height as i32)
+            .offset(nudge_dx, nudge_dy)
+    });
     if let (Some(img), Some(r)) = (shown, cover_rect) {
         draw_cover_with_shadow(fb, img, r);
     }
 
     if let Some((system, game)) = catalog.all_game(state.allgame_sel) {
-        let card = game_meta_card_rect(layout, text);
+        let card = game_meta_card_rect(layout, text).offset(nudge_dx, nudge_dy);
         let favorite = state.is_favorite(&system.tag, &game.path);
         let meta = state.game_meta(&system.tag, &game.path);
         let play_seconds = meta.map(|g| g.play_seconds).unwrap_or(0);
@@ -8223,7 +8298,7 @@ mod tests {
         // entre cabecera y footer.
         let mut card_fb = Framebuffer::new(720, 480);
         card_fb.clear(Color::BLACK);
-        let card = draw_empty_games_card(&mut card_fb, &text, &layout);
+        let card = draw_empty_games_card(&mut card_fb, &text, &layout, 0, 0);
         assert!(
             (card.x + card.w / 2 - layout.width / 2).abs() <= 1,
             "{card:?}"
@@ -8622,15 +8697,15 @@ mod tests {
             fb.clear(sentinel);
             match route {
                 Route::Systems => {
-                    draw_systems_screen(&mut fb, &text, &state, &catalog, &layout, now)
+                    draw_systems_screen(&mut fb, &text, &state, &catalog, &layout, now, 0, 0)
                 }
-                Route::AllGames => {
-                    draw_all_games_screen(&mut fb, &text, &state, &catalog, &layout, None, now)
-                }
-                Route::Favorites => {
-                    draw_favorites_screen(&mut fb, &text, &state, &catalog, &layout, None, now)
-                }
-                _ => draw_recent_screen(&mut fb, &text, &state, &catalog, &layout, None, now),
+                Route::AllGames => draw_all_games_screen(
+                    &mut fb, &text, &state, &catalog, &layout, None, now, 0, 0,
+                ),
+                Route::Favorites => draw_favorites_screen(
+                    &mut fb, &text, &state, &catalog, &layout, None, now, 0, 0,
+                ),
+                _ => draw_recent_screen(&mut fb, &text, &state, &catalog, &layout, None, now, 0, 0),
             }
             check(
                 match route {
@@ -8649,8 +8724,97 @@ mod tests {
         state.open_stats_panel(vec!["core-a".to_string(), "core-b".to_string()], 0);
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(sentinel);
-        draw_all_games_screen(&mut fb, &text, &state, &catalog, &layout, None, now);
+        draw_all_games_screen(&mut fb, &text, &state, &catalog, &layout, None, now, 0, 0);
         check("AllGames+stats", &fb);
+    }
+
+    #[test]
+    fn nudge_at_max_amplitude_never_paints_past_the_safe_bounds() {
+        // Censo con la amplitud máxima (6 px) en las cuatro combinaciones:
+        // el cuerpo nunca pinta en filas >= 428 ni fuera de 0..720, y la
+        // caja envolvente de tinta se desplaza exactamente ±6 px.
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let catalog = catalog_with_system("Game Boy Advance");
+        let sentinel = Color::rgb(0x11, 0x22, 0x33);
+        let paint_top = (badge_top_y(480) - BADGE_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y) as usize;
+        assert_eq!(paint_top, 428);
+
+        let render_body = |dx: i32, dy: i32| {
+            let state = AppState::new(start_core::PlatformSnapshot::mock());
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(sentinel);
+            draw_all_games_screen(
+                &mut fb,
+                &text,
+                &state,
+                &catalog,
+                &layout,
+                None,
+                Instant::now(),
+                dx,
+                dy,
+            );
+            fb
+        };
+        // Caja de la zona de portada (x >= 390) para las cotas verticales y
+        // el borde derecho; el borde izquierdo se mide a ancho completo
+        // (sombra de tarjeta en x=8 en base, sin solape con el título).
+        let cover_bbox = |fb: &Framebuffer| -> (usize, usize, usize) {
+            let mut max_x = 0usize;
+            let mut min_y = usize::MAX;
+            let mut max_y = 0usize;
+            for y in 0..480 {
+                for x in 390..720 {
+                    if fb.pixels()[y * 720 + x] != sentinel.0 {
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            (max_x, min_y, max_y)
+        };
+        // Borde izquierdo de la TARJETA (filas 110..330): su sombra alfa es
+        // lo más a la izquierda del conjunto móvil en esa banda.
+        let leftmost = |fb: &Framebuffer| -> usize {
+            (0..200)
+                .find(|&x| (110..330).any(|y| fb.pixels()[y * 720 + x] != sentinel.0))
+                .expect("hay contenido")
+        };
+
+        let base = render_body(0, 0);
+        let (bx1, by0, by1) = cover_bbox(&base);
+        let base_left = leftmost(&base);
+        assert!(by1 < paint_top, "base ya toca la valla: {by1}");
+
+        for (dx, dy) in [(6, 6), (-6, -6), (6, -6), (-6, 6)] {
+            let fb = render_body(dx, dy);
+            for y in paint_top..480 {
+                assert!(
+                    (0..720).all(|x| fb.pixels()[y * 720 + x] == sentinel.0),
+                    "nudge ({dx}, {dy}) pintó en la fila {y} (>= {paint_top})"
+                );
+            }
+            let (x1, y0, y1) = cover_bbox(&fb);
+            assert_eq!(x1 as i32 - bx1 as i32, dx, "borde derecho no desplazó {dx}");
+            assert_eq!(
+                y0 as i32 - by0 as i32,
+                dy,
+                "borde superior no desplazó {dy}"
+            );
+            assert_eq!(
+                y1 as i32 - by1 as i32,
+                dy,
+                "borde inferior no desplazó {dy}"
+            );
+            assert_eq!(
+                leftmost(&fb) as i32 - base_left as i32,
+                dx,
+                "borde izquierdo no desplazó {dx}"
+            );
+            assert!(x1 < 720 && y1 < paint_top);
+        }
     }
 
     #[test]
@@ -8682,6 +8846,238 @@ mod tests {
                     "la cabecera ({route:?}) pintó en la fila {y} (>= {y_top})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn content_nudge_moves_only_cover_and_cards() {
+        // Con nudge (dx, dy) != 0: cabecera, título del juego y medallones
+        // idénticos a nudge = (0, 0); portada y tarjetas sí se desplazan
+        // exactamente (dx, dy) píxeles, sin panics en los bordes (la
+        // portada a x+4 desborda 4 px por la derecha y se recorta limpia).
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let catalog = catalog_with_system("Game Boy Advance");
+        let render_nudge = |dx: i32, dy: i32| {
+            let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+            state.route = Route::AllGames;
+            let mut fb = Framebuffer::new(720, 480);
+            render_with_content_nudge(
+                &mut fb,
+                &text,
+                &state,
+                &catalog,
+                &layout,
+                &Backdrops::none(),
+                None,
+                false,
+                Instant::now(),
+                dx,
+                dy,
+            );
+            fb
+        };
+        let base = render_nudge(0, 0);
+        let down = render_nudge(0, 6);
+        let right = render_nudge(6, 0);
+        let w = 720usize;
+
+        for moved in [&down, &right] {
+            assert_eq!(
+                &moved.pixels()[..44 * w],
+                &base.pixels()[..44 * w],
+                "la cabecera se movió con el nudge"
+            );
+            assert_eq!(
+                &moved.pixels()[428 * w..],
+                &base.pixels()[428 * w..],
+                "los medallones se movieron con el nudge"
+            );
+            // Tira de título del juego (filas 44..100): estática.
+            assert_eq!(
+                &moved.pixels()[44 * w..100 * w],
+                &base.pixels()[44 * w..100 * w],
+                "el título del juego se movió con el nudge"
+            );
+        }
+
+        // Traslación vertical exacta de la zona de portada (x > 390): cada
+        // fila desplazada reproduce la fila base cuatro filas arriba.
+        for y in 120..410usize {
+            assert_eq!(
+                &down.pixels()[(y + 6) * w + 390..(y + 6) * w + 715],
+                &base.pixels()[y * w + 390..y * w + 715],
+                "la portada no subió exactamente 6 px en la fila {y}"
+            );
+        }
+        // Traslación horizontal exacta en la fila central de la portada.
+        for x in 410..700usize {
+            assert_eq!(
+                right.pixels()[263 * w + x],
+                base.pixels()[263 * w + x - 6],
+                "la portada no se movió +6 px en x={x}"
+            );
+        }
+        assert_ne!(
+            &down.pixels()[44 * w..428 * w],
+            &base.pixels()[44 * w..428 * w],
+            "el contenido no se desplazó con dy=+6"
+        );
+
+        // dy = −4 (subir en la lista): mismos invariantes y traslación
+        // exacta hacia arriba; nada recorta contra cabecera ni título
+        // (la sombra de portada queda en y ≈ 101, bajo la tira de título).
+        let up = render_nudge(0, -6);
+        assert_eq!(&up.pixels()[..44 * w], &base.pixels()[..44 * w]);
+        assert_eq!(&up.pixels()[428 * w..], &base.pixels()[428 * w..]);
+        assert_eq!(
+            &up.pixels()[44 * w..100 * w],
+            &base.pixels()[44 * w..100 * w],
+            "el título del juego se movió con dy=-4"
+        );
+        for y in 124..410usize {
+            assert_eq!(
+                &up.pixels()[(y - 6) * w + 390..(y - 6) * w + 715],
+                &base.pixels()[y * w + 390..y * w + 715],
+                "la portada no bajó exactamente 6 px en la fila {y}"
+            );
+        }
+        assert_ne!(
+            &up.pixels()[44 * w..428 * w],
+            &base.pixels()[44 * w..428 * w],
+            "el contenido no se desplazó con dy=-6"
+        );
+    }
+
+    #[test]
+    fn systems_nudge_dx_moves_all_rows_dy_only_selected() {
+        // En Systems: `nudge_dx` (al entrar cambiando de pestaña) desplaza
+        // TODAS las filas visibles ±6 px; `nudge_dy` (al subir/bajar) solo
+        // la seleccionada. Cabecera, fondo y medallones, intactos siempre.
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let mut catalog = catalog_with_system("Game Boy Advance");
+        for name in ["SEGA Genesis", "SNK"] {
+            catalog.systems.push(start_core::System {
+                name: name.into(),
+                tag: name.into(),
+                dir: std::path::PathBuf::from(name),
+                games: vec![start_core::Game {
+                    name: "Game".into(),
+                    path: std::path::PathBuf::from("game.rom"),
+                }],
+            });
+        }
+        let render_sys = |dx: i32, dy: i32| {
+            let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+            state.route = Route::Systems;
+            let mut fb = Framebuffer::new(720, 480);
+            render_with_content_nudge(
+                &mut fb,
+                &text,
+                &state,
+                &catalog,
+                &layout,
+                &Backdrops::none(),
+                None,
+                false,
+                Instant::now(),
+                dx,
+                dy,
+            );
+            fb
+        };
+        let base = render_sys(0, 0);
+        let w = 720usize;
+        // Bandas de texto de las tres filas (franjas en 144/212/280, alto 56;
+        // se recorta el interior para no tocar sombras entre filas).
+        let row_bands = [
+            (157usize, 187usize),
+            (225usize, 255usize),
+            (293usize, 323usize),
+        ];
+
+        // dx = +6: las tres filas se trasladan exactamente +6 px en x.
+        let right = render_sys(6, 0);
+        assert_eq!(
+            &right.pixels()[..44 * w],
+            &base.pixels()[..44 * w],
+            "cabecera movida con dx"
+        );
+        assert_eq!(
+            &right.pixels()[428 * w..],
+            &base.pixels()[428 * w..],
+            "medallones movidos con dx"
+        );
+        for (i, &(y0, y1)) in row_bands.iter().enumerate() {
+            for y in y0..y1 {
+                assert_eq!(
+                    &right.pixels()[y * w + 200..y * w + 520],
+                    &base.pixels()[y * w + 194..y * w + 514],
+                    "la fila {i} no se movió +6 px en x (fila {y})"
+                );
+            }
+        }
+
+        // dx = −6: traslación exacta en las tres filas en sentido contrario.
+        let left = render_sys(-6, 0);
+        assert_eq!(&left.pixels()[..44 * w], &base.pixels()[..44 * w]);
+        assert_eq!(&left.pixels()[428 * w..], &base.pixels()[428 * w..]);
+        for (i, &(y0, y1)) in row_bands.iter().enumerate() {
+            for y in y0..y1 {
+                assert_eq!(
+                    &left.pixels()[y * w + 194..y * w + 514],
+                    &base.pixels()[y * w + 200..y * w + 520],
+                    "la fila {i} no se movió -6 px en x (fila {y})"
+                );
+            }
+        }
+
+        // dy = +6: solo la seleccionada (0) se desplaza; las demás, intactas.
+        let down = render_sys(0, 6);
+        assert_eq!(
+            &down.pixels()[..44 * w],
+            &base.pixels()[..44 * w],
+            "cabecera movida con dy"
+        );
+        assert_eq!(
+            &down.pixels()[428 * w..],
+            &base.pixels()[428 * w..],
+            "medallones movidos con dy"
+        );
+        assert_eq!(
+            &down.pixels()[208 * w..428 * w],
+            &base.pixels()[208 * w..428 * w],
+            "filas no seleccionadas movidas con dy"
+        );
+        assert_ne!(
+            &down.pixels()[136 * w..208 * w],
+            &base.pixels()[136 * w..208 * w],
+            "la fila seleccionada no bajó con dy=+6"
+        );
+        for y in 157..187usize {
+            assert_eq!(
+                &down.pixels()[(y + 6) * w + 200..(y + 6) * w + 520],
+                &base.pixels()[y * w + 200..y * w + 520],
+                "la seleccionada no bajó exactamente 6 px (fila {y})"
+            );
+        }
+
+        // dy = −6: la seleccionada sube 6 px; el resto, intacto.
+        let up = render_sys(0, -6);
+        assert_eq!(&up.pixels()[..44 * w], &base.pixels()[..44 * w]);
+        assert_eq!(&up.pixels()[428 * w..], &base.pixels()[428 * w..]);
+        assert_eq!(
+            &up.pixels()[208 * w..428 * w],
+            &base.pixels()[208 * w..428 * w],
+            "filas no seleccionadas movidas con dy=-6"
+        );
+        for y in 157..187usize {
+            assert_eq!(
+                &up.pixels()[(y - 6) * w + 200..(y - 6) * w + 520],
+                &base.pixels()[y * w + 200..y * w + 520],
+                "la seleccionada no subió exactamente 6 px (fila {y})"
+            );
         }
     }
 

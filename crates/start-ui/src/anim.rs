@@ -16,6 +16,29 @@ use std::time::Duration;
 /// dispositivo se percibe demasiado rápido o demasiado lento.
 pub const TAB_SLIDE_DURATION: Duration = Duration::from_millis(160);
 
+/// Duración del micro-rebote elástico de portada/tarjetas (y de la fila
+/// seleccionada en Systems): 120 ms (≈7 frames a 60 FPS). Sin capturas
+/// ni reescalado: los elementos se dibujan desplazados unos píxeles y
+/// vuelven a su sitio.
+pub const TAB_NUDGE_DURATION: Duration = Duration::from_millis(120);
+
+/// Amplitud máxima del micro-rebote, en píxeles. 6 px es el máximo
+/// simétrico prudente medido en 720×480: deja ≥1 px de aire en todas las
+/// direcciones (abajo manda: el alfa de portada/contador llega a 421 y la
+/// valla más cercana, medallion_paint_top, está en 428).
+pub const TAB_NUDGE_AMPLITUDE_PX: i32 = 6;
+
+/// Desplazamiento del micro-rebote transcurridos `elapsed`:
+/// `amplitude * 4t(1-t)` con `t = elapsed / TAB_NUDGE_DURATION`
+/// clampado a `[0, 1]` (parábola suave de ida y vuelta). Arranca en 0,
+/// alcanza exactamente `amplitude` en la mitad (60 ms, con signo) y
+/// vuelve a 0 al cumplirse la duración (saturado después). Nunca
+/// desborda: |resultado| ≤ |amplitude|.
+pub fn nudge_offset(elapsed: Duration, amplitude: i32) -> i32 {
+    let t = (elapsed.as_secs_f32() / TAB_NUDGE_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+    (amplitude as f32 * 4.0 * t * (1.0 - t)).round() as i32
+}
+
 /// `cubic_out`: `1 - (1 - t)^3` con `t` clampado a `0.0..=1.0`.
 /// Salida rápida y asentamiento suave (misma curva que las fases de
 /// entrada/salida de juego en `start-player::transition::cubic_out`).
@@ -225,6 +248,39 @@ mod tests {
             last = offset;
         }
         assert_eq!(last, 720);
+    }
+
+    #[test]
+    fn nudge_starts_and_ends_at_zero_with_peak_at_midpoint() {
+        assert_eq!(TAB_NUDGE_DURATION, Duration::from_millis(120));
+        assert_eq!(TAB_NUDGE_AMPLITUDE_PX, 6);
+        // 0 px en t=0, exactamente ±4 px a los 60 ms, 0 px desde los 120 ms.
+        assert_eq!(nudge_offset(Duration::ZERO, 4), 0);
+        assert_eq!(nudge_offset(Duration::ZERO, -4), 0);
+        assert_eq!(nudge_offset(Duration::from_millis(60), 4), 4);
+        assert_eq!(nudge_offset(Duration::from_millis(60), -4), -4);
+        assert_eq!(nudge_offset(TAB_NUDGE_DURATION, 4), 0);
+        assert_eq!(nudge_offset(TAB_NUDGE_DURATION, -4), 0);
+        assert_eq!(nudge_offset(Duration::from_secs(2), 4), 0);
+    }
+
+    #[test]
+    fn nudge_rises_then_falls_within_amplitude() {
+        let mut prev = 0;
+        for ms in (0..=60).step_by(10) {
+            let v = nudge_offset(Duration::from_millis(ms), 4);
+            assert!(v >= prev && v <= 4, "subida no monótona en {ms} ms: {v}");
+            prev = v;
+        }
+        assert_eq!(prev, 4);
+        for ms in (60..=120).step_by(10) {
+            let v = nudge_offset(Duration::from_millis(ms), 4);
+            assert!(v <= prev && v >= 0, "bajada no monótona en {ms} ms: {v}");
+            prev = v;
+        }
+        assert_eq!(prev, 0);
+        assert_eq!(nudge_offset(Duration::from_millis(60), 7), 7);
+        assert_eq!(nudge_offset(Duration::from_millis(60), -3), -3);
     }
 
     #[test]

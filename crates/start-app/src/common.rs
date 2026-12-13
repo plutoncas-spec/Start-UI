@@ -12,8 +12,8 @@ use start_core::{
     move_selection, timezone_by_name, timezone_by_offset, utc_minutes, Action, AppState,
     BatteryPercentage, Button, Catalog, ClockAdjustment, ClockSettings, ClockVisibility, Config,
     Effect, Navigation, OsdKind, PowerChoice, Repeat, ResolvedPaths, Route, ScreenTimeout,
-    UserSettings, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, CONTRAST_MAX, DEFAULT_BRIGHTNESS,
-    SATURATION_MAX, START_HOLD, VOLUME_MAX,
+    UserSettings, WifiRadioState, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, CONTRAST_MAX,
+    DEFAULT_BRIGHTNESS, SATURATION_MAX, START_HOLD, VOLUME_MAX,
 };
 use start_gfx::{Framebuffer, Rect, TextRenderer, TextStyle};
 use start_launcher::{resolve, LaunchPlan};
@@ -99,6 +99,66 @@ impl PendingLaunchReturnPersist {
     }
 }
 
+/// Micro-rebote elástico de portada/tarjetas al cambiar de pestaña
+/// (`L1`/`R1`) o de juego en la lista (`Up`/`Down`).
+///
+/// Estado mínimo, sin búferes de captura: portada y tarjetas se dibujan
+/// desplazadas `(dx, dy)` px respecto a su sitio y vuelven a él en 120 ms
+/// (`0 → ±4 px → 0`). Fondo, textos/título, cabecera y medallones se
+/// dibujan siempre en su sitio (`dx = dy = 0`). Al terminar, el estado se
+/// suelta y el bucle vuelve al reposo sin coste.
+struct TabEntrance {
+    started_at: Instant,
+    /// Amplitud horizontal con signo (`+6` tras R1, `-6` tras L1, 0 si el
+    /// disparo fue vertical).
+    amp_dx: i32,
+    /// Amplitud vertical (`+6` tras Up/Down en lista de juegos, 0 si el
+    /// disparo fue de pestaña).
+    amp_dy: i32,
+    /// Últimos valores presentados; `tick` solo marca `dirty` cuando cambian.
+    last_dx: i32,
+    last_dy: i32,
+}
+
+impl TabEntrance {
+    fn elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started_at)
+    }
+
+    fn is_finished(&self, now: Instant) -> bool {
+        self.elapsed(now) >= start_ui::TAB_NUDGE_DURATION
+    }
+
+    fn dx_at(&self, now: Instant) -> i32 {
+        start_ui::nudge_offset(self.elapsed(now), self.amp_dx)
+    }
+
+    fn dy_at(&self, now: Instant) -> i32 {
+        start_ui::nudge_offset(self.elapsed(now), self.amp_dy)
+    }
+}
+
+/// Signo del rebote vertical al cambiar de juego: `+4` al avanzar en la
+/// lista (Down o página adelante, incluido el wrap último→primero) y
+/// `−4` al retroceder (Up o página atrás, incluido primero→último). Se
+/// elige el sentido circular más corto; sin datos útiles, hacia abajo.
+fn nudge_amp_dy(prev: (usize, usize), curr: (usize, usize)) -> i32 {
+    let amp = start_ui::TAB_NUDGE_AMPLITUDE_PX;
+    let (prev_idx, prev_total) = prev;
+    let (curr_idx, curr_total) = curr;
+    if curr_idx == prev_idx || curr_total == 0 || prev_total == 0 {
+        return amp;
+    }
+    let total = curr_total.max(prev_total);
+    let forward = (curr_idx + total - prev_idx) % total;
+    let backward = (prev_idx + total - curr_idx) % total;
+    if forward <= backward {
+        amp
+    } else {
+        -amp
+    }
+}
+
 /// Backend-independent state and rendering.
 pub struct Session {
     pub config: Config,
@@ -118,6 +178,18 @@ pub struct Session {
     navigation_change_since: Option<Instant>,
     /// Cadencia explícita del marquee (30 FPS) cuando el texto no cabe.
     next_marquee_paint: Option<Instant>,
+    /// Micro-rebote de portada/tarjetas en curso; `None` en reposo (sin
+    /// búferes ni repintados: coste cero hasta el próximo cambio de
+    /// pestaña o de selección en una lista de juegos).
+    tab_entrance: Option<TabEntrance>,
+    /// Última selección de juego conocida (detector del rebote vertical).
+    nudge_selection_key: Option<(String, PathBuf)>,
+    /// Índice (índice, total) de esa selección: decide el signo del rebote
+    /// vertical (abajo +6, arriba −6, con wrap en los extremos).
+    nudge_selection_index: Option<(usize, usize)>,
+    /// Índice (índice, total) del sistema seleccionado conocido, para el
+    /// rebote vertical de la fila en `Systems`.
+    nudge_systems_index: Option<(usize, usize)>,
     pub state: AppState,
     pub modules: Registry,
     pub hal: Box<dyn Hal>,
@@ -175,6 +247,16 @@ pub struct Session {
     synced_consumed: i64,
     /// Flanco anterior del enlace Wi-Fi para disparar SNTP al conectar.
     wifi_was_on: bool,
+    /// Flanco anterior a `Configured` (IP+ruta+DNS): el SNTP solo puede
+    /// funcionar ahí, no en el mero encendido de la radio.
+    wifi_was_configured: bool,
+    /// Instante de la última sincronización SNTP válida consumida en esta
+    /// sesión; `None` = aún sin sincronizar (reintentos activos).
+    network_synced_at: Option<Instant>,
+    /// Próximo reintento SNTP programado (backoff progresivo).
+    sntp_retry_at: Option<Instant>,
+    /// Escalón actual del backoff SNTP (0=30 s … 3=5 min).
+    sntp_backoff_step: u32,
 }
 
 enum WifiJob {
@@ -263,6 +345,14 @@ fn plugin_id(route: Route) -> Option<&'static str> {
 /// año por delante), se recupera el tiempo exacto transcurrido.
 /// Sin testigo útil, respaldo offline: el último instante guardado
 /// si el reloj cargado quedó por detrás de él.
+///
+/// Cota anti-deriva: cuando `now` (rtc0) ya es un reloj sano —ha seguido
+/// contando desde `last`, o al menos marca una época moderna (≥2024)—
+/// un rtc1 adelantado horas sobre `now` no es tiempo apagado creíble,
+/// es deriva del oscilador interno: se rechaza si supera
+/// `max(600, 2·(now−last)+600)` segundos sobre `now`. Con rtc0 congelado
+/// en el apagado (`now ≤ last+2`) o en época de fábrica (`now < 2024`)
+/// se conserva la recuperación completa (el delta es el apagado real).
 pub(crate) fn compute_restored_utc(
     now_utc: i64,
     last_known_utc: Option<i64>,
@@ -271,12 +361,27 @@ pub(crate) fn compute_restored_utc(
     if let (Some(last), Some(rtc1)) = (last_known_utc, rtc1_utc) {
         let rtc1 = rtc1 as i64;
         if rtc1 > now_utc + 2 && rtc1 >= last && rtc1 - last <= 365 * 86_400 {
-            return Some(rtc1 as u64);
+            let rtc0_frozen_or_factory = now_utc <= last + 2 || now_utc < 1_704_067_200;
+            let bound = 2 * now_utc.saturating_sub(last) + 600;
+            if rtc0_frozen_or_factory || rtc1 - now_utc <= bound.max(600) {
+                return Some(rtc1 as u64);
+            }
         }
     }
     match last_known_utc {
         Some(last) if last > 0 && now_utc < last => Some(last as u64),
         _ => None,
+    }
+}
+
+/// Backoff de reintento SNTP mientras la red está configurada y aún no hay
+/// sincronización válida en la sesión: 30 s → 60 s → 2 min → 5 min (tope).
+fn sntp_backoff(step: u32) -> Duration {
+    match step.min(3) {
+        0 => Duration::from_secs(30),
+        1 => Duration::from_secs(60),
+        2 => Duration::from_secs(120),
+        _ => Duration::from_secs(300),
     }
 }
 
@@ -315,6 +420,14 @@ impl Session {
             if let Err(error) = hal.set_bluetooth(settings.bluetooth) {
                 log::warn!("cannot restore Bluetooth: {error}");
             }
+            // Hora de red primero: el HAL recuerda la intención, así la
+            // restauración automática de abajo no apaga el supervisor NTP
+            // (ningún `set-ntp false` con network_time activo).
+            if settings.network_time {
+                if let Err(error) = hal.set_network_time(true) {
+                    log::warn!("cannot start network time at boot: {error}");
+                }
+            }
             // El PCF8563 (rtc0) se congela al apagar: al encender
             // puede mostrar la hora del apagado. El testigo sunxi-rtc
             // (rtc1) sigue contando apagado y permite recuperar el
@@ -329,6 +442,13 @@ impl Session {
                     state.status.tz_offset,
                 ) * 60;
                 let rtc1_utc = start_platform::read_rtc1_utc();
+                // Telemetría de deriva en cada arranque: deltas del testigo
+                // y del último instante conocido frente al reloj cargado.
+                let rtc1_delta = rtc1_utc.map(|rtc1| rtc1 as i64 - now_utc);
+                let last_delta = settings.last_known_utc.map(|last| last - now_utc);
+                log::info!(
+                    "boot clock sources: now={now_utc}, rtc1_delta={rtc1_delta:?}, last_known_delta={last_delta:?}"
+                );
                 if let Some(target) =
                     compute_restored_utc(now_utc, settings.last_known_utc, rtc1_utc)
                 {
@@ -342,11 +462,6 @@ impl Session {
                             log::warn!("cannot restore boot time: {error}");
                         }
                     }
-                }
-            }
-            if settings.network_time {
-                if let Err(error) = hal.set_network_time(true) {
-                    log::warn!("cannot start network time at boot: {error}");
                 }
             }
             state.status = hal.snapshot();
@@ -517,6 +632,10 @@ impl Session {
             last_saved_navigation,
             navigation_change_since,
             next_marquee_paint,
+            tab_entrance: None,
+            nudge_selection_key: None,
+            nudge_selection_index: None,
+            nudge_systems_index: None,
             state,
             modules,
             hal,
@@ -549,6 +668,10 @@ impl Session {
             wifi_startup_pending: true,
             synced_consumed: 0,
             wifi_was_on: false,
+            wifi_was_configured: false,
+            network_synced_at: None,
+            sntp_retry_at: None,
+            sntp_backoff_step: 0,
         }
     }
 
@@ -569,6 +692,7 @@ impl Session {
         if self.fb.width() == width && self.fb.height() == height {
             return;
         }
+        self.tab_entrance = None;
         self.fb = Framebuffer::new(width, height);
         self.layout = Layout::new(width, height);
         self.backdrops = Backdrops::load(&self.paths.sdcard, width, height);
@@ -712,8 +836,10 @@ impl Session {
         }
 
         // Cambios de ruta y de juego: inmediatos, sin fundido ni
-        // desplazamiento; al pulsar L1/R1 la pestaña nueva se presenta tal
-        // cual en este mismo fotograma.
+        // desplazamiento de textos; al pulsar L1/R1 o subir/bajar en la
+        // lista, la pestaña/juego nuevo se presenta tal cual en este mismo
+        // fotograma y solo portada y tarjetas nacen con su micro-rebote
+        // elástico (abajo, 120 ms).
 
         if let Some(selected) = self.state.power_modal {
             self.backdrops.draw(&mut self.fb);
@@ -730,6 +856,16 @@ impl Session {
             self.apply_color_grade();
             return;
         }
+
+        // Micro-rebote en curso: solo viajan portada y tarjetas (`dx`/`dy`
+        // en el dibujo del cuerpo); el shell (fondo, cabecera y pie) y los
+        // textos se dibujan siempre en su sitio, sin capturas.
+        let (content_dx, content_dy) = self
+            .tab_entrance
+            .as_ref()
+            .filter(|entrance| !entrance.is_finished(now))
+            .map(|entrance| (entrance.dx_at(now), entrance.dy_at(now)))
+            .unwrap_or((0, 0));
 
         if let Some(module) = plugin_id(self.state.route) {
             start_ui::render_shell(
@@ -756,7 +892,7 @@ impl Session {
                 module.draw(&ctx, &mut self.fb, &self.text, area);
             }
         } else {
-            start_ui::render(
+            start_ui::render_with_content_nudge(
                 &mut self.fb,
                 &self.text,
                 &self.state,
@@ -766,6 +902,8 @@ impl Session {
                 self.cover_cache.image(),
                 self.select_held,
                 now,
+                content_dx,
+                content_dy,
             );
         }
 
@@ -782,6 +920,68 @@ impl Session {
             self.state.saturation,
             self.state.contrast,
         );
+    }
+
+    /// Dispara el micro-rebote de portada/tarjetas con las amplitudes
+    /// indicadas (una sola eje activo por disparo: pestaña → horizontal,
+    /// lista → vertical). Sin capturas: el siguiente `draw` pinta la
+    /// entrante viva con su contenido aún en su sitio (offset 0) y el
+    /// rebote se desarrolla en los frames siguientes. Si había otro
+    /// rebote en curso, reinicia el temporizador desde el pico del nuevo.
+    fn begin_tab_entrance(&mut self, now: Instant, amp_dx: i32, amp_dy: i32) {
+        self.tab_entrance = Some(TabEntrance {
+            started_at: now,
+            amp_dx,
+            amp_dy,
+            last_dx: start_ui::nudge_offset(Duration::ZERO, amp_dx),
+            last_dy: start_ui::nudge_offset(Duration::ZERO, amp_dy),
+        });
+        self.state.dirty = true;
+    }
+
+    /// Cancela el micro-rebote en curso (portada/tarjetas vuelven a su
+    /// sitio al instante). Se usa ante input que no sea `L1`/`R1` del
+    /// carrusel, menú o repetición direccional.
+    fn cancel_tab_entrance(&mut self) {
+        self.tab_entrance = None;
+    }
+
+    /// ¿Hay un micro-rebote en curso? Lo consultan los bucles
+    /// device/desktop para gobernar su cadencia de despertar.
+    pub fn tab_entrance_active(&self) -> bool {
+        self.tab_entrance.is_some()
+    }
+
+    /// Instante en que el micro-rebote en curso vence (para que el bucle
+    /// de escritorio despierte y lo cierre sin esperar a su timeout).
+    #[cfg(feature = "desktop")]
+    pub fn tab_entrance_deadline(&self) -> Option<Instant> {
+        self.tab_entrance
+            .as_ref()
+            .map(|entrance| entrance.started_at + start_ui::TAB_NUDGE_DURATION)
+    }
+
+    /// Avanza el micro-rebote desde `tick`: marca `dirty` solo cuando
+    /// `(dx, dy)` cambia en píxeles enteros y cierra el estado a los
+    /// 120 ms, dejando un último repintado a `(0, 0)`.
+    fn advance_tab_entrance(&mut self, now: Instant) {
+        let Some(entrance) = self.tab_entrance.as_ref() else {
+            return;
+        };
+        let finished = entrance.is_finished(now);
+        let dx = entrance.dx_at(now);
+        let dy = entrance.dy_at(now);
+        let changed = dx != entrance.last_dx || dy != entrance.last_dy;
+        if finished {
+            self.tab_entrance = None;
+            self.state.dirty = true;
+        } else if changed {
+            if let Some(entrance) = self.tab_entrance.as_mut() {
+                entrance.last_dx = dx;
+                entrance.last_dy = dy;
+            }
+            self.state.dirty = true;
+        }
     }
 
     /// Drain queued samples, apply auto-repeat and return at most one effect.
@@ -956,6 +1156,7 @@ impl Session {
                 self.menu_armed_in_ui = false;
                 self.repeat.clear();
                 if armed && !combo {
+                    self.cancel_tab_entrance();
                     outcome = self.dispatch(Action::Menu, now);
                     if !matches!(outcome, Outcome::None) {
                         break;
@@ -1007,6 +1208,7 @@ impl Session {
 
         if matches!(outcome, Outcome::None) {
             if let Some(action) = self.repeat.tick(now) {
+                self.cancel_tab_entrance();
                 outcome = if self.menu_held {
                     self.dispatch_menu_combo(action, now)
                 } else {
@@ -1173,6 +1375,24 @@ impl Session {
     }
 
     fn dispatch_press(&mut self, button: Button, now: Instant) -> Outcome {
+        // Todo input que no sea L1/R1 del carrusel cancela el micro-rebote
+        // al instante (portada/tarjetas vuelven a su sitio en el dibujo
+        // vivo). Excepción: Up/Down en listas de juegos disparan su propio
+        // rebote vertical vía el detector de selección en `tick`.
+        let carousel_shoulder = matches!(button, Button::L1 | Button::R1)
+            && AppState::is_carousel_route(self.state.route);
+        let vertical_nav = matches!(button, Button::Up | Button::Down)
+            && matches!(
+                self.state.route,
+                Route::Games
+                    | Route::AllGames
+                    | Route::Favorites
+                    | Route::RecentGames
+                    | Route::Systems
+            );
+        if !carousel_shoulder && !vertical_nav {
+            self.cancel_tab_entrance();
+        }
         // Start es no-op reservado en toda la UI: nunca abre ni alterna el
         // menú principal (eso es exclusivo del botón Menu, atendido en
         // `handle_input` al soltar) ni actúa en ninguna otra vista. Las
@@ -1201,7 +1421,23 @@ impl Session {
         if AppState::is_carousel_route(self.state.route)
             && matches!(button, Button::L1 | Button::R1)
         {
+            let from_route = self.state.route;
             let direction = if button == Button::L1 { -1 } else { 1 };
+            // Signo del rebote horizontal: el del botón, salvo en el salto
+            // por pin (sin Select), donde manda el índice relativo entre
+            // el origen y la ruta fijada en el carrusel.
+            let nudge_sign = match (self.select_held, self.state.pinned_route) {
+                (false, Some(pinned)) if pinned != from_route => {
+                    let routes = self.state.carousel_routes();
+                    let from_idx = routes.iter().position(|route| *route == from_route);
+                    let to_idx = routes.iter().position(|route| *route == pinned);
+                    match (from_idx, to_idx) {
+                        (Some(from), Some(to)) => (to as i32 - from as i32).signum(),
+                        _ => direction,
+                    }
+                }
+                _ => direction,
+            };
             if self.select_held {
                 self.state.step_carousel(direction);
                 self.state.nav_stack.clear();
@@ -1217,6 +1453,12 @@ impl Session {
                 self.state.step_carousel(direction);
                 self.state.nav_stack.clear();
                 self.state.dirty = true;
+            }
+            // Rebote horizontal en todo cambio real de pestaña: hacia
+            // vistas con portada/tarjetas viaja el contenido; hacia
+            // Systems solo se desplaza la fila del sistema seleccionado.
+            if self.state.route != from_route {
+                self.begin_tab_entrance(now, nudge_sign * start_ui::TAB_NUDGE_AMPLITUDE_PX, 0);
             }
             return Outcome::None;
         }
@@ -1319,7 +1561,13 @@ impl Session {
         let synced = start_platform::network_synced_utc();
         if synced != 0 && synced != self.synced_consumed {
             self.synced_consumed = synced;
+            // Epoch SNTP fresco: sobrescribe `last_known_utc` también hacia
+            // abajo (sin el `max()` monótono de `save_before_power`), para
+            // que un reloj adelantado no quede sellado entre reinicios.
             self.settings.last_known_utc = Some(synced);
+            self.network_synced_at = Some(now);
+            self.sntp_backoff_step = 0;
+            self.sntp_retry_at = None;
             self.save_settings();
             self.next_status = now;
         }
@@ -1348,6 +1596,33 @@ impl Session {
                 }
             }
             self.wifi_was_on = real_on;
+            // Flanco a Configured (IP+ruta+DNS reales): es el primer
+            // instante en que el SNTP puede funcionar; reinicia el backoff
+            // y el bucle de reintento de abajo dispara al momento.
+            let configured = snap.wifi_state == WifiRadioState::Configured;
+            if configured && !self.wifi_was_configured {
+                self.sntp_backoff_step = 0;
+                self.sntp_retry_at = None;
+            }
+            self.wifi_was_configured = configured;
+            // Reintento SNTP con backoff progresivo (30 s → 5 min) mientras
+            // haya hora de red, Wi-Fi configurada y ninguna sincronización
+            // válida reciente en esta sesión. Sin esto, un primer intento
+            // pre-DHCP condenaba el reloj hasta el siguiente reconectar.
+            let sync_stale = self
+                .network_synced_at
+                .is_none_or(|at| now.duration_since(at) > Duration::from_secs(600));
+            if self.settings.network_time
+                && configured
+                && sync_stale
+                && self.sntp_retry_at.is_none_or(|at| now >= at)
+            {
+                if let Err(error) = self.hal.set_network_time(true) {
+                    log::warn!("cannot start network time sync retry: {error}");
+                }
+                self.sntp_retry_at = Some(now + sntp_backoff(self.sntp_backoff_step));
+                self.sntp_backoff_step = (self.sntp_backoff_step + 1).min(3);
+            }
             if real_on != self.settings.wifi {
                 if !wifi_busy
                     && self.wifi_retries < WIFI_MAX_RETRIES
@@ -1463,9 +1738,25 @@ impl Session {
         }
     }
 
+    /// `(índice, total)` de la selección actual en las listas con carátula;
+    /// `None` fuera de ellas o sin elementos.
+    fn current_selection_index(&self) -> Option<(usize, usize)> {
+        let state = &self.state;
+        match state.route {
+            Route::Games => Some((state.game_sel, self.catalog.games(state.system_sel).len())),
+            Route::AllGames => Some((state.allgame_sel, self.catalog.all_games().len())),
+            Route::Favorites => Some((state.favorite_sel, state.favorite_games.len())),
+            Route::RecentGames => Some((state.recent_sel, state.recent_games.len())),
+            _ => None,
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) {
         let prev_route = self.state.route;
         self.state.tick(now);
+        // Micro-rebote: avanza `(dx, dy)` sin bloquear el bucle; marca
+        // `dirty` solo cuando el valor entero cambia.
+        self.advance_tab_entrance(now);
         // Salida del splash hacia una ruta de juegos: resolver la portada
         // destino de forma síncrona para que el primer frame tras el
         // fundido ya la lleve (sin depender del trabajador).
@@ -1484,6 +1775,41 @@ impl Session {
         // seleccionado (una lectura de directorio cacheada, jamás por frame).
         {
             let key = self.current_selection_key();
+            // Detector del rebote vertical bidireccional: al cambiar el
+            // juego seleccionado en una lista con portada/tarjetas, portada
+            // y tarjetas rebotan en vertical con el signo de la navegación
+            // (+4 al bajar/avanzar, −4 al subir/retroceder, wrap incluido).
+            // Si ya hay un rebote de pestaña en curso no se pisa: solo se
+            // actualizan clave e índice.
+            if key != self.nudge_selection_key {
+                let curr_index = self.current_selection_index();
+                if self.nudge_selection_key.is_some()
+                    && key.is_some()
+                    && self.tab_entrance.is_none()
+                {
+                    let amp_dy = match (self.nudge_selection_index, curr_index) {
+                        (Some(prev), Some(curr)) => nudge_amp_dy(prev, curr),
+                        _ => start_ui::TAB_NUDGE_AMPLITUDE_PX,
+                    };
+                    self.begin_tab_entrance(now, 0, amp_dy);
+                }
+                self.nudge_selection_key = key.clone();
+                self.nudge_selection_index = curr_index;
+            }
+            // Detector vertical en Systems: al cambiar el sistema
+            // seleccionado, solo su fila rebota en vertical (signo por
+            // distancia circular, wrap incluido). Si ya hay un rebote de
+            // pestaña en curso no se pisa.
+            if self.state.route == Route::Systems {
+                let curr = Some((self.state.system_sel, self.catalog.systems.len()));
+                if let (Some(prev), Some(curr_i)) = (self.nudge_systems_index, curr) {
+                    if prev.0 != curr_i.0 && self.tab_entrance.is_none() {
+                        let amp_dy = nudge_amp_dy(prev, curr_i);
+                        self.begin_tab_entrance(now, 0, amp_dy);
+                    }
+                }
+                self.nudge_systems_index = curr;
+            }
             if key != self.state.saves_cache_key {
                 self.state.selected_has_saves = key.as_ref().is_some_and(|(tag, path)| {
                     start_core::game_has_saves(&self.paths.sdcard, tag, path)
@@ -1494,8 +1820,8 @@ impl Session {
         // Despertar al llegar una portada: sin esto, si el trabajador termina
         // entre pulsaciones, la imagen no se repintaba hasta la siguiente
         // entrada (o el siguiente cambio de estado) y se percibía retraso.
-        // Con la entrada en curso el dibujo es vivo: la portada aparece en
-        // el siguiente frame ya con su `dy` aplicado, sin reiniciar nada.
+        // Con el rebote en curso el dibujo es vivo: la portada aparece en
+        // el siguiente frame ya con su desplazamiento aplicado.
         if self.cover_cache.poll() {
             self.state.dirty = true;
         }
@@ -2908,8 +3234,14 @@ impl Session {
             status.minute,
             status.tz_offset,
         ) * 60;
-        let best = now_utc.max(start_platform::network_synced_utc());
-        if best > self.settings.last_known_utc.unwrap_or(0) {
+        let synced = start_platform::network_synced_utc();
+        let best = now_utc.max(synced);
+        // Un epoch SNTP fresco consumido en esta sesión fue aplicado al
+        // reloj de sistema: manda sobre el `last_known` guardado aunque
+        // sea menor (corrección hacia atrás de un reloj adelantado, sin
+        // quedar atrapado por el `max()` monótono de abajo).
+        let sntp_fresh = synced > 0 && synced == self.synced_consumed;
+        if sntp_fresh || best > self.settings.last_known_utc.unwrap_or(0) {
             self.settings.last_known_utc = Some(best);
         }
         // Refrescar el RTC hardware (PCF8563) con el mejor instante
@@ -3184,6 +3516,60 @@ mod tests {
         );
         // Sin último instante guardado no hay restauración posible.
         assert_eq!(compute_restored_utc(last, None, Some(1_800_000_000)), None);
+        // rtc0 sano en época moderna (siguió contando desde `last` solo
+        // 60 s): un rtc1 adelantado +3600/+4080 s es deriva del oscilador,
+        // no tiempo apagado — se rechaza y no hay nada que restaurar.
+        let sane_last = 1_797_000_000i64;
+        assert_eq!(
+            compute_restored_utc(
+                sane_last + 60,
+                Some(sane_last),
+                Some((sane_last + 60 + 3600) as u64)
+            ),
+            None
+        );
+        assert_eq!(
+            compute_restored_utc(
+                sane_last + 60,
+                Some(sane_last),
+                Some((sane_last + 60 + 4080) as u64)
+            ),
+            None
+        );
+        // Dentro de la cota (2·60+600 = 720 s sobre `now`): sí se acepta.
+        assert_eq!(
+            compute_restored_utc(
+                sane_last + 60,
+                Some(sane_last),
+                Some((sane_last + 60 + 600) as u64)
+            ),
+            Some((sane_last + 660) as u64)
+        );
+        // Apagado largo con rtc0 sano: la cota crece con el tiempo
+        // transcurrido (2·3600+600) y el salto legítimo se acepta.
+        assert_eq!(
+            compute_restored_utc(
+                sane_last + 3600,
+                Some(sane_last),
+                Some((sane_last + 3600 + 7200) as u64)
+            ),
+            Some((sane_last + 10_800) as u64)
+        );
+        // Época de fábrica (<2024): recuperación completa aunque el salto
+        // sea grande (rtc0 aún no es un reloj sano).
+        assert_eq!(
+            compute_restored_utc(1_000_000, Some(last), Some((last + 7200) as u64)),
+            Some((last + 7200) as u64)
+        );
+    }
+
+    #[test]
+    fn sntp_backoff_grows_30s_to_5min_cap() {
+        assert_eq!(sntp_backoff(0), Duration::from_secs(30));
+        assert_eq!(sntp_backoff(1), Duration::from_secs(60));
+        assert_eq!(sntp_backoff(2), Duration::from_secs(120));
+        assert_eq!(sntp_backoff(3), Duration::from_secs(300));
+        assert_eq!(sntp_backoff(99), Duration::from_secs(300));
     }
 
     #[test]
@@ -4177,6 +4563,86 @@ mod tests {
     }
 
     #[test]
+    fn sntp_retries_with_backoff_until_configured_and_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let mock = MockHal::new();
+        let network_time = mock.network_time.clone();
+        let mut session = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(mock),
+            "test",
+        );
+        session.wifi_startup_pending = false;
+        session.settings.network_time = true;
+        // El mock publica Wi-Fi configurada (Some(true) -> Configured);
+        // marcamos el epoch global ya consumido para que el consumo no
+        // marque "sincronizado" en esta sesión.
+        session.synced_consumed = start_platform::network_synced_utc();
+        let fired = |network_time: &std::sync::Arc<std::sync::Mutex<Option<bool>>>| {
+            let mut guard = network_time.lock().unwrap();
+            let was = guard.is_some();
+            *guard = None;
+            was
+        };
+
+        let t0 = Instant::now() + Duration::from_secs(2);
+        session.refresh_status(t0);
+        assert!(fired(&network_time), "primer intento al estar Configured");
+
+        // Dentro del primer backoff (30 s) no se repite.
+        session.refresh_status(t0 + Duration::from_secs(10));
+        assert!(!fired(&network_time), "backoff de 30 s no vencido");
+
+        // Vencido el primer escalón, segundo intento y siguiente a +60 s.
+        session.refresh_status(t0 + Duration::from_secs(31));
+        assert!(fired(&network_time), "reintento tras 30 s");
+        session.refresh_status(t0 + Duration::from_secs(60));
+        assert!(!fired(&network_time), "segundo escalón de 60 s no vencido");
+        session.refresh_status(t0 + Duration::from_secs(92));
+        assert!(fired(&network_time), "reintento tras 60 s");
+
+        // Nuevo flanco a Configured: reinicia el backoff y dispara ya.
+        session.wifi_was_configured = false;
+        session.refresh_status(t0 + Duration::from_secs(100));
+        assert!(fired(&network_time), "flanco a Configured re-dispara");
+
+        // Con red desactivada en ajustes no se intenta nada.
+        session.settings.network_time = false;
+        session.sntp_retry_at = Some(t0);
+        session.refresh_status(t0 + Duration::from_secs(200));
+        assert!(!fired(&network_time), "sin network_time no hay reintentos");
+    }
+
+    #[test]
+    fn save_before_power_accepts_fresh_sntp_epoch_below_last_known() {
+        let (_dir, mut session) = session();
+        let synced = 1_700_000_000i64;
+        start_platform::publish_network_synced_utc(synced);
+        session.synced_consumed = synced;
+        session.settings.last_known_utc = Some(1_800_000_000);
+        // El snapshot del mock (hora del host, ~1.797e9) queda por debajo
+        // del `last_known` inflado; con SNTP fresco consumido, el guardado
+        // baja al mejor instante real (corrección hacia atrás).
+        session.save_before_power();
+        let saved = UserSettings::load(&session.paths.userdata).unwrap();
+        let lowered = saved.last_known_utc.unwrap();
+        assert!(
+            lowered < 1_800_000_000,
+            "el epoch SNTP fresco debe bajar last_known: {lowered}"
+        );
+        assert!(
+            lowered >= synced,
+            "best debe cubrir el epoch SNTP: {lowered}"
+        );
+    }
+
+    #[test]
     fn unset_clock_before_2020_forces_the_clock_screen_at_startup() {
         use start_platform::Hal as _;
         let dir = tempfile::tempdir().unwrap();
@@ -4905,6 +5371,489 @@ mod tests {
         assert_eq!(session.state.route, Route::RecentGames);
         session.dispatch_press(Button::L1, now);
         assert_eq!(session.state.route, Route::Favorites);
+    }
+
+    fn session_with_two_games() -> (tempfile::TempDir, Session) {
+        let (dir, mut session) = session();
+        session.catalog.systems.push(start_core::System {
+            name: "Game Boy Advance".into(),
+            tag: "GBA".into(),
+            dir: std::path::PathBuf::from("gba"),
+            games: vec![
+                start_core::Game {
+                    name: "Alpha".into(),
+                    path: std::path::PathBuf::from("alpha.gba"),
+                },
+                start_core::Game {
+                    name: "Beta".into(),
+                    path: std::path::PathBuf::from("beta.gba"),
+                },
+            ],
+        });
+        (dir, session)
+    }
+
+    #[test]
+    fn r1_starts_horizontal_nudge_and_finishes_to_the_live_frame() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.draw(t0);
+        let (_dir2, mut dest_session) = self::session();
+        dest_session.catalog = session.catalog.clone();
+        dest_session.state.route = Route::AllGames;
+        dest_session.draw(t0);
+        let dest_frame = dest_session.fb.pixels().to_vec();
+        let width = session.fb.width() as usize;
+
+        session.state.dirty = false;
+        session.dispatch_press(Button::R1, t0);
+        assert_eq!(session.state.route, Route::AllGames);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("R1 debe disparar el rebote horizontal (+6 px)");
+        assert_eq!(entrance.amp_dx, start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.amp_dy, 0);
+        assert_eq!(entrance.started_at, t0);
+
+        // Pico a los 60 ms: dx = +4 exacto; cabecera y medallones intactos.
+        let mid = t0 + Duration::from_millis(50);
+        session.tick(mid);
+        assert_eq!(session.tab_entrance.as_ref().unwrap().dx_at(mid), 6);
+        session.draw(mid);
+        let fb = session.fb.pixels();
+        let (y_top, y_bottom) = (44usize, 428usize);
+        assert_eq!(&fb[..y_top * width], &dest_frame[..y_top * width]);
+        assert_eq!(&fb[y_bottom * width..], &dest_frame[y_bottom * width..]);
+        assert_ne!(
+            &fb[y_top * width..y_bottom * width],
+            &dest_frame[y_top * width..y_bottom * width],
+        );
+
+        // A los 120 ms: estado liberado y frame vivo idéntico.
+        session.state.dirty = false;
+        session.tick(t0 + start_ui::TAB_NUDGE_DURATION);
+        assert!(session.tab_entrance.is_none());
+        assert!(session.state.dirty);
+        session.draw(t0 + start_ui::TAB_NUDGE_DURATION);
+        assert_eq!(session.fb.pixels(), dest_frame.as_slice());
+    }
+
+    #[test]
+    fn l1_starts_negative_horizontal_nudge() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.draw(t0);
+
+        session.dispatch_press(Button::L1, t0);
+        assert_eq!(session.state.route, Route::AllGames);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("L1 debe disparar el rebote horizontal (-6 px)");
+        assert_eq!(entrance.amp_dx, -start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.amp_dy, 0);
+        let mid = t0 + Duration::from_millis(50);
+        assert_eq!(entrance.dx_at(mid), -6);
+        session.tick(t0 + start_ui::TAB_NUDGE_DURATION);
+        assert!(session.tab_entrance.is_none());
+    }
+
+    #[test]
+    fn down_in_game_list_starts_vertical_nudge() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::AllGames;
+        session.draw(t0);
+        // Primar el detector con la selección inicial (sin disparar).
+        session.tick(t0);
+        assert!(session.tab_entrance.is_none());
+
+        let t1 = t0 + Duration::from_millis(30);
+        session.input.push((Button::Down, true));
+        session.handle_input(t1);
+        session.tick(t1);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("bajar en la lista debe disparar el rebote vertical (+6 px)");
+        assert_eq!(entrance.amp_dy, start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.amp_dx, 0);
+        let peak = t1 + Duration::from_millis(50);
+        assert_eq!(entrance.dy_at(peak), 6);
+        assert_eq!(entrance.dx_at(peak), 0);
+
+        session.tick(t1 + start_ui::TAB_NUDGE_DURATION);
+        assert!(session.tab_entrance.is_none());
+    }
+
+    #[test]
+    fn up_in_game_list_starts_negative_vertical_nudge() {
+        let (_dir, mut session) = session_with_two_games();
+        // Tres juegos: con dos, el wrap es circularmente ambiguo (1 paso
+        // en ambos sentidos) y el signo no se puede distinguir por índice.
+        session.catalog.systems[0].games.push(start_core::Game {
+            name: "Gamma".into(),
+            path: std::path::PathBuf::from("gamma.gba"),
+        });
+        let t0 = Instant::now();
+        session.state.route = Route::AllGames;
+        session.draw(t0);
+        session.tick(t0);
+        assert!(session.tab_entrance.is_none());
+
+        // Up desde el primero: envuelve al último y el rebote es hacia
+        // arriba (−4 px en el pico), no hacia abajo.
+        let t1 = t0 + Duration::from_millis(30);
+        session.input.push((Button::Up, true));
+        session.handle_input(t1);
+        session.tick(t1);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("subir en la lista debe disparar el rebote vertical (-6 px)");
+        assert_eq!(entrance.amp_dy, -start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.amp_dx, 0);
+        let peak = t1 + Duration::from_millis(50);
+        assert_eq!(entrance.dy_at(peak), -6);
+        assert_eq!(entrance.dx_at(peak), 0);
+    }
+
+    #[test]
+    fn down_wrap_from_last_to_first_still_nudges_down() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::AllGames;
+        session.state.allgame_sel = 1;
+        session.draw(t0);
+        session.tick(t0);
+        assert!(session.tab_entrance.is_none());
+
+        // Down desde el último envuelve al primero: el sentido circular
+        // más corto es hacia abajo (+4), no hacia arriba.
+        let t1 = t0 + Duration::from_millis(30);
+        session.input.push((Button::Down, true));
+        session.handle_input(t1);
+        session.tick(t1);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("bajar con wrap debe disparar el rebote vertical (+6 px)");
+        assert_eq!(entrance.amp_dy, start_ui::TAB_NUDGE_AMPLITUDE_PX);
+    }
+
+    #[test]
+    fn nudge_amp_dy_signs_by_circular_distance() {
+        // Directo: abajo +4, arriba −4.
+        assert_eq!(
+            nudge_amp_dy((2, 10), (3, 10)),
+            start_ui::TAB_NUDGE_AMPLITUDE_PX
+        );
+        assert_eq!(
+            nudge_amp_dy((3, 10), (2, 10)),
+            -start_ui::TAB_NUDGE_AMPLITUDE_PX
+        );
+        // Wrap: último→primero es avanzar; primero→último, retroceder.
+        assert_eq!(
+            nudge_amp_dy((9, 10), (0, 10)),
+            start_ui::TAB_NUDGE_AMPLITUDE_PX
+        );
+        assert_eq!(
+            nudge_amp_dy((0, 10), (9, 10)),
+            -start_ui::TAB_NUDGE_AMPLITUDE_PX
+        );
+        // Página adelante/atrás (salto > 1) respeta el sentido del salto.
+        assert_eq!(
+            nudge_amp_dy((2, 31), (12, 31)),
+            start_ui::TAB_NUDGE_AMPLITUDE_PX
+        );
+        assert_eq!(
+            nudge_amp_dy((12, 31), (2, 31)),
+            -start_ui::TAB_NUDGE_AMPLITUDE_PX
+        );
+        // Sin cambio de índice (mutación de lista): defecto hacia abajo.
+        assert_eq!(
+            nudge_amp_dy((0, 10), (0, 10)),
+            start_ui::TAB_NUDGE_AMPLITUDE_PX
+        );
+    }
+
+    #[test]
+    fn static_shell_never_moves_during_the_nudge_in_either_direction() {
+        for button in [Button::R1, Button::L1] {
+            let (_dir, mut session) = session_with_two_games();
+            let t0 = Instant::now();
+            session.state.route = Route::Systems;
+            session.draw(t0);
+            let (_dir2, mut dest_session) = self::session();
+            dest_session.catalog = session.catalog.clone();
+            dest_session.state.route = Route::AllGames;
+            dest_session.draw(t0);
+            let dest_frame = dest_session.fb.pixels().to_vec();
+            let width = session.fb.width() as usize;
+            let (y_top, y_bottom) = (44usize, 428usize);
+
+            session.dispatch_press(button, t0);
+            assert!(session.tab_entrance.is_some(), "debe disparar ({button:?})");
+
+            for ms in [20u64, 50, 80] {
+                let now = t0 + Duration::from_millis(ms);
+                session.tick(now);
+                session.draw(now);
+                let fb = session.fb.pixels();
+
+                assert_eq!(
+                    &fb[..y_top * width],
+                    &dest_frame[..y_top * width],
+                    "la cabecera se movió ({button:?}, {ms} ms)"
+                );
+                assert_eq!(
+                    &fb[y_bottom * width..],
+                    &dest_frame[y_bottom * width..],
+                    "los medallones se movieron ({button:?}, {ms} ms)"
+                );
+                // Tira de título del juego (filas 44..100): estática.
+                assert_eq!(
+                    &fb[44 * width..100 * width],
+                    &dest_frame[44 * width..100 * width],
+                    "el título se movió ({button:?}, {ms} ms)"
+                );
+                assert_ne!(
+                    &fb[y_top * width..y_bottom * width],
+                    &dest_frame[y_top * width..y_bottom * width],
+                    "portada/tarjetas no van en rebote ({button:?}, {ms} ms)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn entering_systems_starts_horizontal_nudge_on_selected_row() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.draw(t0);
+        session.dispatch_press(Button::R1, t0);
+        assert!(session.tab_entrance.is_some());
+
+        // Volver a Systems a mitad de rebote: arranca un rebote horizontal
+        // nuevo en sentido L1 (−6 px) para la fila seleccionada.
+        let mid = t0 + Duration::from_millis(40);
+        session.tick(mid);
+        session.dispatch_press(Button::L1, mid);
+        assert_eq!(session.state.route, Route::Systems);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("entrar en Systems dispara el rebote horizontal");
+        assert_eq!(entrance.started_at, mid);
+        assert_eq!(entrance.amp_dx, -start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.amp_dy, 0);
+    }
+
+    #[test]
+    fn systems_down_and_up_start_vertical_nudge_on_selected_row() {
+        let (_dir, mut session) = session_with_two_games();
+        // Tres sistemas para que el wrap sea inequívoco por índice.
+        for name in ["SEGA", "SNK"] {
+            session.catalog.systems.push(start_core::System {
+                name: name.into(),
+                tag: name.into(),
+                dir: PathBuf::from(name),
+                games: vec![start_core::Game {
+                    name: "Game".into(),
+                    path: PathBuf::from("game.rom"),
+                }],
+            });
+        }
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.draw(t0);
+        session.tick(t0);
+        assert!(session.tab_entrance.is_none());
+
+        // Down: avanza de sistema → rebote vertical +6 px.
+        let t1 = t0 + Duration::from_millis(30);
+        session.input.push((Button::Down, true));
+        session.handle_input(t1);
+        session.tick(t1);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("bajar en Systems debe disparar el rebote vertical (+6 px)");
+        assert_eq!(entrance.amp_dy, start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.amp_dx, 0);
+        assert_eq!(entrance.dy_at(t1 + Duration::from_millis(60)), 6);
+        session.tick(t1 + start_ui::TAB_NUDGE_DURATION);
+        assert!(session.tab_entrance.is_none());
+
+        // Up desde el primero: envuelve al último → rebote −6 px.
+        session.state.system_sel = 0;
+        session.nudge_systems_index = Some((0, 3));
+        let t2 = t1 + Duration::from_millis(200);
+        session.input.push((Button::Up, true));
+        session.handle_input(t2);
+        session.tick(t2);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("subir en Systems debe disparar el rebote vertical (-6 px)");
+        assert_eq!(entrance.amp_dy, -start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.dy_at(t2 + Duration::from_millis(60)), -6);
+    }
+
+    #[test]
+    fn second_shoulder_press_restarts_the_nudge_cleanly() {
+        let (_dir, mut session) = session_with_two_games();
+        session
+            .state
+            .favorite_games
+            .push(start_core::state::RecentGame {
+                system_tag: "GBA".into(),
+                rom_path: PathBuf::from("alpha.gba"),
+                name: "Alpha".into(),
+                play_seconds: 0,
+                core: None,
+            });
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.draw(t0);
+
+        session.dispatch_press(Button::R1, t0);
+        assert!(session.tab_entrance.is_some());
+        let mid = t0 + Duration::from_millis(50);
+        session.tick(mid);
+        session.draw(mid);
+
+        // Segunda pulsación a mitad: AllGames -> Favorites con rebote nuevo
+        // en el mismo sentido (+) desde su inicio limpio.
+        session.dispatch_press(Button::R1, mid);
+        assert_eq!(session.state.route, Route::Favorites);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("la segunda pulsación debe reiniciar el rebote");
+        assert_eq!(entrance.started_at, mid);
+        assert_eq!(entrance.amp_dx, start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.last_dx, 0);
+
+        session.tick(mid + start_ui::TAB_NUDGE_DURATION);
+        assert!(session.tab_entrance.is_none());
+    }
+
+    #[test]
+    fn pin_jump_nudges_by_relative_index_and_no_nudge_when_already_pinned() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::AllGames;
+        session.select_held = true;
+        session.dispatch_press(Button::Y, t0);
+        assert_eq!(session.state.pinned_route, Some(Route::AllGames));
+
+        // Sin Select, L1 salta a la fijada: Systems (0) -> AllGames (1) el
+        // rebote horizontal es +4 pese a pulsar L1.
+        session.select_held = false;
+        session.state.route = Route::Systems;
+        session.draw(t0);
+        let t1 = t0 + Duration::from_millis(50);
+        session.dispatch_press(Button::L1, t1);
+        assert_eq!(session.state.route, Route::AllGames);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("el salto por pin debe disparar el rebote");
+        assert_eq!(entrance.amp_dx, start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        session.tick(t1 + start_ui::TAB_NUDGE_DURATION);
+        assert!(session.tab_entrance.is_none());
+
+        // Ya en la ruta fijada: sin cambio de ruta, sin rebote.
+        let t2 = t1 + Duration::from_millis(200);
+        session.dispatch_press(Button::R1, t2);
+        assert_eq!(session.state.route, Route::AllGames);
+        assert!(session.state.pin_icon_visible(t2));
+        assert!(session.tab_entrance.is_none());
+    }
+
+    #[test]
+    fn shoulder_inside_games_pages_without_starting_a_nudge() {
+        let (_dir, mut session) = session_with_two_games();
+        let now = Instant::now();
+        session.state.route = Route::Games;
+        session.dispatch_press(Button::R1, now);
+        assert_eq!(session.state.route, Route::Games);
+        assert!(session.tab_entrance.is_none());
+        session.dispatch_press(Button::L1, now);
+        assert_eq!(session.state.route, Route::Games);
+        assert!(session.tab_entrance.is_none());
+    }
+
+    #[test]
+    fn non_carousel_input_cancels_the_nudge_immediately() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.draw(t0);
+        session.dispatch_press(Button::R1, t0);
+        assert!(session.tab_entrance.is_some());
+
+        // B en AllGames es inerte como ruta, pero cancela el rebote.
+        session.dispatch_press(Button::B, t0 + Duration::from_millis(30));
+        assert!(session.tab_entrance.is_none());
+    }
+
+    #[test]
+    fn repeated_ticks_do_not_restart_the_nudge() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.draw(t0);
+        session.dispatch_press(Button::R1, t0);
+
+        for step in 1..=4 {
+            let now = t0 + Duration::from_millis(16 * step);
+            session.tick(now);
+            session.draw(now);
+            let entrance = session.tab_entrance.as_ref().expect("el rebote sigue vivo");
+            assert_eq!(entrance.started_at, t0);
+        }
+    }
+
+    #[test]
+    fn finished_nudge_leaves_no_dirty_behind() {
+        // Sin catálogo de juegos: ningún trabajador de portadas ensucia el
+        // reposo; el ciclo de vida del rebote no depende de los píxeles.
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.draw(t0);
+        session.dispatch_press(Button::R1, t0);
+
+        let end = t0 + start_ui::TAB_NUDGE_DURATION;
+        session.tick(end);
+        session.draw(end);
+        session.state.dirty = false;
+
+        for step in 1..=5 {
+            session.tick(end + Duration::from_millis(16 * step));
+            assert!(!session.tab_entrance_active());
+            assert!(!session.state.dirty, "tick en reposo marcó dirty");
+        }
+    }
+
+    #[test]
+    fn resize_cancels_the_nudge() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.draw(t0);
+        session.dispatch_press(Button::R1, t0);
+        assert!(session.tab_entrance.is_some());
+
+        session.resize(640, 480);
+        assert!(session.tab_entrance.is_none());
+        assert_eq!(session.fb.width(), 640);
     }
 
     #[test]

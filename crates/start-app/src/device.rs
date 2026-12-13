@@ -213,6 +213,27 @@ fn frame_budget_sleep(elapsed: Duration) -> Duration {
     Duration::from_millis(16).saturating_sub(elapsed)
 }
 
+/// Acción de gobernador al cambiar el estado del micro-zoom de carátula.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntranceGovernorEdge {
+    /// El zoom acaba de arrancar: subir a `Auto` activo (sin el techo de
+    /// menú de 1008 MHz) para sostener 60 FPS durante los 120 ms.
+    Elevate,
+    /// El zoom acaba de terminar o cancelarse: restaurar al instante el
+    /// reposo `apply_auto_idle()` para volver al ahorro de batería.
+    RestoreIdle,
+}
+
+/// Flanco del micro-zoom: eleva solo al arrancar (no en cada frame ni al
+/// reiniciar a mitad, que sigue activo) y restaura solo al apagarse.
+fn entrance_governor_edge(was_up: bool, active: bool) -> Option<EntranceGovernorEdge> {
+    match (was_up, active) {
+        (false, true) => Some(EntranceGovernorEdge::Elevate),
+        (true, false) => Some(EntranceGovernorEdge::RestoreIdle),
+        _ => None,
+    }
+}
+
 pub fn run(
     config: Config,
     paths: ResolvedPaths,
@@ -419,6 +440,9 @@ pub fn run(
     );
     // Cadencia de presentación para el gating de asentamiento (abajo).
     let mut last_present = Instant::now();
+    // Gobernador elevado temporalmente por el micro-zoom de carátula:
+    // flancos en el bucle (ver `entrance_governor_edge`).
+    let mut entrance_governor_up = false;
 
     // Calentamiento silencioso de la page-cache en segundo plano: con el
     // primer fotograma ya en pantalla, un hilo lee el juego reciente y
@@ -454,6 +478,28 @@ pub fn run(
             session.handle_input(now)
         };
         session.tick(now);
+        // Gobernador temporal del micro-zoom: flanco de subida al arrancar
+        // (Auto activo, techo completo) y restauración inmediata a reposo
+        // (`apply_auto_idle`, ≤1008 MHz) en el mismo instante en que el
+        // zoom llega al 100 % o se cancela. Sin flanco, no se toca sysfs.
+        let entrance_now = session.tab_entrance_active();
+        match entrance_governor_edge(entrance_governor_up, entrance_now) {
+            Some(EntranceGovernorEdge::Elevate) => {
+                if let Err(error) =
+                    start_platform::governor::apply(start_platform::governor::CpuMode::Auto)
+                {
+                    log::warn!("cannot elevate CPU governor for cover zoom: {error}");
+                }
+                entrance_governor_up = true;
+            }
+            Some(EntranceGovernorEdge::RestoreIdle) => {
+                if let Err(error) = start_platform::governor::apply_auto_idle() {
+                    log::warn!("cannot restore auto-idle CPU governor after cover zoom: {error}");
+                }
+                entrance_governor_up = false;
+            }
+            None => {}
+        }
         let outcome = if matches!(input_outcome, Outcome::None) {
             let timeout = session.poll_screen_timeout(now);
             if matches!(timeout, Outcome::None) {
@@ -662,10 +708,11 @@ pub fn run(
             session.state.dirty = false;
         }
 
-        // Durante el asentamiento se itera a cadencia de frame (~16 ms);
+        // Durante el asentamiento y el micro-zoom de carátula se itera a
+        // cadencia de frame (~16 ms);
         // con portadas pendientes se sondea el trabajador cada 4 ms; sin
         // nada pendiente se ahorra CPU.
-        let sleep = if now < boot_settled_until {
+        let sleep = if now < boot_settled_until || session.tab_entrance_active() {
             frame_budget_sleep(now.elapsed())
         } else if session.cover_cache.has_pending() {
             Duration::from_millis(4)
@@ -1194,6 +1241,24 @@ mod tests {
     #[test]
     fn boot_zoom_steps_match_player_transition_rhythm() {
         assert_eq!(BOOT_ZOOM_STEPS, 6);
+    }
+
+    #[test]
+    fn entrance_governor_edge_elevates_once_and_restores_at_full_scale() {
+        // Arranque del zoom: elevar a Auto activo sin el cap de menú.
+        assert_eq!(
+            entrance_governor_edge(false, true),
+            Some(EntranceGovernorEdge::Elevate)
+        );
+        // Reinicio a mitad (sigue activo): sin re-aplicar sysfs.
+        assert_eq!(entrance_governor_edge(true, true), None);
+        // Llegada al 100 % o cancelación: restaurar al instante el reposo.
+        assert_eq!(
+            entrance_governor_edge(true, false),
+            Some(EntranceGovernorEdge::RestoreIdle)
+        );
+        // Reposo estable: nada.
+        assert_eq!(entrance_governor_edge(false, false), None);
     }
 
     #[test]
