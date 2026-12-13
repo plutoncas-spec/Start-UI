@@ -529,6 +529,9 @@ pub fn run(
                 // —última pantalla con su contexto, pin y ajustes a disco de
                 // forma atómica— para que el próximo arranque restaure la
                 // pestaña exacta del carrusel donde estaba el usuario.
+                // El guardado diferido de la última partida se une antes
+                // de persistir y salir (acotado).
+                start_player::flush_pending_saves(std::time::Duration::from_secs(10));
                 session.save_before_power();
                 break;
             }
@@ -927,8 +930,11 @@ fn run_power_action(
         "{} selected; blacking the framebuffer and acting",
         action.as_str()
     );
-    // Antes de cortar: última pantalla/contexto y pin a disco (atómico);
-    // `system::perform` hace el `sync` final antes de reiniciar/apagar.
+    // Antes de cortar: el guardado diferido de la última partida debe
+    // haber aterrizado en disco (acotado), y después última pantalla/
+    // contexto y pin a disco (atómico); `system::perform` hace el `sync`
+    // final antes de reiniciar/apagar.
+    start_player::flush_pending_saves(std::time::Duration::from_secs(10));
     session.save_before_power();
     session.fb.clear(Color::BLACK);
     if let Err(error) = present(gpu, presenter, &session.fb) {

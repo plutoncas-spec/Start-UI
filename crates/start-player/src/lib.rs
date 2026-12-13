@@ -38,7 +38,7 @@ pub use input::{
 pub use persist::{
     atomic_write, png_rgb, safe_name, Store, LEGACY_THUMB_H, LEGACY_THUMB_W, SAVE_EXT,
 };
-pub use session::{run, Launch};
+pub use session::{flush_pending_saves, run, Launch};
 
 /// Comprueba `resume.state` (slot 0) usando la misma ruta canónica que el player.
 /// `system` y `rom` deben ser los mismos valores usados por `Outcome::Launch`/`Launch`.

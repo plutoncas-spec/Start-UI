@@ -181,11 +181,15 @@ pub(crate) fn atomic_write_data_deferred(path: &Path, data: &[u8]) -> io::Result
 }
 
 fn tmp_path_for(path: &Path) -> PathBuf {
+    // Sufijo de secuencia monotónico: dos guardados solapados (p. ej. el
+    // worker de salida y otro inmediato) nunca comparten el mismo `.tmp`.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "save".to_owned());
-    path.with_file_name(format!("{name}.{}.tmp", std::process::id()))
+    path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
 }
 
 fn atomic_write_once(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -812,6 +816,15 @@ mod tests {
     fn filetime_for_test(path: &Path, time: std::time::SystemTime) {
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn tmp_path_for_is_unique_per_call() {
+        let a = tmp_path_for(Path::new("/tmp/x/resume.state"));
+        let b = tmp_path_for(Path::new("/tmp/x/resume.state"));
+        assert_ne!(a, b, "cada guardado usa su propio temporal");
+        assert!(a.to_string_lossy().ends_with(".tmp"), "{a:?}");
+        assert!(b.to_string_lossy().ends_with(".tmp"), "{b:?}");
     }
 
     #[test]

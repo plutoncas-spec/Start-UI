@@ -108,6 +108,9 @@ pub fn save_resume(core: &mut impl RetroCore, store: &Store) -> PlayerResult<()>
 /// ejecuta el sync_dir único final tras escribir todo y limpiar los
 /// marcadores de auto-resume (`Store::sync_resume_dirs`). `chord_at` es
 /// el instante del acorde M+Y para las marcas `exit+<ms>` por subpaso.
+/// Solo tests: la salida real captura con [`capture_resume`] y escribe
+/// en segundo plano con [`write_captured_resume`].
+#[cfg(test)]
 pub(crate) fn save_resume_deferred_dir_sync(
     core: &mut impl RetroCore,
     store: &Store,
@@ -116,31 +119,67 @@ pub(crate) fn save_resume_deferred_dir_sync(
     save_resume_inner(core, store, true, chord_at)
 }
 
-fn save_resume_inner(
+/// Estado capturado en RAM al salir: lo único que necesita al core vivo.
+/// La escritura a disco (`write_captured_resume`) ya no toca el core y
+/// puede correr en un hilo trabajador tras devolver el control a la UI.
+pub(crate) struct CapturedResume {
+    pub sram: Option<Vec<u8>>,
+    pub state: Result<Vec<u8>, String>,
+    pub thumbnail: (Vec<u32>, u32, u32),
+}
+
+fn resume_log_mark(chord_at: Option<Instant>, label: &str) {
+    if let Some(origin) = chord_at {
+        eprintln!(
+            "start-player: exit+{}ms {}",
+            origin.elapsed().as_millis(),
+            label
+        );
+    }
+}
+
+/// Captura síncrona (core vivo): SRAM y `serialize()` a RAM más el frame
+/// de la miniatura. La marca `serialize completada` solo sale si la
+/// serialización tuvo éxito, como en la ruta síncrona clásica.
+pub(crate) fn capture_resume(
     core: &mut impl RetroCore,
+    chord_at: Option<Instant>,
+) -> CapturedResume {
+    let sram = core.save_ram();
+    let state = core.serialize().map_err(|error| error.to_string());
+    if state.is_ok() {
+        resume_log_mark(chord_at, "serialize completada");
+    }
+    let (pixels, width, height) = {
+        let (pixels, width, height) = core.video();
+        (pixels.to_vec(), width, height)
+    };
+    CapturedResume {
+        sram,
+        state,
+        thumbnail: (pixels, width, height),
+    }
+}
+
+/// Escribe un `CapturedResume` en disco: SRAM, `.state` y miniatura con
+/// la misma atomicidad por archivo de siempre (`sync_data` + `rename`).
+/// No toca el core: seguro en un hilo trabajador.
+pub(crate) fn write_captured_resume(
+    captured: CapturedResume,
     store: &Store,
     defer_dir_sync: bool,
     chord_at: Option<Instant>,
 ) -> PlayerResult<()> {
-    let log_mark = |label: &str| {
-        if let Some(origin) = chord_at {
-            eprintln!(
-                "start-player: exit+{}ms {}",
-                origin.elapsed().as_millis(),
-                label
-            );
-        }
-    };
     let mut failures: Vec<String> = Vec::new();
     let mut sram_saved = false;
 
-    // SRAM primero: es el guardado canónico y no depende de `serialize()`.
-    if let Some(sram) = core.save_ram() {
+    // SRAM primero: es el guardado canónico e independiente del estado.
+    if let Some(sram) = captured.sram.as_deref() {
         let sram_path = store.sram_path();
         let result = if defer_dir_sync {
-            store.save_sram_deferred_dir_sync(&sram)
+            store.save_sram_deferred_dir_sync(sram)
         } else {
-            store.save_sram(&sram)
+            store.save_sram(sram)
         };
         match result {
             Ok(()) => {
@@ -168,10 +207,10 @@ fn save_resume_inner(
         }
     }
     if sram_saved {
-        log_mark("sram guardada (.sav)");
+        resume_log_mark(chord_at, "sram guardada (.sav)");
     }
 
-    let state = match core.serialize() {
+    let state = match captured.state {
         Ok(state) => state,
         Err(error) => {
             failures.push(format!("serialize: {error}"));
@@ -184,7 +223,6 @@ fn save_resume_inner(
             return Err(io::Error::other(failures.join("; ")).into());
         }
     };
-    log_mark("serialize completada");
     let mut state_saved = false;
     let resume_path = store.state_path(0);
     let state_result = if defer_dir_sync {
@@ -217,26 +255,23 @@ fn save_resume_inner(
         }
     }
     if state_saved {
-        log_mark("resume.state guardado");
+        resume_log_mark(chord_at, "resume.state guardado");
     }
 
-    let (pixels, width, height) = {
-        let (pixels, width, height) = core.video();
-        (pixels.to_vec(), width, height)
-    };
+    let (pixels, width, height) = captured.thumbnail;
     let thumb_result = if defer_dir_sync {
         store.save_thumb_deferred_dir_sync(0, &pixels, width, height)
     } else {
         store.save_thumb(0, &pixels, width, height)
     };
     match thumb_result {
-        Ok(()) => log_mark("miniatura guardada"),
+        Ok(()) => resume_log_mark(chord_at, "miniatura guardada"),
         Err(error) => {
             eprintln!(
                 "start-player: auto-resume thumbnail failed (non-fatal) path={}: {error}",
                 store.thumb_path(0).display()
             );
-            log_mark("miniatura falló (no fatal)");
+            resume_log_mark(chord_at, "miniatura falló (no fatal)");
         }
     }
 
@@ -249,6 +284,16 @@ fn save_resume_inner(
     } else {
         Err(io::Error::other(failures.join("; ")).into())
     }
+}
+
+fn save_resume_inner(
+    core: &mut impl RetroCore,
+    store: &Store,
+    defer_dir_sync: bool,
+    chord_at: Option<Instant>,
+) -> PlayerResult<()> {
+    let captured = capture_resume(core, chord_at);
+    write_captured_resume(captured, store, defer_dir_sync, chord_at)
 }
 
 /// Carga un slot; devuelve `false` si no existe o el core lo rechaza.

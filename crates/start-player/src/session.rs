@@ -160,7 +160,7 @@ use crate::combo::{
     SHORTCUT_ITEMS,
 };
 use crate::core::ButtonMask;
-use crate::emu::{load_slot, save_resume, save_resume_deferred_dir_sync, save_slot};
+use crate::emu::{load_slot, save_resume, save_slot};
 
 /// Guardado síncrono justo antes de suspender. Escribe `.sav` y `resume.state`
 /// una sola vez y actualiza el marcador de auto-resume; no hay worker ni
@@ -190,6 +190,92 @@ fn exit_needs_final_save(resume_already_saved: bool) -> bool {
 /// instante dado, para las marcas `exit+<ms>` del cierre de sesión.
 fn exit_elapsed_ms(origin: Instant, now: Instant) -> u128 {
     now.saturating_duration_since(origin).as_millis()
+}
+
+/// Guardado diferido de la salida anterior: el canal se completa cuando
+/// el worker termina de escribir `.sav`/`.state`/miniatura, actualizar
+/// marcadores y sincronizar directorios.
+static PENDING_RESUME_SAVE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Espera acotada al guardado en segundo plano de la salida anterior.
+/// `true` si terminó a tiempo (o no había ninguno); `false` si sigue en
+/// curso tras el timeout (el worker continúa desacoplado: los temporales
+/// únicos por secuencia y el `rename` atómico protegen cada archivo).
+pub fn flush_pending_saves(timeout: Duration) -> bool {
+    let receiver = PENDING_RESUME_SAVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(receiver) = receiver else {
+        return true;
+    };
+    match receiver.recv_timeout(timeout) {
+        Ok(()) => true,
+        Err(_) => {
+            eprintln!(
+                "start-player: el guardado en segundo plano no terminó en {timeout:?}; sigue en curso"
+            );
+            false
+        }
+    }
+}
+
+/// Lanza el worker que escribe el estado capturado en RAM: primero los
+/// archivos (`sync_data` + `rename` atómico por archivo), después los
+/// marcadores de auto-resume según el resultado, y al final el sync de
+/// directorios único. El hilo principal no espera: la salida al launcher
+/// ya no paga la latencia de la tarjeta SD.
+#[allow(clippy::too_many_arguments)]
+fn spawn_resume_save_worker(
+    captured: crate::emu::CapturedResume,
+    store: Store,
+    voluntary_quit: bool,
+    sdcard_root: PathBuf,
+    system_tag: String,
+    rom: PathBuf,
+    exit_origin: Instant,
+) {
+    // Un worker anterior sin unir pierde su handle (sigue desacoplado);
+    // se espera que `flush_pending_saves` al entrar en `run` lo haya
+    // unido, así que esto es solo una red de seguridad.
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(mut slot) = PENDING_RESUME_SAVE.lock() {
+        *slot = Some(rx);
+    }
+    std::thread::spawn(move || {
+        let saved_ok =
+            crate::emu::write_captured_resume(captured, &store, true, Some(exit_origin)).is_ok();
+        match exit_marker_action(voluntary_quit, saved_ok) {
+            ExitMarkerAction::Clear => {
+                clear_auto_resume_deferred(&sdcard_root);
+                clear_auto_resume_attempts_deferred(&sdcard_root);
+                log_exit_mark(
+                    exit_origin,
+                    "marcadores de auto-resume limpiados (segundo plano)",
+                );
+            }
+            ExitMarkerAction::Write => {
+                write_auto_resume(&sdcard_root, &system_tag, &rom);
+                log_exit_mark(
+                    exit_origin,
+                    "marcador de auto-resume escrito (segundo plano)",
+                );
+            }
+            ExitMarkerAction::Keep => {
+                log_exit_mark(
+                    exit_origin,
+                    "marcador de auto-resume conservado (segundo plano)",
+                );
+            }
+        }
+        let marker_dir = auto_resume_path(&sdcard_root)
+            .parent()
+            .map(|parent| parent.to_path_buf());
+        store.sync_resume_dirs(marker_dir.as_deref());
+        log_exit_mark(exit_origin, "sync_dir final completado (segundo plano)");
+        let _ = tx.send(());
+    });
 }
 
 fn log_exit_mark(origin: Instant, label: &str) {
@@ -1340,6 +1426,9 @@ pub fn run(
     ui_frame: Option<start_gfx::Framebuffer>,
     gpu: &mut Option<crate::gpu::Gpu>,
 ) -> PlayerResult<()> {
+    // Guardado diferido de la salida anterior: debe terminar antes de
+    // leer SRAM/savestate de esta sesión (acotado en el tiempo).
+    flush_pending_saves(Duration::from_secs(10));
     let t_boot = Instant::now();
     // === Fase A inmediata (respuesta al pulsar A en 0 ms) ===
     // La UI se recoge y oscurece en 6 pasos `cubic_out` (~100 ms) ANTES de abrir el
@@ -3173,6 +3262,13 @@ pub fn run(
         g.set_screenshot_pill(None);
     }
     log_exit_mark(exit_origin, "salida del bucle principal");
+    // Captura síncrona en RAM con el core vivo (serialize ~10 ms) y
+    // cierre de audio solapado con los fundidos: la escritura a disco
+    // (`sync_data` en FAT32, medida en 0,3–1,8 s) va al worker de abajo
+    // y ya no bloquea la vuelta al launcher.
+    let captured = crate::emu::capture_resume(&mut core, Some(exit_origin));
+    core.stop_audio();
+    log_exit_mark(exit_origin, "estado capturado y audio cerrado");
     if let Some(g) = gpu.as_mut() {
         // Fase A (juego o menú in-game recogiéndose hacia el centro 1.00 -> 0.92, 6 frames `cubic_out`).
         if ui.menu {
@@ -3218,51 +3314,25 @@ pub fn run(
     // sync_dir DIFERIDO al final único de abajo (antes de los
     // marcadores y de la Fase B). Si el acorde M+Y hubiera guardado
     // ya con éxito (`resume_already_saved`), aquí no se repetiría.
-    let saved_ok = if exit_needs_final_save(resume_already_saved) {
-        match save_resume_deferred_dir_sync(&mut core, &store, Some(exit_origin)) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!(
-                    "start-player: final save_resume failed path={}: {e}; keeping auto_resume marker",
-                    store.state_path(0).display()
-                );
-                ui.set_message("Save failed", Instant::now());
-                false
-            }
-        }
+    // Guardado en disco en segundo plano: el worker escribe `.sav`,
+    // `.state` y miniatura, actualiza marcadores y sincroniza directorios
+    // (todo ello con marcas `exit+` al terminar, en segundo plano). El
+    // launcher vuelve YA; `flush_pending_saves` une el worker antes de la
+    // próxima sesión y antes de apagar/salir el launcher.
+    if exit_needs_final_save(resume_already_saved) {
+        spawn_resume_save_worker(
+            captured,
+            store,
+            voluntary_quit,
+            sdcard_root.clone(),
+            system_tag.clone(),
+            launch.rom.clone(),
+            exit_origin,
+        );
+        log_exit_mark(exit_origin, "guardado delegado en segundo plano");
     } else {
         eprintln!("start-player: resume already saved by Save & Quit; skipping second save");
-        true
-    };
-    match exit_marker_action(voluntary_quit, saved_ok) {
-        // Salida voluntaria: siempre se limpia, aunque el guardado haya
-        // fallado (el estado anterior válido se conserva por atomicidad).
-        // Sin sync propio: lo ejecuta el sync_dir final único siguiente.
-        ExitMarkerAction::Clear => {
-            clear_auto_resume_deferred(&sdcard_root);
-            clear_auto_resume_attempts_deferred(&sdcard_root);
-            log_exit_mark(exit_origin, "marcadores de auto-resume limpiados");
-        }
-        // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
-        // (`write_auto_resume` ya sincroniza el propio archivo; sin sync global.)
-        ExitMarkerAction::Write => {
-            write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
-            log_exit_mark(exit_origin, "marcador de auto-resume escrito");
-        }
-        ExitMarkerAction::Keep => {
-            log_exit_mark(exit_origin, "marcador de auto-resume conservado");
-        }
     }
-    // Sync_dir final ÚNICO por directorio afectado (`.sav`, estado/
-    // miniatura y marcadores), una vez escritos todos los archivos y
-    // limpiados los marcadores: sustituye a un flush por archivo.
-    {
-        let marker_dir = auto_resume_path(&sdcard_root)
-            .parent()
-            .map(|parent| parent.to_path_buf());
-        store.sync_resume_dirs(marker_dir.as_deref());
-    }
-    log_exit_mark(exit_origin, "sync_dir final completado");
 
     if let Some(g) = gpu.as_mut() {
         // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 6 frames `cubic_out`; último frame 1.0).
@@ -3302,11 +3372,9 @@ pub fn run(
     ui.restore_work_led();
     queue_settings_persist(&mut ui, &launch.userdata);
     flush_settings_persist(&mut ui);
-    // Cierre acotado del hilo de audio (`snd_pcm_drop` + timeout en
-    // `Sink::close`): el drop posterior del core repite el cierre sin
-    // trabajo pendiente. La marca deja medida la espera real.
-    core.stop_audio();
-    log_exit_mark(exit_origin, "sesión cerrada (audio cerrado)");
+    // El audio ya se cerró tras la captura en RAM (solapado con los
+    // fundidos); el guardado en disco sigue en el worker.
+    log_exit_mark(exit_origin, "sesión cerrada");
     Ok(())
 }
 
@@ -6029,6 +6097,41 @@ mod tests {
         assert_eq!(saved.brightness, 7);
         assert_eq!(saved.volume, 20);
         assert_eq!(saved.color_temperature, 50);
+    }
+
+    #[test]
+    fn resume_save_worker_writes_files_then_clears_marker() {
+        // Sin guardado pendiente, el flush es inmediato.
+        assert!(flush_pending_saves(Duration::from_millis(1)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let store = Store::new(&root, "PS", "Mega Man X4");
+        write_auto_resume(&root, "PS", Path::new("/roms/Mega Man X4.chd"));
+        assert!(auto_resume_path(&root).exists());
+
+        let captured = crate::emu::CapturedResume {
+            sram: Some(vec![7u8; 16]),
+            state: Ok(vec![9u8; 64]),
+            thumbnail: (vec![0u32; 320 * 240], 320, 240),
+        };
+        spawn_resume_save_worker(
+            captured,
+            store.clone(),
+            true,
+            root.clone(),
+            "PS".to_string(),
+            PathBuf::from("/roms/Mega Man X4.chd"),
+            Instant::now(),
+        );
+
+        assert!(flush_pending_saves(Duration::from_secs(15)));
+        assert_eq!(std::fs::read(store.state_path(0)).unwrap(), vec![9u8; 64]);
+        assert_eq!(std::fs::read(store.sram_path()).unwrap(), vec![7u8; 16]);
+        assert!(
+            !auto_resume_path(&root).exists(),
+            "la salida voluntaria limpia el marcador tras escribir"
+        );
     }
 
     #[test]
