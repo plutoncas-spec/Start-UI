@@ -499,6 +499,10 @@ fn apply_shader_live(ui: &Ui, gpu: &mut Option<crate::gpu::Gpu>, reload: bool) {
 /// Repetición simple: el primer paso tarda más que los siguientes.
 const REPEAT_FIRST: Duration = Duration::from_millis(300);
 const REPEAT_NEXT: Duration = Duration::from_millis(140);
+/// Cadencia de la repetición de volumen mantenido (300 ms de retardo
+/// inicial, igual que `REPEAT_FIRST`; pasos cada 90 ms, igual que
+/// `start_core::input::VOLUME_REPEAT_RATE` en el launcher).
+const VOLUME_REPEAT_NEXT: Duration = Duration::from_millis(90);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_TTL: Duration = Duration::from_secs(2);
 /// Ventana para el segundo toque de `[X]` antes de borrar el slot.
@@ -854,6 +858,7 @@ pub struct Launch {
 struct Repeat {
     button: Button,
     next: Instant,
+    step: Duration,
 }
 
 /// Estado de la aceleración: `Toggle FF` conmuta, `Hold FF` sigue la pulsación.
@@ -1990,6 +1995,7 @@ pub fn run(
                     repeat = Some(Repeat {
                         button: *button,
                         next: now + REPEAT_FIRST,
+                        step: REPEAT_NEXT,
                     });
                 } else if !pressed {
                     repeat = None;
@@ -2031,6 +2037,7 @@ pub fn run(
                 repeat = Some(Repeat {
                     button: *button,
                     next: now + REPEAT_FIRST,
+                    step: repeat_step_duration(*button),
                 });
             } else if !*down
                 && matches!(repeat, Some(Repeat { button: active, .. }) if active == *button)
@@ -2252,9 +2259,32 @@ pub fn run(
             }
         }
 
+        // Volumen mantenido: repite a su cadencia (300 ms + cada 90 ms)
+        // tanto jugando como con el menú abierto, sin pasar por los
+        // handlers de menú; en el tope la repetición se detiene.
+        let volume_due = repeat.as_ref().and_then(|active| {
+            (now >= active.next && matches!(active.button, Button::VolumeUp | Button::VolumeDown))
+                .then_some(active.button)
+        });
+        if let Some(button) = volume_due {
+            if volume_repeat_step(button, ui.status.volume).is_some() {
+                if let Some(active) = repeat.as_mut() {
+                    active.next = now + VOLUME_REPEAT_NEXT;
+                }
+                adjust_volume(button, &mut ui, &mut pad);
+                ui.osd.show(
+                    OsdKind::Volume,
+                    (ui.status.volume as u16 * 100 / MAX_VOLUME as u16) as u8,
+                    now,
+                );
+            } else {
+                repeat = None;
+            }
+        }
+
         if let Some(active) = repeat.as_mut() {
             if now >= active.next {
-                active.next = now + REPEAT_NEXT;
+                active.next = now + active.step;
                 if !pad.is_suppressed(active.button)
                     && combos.modifier_held()
                     && combos.is_consumed(active.button)
@@ -3600,8 +3630,33 @@ fn refresh_bezel(ui: &mut Ui, gpu: &mut Option<crate::gpu::Gpu>) {
 fn is_repeatable(button: Button) -> bool {
     matches!(
         button,
-        Button::Up | Button::Down | Button::Left | Button::Right
+        Button::Up
+            | Button::Down
+            | Button::Left
+            | Button::Right
+            | Button::VolumeUp
+            | Button::VolumeDown
     )
+}
+
+/// Intervalo entre pasos repetidos: 90 ms para volumen mantenido,
+/// 140 ms para la navegación del menú.
+fn repeat_step_duration(button: Button) -> Duration {
+    if matches!(button, Button::VolumeUp | Button::VolumeDown) {
+        VOLUME_REPEAT_NEXT
+    } else {
+        REPEAT_NEXT
+    }
+}
+
+/// Paso de volumen a aplicar en una repetición mantenida; `None` en el
+/// tope (0/20), donde la repetición se detiene hasta soltar el botón.
+fn volume_repeat_step(button: Button, volume: u8) -> Option<i8> {
+    match button {
+        Button::VolumeUp if volume < MAX_VOLUME => Some(1),
+        Button::VolumeDown if volume > 0 => Some(-1),
+        _ => None,
+    }
 }
 
 /// M + D-pad: Arriba/Abajo = brillo, Izquierda/Derecha = temperatura de color.
@@ -5403,6 +5458,49 @@ mod tests {
         assert_eq!(boost.poll(119, CpuMode::Auto), None);
         assert_eq!(boost.poll(120, CpuMode::Auto), None);
         assert_eq!(boost.poll(121, CpuMode::Auto), None);
+    }
+
+    #[test]
+    fn volume_buttons_repeat_every_90ms_and_stop_at_the_limits() {
+        // Ambos botones de volumen son repetibles al mantenerlos, con la
+        // cadencia propia de volumen (90 ms) frente a la de menú (140 ms).
+        assert!(is_repeatable(Button::VolumeUp));
+        assert!(is_repeatable(Button::VolumeDown));
+        assert_eq!(
+            repeat_step_duration(Button::VolumeUp),
+            Duration::from_millis(90)
+        );
+        assert_eq!(
+            repeat_step_duration(Button::VolumeDown),
+            Duration::from_millis(90)
+        );
+        assert_eq!(repeat_step_duration(Button::Down), REPEAT_NEXT);
+        assert_eq!(VOLUME_REPEAT_NEXT, start_core::input::VOLUME_REPEAT_RATE);
+        assert_eq!(REPEAT_FIRST, Duration::from_millis(300));
+
+        // Paso solo si hay margen; en el tope devuelve None (el bucle
+        // libera el Repeat y la repetición se detiene hasta soltar).
+        assert_eq!(volume_repeat_step(Button::VolumeUp, 12), Some(1));
+        assert_eq!(volume_repeat_step(Button::VolumeUp, MAX_VOLUME), None);
+        assert_eq!(volume_repeat_step(Button::VolumeDown, 12), Some(-1));
+        assert_eq!(volume_repeat_step(Button::VolumeDown, 0), None);
+        assert_eq!(volume_repeat_step(Button::Up, 12), None);
+
+        // Línea temporal con el mismo Repeat del bucle: primer paso a los
+        // 300 ms y después cada 90 ms mientras el botón sigue pulsado.
+        let t0 = Instant::now();
+        let mut repeat = Repeat {
+            button: Button::VolumeUp,
+            next: t0 + REPEAT_FIRST,
+            step: repeat_step_duration(Button::VolumeUp),
+        };
+        assert!(t0 + Duration::from_millis(299) < repeat.next);
+        let first = t0 + Duration::from_millis(300);
+        assert!(first >= repeat.next);
+        repeat.next = first + repeat.step;
+        let second = first + Duration::from_millis(90);
+        assert!(second >= repeat.next);
+        assert_eq!(repeat.next, second);
     }
 
     #[test]

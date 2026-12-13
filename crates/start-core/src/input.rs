@@ -80,6 +80,12 @@ pub enum Action {
     Y,
 }
 
+/// Auto-repeat cadence for the physical volume keys: first repeated step
+/// at 300 ms, then every 90 ms while held (the caller releases the button
+/// when the level hits a limit).
+pub const VOLUME_REPEAT_DELAY: Duration = Duration::from_millis(300);
+pub const VOLUME_REPEAT_RATE: Duration = Duration::from_millis(90);
+
 /// Key/button auto-repeat with an initial delay.
 ///
 /// The OS repeat rate is ignored so keyboard, gamepad and evdev behave the
@@ -108,16 +114,39 @@ impl Repeat {
         }
     }
 
+    /// Buttons that auto-repeat while held: menu directionals (instance
+    /// `delay`/`rate`) and the physical volume keys (fixed
+    /// `VOLUME_REPEAT_DELAY`/`VOLUME_REPEAT_RATE` cadence).
+    fn is_repeatable_button(button: Button) -> bool {
+        button.is_directional() || matches!(button, Button::VolumeUp | Button::VolumeDown)
+    }
+
+    fn delay_for(&self, button: Button) -> Duration {
+        if matches!(button, Button::VolumeUp | Button::VolumeDown) {
+            VOLUME_REPEAT_DELAY
+        } else {
+            self.delay
+        }
+    }
+
+    fn rate_for(&self, button: Button) -> Duration {
+        if matches!(button, Button::VolumeUp | Button::VolumeDown) {
+            VOLUME_REPEAT_RATE
+        } else {
+            self.rate
+        }
+    }
+
     /// Register a press. Returns true when the caller should act immediately.
     pub fn press(&mut self, button: Button, now: Instant) -> bool {
-        if !button.is_directional() {
+        if !Self::is_repeatable_button(button) {
             return true;
         }
         if self.held == Some(button) {
             return false;
         }
         self.held = Some(button);
-        self.next = now + self.delay;
+        self.next = now + self.delay_for(button);
         true
     }
 
@@ -130,11 +159,17 @@ impl Repeat {
     pub fn tick(&mut self, now: Instant) -> Option<Action> {
         let button = self.held?;
         if now >= self.next {
-            self.next = now + self.rate;
+            self.next = now + self.rate_for(button);
             Some(button.action())
         } else {
             None
         }
+    }
+
+    /// Next instant at which `tick` may fire (`None` when nothing is held),
+    /// so event loops can sleep exactly until the next repeat step.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.held.map(|_| self.next)
     }
 
     pub fn clear(&mut self) {
@@ -160,6 +195,42 @@ mod tests {
         assert_eq!(repeat.tick(now + Duration::from_millis(300)), None);
         repeat.release(Button::Down);
         assert_eq!(repeat.tick(now + Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn volume_press_repeats_after_300ms_every_90ms_until_released() {
+        let mut repeat = Repeat::new();
+        let now = Instant::now();
+        // Pulsación inicial: paso inmediato (lo aplica el llamante).
+        assert!(repeat.press(Button::VolumeUp, now));
+        // Las repeticiones del SO (evdev/winit) no reactivan el paso ni
+        // resetean el retardo inicial.
+        assert!(!repeat.press(Button::VolumeUp, now));
+        assert_eq!(repeat.deadline(), Some(now + VOLUME_REPEAT_DELAY));
+        // Sin paso antes de los 300 ms (la cadencia direccional de 260 ms
+        // no aplica al volumen).
+        assert_eq!(repeat.tick(now + Duration::from_millis(260)), None);
+        assert_eq!(repeat.tick(now + Duration::from_millis(299)), None);
+        assert_eq!(
+            repeat.tick(now + Duration::from_millis(300)),
+            Some(Action::VolumeUp)
+        );
+        assert_eq!(repeat.deadline(), Some(now + Duration::from_millis(390)));
+        assert_eq!(repeat.tick(now + Duration::from_millis(389)), None);
+        assert_eq!(
+            repeat.tick(now + Duration::from_millis(390)),
+            Some(Action::VolumeUp)
+        );
+        // Al soltar se detiene del todo.
+        repeat.release(Button::VolumeUp);
+        assert_eq!(repeat.deadline(), None);
+        assert_eq!(repeat.tick(now + Duration::from_secs(2)), None);
+        // VolDown comparte la misma cadencia.
+        assert!(repeat.press(Button::VolumeDown, now));
+        assert_eq!(
+            repeat.tick(now + Duration::from_millis(300)),
+            Some(Action::VolumeDown)
+        );
     }
 
     #[test]

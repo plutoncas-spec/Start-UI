@@ -961,6 +961,14 @@ impl Session {
             .map(|entrance| entrance.started_at + start_ui::TAB_NUDGE_DURATION)
     }
 
+    /// Próximo paso de auto-repetición (direccional o volumen mantenido)
+    /// para que el bucle de escritorio despierte a tiempo sin sondear.
+    /// En device el bucle ya itera cada ≤10 ms y no lo necesita.
+    #[cfg(feature = "desktop")]
+    pub fn repeat_deadline(&self) -> Option<Instant> {
+        self.repeat.deadline()
+    }
+
     /// Avanza el micro-rebote desde `tick`: marca `dirty` solo cuando
     /// `(dx, dy)` cambia en píxeles enteros y cierra el estado a los
     /// 120 ms, dejando un último repintado a `(0, 0)`.
@@ -1208,12 +1216,25 @@ impl Session {
 
         if matches!(outcome, Outcome::None) {
             if let Some(action) = self.repeat.tick(now) {
-                self.cancel_tab_entrance();
-                outcome = if self.menu_held {
-                    self.dispatch_menu_combo(action, now)
+                // Volumen en el tope: la repetición se detiene (el paso
+                // inicial al pulsar ya se aplicó en su borde).
+                let at_limit = matches!(
+                    (action, self.settings.volume),
+                    (Action::VolumeUp, VOLUME_MAX) | (Action::VolumeDown, 0)
+                );
+                if at_limit {
+                    self.repeat.release(match action {
+                        Action::VolumeUp => Button::VolumeUp,
+                        _ => Button::VolumeDown,
+                    });
                 } else {
-                    self.dispatch(action, now)
-                };
+                    self.cancel_tab_entrance();
+                    outcome = if self.menu_held {
+                        self.dispatch_menu_combo(action, now)
+                    } else {
+                        self.dispatch(action, now)
+                    };
+                }
             }
         }
         outcome
@@ -4050,6 +4071,43 @@ mod tests {
         session.state.route = Route::About;
         session.dispatch(Action::VolumeUp, now);
         assert_eq!(session.state.status.volume, 13);
+    }
+
+    #[test]
+    fn volume_keys_auto_repeat_after_300ms_every_90ms_until_released() {
+        let (_dir, mut session) = session();
+        let t0 = Instant::now();
+        assert_eq!(session.state.status.volume, 12);
+
+        // Pulsación física: paso inmediato al entrar por handle_input.
+        session.input.push((Button::VolumeUp, true));
+        assert!(matches!(session.handle_input(t0), Outcome::None));
+        assert_eq!(session.state.status.volume, 13);
+
+        // Sin repetir antes de los 300 ms; el primer paso llega a los 300.
+        session.handle_input(t0 + Duration::from_millis(299));
+        assert_eq!(session.state.status.volume, 13);
+        session.handle_input(t0 + Duration::from_millis(300));
+        assert_eq!(session.state.status.volume, 14);
+        // Y luego cada 90 ms mientras siga pulsado.
+        session.handle_input(t0 + Duration::from_millis(389));
+        assert_eq!(session.state.status.volume, 14);
+        session.handle_input(t0 + Duration::from_millis(390));
+        assert_eq!(session.state.status.volume, 15);
+
+        // Al soltar se detiene: el tiempo ya no cambia nada.
+        session.input.push((Button::VolumeUp, false));
+        session.handle_input(t0 + Duration::from_millis(400));
+        session.handle_input(t0 + Duration::from_secs(2));
+        assert_eq!(session.state.status.volume, 15);
+
+        // En el tope la repetición se detiene sola.
+        session.settings.volume = VOLUME_MAX;
+        session.state.status.volume = VOLUME_MAX;
+        session.input.push((Button::VolumeUp, true));
+        session.handle_input(t0 + Duration::from_secs(3));
+        session.handle_input(t0 + Duration::from_secs(4));
+        assert_eq!(session.state.status.volume, VOLUME_MAX);
     }
 
     #[test]

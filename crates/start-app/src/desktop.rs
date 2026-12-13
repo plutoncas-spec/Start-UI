@@ -377,6 +377,11 @@ impl ApplicationHandler for App {
         if let Some(deadline) = self.session.tab_entrance_deadline() {
             next = next.min(deadline);
         }
+        // Auto-repetición mantenida (direccional o volumen): despertar en
+        // su próximo paso para no cuantizar la cadencia al timeout de reposo.
+        if let Some(deadline) = self.session.repeat_deadline() {
+            next = next.min(deadline);
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
 }
