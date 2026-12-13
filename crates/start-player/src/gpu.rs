@@ -619,9 +619,12 @@ impl Gpu {
 
             let vs_src = b"attribute vec2 aPos;attribute vec2 aUv;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vUv=aUv;}\0";
             // FS base: grado de color + modos LCD de `Screen Effect`
-            // (0 None, 1 Grid, 2 LCD3x, 3 Dot). Grid se reimplementa desde
-            // su matemática; LCD3x/Dot siguen la fórmula pública clásica.
-            let fs_src = b"precision mediump float;\n\
+            // (0 None, 1 Grid, 2 LCD3x, 3 Dot). La celda de subpíxel se
+            // ancla a `gl_FragCoord` (con `highp` si existe): derivarla de
+            // `vUv` en `mediump` cuantizaba la fase en fp16 y producía
+            // bandas de moiré verticales. LCD3x usa las constantes de
+            // NextUI (`(6+sin)/7`, `(24+sin)/25`).
+            let fs_src = b"#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n\
 varying vec2 vUv;\n\
 uniform sampler2D uTex;\n\
 uniform float uEffect;\n\
@@ -640,15 +643,15 @@ vec4 c=texture2D(uTex,vUv);\n\
 vec3 rgb=c.bgr;\n\
 int mode=int(uEffect+0.5);\n\
 vec2 dstSize=max(uDstSize, vec2(1.0));\n\
-vec2 srcPx=vUv*uSrcSize;\n\
-vec2 f=fract(srcPx);\n\
+vec2 cell=(gl_FragCoord.xy-uDstOrigin)*(uSrcSize/dstSize);\n\
+vec2 f=fract(cell);\n\
 vec2 hp=0.5*uSrcSize/dstSize;\n\
 if(mode==1){\n\
 vec2 edge=(gridBand(f+hp)-gridBand(f-hp))/(2.0*hp);\n\
 rgb*=1.0-0.75*max(edge.x,edge.y);\n\
 }else if(mode==2){\n\
-float yfac=(16.0+sin(f.y*6.283185307))/17.0;\n\
-vec3 xfac=(4.0+sin(f.x*6.283185307+vec3(1.5707963,-0.5235988,-2.6179939)))/5.0;\n\
+float yfac=(6.0+sin(f.y*6.283185307))/7.0;\n\
+vec3 xfac=(24.0+sin(f.x*6.283185307+vec3(0.0,0.0,-3.14159274)))/25.0;\n\
 rgb*=yfac*xfac;\n\
 }else if(mode==3){\n\
 float lum0=dot(rgb,vec3(0.30,0.59,0.11));\n\
@@ -2398,7 +2401,9 @@ fn prepare_fragment(source: &str, params: &[ShaderParam]) -> (String, Vec<String
     if samplers.is_empty() {
         samplers.push("s0".to_owned());
     }
-    let mut header = String::from("precision mediump float;\n");
+    let mut header = String::from(
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n",
+    );
     if !source
         .lines()
         .any(|line| line.trim().starts_with("#define PARAMETER_UNIFORM"))
@@ -2609,6 +2614,71 @@ mod tests {
         }
         assert_eq!(clamp_screen_effect(4), 3);
         assert_eq!(clamp_screen_effect(u8::MAX), 3);
+    }
+
+    #[test]
+    fn base_fs_uses_highp_guard_and_fragcoord_cells() {
+        // El moiré vertical del LCD3x nacía de derivar la fase de `vUv` en
+        // `mediump` (fp16): la celda ahora se ancla a `gl_FragCoord` con
+        // `highp` si el driver lo soporta, y `vUv` solo muestrea la textura.
+        let source = include_str!("gpu.rs");
+        let start = source.find("let fs_src = b\"").unwrap();
+        let end = source[start..].find("let prog = make_prog(").unwrap() + start;
+        let fs = &source[start..end];
+        assert!(
+            fs.contains("#ifdef GL_FRAGMENT_PRECISION_HIGH"),
+            "FS base con guard de precisión: {fs}"
+        );
+        assert!(fs.contains("precision highp float;"), "FS base: {fs}");
+        assert!(
+            fs.contains("(gl_FragCoord.xy-uDstOrigin)*(uSrcSize/dstSize)"),
+            "celda desde el fragmento: {fs}"
+        );
+        assert!(fs.contains("fract(cell)"), "fase por celda: {fs}");
+        assert!(
+            !fs.contains("vUv*uSrcSize"),
+            "la fase ya no sale de la interpolación de vUv: {fs}"
+        );
+        // Constantes suaves de NextUI (lcd3x.glsl), no las ±20% anteriores.
+        assert!(
+            fs.contains("(6.0+sin(f.y*6.283185307))/7.0"),
+            "yfactor NextUI: {fs}"
+        );
+        assert!(
+            fs.contains("(24.0+sin(f.x*6.283185307+vec3(0.0,0.0,-3.14159274)))/25.0"),
+            "xfactors NextUI: {fs}"
+        );
+    }
+
+    #[test]
+    fn external_shader_header_uses_the_highp_guard() {
+        let source = r#"
+uniform sampler2D s0;
+varying vec2 vTexCoord;
+void main(){ gl_FragColor = texture2D(s0, vTexCoord); }
+"#;
+        let (_vertex, fragment, _samplers) = build_sources(source, &[]);
+        assert!(
+            fragment.starts_with("#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;"),
+            "el header arranca con el guard highp: {fragment}"
+        );
+        assert!(
+            fragment.contains("#else\nprecision mediump float;\n#endif"),
+            "fallback mediump tras el guard: {fragment}"
+        );
+    }
+
+    #[test]
+    fn gba_frontend_rect_is_exactly_720x480() {
+        // 240x160 a aspecto 1.5 rellena el panel 720x480 sin márgenes en
+        // los modos Aspect (1, el defecto) y Original (0, entero x3).
+        for scaling in [0, 1] {
+            assert_eq!(
+                frontend_rect(scaling, 1.5, 240, 160, 720, 480),
+                (0.0, 0.0, 720.0, 480.0),
+                "scaling {scaling}"
+            );
+        }
     }
 
     #[test]
