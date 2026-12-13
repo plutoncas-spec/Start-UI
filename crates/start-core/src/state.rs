@@ -1143,6 +1143,21 @@ impl AppState {
         if now.saturating_duration_since(started) < SPLASH_FADE_DURATION {
             return false;
         }
+        self.finish_splash_now();
+        true
+    }
+
+    /// Sale de `Route::Splash` al instante, sin fundido, hacia
+    /// `splash_destination` (normalizado: nunca Splash ni pestaña vacía).
+    /// Lo usa el retorno desde un juego: el Boot Splash es exclusivo del
+    /// arranque en frío, así que al volver del jugador (p. ej. tras un
+    /// auto-resume que lanzó la partida con la ruta aún en Splash) el
+    /// launcher aterriza directamente en la última vista, sin mostrar
+    /// `PRESS START TO PLAY` otra vez. No-op fuera de Splash.
+    pub fn finish_splash_now(&mut self) {
+        if self.route != Route::Splash {
+            return;
+        }
         let destination = match self.splash_destination {
             Route::Splash => Route::Systems,
             Route::RecentGames if self.recent_games.is_empty() => Route::Systems,
@@ -1156,7 +1171,6 @@ impl AppState {
         self.splash_fade_started_at = None;
         self.splash_blink_on = true;
         self.dirty = true;
-        true
     }
 
     /// Sustituye la lista de fondos disponibles (`*.png`) y sincroniza
@@ -3771,6 +3785,27 @@ mod tests {
         state.tick(t0 + Duration::from_millis(250));
         assert_eq!(state.route, Route::Systems);
         assert!(state.nav_stack.is_empty());
+    }
+
+    #[test]
+    fn finish_splash_now_lands_on_destination_without_fade() {
+        // El retorno desde un juego nunca re-muestra el Boot Splash: sale
+        // al instante hacia la vista destino guardada al entrar en Splash.
+        let mut state = AppState::new(crate::PlatformSnapshot::mock());
+        state.route = Route::AllGames;
+        let t0 = Instant::now();
+        state.enter_splash(t0);
+        assert_eq!(state.route, Route::Splash);
+        state.finish_splash_now();
+        assert_eq!(state.route, Route::AllGames);
+        assert_eq!(state.settings_return, Route::AllGames);
+        assert!(state.nav_stack.is_empty());
+        assert!(state.splash_started_at.is_none());
+        assert!(state.splash_fade_started_at.is_none());
+        // Fuera de Splash es un no-op (no pisa la ruta actual).
+        state.route = Route::Favorites;
+        state.finish_splash_now();
+        assert_eq!(state.route, Route::Favorites);
     }
 
     #[test]

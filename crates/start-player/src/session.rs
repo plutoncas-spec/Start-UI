@@ -1146,6 +1146,12 @@ struct Ui {
     pub(crate) shader_preset: ShaderPreset,
     /// Ajustes en memoria sucios; se persiste UNA vez cuando el OSD expira / al salir.
     pub(crate) settings_dirty: bool,
+    /// Hilo escritor de ajustes (cola perezosa): la persistencia síncrona
+    /// (load + escritura atómica + fsync en la SD) en el frame de
+    /// expiración del OSD causaba un pico de latencia que cortaba el
+    /// audio; el bucle solo encola y el hilo guarda en segundo plano.
+    pub(crate) settings_persist_tx: Option<std::sync::mpsc::Sender<SettingsPersistPatch>>,
+    pub(crate) settings_worker: Option<std::thread::JoinHandle<()>>,
     /// Preferencia `game_led` heredada del launcher para esta partida.
     game_led: bool,
     /// Último estado efectivo ya escrito al LED (`None` = aún sin escribir
@@ -1205,6 +1211,8 @@ impl Ui {
             shaders: ShaderState::default(),
             shader_entries: Vec::new(),
             settings_dirty: false,
+            settings_persist_tx: None,
+            settings_worker: None,
             shader_preset: ShaderPreset::default(),
             game_led: true,
             led_enabled: None,
@@ -2863,9 +2871,11 @@ pub fn run(
             let aspect = RetroCore::geometry(&core).aspect_ratio;
             let t3 = Instant::now();
             let swap_start = Instant::now();
-            // Persistir UNA vez al expirar el OSD (no por tecla).
+            // Persistir UNA vez al expirar el OSD (no por tecla), pero
+            // solo ENCOLANDO: el fsync en la SD en este frame causaba el
+            // micro-corte de audio al desaparecer la píldora.
             if ui.settings_dirty && ui.osd.visible(now).is_none() {
-                persist_settings_dirty(&mut ui, &launch.userdata);
+                queue_settings_persist(&mut ui, &launch.userdata);
             }
             // Captura terminada (hilo escritor): píldora inferior con
             // el resultado; fade final y expiración a las ~1,8 s.
@@ -3201,7 +3211,8 @@ pub fn run(
     // de la sesión, aunque el OSD no haya expirado.
     // Al salir, el LED vuelve encendido para la interfaz de Start-UI.
     ui.restore_work_led();
-    persist_settings_dirty(&mut ui, &launch.userdata);
+    queue_settings_persist(&mut ui, &launch.userdata);
+    flush_settings_persist(&mut ui);
     // Cierre acotado del hilo de audio (`snd_pcm_drop` + timeout en
     // `Sink::close`): el drop posterior del core repite el cierre sin
     // trabajo pendiente. La marca deja medida la espera real.
@@ -3599,18 +3610,70 @@ fn refresh_rtc_before_power(ui: &mut Ui) {
     }
 }
 
-fn persist_settings_dirty(ui: &mut Ui, userdata: &Path) {
-    if !ui.settings_dirty {
-        return;
-    }
+/// Parche de ajustes a persistir: brillo, volumen, temperatura y userdata.
+type SettingsPersistPatch = (u8, u8, u8, PathBuf);
+
+/// Guarda un parche de ajustes fusionándolo con los guardados. Lo ejecuta
+/// el hilo escritor (o el cierre, vía flush): hace trabajo de disco
+/// (lectura + escritura atómica + fsync) que jamás debe ocurrir en el
+/// bucle de juego.
+fn persist_settings_snapshot(userdata: &Path, brightness: u8, volume: u8, color_temperature: u8) {
     let mut settings = UserSettings::load(userdata)
         .or_else(|| UserSettings::from_nextui(userdata))
         .unwrap_or_default();
-    settings.brightness = ui.status.brightness;
-    settings.volume = ui.status.volume;
-    settings.color_temperature = ui.status.color_temperature;
+    settings.brightness = brightness;
+    settings.volume = volume;
+    settings.color_temperature = color_temperature;
     let _ = settings.save(userdata);
+}
+
+/// Hilo escritor dedicado: drena parches en orden y guarda cada uno. El
+/// canal es el único punto de sincronización; el bucle solo encola.
+fn spawn_settings_persist_worker() -> (
+    std::sync::mpsc::Sender<SettingsPersistPatch>,
+    std::thread::JoinHandle<()>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel::<SettingsPersistPatch>();
+    let handle = std::thread::spawn(move || {
+        while let Ok((brightness, volume, color_temperature, userdata)) = rx.recv() {
+            persist_settings_snapshot(&userdata, brightness, volume, color_temperature);
+        }
+    });
+    (tx, handle)
+}
+
+/// Encola la persistencia de los ajustes sucios sin bloquear jamás el
+/// bucle: limpia la marca, despierta/crea el hilo escritor y envía el
+/// parche. Llamar al expirar el OSD es seguro (sin fsync en el frame).
+fn queue_settings_persist(ui: &mut Ui, userdata: &Path) {
+    if !ui.settings_dirty {
+        return;
+    }
     ui.settings_dirty = false;
+    if ui.settings_persist_tx.is_none() {
+        let (tx, handle) = spawn_settings_persist_worker();
+        ui.settings_persist_tx = Some(tx);
+        ui.settings_worker = Some(handle);
+    }
+    let patch = (
+        ui.status.brightness,
+        ui.status.volume,
+        ui.status.color_temperature,
+        userdata.to_path_buf(),
+    );
+    if let Some(tx) = ui.settings_persist_tx.as_ref() {
+        let _ = tx.send(patch);
+    }
+}
+
+/// Cierre ordenado al salir de la sesión: cierra el canal y espera a que
+/// el hilo escritor guarde todo lo encolado. Fuera del bucle de juego,
+/// este join acotado (una escritura) es aceptable.
+fn flush_settings_persist(ui: &mut Ui) {
+    ui.settings_persist_tx = None;
+    if let Some(handle) = ui.settings_worker.take() {
+        let _ = handle.join();
+    }
 }
 
 fn apply_menu_combo(
@@ -5726,10 +5789,27 @@ mod tests {
             shaders: ShaderState::default(),
             shader_entries: Vec::new(),
             settings_dirty: false,
+            settings_persist_tx: None,
+            settings_worker: None,
             shader_preset: ShaderPreset::default(),
             game_led: true,
             led_enabled: None,
         }
+    }
+
+    #[test]
+    fn settings_persist_worker_saves_patch_off_the_game_loop() {
+        // El parche viaja por el canal y el hilo escritor lo guarda tras
+        // cerrar el emisor (flush de salida): ningún fsync en el bucle.
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, handle) = spawn_settings_persist_worker();
+        tx.send((7, 20, 50, dir.path().to_path_buf())).unwrap();
+        drop(tx);
+        handle.join().unwrap();
+        let saved = UserSettings::load(dir.path()).unwrap();
+        assert_eq!(saved.brightness, 7);
+        assert_eq!(saved.volume, 20);
+        assert_eq!(saved.color_temperature, 50);
     }
 
     #[test]

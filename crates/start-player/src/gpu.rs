@@ -160,6 +160,12 @@ pub struct Gpu {
     osd_tex: GLuint,
     osd_tex_w: u32,
     osd_tex_h: u32,
+    /// Identidad del contenido ya residente en `osd_tex` (hash FNV del
+    /// RGBA + geometría): si el overlay visible no cambia, no se re-sube
+    /// en cada frame (la píldora superior dura 3 s en pantalla).
+    osd_tex_hash: u64,
+    osd_tex_x: u32,
+    osd_tex_y: u32,
     /// Textura dedicada del bezel (slot separado del OSD: subida única
     /// por selección, nunca por frame).
     bezel_tex: GLuint,
@@ -737,6 +743,9 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 osd_tex,
                 osd_tex_w: 0,
                 osd_tex_h: 0,
+                osd_tex_hash: 0,
+                osd_tex_x: 0,
+                osd_tex_y: 0,
                 bezel_tex,
                 bezel_tex_w: 0,
                 bezel_tex_h: 0,
@@ -1444,6 +1453,22 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
     /// Dibuja el overlay del OSD recortado a su rectángulo sobre el framebuffer
     /// actual, con mezcla alpha. `rgba` ya viene en B,G,R,A porque el programa
     /// base (`self.prog`) invierte R/B al muestrear.
+    /// Hash FNV-1a del contenido RGBA de un overlay: identidad barata para
+    /// decidir si la textura OSD residente ya contiene este píxel a píxel sin
+    /// re-subirlo en cada frame visible.
+    fn osd_overlay_hash(rgba: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &byte in rgba {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        if hash == 0 {
+            1
+        } else {
+            hash
+        }
+    }
+
     pub fn draw_osd_quad(&mut self, overlay: &OsdOverlay<'_>) {
         let fw = self.w as f32;
         let fh = self.h as f32;
@@ -1470,7 +1495,19 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             (self.gl_uniform1f)(self.u_osd_alpha, 1.0);
             (self.gl_active_texture)(GL_TEXTURE0);
             (self.gl_bind_texture)(GL_TEXTURE_2D, self.osd_tex);
-            if self.osd_tex_w != overlay.w || self.osd_tex_h != overlay.h {
+            // Reutilización real: si este mismo overlay (geometría + hash
+            // del contenido) ya está residente, no se re-sube en cada frame
+            // visible de los 3 s que dura la píldora.
+            let overlay_hash = Self::osd_overlay_hash(overlay.rgba);
+            let already_resident = overlay_hash != 0
+                && self.osd_tex_hash == overlay_hash
+                && self.osd_tex_w == overlay.w
+                && self.osd_tex_h == overlay.h
+                && self.osd_tex_x == overlay.x
+                && self.osd_tex_y == overlay.y;
+            if already_resident {
+                // Nada que subir: la textura ya contiene este overlay.
+            } else if self.osd_tex_w != overlay.w || self.osd_tex_h != overlay.h {
                 (self.gl_tex_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -1496,6 +1533,11 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                     GL_UNSIGNED_BYTE,
                     overlay.rgba.as_ptr().cast(),
                 );
+            }
+            if !already_resident {
+                self.osd_tex_hash = overlay_hash;
+                self.osd_tex_x = overlay.x;
+                self.osd_tex_y = overlay.y;
             }
             ensure_quad_vbo(
                 &mut self.last_quad_vertices,
@@ -1642,17 +1684,33 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
         }
         unsafe {
             (self.gl_bind_texture)(GL_TEXTURE_2D, self.pill_tex);
-            (self.gl_tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA as GLint,
-                w as GLsizei,
-                h as GLsizei,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                rgba.as_ptr().cast(),
-            );
+            if self.pill_tex_w == w && self.pill_tex_h == h {
+                // Mismo tamaño (fade por alfa de la píldora): actualizar en
+                // sitio sin reasignar el almacenamiento de la textura.
+                (self.gl_tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr().cast(),
+                );
+            } else {
+                (self.gl_tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    w as GLsizei,
+                    h as GLsizei,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr().cast(),
+                );
+            }
         }
         self.pill_tex_w = w;
         self.pill_tex_h = h;
@@ -2416,6 +2474,48 @@ mod tests {
             !source.contains(&symbol),
             "la ruta de present no debe forzar el vaciado por frame"
         );
+    }
+
+    #[test]
+    fn screenshot_pill_reuses_texture_when_size_is_unchanged() {
+        // Guardián por fuente: el fade de la píldora de captura reenvía la
+        // misma textura en cada paso de alfa; con el mismo tamaño debe
+        // actualizar con SubImage (sin reasignar almacenamiento) y expirar
+        // solo con flags (sin glDeleteTextures ni flush en este camino).
+        let source = include_str!("gpu.rs");
+        let start = source.find("pub fn set_screenshot_pill").unwrap();
+        let end = source[start..].find("\n    fn draw_pill_quad").unwrap() + start;
+        let body = &source[start..end];
+        assert!(
+            body.contains("gl_tex_sub_image_2d"),
+            "mismo tamaño: actualización in situ sin reasignar"
+        );
+        assert!(
+            body.contains("pill_tex_w == w && self.pill_tex_h == h")
+                || body.contains("pill_tex_w == w"),
+            "la reutilización debe estar condicionada al mismo tamaño"
+        );
+        let delete_call = ["gl_delete", "_textures"].concat();
+        assert!(
+            !body.contains(&delete_call),
+            "expirar la píldora no debe borrar texturas en el frame de cierre"
+        );
+    }
+
+    #[test]
+    fn osd_overlay_hash_is_stable_and_content_sensitive() {
+        // La identidad residente depende del contenido exacto: mismo RGBA ->
+        // mismo hash (sin re-subir); un píxel cambiado -> hash distinto
+        // (se re-sube solo cuando la píldora cambia de valor).
+        let base = vec![42u8; 400];
+        let mut changed = base.clone();
+        changed[123] = 43;
+        assert_eq!(Gpu::osd_overlay_hash(&base), Gpu::osd_overlay_hash(&base));
+        assert_ne!(
+            Gpu::osd_overlay_hash(&base),
+            Gpu::osd_overlay_hash(&changed)
+        );
+        assert_ne!(Gpu::osd_overlay_hash(&base), 0);
     }
 
     #[test]

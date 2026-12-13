@@ -2186,6 +2186,11 @@ impl Session {
 
     #[cfg(feature = "desktop")]
     pub fn launch_finished(&mut self, game: &str, status: Option<ExitStatus>, now: Instant) {
+        // El Boot Splash es solo de arranque en frío: si la partida se
+        // lanzó con la ruta aún en Splash (p. ej. auto-resume), se sale de
+        // él aquí y el launcher aterriza en la última vista, sin repetir
+        // la pantalla de bienvenida al volver del juego.
+        self.state.finish_splash_now();
         self.repeat.clear();
         self.state.block_input_for(now, Duration::from_millis(350));
         self.finish_active_launch(now);
@@ -2243,6 +2248,10 @@ impl Session {
     /// llame a `flush_pending_launch_return_persist`.
     #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub fn prepare_launch_return(&mut self, now: Instant) {
+        // Como en `launch_finished`: el Boot Splash nunca reaparece al
+        // volver de un juego, ni siquiera tras un auto-resume que lanzó
+        // la partida con la ruta aún en Splash.
+        self.state.finish_splash_now();
         self.repeat.clear();
         let recent = self.record_finished_launch(now);
         self.pending_launch_return_persist = Some(PendingLaunchReturnPersist {
@@ -4128,6 +4137,52 @@ mod tests {
         assert_eq!(booted.state.route, Route::Splash);
         assert_eq!(booted.state.splash_destination, Route::Systems);
         assert!(booted.state.nav_stack.is_empty());
+    }
+
+    #[test]
+    fn launch_return_never_reshows_boot_splash() {
+        // Con boot_splash activo, volver de un juego aterriza en la última
+        // vista (el destino del splash), nunca de nuevo en Route::Splash —
+        // ni por el retorno device (prepare_launch_return) ni por el de
+        // escritorio (launch_finished), incluido el caso auto-resume en
+        // que la partida se lanzó con la ruta aún en Splash.
+        let t0 = Instant::now();
+        let launch = |started_at: Instant| ActiveLaunch {
+            system_tag: "GBA".to_string(),
+            rom_path: PathBuf::from("/roms/game.gba"),
+            game_name: "game".to_string(),
+            core_name: "mgba".to_string(),
+            started_at,
+        };
+
+        // Caso A (device): arranque en frío con splash, partida lanzada
+        // sin confirmar la bienvenida (auto-resume) y retorno.
+        let (_dir, mut session) = session();
+        assert!(session.settings.boot_splash);
+        session.apply_startup_screen();
+        assert_eq!(session.state.route, Route::Splash);
+        session.active_launch = Some(launch(t0));
+        session.prepare_launch_return(t0 + Duration::from_secs(90));
+        assert_ne!(session.state.route, Route::Splash);
+        assert_eq!(session.state.route, session.state.splash_destination);
+        assert_eq!(session.state.route, Route::Systems);
+
+        // Caso B (desktop): mismo retorno vía launch_finished.
+        let (_dir2, mut session2) = self::session();
+        session2.apply_startup_screen();
+        assert_eq!(session2.state.route, Route::Splash);
+        session2.active_launch = Some(launch(t0));
+        session2.launch_finished("game", None, t0 + Duration::from_secs(5));
+        assert_ne!(session2.state.route, Route::Splash);
+        assert_eq!(session2.state.route, Route::Systems);
+
+        // Caso C (manual): en una pestaña real, el retorno la conserva tal
+        // cual aunque boot_splash siga activado.
+        let (_dir3, mut session3) = self::session();
+        session3.state.route = Route::AllGames;
+        session3.active_launch = Some(launch(t0));
+        session3.prepare_launch_return(t0 + Duration::from_secs(90));
+        assert_eq!(session3.state.route, Route::AllGames);
     }
 
     #[test]
