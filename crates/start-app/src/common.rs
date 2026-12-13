@@ -1017,10 +1017,15 @@ impl Session {
         // decodificándose desde la SD, el reloj del rebote no consume su
         // duración (queda clavado en el avance de fase de un frame); al
         // llegar la portada, el recorrido completo arranca desde ahí.
-        // Sin selección de juego (Systems) no hay portada que esperar.
+        // Solo aplica en pantallas con portada del carrusel sin juego en
+        // sesión (AllGames/RecentGames/Favorites): en `Menu` y `Systems`
+        // el rebote corre siempre libre, haya portada en vuelo o no.
         self.cover_cache.poll();
         let frozen = self.tab_entrance.is_some()
-            && self.current_selection_key().is_some()
+            && matches!(
+                self.state.route,
+                Route::AllGames | Route::RecentGames | Route::Favorites
+            )
             && self.cover_cache.has_pending();
         if frozen {
             if let Some(entrance) = self.tab_entrance.as_mut() {
@@ -2490,7 +2495,26 @@ impl Session {
         }
     }
 
+    /// Rebote vertical al abrir/cerrar el menú principal desde/hacia una
+    /// pestaña de biblioteca: `+6 px` (hacia abajo) al entrar en `Menu`,
+    /// `−6 px` (hacia arriba) al volver con B a la vista anterior.
+    fn bounce_on_menu_transition(&mut self, from: Route, now: Instant) {
+        let amp = start_ui::TAB_NUDGE_AMPLITUDE_PX;
+        match (from, self.state.route) {
+            (
+                Route::Systems | Route::AllGames | Route::RecentGames | Route::Favorites,
+                Route::Menu,
+            ) => self.begin_tab_entrance(now, 0, amp),
+            (
+                Route::Menu,
+                Route::Systems | Route::AllGames | Route::RecentGames | Route::Favorites,
+            ) => self.begin_tab_entrance(now, 0, -amp),
+            _ => {}
+        }
+    }
+
     fn dispatch(&mut self, action: Action, now: Instant) -> Outcome {
+        let route_before = self.state.route;
         // Physical volume keys are a system function: they work over every
         // route and every module before its own key handling runs.
         let (effect, from_module) = match action {
@@ -2528,7 +2552,9 @@ impl Session {
             effect
         };
 
-        self.apply_effect(effect, now)
+        let outcome = self.apply_effect(effect, now);
+        self.bounce_on_menu_transition(route_before, now);
+        outcome
     }
 
     /// Apply one already-resolved effect. Also used by M+D-pad combos, which
@@ -6015,6 +6041,71 @@ mod tests {
         assert!(session.tab_entrance.is_some());
         session.tick(peak + start_ui::TAB_NUDGE_DURATION);
         assert!(session.tab_entrance.is_none());
+    }
+
+    #[test]
+    fn opening_menu_bounces_down_and_never_freezes_on_pending_cover() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.dispatch(Action::Menu, t0);
+        assert_eq!(session.state.route, Route::Menu);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("abrir Menu debe disparar el rebote hacia abajo (+6 px)");
+        assert_eq!(entrance.amp_dy, start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.amp_dx, 0);
+        assert_eq!(entrance.started_at, t0 - TAB_FRAME_STEP);
+        assert_eq!(
+            entrance.dy_at(t0),
+            3,
+            "avance de fase ya en el primer frame"
+        );
+
+        // Con una portada en vuelo, el reloj del rebote corre igual en
+        // `Menu` (la congelación es solo de AllGames/RecentGames/Favorites).
+        session
+            .cover_cache
+            .ensure_rom(Some(std::path::Path::new("alpha.gba")));
+        assert!(session.cover_cache.has_pending());
+        let peak = t0 + Duration::from_millis(50);
+        session.tick(peak);
+        let entrance = session.tab_entrance.as_ref().expect("rebote en curso");
+        assert_eq!(
+            entrance.dy_at(peak),
+            start_ui::TAB_NUDGE_AMPLITUDE_PX,
+            "en Menu la fase avanza al pico pese a la portada en vuelo"
+        );
+    }
+
+    #[test]
+    fn closing_menu_with_b_bounces_up_on_the_return_view() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.dispatch(Action::Menu, t0);
+        assert_eq!(session.state.route, Route::Menu);
+
+        let t1 = t0 + Duration::from_millis(200);
+        session.input.push((Button::B, true));
+        session.handle_input(t1);
+        assert_eq!(session.state.route, Route::Systems);
+        let entrance = session
+            .tab_entrance
+            .as_ref()
+            .expect("volver de Menu con B debe disparar el rebote hacia arriba (-6 px)");
+        assert_eq!(entrance.amp_dy, -start_ui::TAB_NUDGE_AMPLITUDE_PX);
+        assert_eq!(entrance.amp_dx, 0);
+        assert_eq!(
+            entrance.dy_at(t1),
+            -3,
+            "avance de fase ya en el primer frame"
+        );
+        assert_eq!(
+            entrance.dy_at(t1 + Duration::from_millis(50)),
+            -start_ui::TAB_NUDGE_AMPLITUDE_PX
+        );
     }
 
     #[test]

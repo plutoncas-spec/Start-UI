@@ -548,7 +548,7 @@ pub fn render_with_content_nudge(
         now,
     );
     match state.route {
-        Route::Menu => draw_menu_screen(fb, text, state, layout, now),
+        Route::Menu => draw_menu_screen(fb, text, state, layout, now, nudge_dy),
         Route::Systems => {
             draw_systems_screen(fb, text, state, catalog, layout, now, nudge_dx, nudge_dy)
         }
@@ -7802,10 +7802,27 @@ fn draw_menu_screen(
     state: &AppState,
     layout: &Layout,
     _now: Instant,
+    nudge_dy: i32,
 ) {
     let (grid_x, grid_y) = layout.menu_grid_origin();
     let card_pad = (MENU_CELL_SIZE - MENU_CARD_SIZE_PX) / 2;
     let cols = start_core::MENU_COLS as i32;
+    // El micro-rebote de apertura/cierre desplaza el bloque central
+    // (tarjetas + rótulo) en vertical, acotado para no pisar la cabecera
+    // ni invadir la banda inferior de medallones. Fondo, cabecera y pie
+    // ya los dibuja el shell en su sitio.
+    let active_h = MENU_ITEMS.div_ceil(start_core::MENU_COLS) as i32 * MENU_CELL_SIZE;
+    let label_top = layout.menu_label_y(text.line_height(TextStyle::Display));
+    let dy_min = -(label_top - layout.header.bottom());
+    // Margen para la sombra de las tarjetas y el contorno de los medallones
+    // que asoma sobre `footer.y`: el bloque nunca los pinta encima.
+    let dy_max = layout.footer.y - BADGE_OUTLINE_PX - 10 - (grid_y + active_h);
+    let dy = if dy_min <= dy_max {
+        nudge_dy.clamp(dy_min, dy_max)
+    } else {
+        0
+    };
+    let grid_y = grid_y + dy;
 
     for index in 0..MENU_ITEMS {
         let Some(icon) = menu_card_icon(state, index) else {
@@ -7858,7 +7875,7 @@ fn draw_menu_screen(
     if let Some(label) = MENU_ITEM_LABELS.get(state.menu_sel) {
         let style = TextStyle::Display;
         let x = (layout.width - text.measure(style, label)) / 2;
-        let y = layout.menu_label_y(text.line_height(style));
+        let y = layout.menu_label_y(text.line_height(style)) + dy;
         draw_text_with_drop_shadow(fb, text, x, y, style, label, theme::SELECTED);
     }
 }
@@ -13833,6 +13850,81 @@ mod tests {
                     action: "TOGGLE"
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn menu_nudge_dy_shifts_cards_without_touching_header_or_badges() {
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Menu;
+        state.menu_sel = MENU_SETTINGS;
+        state.wifi_intent = false;
+        state.status.bluetooth = Some(false);
+
+        let render_dy = |dy: i32| {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            render_with_content_nudge(
+                &mut fb,
+                &text,
+                &state,
+                &catalog,
+                &layout,
+                &Backdrops::none(),
+                None,
+                false,
+                Instant::now(),
+                0,
+                dy,
+            );
+            fb
+        };
+        let base = render_dy(0);
+        let down = render_dy(6);
+        let up = render_dy(-6);
+        let width = 720usize;
+
+        // Cabecera y banda de medallones idénticas en los tres frames: el
+        // rebote solo mueve el bloque central, nunca invade el footer.
+        let header_bottom = layout.header.bottom() as usize;
+        let footer_y = layout.footer.y as usize;
+        for frame in [&down, &up] {
+            assert_eq!(
+                &frame.pixels()[..header_bottom * width],
+                &base.pixels()[..header_bottom * width]
+            );
+            assert_eq!(
+                &frame.pixels()[footer_y * width..],
+                &base.pixels()[footer_y * width..]
+            );
+        }
+        assert_ne!(
+            &down.pixels()[header_bottom * width..footer_y * width],
+            &base.pixels()[header_bottom * width..footer_y * width],
+            "el bloque central sí se desplaza con dy"
+        );
+
+        // Anillo de la tarjeta seleccionada: arriba del todo en base,
+        // 6 px abajo con dy=+6 y 6 px arriba con dy=-6.
+        let (grid_x, grid_y) = layout.menu_grid_origin();
+        let card_x = grid_x + (MENU_SETTINGS as i32 % 4) * MENU_CELL_SIZE + 7;
+        let card_y = grid_y + (MENU_SETTINGS as i32 / 4) * MENU_CELL_SIZE + 7;
+        let mid_x = card_x + MENU_CARD_SIZE_PX / 2;
+        let px = |fb: &Framebuffer, x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        assert_eq!(px(&base, mid_x, card_y - 3), Color::WHITE.0);
+        assert_eq!(px(&down, mid_x, card_y + 3), Color::WHITE.0);
+        assert_ne!(px(&down, mid_x, card_y - 3), Color::WHITE.0);
+        assert_eq!(px(&up, mid_x, card_y - 9), Color::WHITE.0);
+
+        // El clamp interno impide que un dy extremo pise los medallones:
+        // ni con dy=1000 cambia una sola fila del footer.
+        let clamped = render_dy(1000);
+        assert_eq!(
+            &clamped.pixels()[footer_y * width..],
+            &base.pixels()[footer_y * width..]
         );
     }
 
