@@ -82,6 +82,20 @@ impl Shared {
     }
 }
 
+/// Relación de aspecto de visualización que reporta el core para la
+/// miniatura (la misma del gameplay); fallback a los píxeles cuadrados
+/// del buffer si el core no declara una válida.
+fn capture_aspect(core: &impl RetroCore, width: u32, height: u32) -> f32 {
+    let aspect = core.geometry().aspect_ratio;
+    if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else if height > 0 {
+        width as f32 / height as f32
+    } else {
+        4.0 / 3.0
+    }
+}
+
 /// Guarda un slot con miniatura del frame que tiene el core en este instante.
 pub fn save_slot(core: &mut impl RetroCore, store: &Store, slot: u8) -> PlayerResult<()> {
     let state = core.serialize()?;
@@ -89,7 +103,8 @@ pub fn save_slot(core: &mut impl RetroCore, store: &Store, slot: u8) -> PlayerRe
         let (pixels, width, height) = core.video();
         (pixels.to_vec(), width, height)
     };
-    store.save_state_with_thumb(slot, &state, &pixels, width, height)?;
+    let aspect = capture_aspect(core, width, height);
+    store.save_state_with_thumb(slot, &state, &pixels, width, height, aspect)?;
     Ok(())
 }
 
@@ -125,7 +140,7 @@ pub(crate) fn save_resume_deferred_dir_sync(
 pub(crate) struct CapturedResume {
     pub sram: Option<Vec<u8>>,
     pub state: Result<Vec<u8>, String>,
-    pub thumbnail: (Vec<u32>, u32, u32),
+    pub thumbnail: (Vec<u32>, u32, u32, f32),
 }
 
 fn resume_log_mark(chord_at: Option<Instant>, label: &str) {
@@ -154,10 +169,11 @@ pub(crate) fn capture_resume(
         let (pixels, width, height) = core.video();
         (pixels.to_vec(), width, height)
     };
+    let aspect = capture_aspect(core, width, height);
     CapturedResume {
         sram,
         state,
-        thumbnail: (pixels, width, height),
+        thumbnail: (pixels, width, height, aspect),
     }
 }
 
@@ -258,11 +274,11 @@ pub(crate) fn write_captured_resume(
         resume_log_mark(chord_at, "resume.state guardado");
     }
 
-    let (pixels, width, height) = captured.thumbnail;
+    let (pixels, width, height, aspect) = captured.thumbnail;
     let thumb_result = if defer_dir_sync {
-        store.save_thumb_deferred_dir_sync(0, &pixels, width, height)
+        store.save_thumb_deferred_dir_sync(0, &pixels, width, height, aspect)
     } else {
-        store.save_thumb(0, &pixels, width, height)
+        store.save_thumb(0, &pixels, width, height, aspect)
     };
     match thumb_result {
         Ok(()) => resume_log_mark(chord_at, "miniatura guardada"),

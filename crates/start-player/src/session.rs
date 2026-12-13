@@ -6259,7 +6259,7 @@ mod tests {
         let captured = crate::emu::CapturedResume {
             sram: Some(vec![7u8; 16]),
             state: Ok(vec![9u8; 64]),
-            thumbnail: (vec![0u32; 320 * 240], 320, 240),
+            thumbnail: (vec![0u32; 320 * 240], 320, 240, 4.0 / 3.0),
         };
         let options_save = PendingOptionsSave {
             config: OptionsConfig {

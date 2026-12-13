@@ -655,11 +655,12 @@ impl Store {
         frame: &[u32],
         width: u32,
         height: u32,
+        aspect: f32,
     ) -> io::Result<()> {
         self.save_state(slot, state)?;
         // La miniatura es información auxiliar: un fallo al escribirla no debe
         // convertir un guardado de estado correcto en un error.
-        if let Err(error) = self.save_thumb(slot, frame, width, height) {
+        if let Err(error) = self.save_thumb(slot, frame, width, height, aspect) {
             eprintln!(
                 "start-player: thumbnail failed (non-fatal) slot={slot} path={}: {error}",
                 self.thumb_path(slot).display()
@@ -672,8 +673,15 @@ impl Store {
     /// guardado final pueda tratar su fallo como no fatal. Usa la misma
     /// ruta `sync_data` que la SRAM y el estado (`atomic_write_data`),
     /// nunca el `sync_all` completo de [`atomic_write`].
-    pub fn save_thumb(&self, slot: u8, frame: &[u32], width: u32, height: u32) -> io::Result<()> {
-        self.save_thumb_inner(slot, frame, width, height, false)
+    pub fn save_thumb(
+        &self,
+        slot: u8,
+        frame: &[u32],
+        width: u32,
+        height: u32,
+        aspect: f32,
+    ) -> io::Result<()> {
+        self.save_thumb_inner(slot, frame, width, height, aspect, false)
     }
 
     /// Como [`Store::save_thumb`] pero difiriendo el `sync_dir` al final
@@ -684,8 +692,9 @@ impl Store {
         frame: &[u32],
         width: u32,
         height: u32,
+        aspect: f32,
     ) -> io::Result<()> {
-        self.save_thumb_inner(slot, frame, width, height, true)
+        self.save_thumb_inner(slot, frame, width, height, aspect, true)
     }
 
     fn save_thumb_inner(
@@ -694,10 +703,11 @@ impl Store {
         frame: &[u32],
         width: u32,
         height: u32,
+        aspect: f32,
         deferred_dir_sync: bool,
     ) -> io::Result<()> {
         let (thumb_w, thumb_h) = state_thumb_size(&self.system);
-        let rgb = thumbnail_rgb(frame, width, height, thumb_w, thumb_h);
+        let rgb = thumbnail_rgb(frame, width, height, aspect, thumb_w, thumb_h);
         if rgb.is_empty() {
             return Ok(());
         }
@@ -1039,7 +1049,7 @@ mod tests {
         let store = Store::new(&root, "SNES", "Game");
         let frame = vec![0xff00ff00u32; 32 * 32];
         store
-            .save_state_with_thumb(1, b"state", &frame, 32, 32)
+            .save_state_with_thumb(1, b"state", &frame, 32, 32, 1.0)
             .unwrap();
         let png = store.load_thumb(1).unwrap();
         assert_eq!(&png[..8], &PNG_SIGNATURE);
@@ -1049,6 +1059,21 @@ mod tests {
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), thumb_w);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), thumb_h);
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nes_thumbnail_png_keeps_viewer_size_with_contained_frame() {
+        // NES: frame crudo 256x240 con aspecto de visualización 8:7; el
+        // PNG sigue saliendo al tamaño exacto del visor (293x220) con el
+        // frame contenido y márgenes negros, nunca estirado.
+        let root = temp_root();
+        let store = Store::new(&root, "NES", "Game");
+        let frame = vec![0x0010_2030u32; 256 * 240];
+        store.save_thumb(0, &frame, 256, 240, 8.0 / 7.0).unwrap();
+        let png = store.load_thumb(0).unwrap();
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 293);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 220);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1102,11 +1127,13 @@ mod tests {
         let root = temp_root();
         let store = Store::new(&root, "GBA", "ThumbGame");
         let frame: Vec<u32> = (0..8 * 8).map(|i| 0x0011_2233u32.wrapping_add(i)).collect();
-        store.save_thumb(0, &frame, 8, 8).unwrap();
+        store.save_thumb(0, &frame, 8, 8, 1.0).unwrap();
         let png = store.load_thumb(0).unwrap();
         assert_eq!(&png[..8], &PNG_SIGNATURE);
         fs::remove_file(store.thumb_path(0)).unwrap();
-        store.save_thumb_deferred_dir_sync(0, &frame, 8, 8).unwrap();
+        store
+            .save_thumb_deferred_dir_sync(0, &frame, 8, 8, 1.0)
+            .unwrap();
         // El caller sincroniza los directorios una sola vez al final.
         store.sync_resume_dirs(None);
         assert_eq!(store.load_thumb(0).unwrap(), png);

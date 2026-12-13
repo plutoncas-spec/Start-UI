@@ -190,10 +190,22 @@ pub fn blit_frontend(
     }
 }
 
-/// Reduce un frame `0x00RRGGBB` a RGB8 con muestreo más cercano.
+/// Reduce un frame `0x00RRGGBB` a RGB8 con muestreo más cercano,
+/// respetando la relación de aspecto de visualización del core: el
+/// frame se muestrea dentro del rectángulo contenido centrado en
+/// `out_w × out_h` (misma matemática que [`fit_rect`]) y los márgenes
+/// exteriores quedan en negro. Sin aspecto válido se usan los píxeles
+/// cuadrados del buffer (`width/height`).
 ///
 /// Se usa para la miniatura de los save states; no escala a 720×480.
-pub fn thumbnail_rgb(frame: &[u32], width: u32, height: u32, out_w: u32, out_h: u32) -> Vec<u8> {
+pub fn thumbnail_rgb(
+    frame: &[u32],
+    width: u32,
+    height: u32,
+    aspect: f32,
+    out_w: u32,
+    out_h: u32,
+) -> Vec<u8> {
     if width == 0 || height == 0 || out_w == 0 || out_h == 0 {
         return Vec::new();
     }
@@ -201,13 +213,28 @@ pub fn thumbnail_rgb(frame: &[u32], width: u32, height: u32, out_w: u32, out_h: 
     if frame.len() < needed {
         return Vec::new();
     }
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        width as f32 / height as f32
+    };
+    let mut dw = out_w as f32;
+    let mut dh = dw / aspect;
+    if dh > out_h as f32 {
+        dh = out_h as f32;
+        dw = dh * aspect;
+    }
+    let dw = (dw.round() as u32).clamp(1, out_w);
+    let dh = (dh.round() as u32).clamp(1, out_h);
+    let dx = (out_w - dw) / 2;
+    let dy = (out_h - dh) / 2;
     let mut out = vec![0u8; out_w as usize * out_h as usize * 3];
-    for y in 0..out_h as usize {
-        let sy = (y * height as usize / out_h as usize).min(height as usize - 1);
-        for x in 0..out_w as usize {
-            let sx = (x * width as usize / out_w as usize).min(width as usize - 1);
+    for y in 0..dh as usize {
+        let sy = (y * height as usize / dh as usize).min(height as usize - 1);
+        for x in 0..dw as usize {
+            let sx = (x * width as usize / dw as usize).min(width as usize - 1);
             let pixel = frame[sy * width as usize + sx];
-            let at = (y * out_w as usize + x) * 3;
+            let at = ((dy as usize + y) * out_w as usize + (dx as usize + x)) * 3;
             out[at] = (pixel >> 16) as u8;
             out[at + 1] = (pixel >> 8) as u8;
             out[at + 2] = pixel as u8;
@@ -234,6 +261,42 @@ mod tests {
     #[test]
     fn tall_aspect_letterboxes_left_and_right() {
         assert_eq!(fit_rect(0.5), Rect::new(240, 0, 240, 480));
+    }
+
+    #[test]
+    fn thumbnail_rgb_contains_aspect_with_black_side_margins() {
+        // NES 256x240 con aspecto de visualización 8:7 dentro del visor
+        // 293x220: rect contenido de 251x220 centrado (21 px de margen
+        // por lado), muestreado sin deformar y márgenes en negro.
+        let color = Color::rgb(0x10, 0x20, 0x30).0;
+        let mut frame = vec![color; 256 * 240];
+        frame[120 * 256 + 128] = Color::rgb(0xFF, 0x00, 0x00).0;
+        let out = thumbnail_rgb(&frame, 256, 240, 8.0 / 7.0, 293, 220);
+        assert_eq!(out.len(), 293 * 220 * 3);
+        let px = |x: usize, y: usize| -> (u8, u8, u8) {
+            let at = (y * 293 + x) * 3;
+            (out[at], out[at + 1], out[at + 2])
+        };
+        assert_eq!(px(0, 110), (0, 0, 0));
+        assert_eq!(px(20, 110), (0, 0, 0));
+        assert_eq!(px(21, 110), (0x10, 0x20, 0x30));
+        assert_eq!(px(271, 110), (0x10, 0x20, 0x30));
+        assert_eq!(px(272, 110), (0, 0, 0));
+        assert_eq!(px(292, 110), (0, 0, 0));
+        // El marcador central cae en la zona central (sin deformar).
+        let has_red = (100..190).any(|y| (120..175).any(|x| px(x, y) == (255, 0, 0)));
+        assert!(has_red);
+    }
+
+    #[test]
+    fn thumbnail_rgb_full_bleed_when_aspect_matches_output() {
+        // Aspecto == visor (4:3 en 300x225): cobertura total, sin márgenes.
+        let color = Color::rgb(0x10, 0x20, 0x30).0;
+        let frame = vec![color; 256 * 240];
+        let out = thumbnail_rgb(&frame, 256, 240, 4.0 / 3.0, 300, 225);
+        assert_eq!(&out[0..3], &[0x10, 0x20, 0x30]);
+        let at = (224 * 300 + 299) * 3;
+        assert_eq!(&out[at..at + 3], &[0x10, 0x20, 0x30]);
     }
 
     #[test]
