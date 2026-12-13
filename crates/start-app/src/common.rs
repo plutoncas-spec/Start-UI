@@ -67,6 +67,38 @@ pub struct ActiveLaunch {
     pub started_at: Instant,
 }
 
+/// Paso de persistencia que queda pendiente tras volver de un juego en
+/// device: se ejecuta en orden solo DESPUÉS de presentar el primer frame
+/// del launcher, para que los `sync_all` de la escritura atómica no
+/// alarguen la pantalla congelada al salir del juego (Save & Quit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchReturnPersistStep {
+    SaveRecent,
+    SaveSettings,
+}
+
+/// Persistencias de disco diferidas del retorno desde `start-player`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingLaunchReturnPersist {
+    recent: bool,
+    settings: bool,
+}
+
+impl PendingLaunchReturnPersist {
+    /// Pasos en el orden obligatorio: primero recientes, luego ajustes,
+    /// igual que hacía el retorno anterior (`finish` + `resync`).
+    fn steps(&self) -> Vec<LaunchReturnPersistStep> {
+        let mut steps = Vec::new();
+        if self.recent {
+            steps.push(LaunchReturnPersistStep::SaveRecent);
+        }
+        if self.settings {
+            steps.push(LaunchReturnPersistStep::SaveSettings);
+        }
+        steps
+    }
+}
+
 /// Backend-independent state and rendering.
 pub struct Session {
     pub config: Config,
@@ -98,6 +130,9 @@ pub struct Session {
     pub select_held: bool,
     /// Contexto del juego lanzado para persistir tiempo/core al volver.
     pub active_launch: Option<ActiveLaunch>,
+    /// Persistencias de disco diferidas hasta tras el primer frame al
+    /// volver de un juego en device; `None` = nada pendiente.
+    pending_launch_return_persist: Option<PendingLaunchReturnPersist>,
     /// Power hold-to-open state. A short release now suspends; the 1.5 s hold
     /// opens the modal and its release is ignored.
     pub power_pressed_at: Option<Instant>,
@@ -492,6 +527,7 @@ impl Session {
             settings,
             select_held: false,
             active_launch: None,
+            pending_launch_return_persist: None,
             power_pressed_at: None,
             start_pressed_at: None,
             power_modal_triggered: false,
@@ -675,8 +711,9 @@ impl Session {
             start_ui::log_cover_present(&telemetry.name, latency);
         }
 
-        // Cambios de ruta y de juego: inmediatos, sin fundido; la pantalla
-        // y la portada nuevas se presentan tal cual en este fotograma.
+        // Cambios de ruta y de juego: inmediatos, sin fundido ni
+        // desplazamiento; al pulsar L1/R1 la pestaña nueva se presenta tal
+        // cual en este mismo fotograma.
 
         if let Some(selected) = self.state.power_modal {
             self.backdrops.draw(&mut self.fb);
@@ -1329,8 +1366,20 @@ impl Session {
     }
 
     /// Tras volver de un juego: refresca el HAL y persiste cambios de volumen.
-    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    /// Se conserva como contrato completo (resync + persistencia inmediata,
+    /// usado en tests); el retorno device usa las fases
+    /// `prepare_launch_return`/`flush_pending_launch_return_persist`.
+    #[allow(dead_code)]
     pub fn resync(&mut self) {
+        self.resync_inner(true);
+    }
+
+    /// Cuerpo de `resync`. Con `persist_settings = false` la escritura de
+    /// ajustes queda pendiente en `pending_launch_return_persist` para no
+    /// bloquear con `sync_all` el primer frame tras volver de un juego;
+    /// el backend la descarga con `flush_pending_launch_return_persist`.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    fn resync_inner(&mut self, persist_settings: bool) {
         self.repeat.clear();
         self.input.clear();
         self.select_held = false;
@@ -1368,8 +1417,24 @@ impl Session {
         self.state.bt_intent = self.settings.bluetooth;
         self.settings.tz_offset = self.state.status.tz_offset;
         self.settings.timezone = Some(self.state.status.timezone.to_string());
-        self.save_settings();
+        if persist_settings {
+            self.save_settings();
+        } else {
+            self.mark_pending_settings_persist();
+        }
         self.state.dirty = true;
+    }
+
+    fn mark_pending_settings_persist(&mut self) {
+        match &mut self.pending_launch_return_persist {
+            Some(pending) => pending.settings = true,
+            None => {
+                self.pending_launch_return_persist = Some(PendingLaunchReturnPersist {
+                    recent: false,
+                    settings: true,
+                });
+            }
+        }
     }
 
     /// Clave del juego seleccionado ahora mismo (tag, ROM) en las rutas
@@ -1429,6 +1494,8 @@ impl Session {
         // Despertar al llegar una portada: sin esto, si el trabajador termina
         // entre pulsaciones, la imagen no se repintaba hasta la siguiente
         // entrada (o el siguiente cambio de estado) y se percibía retraso.
+        // Con la entrada en curso el dibujo es vivo: la portada aparece en
+        // el siguiente frame ya con su `dy` aplicado, sin reiniciar nada.
         if self.cover_cache.poll() {
             self.state.dirty = true;
         }
@@ -1812,9 +1879,12 @@ impl Session {
         self.state.dirty = true;
     }
 
-    fn finish_active_launch(&mut self, now: Instant) {
+    /// Registra en memoria la sesión que acaba de terminar (tiempo y
+    /// core en recientes/stats); devuelve `true` si había un lanzamiento
+    /// activo. No persiste nada en disco.
+    fn record_finished_launch(&mut self, now: Instant) -> bool {
         let Some(active) = self.active_launch.take() else {
-            return;
+            return false;
         };
         let elapsed = now.saturating_duration_since(active.started_at).as_secs();
         self.state.record_play_session(
@@ -1824,19 +1894,60 @@ impl Session {
             elapsed,
             Some(active.core_name),
         );
+        true
+    }
+
+    // Solo lo usa `launch_finished` (desktop); en device las fases de
+    // retorno registran con `record_finished_launch` sin persistir allí.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    fn finish_active_launch(&mut self, now: Instant) {
+        if !self.record_finished_launch(now) {
+            return;
+        }
         if let Err(error) = self.state.save_recent(&self.paths.userdata) {
             log::warn!("cannot persist recent play metadata: {error}");
         }
     }
 
-    /// Llamado por backend device al volver de start-player in-process.
+    /// Primera fase del retorno desde `start-player` en device: deja la
+    /// sesión lista para dibujar (memoria + HAL) SIN las escrituras
+    /// atómicas con `sync_all`. `save_recent` y el `save_settings` del
+    /// `resync` quedan pendientes en `pending_launch_return_persist`
+    /// hasta que el backend presente el primer frame del launcher y
+    /// llame a `flush_pending_launch_return_persist`.
     #[cfg_attr(not(feature = "device"), allow(dead_code))]
-    pub fn finish_launch_session(&mut self, now: Instant) {
+    pub fn prepare_launch_return(&mut self, now: Instant) {
         self.repeat.clear();
-        self.finish_active_launch(now);
+        let recent = self.record_finished_launch(now);
+        self.pending_launch_return_persist = Some(PendingLaunchReturnPersist {
+            recent,
+            settings: false,
+        });
         // Al volver de la partida puede haber guardados nuevos: recalcular.
         self.state.saves_cache_key = None;
+        self.resync_inner(false);
         self.state.dirty = true;
+    }
+
+    /// Segunda fase del retorno device, tras presentar el primer frame:
+    /// ejecuta en orden `save_recent` y luego `save_settings`, una sola
+    /// vez (consume el pendiente con `take`); las llamadas posteriores
+    /// son no-op.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub fn flush_pending_launch_return_persist(&mut self) {
+        let Some(pending) = self.pending_launch_return_persist.take() else {
+            return;
+        };
+        for step in pending.steps() {
+            match step {
+                LaunchReturnPersistStep::SaveRecent => {
+                    if let Err(error) = self.state.save_recent(&self.paths.userdata) {
+                        log::warn!("cannot persist recent play metadata: {error}");
+                    }
+                }
+                LaunchReturnPersistStep::SaveSettings => self.save_settings(),
+            }
+        }
     }
 
     /// Reaplica las preferencias de `Customize` guardadas. Lo llaman ambos
@@ -4111,6 +4222,134 @@ mod tests {
         session.select_held = true;
         session.resync();
         assert!(!session.select_held);
+    }
+
+    #[test]
+    fn launch_return_persists_only_after_first_frame_and_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.userdata = dir.path().to_path_buf();
+        let paths = config.resolved();
+        let mut mock = MockHal::new();
+        // El HAL "devuelve" tz +120 tras el juego; el jugador dejó otro en disco.
+        mock.tz_offset = Some(120);
+        let mut session = Session::new(
+            config,
+            paths,
+            Catalog::default(),
+            TextRenderer::embedded().unwrap(),
+            Box::new(mock),
+            "test",
+        );
+        session.wifi_startup_pending = false;
+        let userdata = session.paths.userdata.clone();
+
+        // Lo que `start-player` dejó en disco durante la partida.
+        let player_settings = UserSettings {
+            volume: 3,
+            tz_offset: 300,
+            ..Default::default()
+        };
+        player_settings.save(&userdata).unwrap();
+
+        let t0 = Instant::now();
+        session.active_launch = Some(ActiveLaunch {
+            system_tag: "GBA".to_string(),
+            rom_path: PathBuf::from("/roms/game.gba"),
+            game_name: "game".to_string(),
+            core_name: "mgba".to_string(),
+            started_at: t0,
+        });
+        let now = t0 + Duration::from_secs(90);
+
+        // Fase 1 (device): memoria + HAL listos para el primer frame,
+        // sin escrituras atómicas en disco todavía.
+        session.prepare_launch_return(now);
+        assert_eq!(
+            session.settings.volume, 3,
+            "el resync recarga en memoria lo persistido por el jugador"
+        );
+        assert_eq!(
+            session.settings.tz_offset, 120,
+            "el resync aplica en memoria el tz del HAL"
+        );
+        assert_eq!(
+            session
+                .state
+                .recent_games
+                .first()
+                .map(|game| game.play_seconds),
+            Some(90),
+            "el tiempo jugado ya está registrado en memoria"
+        );
+        let pending = session.pending_launch_return_persist.unwrap();
+        assert_eq!(
+            pending.steps(),
+            vec![
+                LaunchReturnPersistStep::SaveRecent,
+                LaunchReturnPersistStep::SaveSettings,
+            ],
+            "orden obligatorio tras el present: recientes, luego ajustes"
+        );
+        let recent_path = userdata.join(AppState::recent_file());
+        assert!(
+            !recent_path.exists(),
+            "save_recent no debe tocar disco antes del primer frame"
+        );
+        let on_disk = UserSettings::load(&userdata).unwrap();
+        assert_eq!(
+            on_disk.tz_offset, 300,
+            "save_settings diferido: el disco conserva el tz del jugador"
+        );
+
+        // Primer frame del launcher (draw; en device le sigue el present).
+        session.draw(now);
+
+        // Fase 2: ahora sí, recientes y después ajustes, una sola vez.
+        session.flush_pending_launch_return_persist();
+        assert!(
+            recent_path.exists(),
+            "save_recent debe persistir tras el primer frame"
+        );
+        let recent_text = std::fs::read_to_string(&recent_path).unwrap();
+        assert!(
+            recent_text.contains("play_seconds = 90"),
+            "recientes persistidos con el tiempo jugado: {recent_text}"
+        );
+        let on_disk = UserSettings::load(&userdata).unwrap();
+        assert_eq!(on_disk.tz_offset, 120, "save_settings tras el primer frame");
+        assert_eq!(on_disk.volume, 3);
+        assert!(session.pending_launch_return_persist.is_none());
+
+        // Exactamente una vez: un segundo flush no reescribe nada.
+        std::fs::remove_file(&recent_path).unwrap();
+        std::fs::remove_file(userdata.join(UserSettings::FILE)).unwrap();
+        session.flush_pending_launch_return_persist();
+        assert!(!recent_path.exists(), "save_recent no debe repetirse");
+        assert!(
+            !userdata.join(UserSettings::FILE).exists(),
+            "save_settings no debe repetirse"
+        );
+    }
+
+    #[test]
+    fn launch_return_without_active_launch_persists_only_settings() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+
+        session.prepare_launch_return(now);
+        let pending = session.pending_launch_return_persist.unwrap();
+        assert_eq!(
+            pending.steps(),
+            vec![LaunchReturnPersistStep::SaveSettings],
+            "sin lanzamiento activo no hay save_recent espurio"
+        );
+
+        session.draw(now);
+        session.flush_pending_launch_return_persist();
+        assert!(session.pending_launch_return_persist.is_none());
+        let recent_path = session.paths.userdata.join(AppState::recent_file());
+        assert!(!recent_path.exists());
     }
 
     #[test]

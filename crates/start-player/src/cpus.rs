@@ -71,6 +71,9 @@ pub fn parse_cpu_list(text: &str) -> Vec<usize> {
     cpus
 }
 
+/// Prioridad RT (SCHED_RR) del hilo `emu` cuando no es el principal.
+pub const EMU_RT_PRIO: i32 = 10;
+
 /// Dónde va un hilo del host y su nice (None deja el suyo). El hilo principal
 /// corre los frames y los dibuja. El hilo `emu` no cede a nadie en su CPU.
 /// Escritores de traza y el propio colocador ceden a todo.
@@ -78,6 +81,11 @@ pub fn host_thread(main: bool, comm: &str) -> (Place, Option<i32>) {
     match comm {
         _ if main => (Place::Emu, Some(-10)),
         "emu" => (Place::Emu, Some(-10)),
+        // El hilo de audio real de Start-UI se llama "start-audio"
+        // (`Sink::open` en `audio.rs`); los otros dos son nombres
+        // históricos de slot que `slot_thread_nice` ya trataba igual.
+        // Los tres comparten política: CPUs restantes, nice -10.
+        "start-audio" | "slot-audio" | "start-player-audio" => (Place::Rest, Some(-10)),
         "chd" => (Place::Rest, Some(-5)),
         "nodo-ftrace"
         | "slot-ftrace"
@@ -86,6 +94,22 @@ pub fn host_thread(main: bool, comm: &str) -> (Place, Option<i32>) {
         | "start-player-cpus" => (Place::Rest, Some(10)),
         _ => (Place::Rest, None),
     }
+}
+
+/// Política completa de un hilo del host: `(place, nice, rt_prio)`.
+/// Decisión PR-4: el hilo PRINCIPAL conserva afinidad (CPU de `Emu`) y
+/// `nice = -10`, pero NUNCA recibe SCHED_RR —es el hilo que también
+/// atiende menú, guardado diferido y apagado; en RT estricto puede
+/// ahogar a los demás en la H700—. Solo el hilo `emu` dedicado (el que
+/// ejecuta `retro_run` en su propio hilo) conserva SCHED_RR.
+pub fn thread_policy(is_main: bool, comm: &str) -> (Place, Option<i32>, Option<i32>) {
+    let (place, nice) = host_thread(is_main, comm);
+    let rt_prio = if place == Place::Emu && !is_main {
+        Some(EMU_RT_PRIO)
+    } else {
+        None
+    };
+    (place, nice, rt_prio)
 }
 
 /// El nice que toma un hilo propio de start-player mientras corre el juego;
@@ -97,6 +121,15 @@ pub fn slot_thread_nice(comm: &str) -> Option<i32> {
         "slot-ftrace" | "start-player-ftrace" => Some(10),
         _ => None,
     }
+}
+
+/// ¿Un `comm` leído de `/proc/self/task/<tid>/comm` corresponde
+/// exactamente al nombre buscado? La comparación es exacta tras quitar
+/// el salto de línea final: un prefijo coincidente no basta. El
+/// kernel trunca `comm` a 15 caracteres, y `"start-audio"` (11) cabe
+/// sin truncar, así que la igualdad exacta es la vía correcta aquí.
+pub fn comm_matches(comm: &str, wanted: &str) -> bool {
+    comm.trim_end() == wanted.trim_end()
 }
 
 /// Plan si el entorno lo permite; `None` con <4 CPUs o si está desactivado.
@@ -111,19 +144,14 @@ pub fn plan() -> Option<Plan> {
 }
 
 #[cfg(target_os = "linux")]
-pub use os::{confine_slot, place_host, Confined};
+pub use os::{confine_slot, place_host, place_named_thread, Confined};
 
 #[cfg(target_os = "linux")]
 mod os {
-    use std::collections::HashMap;
     use std::io;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
-    use super::{host_thread, slot_thread_nice, Place, Plan};
-
-    /// Prioridad RT del hilo `emu`.
-    const RT_PRIO: i32 = 10;
+    use super::{comm_matches, slot_thread_nice, thread_policy, Plan};
 
     /// Cuántos juegos tienen confinados los hilos de start-player, y sus
     /// nices previos, para que el último en terminar los restaure.
@@ -267,50 +295,58 @@ mod os {
         }
     }
 
-    /// Coloca los hilos del host según el plan cuando empieza el core.
-    /// Un único hilo por proceso (guardia `Once`): el bucle es infinito a
-    /// propósito (recoloca hilos nuevos), pero lanzarlo en cada partida
-    /// acumularía un hilo huérfano por sesión.
+    /// Coloca los hilos del host según el plan UNA sola vez, al entrar
+    /// en sesión. Sin bucle periódico: no se relee `/proc/self/task` en
+    /// segundo plano ni se migran hilos después; los hilos creados más
+    /// tarde quedan donde los deje el planificador (o donde los ponga
+    /// `confine_slot` si la sesión los crea antes de confinar). El hilo
+    /// principal recibe afinidad + `nice -10` pero nunca SCHED_RR (ver
+    /// `thread_policy`); el hilo `emu` dedicado conserva su RT.
     pub fn place_host(plan: Plan) {
-        static PLACED: std::sync::Once = std::sync::Once::new();
-        PLACED.call_once(|| {
-            let spawned = std::thread::Builder::new()
-                .name("start-player-cpus".into())
-                .spawn(move || {
-                    let pid = std::process::id() as i32;
-                    let start = Instant::now();
-                    let mut placed: HashMap<i32, String> = HashMap::new();
-                    loop {
-                        let now = threads();
-                        for (tid, comm) in &now {
-                            if placed.get(tid) == Some(comm) {
-                                continue;
-                            }
-                            let (at, nice_to) = host_thread(*tid == pid, comm);
-                            place(*tid, comm, &plan.cpus(at), nice_to, &mut Vec::new());
-                            if at == Place::Emu {
-                                // Preferir el emulador frente al trabajo normal-policy en su CPU.
-                                if let Err(e) = set_rt(*tid, RT_PRIO) {
-                                    eprintln!(
-                                        "start-player: cpus: {comm} ({tid}) keeps scheduling: {e}"
-                                    );
-                                }
-                            }
-                            placed.insert(*tid, comm.clone());
-                        }
-                        placed.retain(|tid, _| now.iter().any(|(t, _)| t == tid));
-                        let wait = if start.elapsed() < Duration::from_secs(30) {
-                            500
-                        } else {
-                            5000
-                        };
-                        std::thread::sleep(Duration::from_millis(wait));
-                    }
-                });
-            if let Err(e) = spawned {
-                eprintln!("start-player: cpus: threads left to scheduler: {e}");
+        let pid = std::process::id() as i32;
+        for (tid, comm) in threads() {
+            let (at, nice_to, rt_prio) = thread_policy(tid == pid, &comm);
+            place(tid, &comm, &plan.cpus(at), nice_to, &mut Vec::new());
+            if let Some(prio) = rt_prio {
+                // Solo el `emu` dedicado (nunca el principal).
+                if let Err(e) = set_rt(tid, prio) {
+                    eprintln!("start-player: cpus: {comm} ({tid}) keeps scheduling: {e}");
+                }
             }
-        });
+        }
+    }
+
+    /// Aplica la política de [`thread_policy`] (hilo no principal) a
+    /// todo hilo cuyo `comm` coincida exactamente con `comm`, buscando
+    /// una sola vez en `/proc/self/task`. Pensado para hilos que nacen
+    /// DESPUÉS de [`place_host`]/[`confine_slot`] en la sesión (el
+    /// `start-audio` de `Sink::open`): sin bucle periódico ni
+    /// reaplicación por frame. Para `start-audio` la política vigente
+    /// es `(Rest, Some(-10), None)`: CPUs restantes del plan (0-1 en
+    /// la RG34XX de 4 CPUs) y nice -10, sin SCHED_RR. Si el plan no
+    /// existe (<4 CPUs o `*_CPUS=off`) no hace nada. Los errores de
+    /// afinidad/nice/RT se loguean como en [`place_host`] y nunca se
+    /// propagan: colocar un hilo es un refinamiento, no un requisito.
+    /// Quien llama debe garantizar que el `comm` ya está fijado; en
+    /// `Sink::open` se invoca tras el handshake del hilo, que sólo
+    /// envía `Ok` cuando ya corre con su nombre puesto.
+    pub fn place_named_thread(comm: &str) {
+        let Some(plan) = super::plan() else {
+            return;
+        };
+        let (at, nice_to, rt_prio) = thread_policy(false, comm);
+        let cpus = plan.cpus(at);
+        for (tid, thread_comm) in threads() {
+            if !comm_matches(&thread_comm, comm) {
+                continue;
+            }
+            place(tid, &thread_comm, &cpus, nice_to, &mut Vec::new());
+            if let Some(prio) = rt_prio {
+                if let Err(e) = set_rt(tid, prio) {
+                    eprintln!("start-player: cpus: {comm} ({tid}) keeps scheduling: {e}");
+                }
+            }
+        }
     }
 }
 
@@ -353,9 +389,14 @@ mod tests {
     fn host_threads_are_told_apart_by_name() {
         assert_eq!(host_thread(true, "start-player"), (Place::Emu, Some(-10)));
         assert_eq!(host_thread(false, "emu"), (Place::Emu, Some(-10)));
+        // Audio real ("start-audio") e históricos: Rest con nice -10,
+        // alineado con `slot_thread_nice` (antes `host_thread` dejaba
+        // `None` y un `start-audio` nacido tras `place_host` se quedaba
+        // sin política alguna).
+        assert_eq!(host_thread(false, "start-audio"), (Place::Rest, Some(-10)));
         assert_eq!(
             host_thread(false, "start-player-audio"),
-            (Place::Rest, None)
+            (Place::Rest, Some(-10))
         );
         assert_eq!(
             host_thread(false, "start-player-cpus"),
@@ -365,9 +406,66 @@ mod tests {
     }
 
     #[test]
+    fn main_thread_never_gets_sched_rr_but_emu_does() {
+        // PR-4: principal con afinidad Emu + nice -10, SIN SCHED_RR.
+        let (place, nice, rt) = thread_policy(true, "start-player");
+        assert_eq!(place, Place::Emu);
+        assert_eq!(nice, Some(-10));
+        assert_eq!(rt, None);
+        // Aunque el principal se llame "emu", manda `is_main`.
+        assert_eq!(thread_policy(true, "emu").2, None);
+        // El hilo emu dedicado conserva SCHED_RR prio 10.
+        let (place, nice, rt) = thread_policy(false, "emu");
+        assert_eq!(place, Place::Emu);
+        assert_eq!(nice, Some(-10));
+        assert_eq!(rt, Some(EMU_RT_PRIO));
+        assert_eq!(EMU_RT_PRIO, 10);
+        // El resto nunca recibe RT.
+        for comm in [
+            "start-audio",
+            "start-player-audio",
+            "worker",
+            "chd",
+            "start-player-cpus",
+        ] {
+            assert_eq!(thread_policy(false, comm).2, None, "{comm} sin RT");
+        }
+        // chd conserva su nice propio sin RT.
+        assert_eq!(thread_policy(false, "chd").1, Some(-5));
+    }
+
+    #[test]
     fn audio_thread_gets_the_cpu_first() {
+        assert_eq!(slot_thread_nice("start-audio"), Some(-10));
         assert_eq!(slot_thread_nice("start-player-audio"), Some(-10));
         assert_eq!(slot_thread_nice("slot-audio"), Some(-10));
         assert_eq!(slot_thread_nice("start-player-cpus"), None);
+    }
+
+    #[test]
+    fn start_audio_thread_policy_is_rest_nice_minus_10_and_no_rt() {
+        // Política pura del hilo real de `Sink::open`: clase Rest
+        // (CPUs 0-1 en el plan de 4 CPUs), nice -10 y NUNCA SCHED_RR.
+        assert_eq!(
+            thread_policy(false, "start-audio"),
+            (Place::Rest, Some(-10), None)
+        );
+        let plan = Plan::for_cpus(&[0, 1, 2, 3]).unwrap();
+        let (place, _, rt) = thread_policy(false, "start-audio");
+        assert_eq!(plan.cpus(place), vec![0, 1]);
+        assert_eq!(rt, None);
+    }
+
+    #[test]
+    fn comm_matching_is_exact_after_trimming_the_newline() {
+        // `/proc/.../comm` llega con `\n` final; el nombre Rust del
+        // hilo es "start-audio". Prefijos o sufijos coincidentes no
+        // deben contar como el hilo de audio.
+        assert!(comm_matches("start-audio\n", "start-audio"));
+        assert!(comm_matches("start-audio", "start-audio"));
+        assert!(!comm_matches("start-audio2", "start-audio"));
+        assert!(!comm_matches("start-aud", "start-audio"));
+        assert!(!comm_matches("emu", "start-audio"));
+        assert!(!comm_matches("", "start-audio"));
     }
 }

@@ -32,7 +32,7 @@ pub use error::{PlayerError, PlayerResult};
 pub use ffi::Api;
 pub use host::{default_dirs, LibretroCore};
 pub use input::{
-    default_mappings, retro_mask, ControlValues, Hotkeys, Mapping, Pad, PadButton,
+    default_mappings, retro_mask, BindTarget, ControlValues, Hotkeys, Mapping, Pad, PadButton,
     DEFAULT_MAPPINGS, MAPPING_SLOTS,
 };
 pub use persist::{

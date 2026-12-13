@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use start_gfx::Framebuffer;
 
@@ -96,25 +96,68 @@ pub fn save_slot(core: &mut impl RetroCore, store: &Store, slot: u8) -> PlayerRe
 /// Guarda la SRAM (`.sav`) primero y de forma independiente, y después
 /// `resume.state`. Los fallos se acumulan para que un problema en la miniatura
 /// no descarte un guardado correcto ni impida intentar el resto de archivos.
+/// Al terminar sincroniza cada directorio afectado una sola vez
+/// (`Store::sync_resume_dirs`); la ruta de salida M+Y usa la variante
+/// diferida para compartir ese sync final con la limpieza de marcadores.
 pub fn save_resume(core: &mut impl RetroCore, store: &Store) -> PlayerResult<()> {
+    save_resume_inner(core, store, false, None)
+}
+
+/// Como [`save_resume`] pero SIN sincronizar los directorios al terminar:
+/// cada archivo ya quedó atómico (`sync_data` + `rename`); quien llama
+/// ejecuta el sync_dir único final tras escribir todo y limpiar los
+/// marcadores de auto-resume (`Store::sync_resume_dirs`). `chord_at` es
+/// el instante del acorde M+Y para las marcas `exit+<ms>` por subpaso.
+pub(crate) fn save_resume_deferred_dir_sync(
+    core: &mut impl RetroCore,
+    store: &Store,
+    chord_at: Option<Instant>,
+) -> PlayerResult<()> {
+    save_resume_inner(core, store, true, chord_at)
+}
+
+fn save_resume_inner(
+    core: &mut impl RetroCore,
+    store: &Store,
+    defer_dir_sync: bool,
+    chord_at: Option<Instant>,
+) -> PlayerResult<()> {
+    let log_mark = |label: &str| {
+        if let Some(origin) = chord_at {
+            eprintln!(
+                "start-player: exit+{}ms {}",
+                origin.elapsed().as_millis(),
+                label
+            );
+        }
+    };
     let mut failures: Vec<String> = Vec::new();
+    let mut sram_saved = false;
 
     // SRAM primero: es el guardado canónico y no depende de `serialize()`.
     if let Some(sram) = core.save_ram() {
         let sram_path = store.sram_path();
-        match store.save_sram(&sram) {
-            Ok(()) => match std::fs::metadata(&sram_path) {
-                Ok(m) => eprintln!(
-                    "start-player: auto-resume sram saved ({} bytes) path={} disk_bytes={}",
-                    sram.len(),
-                    sram_path.display(),
-                    m.len()
-                ),
-                Err(e) => eprintln!(
-                    "start-player: auto-resume sram saved but metadata failed path={}: {e}",
-                    sram_path.display()
-                ),
-            },
+        let result = if defer_dir_sync {
+            store.save_sram_deferred_dir_sync(&sram)
+        } else {
+            store.save_sram(&sram)
+        };
+        match result {
+            Ok(()) => {
+                sram_saved = true;
+                match std::fs::metadata(&sram_path) {
+                    Ok(m) => eprintln!(
+                        "start-player: auto-resume sram saved ({} bytes) path={} disk_bytes={}",
+                        sram.len(),
+                        sram_path.display(),
+                        m.len()
+                    ),
+                    Err(e) => eprintln!(
+                        "start-player: auto-resume sram saved but metadata failed path={}: {e}",
+                        sram_path.display()
+                    ),
+                }
+            }
             Err(e) => {
                 eprintln!(
                     "start-player: auto-resume sram save failed path={}: {e}",
@@ -124,28 +167,47 @@ pub fn save_resume(core: &mut impl RetroCore, store: &Store) -> PlayerResult<()>
             }
         }
     }
+    if sram_saved {
+        log_mark("sram guardada (.sav)");
+    }
 
     let state = match core.serialize() {
         Ok(state) => state,
         Err(error) => {
             failures.push(format!("serialize: {error}"));
+            if !defer_dir_sync {
+                // La SRAM pudo renombrarse ya: su directorio se sincroniza
+                // aquí antes de salir por error (ruta diferida: el caller
+                // lo hace en su sync final único).
+                store.sync_resume_dirs(None);
+            }
             return Err(io::Error::other(failures.join("; ")).into());
         }
     };
+    log_mark("serialize completada");
+    let mut state_saved = false;
     let resume_path = store.state_path(0);
-    match store.save_state(0, &state) {
-        Ok(()) => match std::fs::metadata(&resume_path) {
-            Ok(m) => eprintln!(
-                "start-player: auto-resume saved ({} bytes) path={} disk_bytes={}",
-                state.len(),
-                resume_path.display(),
-                m.len()
-            ),
-            Err(e) => eprintln!(
-                "start-player: auto-resume saved but metadata failed path={}: {e}",
-                resume_path.display()
-            ),
-        },
+    let state_result = if defer_dir_sync {
+        store.save_state_deferred_dir_sync(0, &state)
+    } else {
+        store.save_state(0, &state)
+    };
+    match state_result {
+        Ok(()) => {
+            state_saved = true;
+            match std::fs::metadata(&resume_path) {
+                Ok(m) => eprintln!(
+                    "start-player: auto-resume saved ({} bytes) path={} disk_bytes={}",
+                    state.len(),
+                    resume_path.display(),
+                    m.len()
+                ),
+                Err(e) => eprintln!(
+                    "start-player: auto-resume saved but metadata failed path={}: {e}",
+                    resume_path.display()
+                ),
+            }
+        }
         Err(e) => {
             eprintln!(
                 "start-player: auto-resume state save failed path={}: {e}",
@@ -154,16 +216,32 @@ pub fn save_resume(core: &mut impl RetroCore, store: &Store) -> PlayerResult<()>
             failures.push(format!("resume.state: {e}"));
         }
     }
+    if state_saved {
+        log_mark("resume.state guardado");
+    }
 
     let (pixels, width, height) = {
         let (pixels, width, height) = core.video();
         (pixels.to_vec(), width, height)
     };
-    if let Err(error) = store.save_thumb(0, &pixels, width, height) {
-        eprintln!(
-            "start-player: auto-resume thumbnail failed (non-fatal) path={}: {error}",
-            store.thumb_path(0).display()
-        );
+    let thumb_result = if defer_dir_sync {
+        store.save_thumb_deferred_dir_sync(0, &pixels, width, height)
+    } else {
+        store.save_thumb(0, &pixels, width, height)
+    };
+    match thumb_result {
+        Ok(()) => log_mark("miniatura guardada"),
+        Err(error) => {
+            eprintln!(
+                "start-player: auto-resume thumbnail failed (non-fatal) path={}: {error}",
+                store.thumb_path(0).display()
+            );
+            log_mark("miniatura falló (no fatal)");
+        }
+    }
+
+    if !defer_dir_sync {
+        store.sync_resume_dirs(None);
     }
 
     if failures.is_empty() {
@@ -354,6 +432,34 @@ mod tests {
     struct MockCore {
         state: Vec<u8>,
         reset: bool,
+        frame: Vec<u32>,
+        frame_w: u32,
+        frame_h: u32,
+        serialize_calls: u32,
+        save_ram_calls: u32,
+    }
+
+    impl MockCore {
+        fn new(state: Vec<u8>) -> Self {
+            Self {
+                state,
+                reset: false,
+                frame: Vec::new(),
+                frame_w: 0,
+                frame_h: 0,
+                serialize_calls: 0,
+                save_ram_calls: 0,
+            }
+        }
+
+        fn with_frame(state: Vec<u8>, frame: Vec<u32>, width: u32, height: u32) -> Self {
+            Self {
+                frame_w: width,
+                frame_h: height,
+                frame,
+                ..Self::new(state)
+            }
+        }
     }
 
     impl RetroCore for MockCore {
@@ -367,7 +473,7 @@ mod tests {
         fn set_input(&mut self, _port: u8, _input: ButtonMask) {}
         fn set_option(&mut self, _key: &str, _value: &str) {}
         fn video(&self) -> (&[u32], u32, u32) {
-            (&[], 0, 0)
+            (&self.frame, self.frame_w, self.frame_h)
         }
         fn geometry(&self) -> Geometry {
             Geometry::default()
@@ -379,6 +485,7 @@ mod tests {
             Vec::new()
         }
         fn serialize(&mut self) -> Result<Vec<u8>, crate::core::CoreError> {
+            self.serialize_calls += 1;
             Ok(self.state.clone())
         }
         fn unserialize(&mut self, state: &[u8]) -> Result<(), crate::core::CoreError> {
@@ -386,6 +493,7 @@ mod tests {
             Ok(())
         }
         fn save_ram(&mut self) -> Option<Vec<u8>> {
+            self.save_ram_calls += 1;
             Some(vec![7, 8])
         }
         fn load_save_ram(&mut self, _data: &[u8]) -> Result<(), crate::core::CoreError> {
@@ -409,10 +517,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         let store = Store::new(&root, "GB", "Test");
-        let mut core = MockCore {
-            state: vec![1, 2, 3],
-            reset: false,
-        };
+        let mut core = MockCore::new(vec![1, 2, 3]);
         save_slot(&mut core, &store, 3).unwrap();
         core.state.clear();
         assert!(load_slot(&mut core, &store, 3));
@@ -434,5 +539,62 @@ mod tests {
         let frame = shared.frame();
         assert_eq!((frame.width(), frame.height()), (720, 480));
         assert!(frame.pixels().iter().any(|pixel| *pixel != 0));
+    }
+
+    #[test]
+    fn save_resume_tolerates_thumbnail_failure_without_losing_sram_or_state() {
+        // Un fallo al escribir la miniatura (destino ocupado por un
+        // directorio: el rename atómico falla) es no fatal: SRAM y estado
+        // se guardan una sola vez y no quedan temporales.
+        let root = std::env::temp_dir().join(format!(
+            "start-player-emu-thumb-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root, "GB", "ThumbFail");
+        std::fs::create_dir_all(store.thumb_path(0)).unwrap();
+        let mut core = MockCore::with_frame(vec![4, 5, 6], vec![0x00ff_00ff; 16], 4, 4);
+
+        save_resume(&mut core, &store).unwrap();
+
+        assert_eq!(core.save_ram_calls, 1);
+        assert_eq!(core.serialize_calls, 1);
+        assert_eq!(store.load_sram(), Some(vec![7, 8]));
+        assert_eq!(store.load_state(0), Some(vec![4, 5, 6]));
+        assert!(store.thumb_path(0).is_dir());
+        let state_dir = store.state_path(0).parent().unwrap().to_path_buf();
+        assert!(std::fs::read_dir(&state_dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_resume_deferred_dir_sync_writes_sram_state_and_thumbnail() {
+        // La ruta diferida (salida M+Y) escribe los tres archivos con la
+        // misma atomicidad por archivo; el sync_dir único lo ejecuta el
+        // caller después (`sync_resume_dirs`, incl. dir de marcadores).
+        let root =
+            std::env::temp_dir().join(format!("start-player-emu-deferred-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root, "GBA", "Deferred");
+        let marker_dir = root.join(".system").join("h700");
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        let mut core = MockCore::with_frame(vec![9, 9, 9], vec![0x0011_2233; 16], 4, 4);
+
+        save_resume_deferred_dir_sync(&mut core, &store, Some(Instant::now())).unwrap();
+        store.sync_resume_dirs(Some(&marker_dir));
+
+        assert_eq!(core.serialize_calls, 1);
+        assert_eq!(store.load_sram(), Some(vec![7, 8]));
+        assert_eq!(store.load_state(0), Some(vec![9, 9, 9]));
+        let thumb = store.load_thumb(0).unwrap();
+        assert_eq!(
+            &thumb[..8],
+            &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

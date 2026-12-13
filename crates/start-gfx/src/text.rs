@@ -309,6 +309,19 @@ impl Atlas {
                 )
             };
 
+            // Único punto de verdad del avance visible: el espacio (`' '`,
+            // sin bitmap) guarda la mitad del avance crudo de la fuente
+            // más 2 px exactos, con mínimo de 1 px antes del +2. El valor
+            // almacenado en `Glyph` es el efectivo, así que `measure`,
+            // todos los recorridos de pluma (draw/clipped/selected/badge)
+            // y el truncado consumen exactamente el mismo número sin
+            // definiciones duplicadas.
+            let advance = if ch == ' ' {
+                (advance / 2).max(1) + 2
+            } else {
+                advance
+            };
+
             if glyph_w == 0 || glyph_h == 0 {
                 glyphs[code - FIRST_CHAR] = Glyph {
                     advance,
@@ -1344,5 +1357,120 @@ mod tests {
         assert_eq!(text.measure(TextStyle::Title, "M"), 24);
         assert_eq!(text.measure(TextStyle::Display, "M"), 32);
         assert_eq!(text.line_height(TextStyle::Body), 16);
+    }
+
+    #[test]
+    fn space_advance_is_half_plus_two_of_a_full_glyph_advance() {
+        let text = TextRenderer::embedded().unwrap();
+        // (estilo, avance crudo uniforme de la fuente, avance efectivo
+        // del espacio = (crudo / 2).max(1) + 2). Los crudos son los
+        // tamaños px de `SIZES` (8/16/24/32/10/23/24/32/32/20), iguales
+        // para todo glifo no-espacio de Press Start 2P; el test los
+        // verifica contra `measure` antes de fijar el espacio.
+        let cases = [
+            (TextStyle::Small, 8, 6),
+            (TextStyle::Body, 16, 10),
+            (TextStyle::Title, 24, 14),
+            (TextStyle::Display, 32, 18),
+            (TextStyle::Counter, 10, 7),
+            (TextStyle::Badge, 23, 13),
+            (TextStyle::List, 24, 14),
+            (TextStyle::MenuList, 32, 18),
+            (TextStyle::Power, 32, 18),
+            (TextStyle::Metadata, 20, 12),
+        ];
+        for (style, expected_full, expected_space) in cases {
+            let full = text.measure(style, "A");
+            assert_eq!(full, expected_full, "{style:?}: avance crudo uniforme");
+            assert!(full > 1, "{style:?}: el glifo lleno debe medir más de 1 px");
+            // La fuente embebida es de avance uniforme entre glifos
+            // no-espacio representativos: el espacio crudo (ya no
+            // almacenado) medía lo mismo que `full`.
+            for ch in ["B", "M", "a", "b", "i", "."] {
+                assert_eq!(text.measure(style, ch), full, "{style:?}: {ch}");
+            }
+            let space = text.measure(style, " ");
+            assert_eq!(
+                space,
+                (full / 2).max(1) + 2,
+                "{style:?}: avance del espacio (mitad + 2)"
+            );
+            assert_eq!(
+                space, expected_space,
+                "{style:?}: avance exacto del espacio"
+            );
+            assert_eq!(
+                text.measure(style, "a b"),
+                text.measure(style, "a") + space + text.measure(style, "b"),
+                "{style:?}: medida de «a b»"
+            );
+        }
+        // Valor numérico exacto de la fuente embebida en Body (16 px):
+        // glifo lleno 16, espacio efectivo 10, «a b» = 16 + 10 + 16.
+        assert_eq!(text.measure(TextStyle::Body, " "), 10);
+        assert_eq!(text.measure(TextStyle::Body, "a b"), 42);
+    }
+
+    #[test]
+    fn drawing_pen_advances_by_measure_including_the_reduced_space() {
+        let text = TextRenderer::embedded().unwrap();
+        let mut fb = Framebuffer::new(220, 48);
+        fb.clear(Color::BLACK);
+        let (x, y) = (10, 8);
+        let expected = x + text.measure(TextStyle::Body, "a b");
+        assert_eq!(
+            text.draw(&mut fb, TextStyle::Body, x, y, "a b", Color::WHITE),
+            expected
+        );
+        assert_eq!(
+            text.draw_plain(&mut fb, TextStyle::Body, x, y, "a b", Color::WHITE),
+            expected
+        );
+        assert_eq!(
+            text.draw_clipped(&mut fb, TextStyle::Body, x, y, x, 200, "a b", Color::WHITE),
+            expected
+        );
+        assert_eq!(
+            text.draw_selected(&mut fb, TextStyle::Body, x, y, "a b", Color::WHITE),
+            expected
+        );
+        assert_eq!(
+            text.draw_clipped_selected(&mut fb, TextStyle::Body, x, y, x, 200, "a b", Color::WHITE),
+            expected
+        );
+        // La ruta Badge copia el avance del atlas; con claves «A B» el
+        // espacio cae en el fallback y debe avanzar lo mismo que mide.
+        let badge_expected = x + text.measure(TextStyle::Badge, "A B");
+        assert_eq!(
+            text.draw_badge_plain(&mut fb, x, y, "A B", Color::WHITE, 0),
+            badge_expected
+        );
+    }
+
+    #[test]
+    fn start_font_space_advance_is_also_half_plus_two() {
+        let text = TextRenderer::start_font().unwrap();
+        // (estilo, avance lleno, avance efectivo del espacio). Start.ttf
+        // no mide igual que Press Start 2P: su avance redondeado en
+        // `Atlas::build` es 17 en Body (16 px) y 25 en List (24 px), así
+        // que el espacio es (17 / 2) + 2 = 10 y (25 / 2) + 2 = 14.
+        for (style, expected_full, expected_space) in
+            [(TextStyle::Body, 17, 10), (TextStyle::List, 25, 14)]
+        {
+            let full = text.measure(style, "A");
+            assert_eq!(full, expected_full, "{style:?}: avance lleno de Start.ttf");
+            assert!(full > 1, "{style:?}: el glifo lleno debe medir más de 1 px");
+            assert_eq!(text.measure(style, "B"), full, "{style:?}: avance uniforme");
+            assert_eq!(
+                text.measure(style, " "),
+                (full / 2).max(1) + 2,
+                "{style:?}: avance del espacio (mitad + 2)"
+            );
+            assert_eq!(
+                text.measure(style, " "),
+                expected_space,
+                "{style:?}: avance exacto del espacio en Start.ttf"
+            );
+        }
     }
 }

@@ -865,7 +865,17 @@ mod tests {
         assert!(auto_power_off_expired(alarm, alarm + 600));
         assert_eq!(program_auto_power_off(0), None);
         let programmed = program_auto_power_off(2).expect("deadline calculado");
-        assert!(programmed >= now_epoch() + 119 && programmed <= now_epoch() + 120);
+        // Una sola captura de referencia, desde la misma fuente de reloj
+        // que usa `program_auto_power_off` en cada cfg: dos llamadas
+        // abrían una condición de carrera de 1 s entre ambas cotas, y
+        // con `device` el RTC y `SystemTime` pueden ir desfasados 1 s
+        // (fase distinta dentro del mismo segundo) en el host de
+        // desarrollo, lo que también hacía fallar la cota superior.
+        #[cfg(feature = "device")]
+        let now = rtc_since_epoch().unwrap_or_else(now_epoch);
+        #[cfg(not(feature = "device"))]
+        let now = now_epoch();
+        assert!(programmed >= now + 119 && programmed <= now + 120);
     }
 
     #[test]

@@ -73,17 +73,23 @@ pub const SAVE_CHANGES_ITEMS: [&str; 3] = ["Save for console", "Save for game", 
 /// Frontend curado por defecto (esenciales del jugador). `debug_hud` sigue
 /// serializado en `FrontendValues` (`#[serde(default)]`) aunque su fila esté
 /// oculta; `FRONTEND_LABELS` se mantiene para `set`/`raw`/`label`.
-pub const FRONTEND_ITEMS: [&str; 6] = [
+/// `Screen Sharpness`, `Audio Resampling Quality` y `Core Sync` son
+/// visibles desde PR-2/PR-3 (antes Sharpness estaba oculta pese a
+/// aplicarse en la sesión).
+pub const FRONTEND_ITEMS: [&str; 9] = [
     "Screen Scaling",
+    "Screen Sharpness",
     "Screen Effect",
     "Overlay",
     "Max FF Speed",
     "CPU Speed",
     "Rewind",
+    "Audio Resampling Quality",
+    "Core Sync",
 ];
 
 /// Etiquetas visibles, una por opción y valor, ya resueltas para el render.
-pub type FrontendLabels = [&'static [&'static str]; 8];
+pub type FrontendLabels = [&'static [&'static str]; 10];
 
 pub const FRONTEND_LABELS: FrontendLabels = [
     // Screen Scaling: Original = 1:1, Aspect = mantener proporción, Cropped =
@@ -99,6 +105,11 @@ pub const FRONTEND_LABELS: FrontendLabels = [
     // Overlay (índice 7): solo None estático; los nombres de fichero
     // reales los resuelve la sesión desde `<rom_dir>/Overlays/`.
     &["None"],
+    // Audio Resampling Quality (índice 8): 0=Low lineal, 1=Medium
+    // 16 taps, 2=High 32 taps (defecto, paridad NextUI), 3=Max 48 taps.
+    &["Low", "Medium", "High", "Max"],
+    // Core Sync (índice 9): 0=Auto (defecto), 1=Screen, 2=Native.
+    &["Auto", "Screen", "Native"],
 ];
 
 /// Fotografía de un nivel de la pila de navegación de `Options`: al
@@ -263,6 +274,22 @@ impl InGameOptionsState {
         self.selected = next;
     }
 
+    /// Re-acota `selected` al rango vigente `0..len` (0 si no hay filas).
+    /// Se llama al reconstruir las filas de Emulator tras una
+    /// re-declaración del core que las reduzca, ANTES de pintar o de
+    /// usar la selección (no solo al moverse).
+    pub fn clamp_selection(&mut self, len: usize) {
+        let clamped = if len == 0 {
+            0
+        } else {
+            self.selected.min(len - 1)
+        };
+        if clamped != self.selected {
+            self.selected = clamped;
+            self.marquee_started = None;
+        }
+    }
+
     pub fn step_value(&mut self, delta: i32, len: usize, current: usize) -> usize {
         if len == 0 {
             return 0;
@@ -293,11 +320,25 @@ pub struct FrontendValues {
     /// `sanitize_overlay`).
     #[serde(default = "default_overlay")]
     pub overlay: u8,
+    /// Calidad del resampler de audio (`0`=Low lineal, `1`=Medium 16 taps,
+    /// `2`=High 32 taps, `3`=Max 48 taps). Defecto `2` (High, paridad
+    /// NextUI) para TOML antiguos sin el campo y en memoria.
+    #[serde(default = "default_audio_resampling")]
+    pub audio_resampling: u8,
+    /// Sincronización con el panel (`0`=Auto por defecto, `1`=Screen,
+    /// `2`=Native). El `0` es el default natural de `u8`.
+    #[serde(default)]
+    pub core_sync: u8,
 }
 
 /// Defecto de `overlay` para TOML antiguos sin el campo: `None`.
 fn default_overlay() -> u8 {
     0
+}
+
+/// Defecto de `audio_resampling` para TOML antiguos sin el campo: High.
+pub fn default_audio_resampling() -> u8 {
+    2
 }
 
 impl Default for FrontendValues {
@@ -308,9 +349,14 @@ impl Default for FrontendValues {
             screen_effect: 0,    // None
             max_ff_speed: 3,     // 4x
             debug_hud: 0,        // Off
-            cpu_speed: 1,        // Performance en juego
-            rewind: 0,           // Off
-            overlay: 0,          // None
+            // Auto global y uniforme: `OptionsConfig::defaults_for`
+            // siembra este mismo Auto (0) en los siete sistemas, sin
+            // excepción por sistema (ver `options/config.rs`).
+            cpu_speed: 0,
+            rewind: 0,                                    // Off
+            overlay: 0,                                   // None
+            audio_resampling: default_audio_resampling(), // High
+            core_sync: 0,                                 // Auto
         }
     }
 }
@@ -333,12 +379,19 @@ pub fn is_handheld_system(tag: &str) -> bool {
     is_portable_tag(tag)
 }
 
+/// Nombre de la fila que solo existe en sistemas portátiles.
+pub const SCREEN_EFFECT_ITEM: &str = "Screen Effect";
+
 /// Índices de `FRONTEND_ITEMS` visibles para `tag`: `Screen Effect`
-/// (ítem 1) solo existe en portátiles; en sobremesa la fila se oculta
+/// solo existe en portátiles; en sobremesa la fila se oculta
 /// y el efecto queda forzado a `None` vía `effective_effect`.
 pub fn frontend_visible_items(tag: &str) -> Vec<usize> {
+    // Posición buscada por nombre: no depende del orden de la tabla.
+    let effect_item = FRONTEND_ITEMS
+        .iter()
+        .position(|&name| name == SCREEN_EFFECT_ITEM);
     (0..FRONTEND_ITEMS.len())
-        .filter(|&item| item != 1 || is_handheld_system(tag))
+        .filter(|&item| Some(item) != effect_item || is_handheld_system(tag))
         .collect()
 }
 
@@ -383,6 +436,8 @@ impl FrontendValues {
             self.cpu_speed as usize,
             self.rewind as usize,
             self.overlay as usize,
+            self.audio_resampling as usize,
+            self.core_sync as usize,
         ];
         FRONTEND_LABELS
             .get(index)
@@ -412,6 +467,8 @@ impl FrontendValues {
             self.cpu_speed,
             self.rewind,
             self.overlay,
+            self.audio_resampling,
+            self.core_sync,
         ];
         raw.get(index).copied().unwrap_or(0) as usize
     }
@@ -424,7 +481,10 @@ impl FrontendValues {
             self.overlay = value.min(254) as u8;
             return;
         }
-        let clamped = value.min(FRONTEND_LABELS[index].len() - 1) as u8;
+        let Some(labels) = FRONTEND_LABELS.get(index) else {
+            return;
+        };
+        let clamped = value.min(labels.len() - 1) as u8;
         match index {
             0 => self.screen_scaling = clamped,
             1 => self.screen_sharpness = clamped,
@@ -434,11 +494,13 @@ impl FrontendValues {
             5 => self.cpu_speed = clamped,
             6 => self.rewind = clamped,
             7 => self.overlay = clamped,
+            8 => self.audio_resampling = clamped,
+            9 => self.core_sync = clamped,
             _ => {}
         }
     }
 
-    pub fn indices(&self) -> [usize; 8] {
+    pub fn indices(&self) -> [usize; 10] {
         [
             self.screen_scaling as usize,
             self.screen_sharpness as usize,
@@ -448,6 +510,8 @@ impl FrontendValues {
             self.cpu_speed as usize,
             self.rewind as usize,
             self.overlay as usize,
+            self.audio_resampling as usize,
+            self.core_sync as usize,
         ]
     }
 }
@@ -456,11 +520,14 @@ impl FrontendValues {
 pub fn frontend_field_index(item: usize) -> usize {
     match item {
         0 => 0, // Screen Scaling
-        1 => 2, // Screen Effect
-        2 => 7, // Overlay
-        3 => 3, // Max FF Speed
-        4 => 5, // CPU Speed
-        5 => 6, // Rewind
+        1 => 1, // Screen Sharpness
+        2 => 2, // Screen Effect
+        3 => 7, // Overlay
+        4 => 3, // Max FF Speed
+        5 => 5, // CPU Speed
+        6 => 6, // Rewind
+        7 => 8, // Audio Resampling Quality
+        8 => 9, // Core Sync
         _ => 0,
     }
 }
@@ -477,7 +544,9 @@ mod tests {
         assert_eq!(values.label(2), "None");
         assert_eq!(values.label(3), "4x");
         assert_eq!(values.label(4), "Off");
-        assert_eq!(values.label(5), "Performance");
+        // Default global y uniforme por sistema: Auto (0) en todos.
+        assert_eq!(values.cpu_speed, 0);
+        assert_eq!(values.label(5), "Auto");
         assert_eq!(values.label(6), "Off");
         // Nuevas etiquetas: `Original` (1:1) y `Power Save`.
         let original = FrontendValues {
@@ -496,6 +565,12 @@ mod tests {
             ..FrontendValues::default()
         };
         assert_eq!(off_ff.label(3), "Off");
+        // PR-2/PR-3: Audio Resampling Quality nace en High (2) y
+        // Core Sync en Auto (0), también en `Default` en memoria.
+        assert_eq!(values.audio_resampling, 2);
+        assert_eq!(values.label(8), "High");
+        assert_eq!(values.core_sync, 0);
+        assert_eq!(values.label(9), "Auto");
     }
 
     #[test]
@@ -533,7 +608,10 @@ mod tests {
         let next = state.step_value(1, FRONTEND_LABELS[0].len(), values.raw(0));
         values.set(0, next);
         assert_eq!(values.label(0), "Cropped");
-        // Izquierda en CPU Speed: Performance -> Auto.
+        // Izquierda en CPU Speed: Performance -> Auto (con el default
+        // global ya en Auto, se parte de un Performance explícito).
+        values.set(5, 1);
+        assert_eq!(values.label(5), "Performance");
         let next = state.step_value(-1, FRONTEND_LABELS[5].len(), values.raw(5));
         values.set(5, next);
         assert_eq!(values.label(5), "Auto");
@@ -545,40 +623,95 @@ mod tests {
     }
     #[test]
     fn frontend_is_curated_and_debug_hud_hidden_but_serialized() {
-        // Frontend curado: solo esenciales; `debug_hud` oculto pero serializado.
+        // Frontend curado: solo esenciales; `debug_hud` oculto pero
+        // serializado. `Screen Sharpness` (antes oculta) ya es visible.
         assert_eq!(
             FRONTEND_ITEMS,
             [
                 "Screen Scaling",
+                "Screen Sharpness",
                 "Screen Effect",
                 "Overlay",
                 "Max FF Speed",
                 "CPU Speed",
                 "Rewind",
+                "Audio Resampling Quality",
+                "Core Sync",
             ]
         );
         assert!(!FRONTEND_ITEMS.contains(&"Debug HUD"));
-        assert!(!FRONTEND_ITEMS.contains(&"Screen Sharpness"));
+        assert!(FRONTEND_ITEMS.contains(&"Screen Sharpness"));
         assert!(FRONTEND_ITEMS.contains(&"Screen Effect"));
-        // mapa a índices reales de `FrontendValues`.
+        // mapa a índices reales de `FrontendValues` (remapeado PR-2/PR-3).
         assert_eq!(frontend_field_index(0), 0);
-        assert_eq!(frontend_field_index(1), 2);
-        assert_eq!(frontend_field_index(2), 7);
-        assert_eq!(frontend_field_index(3), 3);
-        assert_eq!(frontend_field_index(4), 5);
-        assert_eq!(frontend_field_index(5), 6);
+        assert_eq!(frontend_field_index(1), 1);
+        assert_eq!(frontend_field_index(2), 2);
+        assert_eq!(frontend_field_index(3), 7);
+        assert_eq!(frontend_field_index(4), 3);
+        assert_eq!(frontend_field_index(5), 5);
+        assert_eq!(frontend_field_index(6), 6);
+        assert_eq!(frontend_field_index(7), 8);
+        assert_eq!(frontend_field_index(8), 9);
         // `debug_hud` sigue en TOML; TOML viejo sin él carga.
-        let old = "screen_scaling=1
-screen_sharpness=0
-screen_effect=0
-max_ff_speed=3
-debug_hud=1
-cpu_speed=1
-";
+        let old = "screen_scaling=1\nscreen_sharpness=0\nscreen_effect=0\nmax_ff_speed=3\ndebug_hud=1\ncpu_speed=1\n";
         let values: FrontendValues = toml::from_str(old).unwrap();
         assert_eq!(values.debug_hud, 1);
         assert!(toml::to_string(&values).unwrap().contains("debug_hud"));
         assert_eq!(values.rewind, 0);
+        // TOML viejo sin los campos nuevos: High (2) y Auto (0).
+        assert_eq!(default_audio_resampling(), 2);
+        assert_eq!(values.audio_resampling, 2);
+        assert_eq!(values.label(8), "High");
+        assert_eq!(values.core_sync, 0);
+        assert_eq!(values.label(9), "Auto");
+        let round = toml::to_string(&values).unwrap();
+        assert!(round.contains("audio_resampling"));
+        assert!(round.contains("core_sync"));
+    }
+
+    #[test]
+    fn audio_resampling_and_core_sync_step_with_wrap() {
+        let mut state = InGameOptionsState::default();
+        let mut values = FrontendValues::default();
+        // Audio (8): Low/Medium/High/Max en orden de índice, con wrap.
+        assert_eq!(FRONTEND_LABELS[8], ["Low", "Medium", "High", "Max"]);
+        values.set(8, 0);
+        for expected in ["Medium", "High", "Max", "Low"] {
+            let next = state.step_value(1, FRONTEND_LABELS[8].len(), values.raw(8));
+            values.set(8, next);
+            assert_eq!(values.label(8), expected);
+        }
+        let next = state.step_value(-1, FRONTEND_LABELS[8].len(), values.raw(8));
+        values.set(8, next);
+        assert_eq!(values.label(8), "Max");
+        // Core Sync (9): Auto/Screen/Native en orden, con wrap.
+        assert_eq!(FRONTEND_LABELS[9], ["Auto", "Screen", "Native"]);
+        assert_eq!(values.raw(9), 0);
+        for expected in ["Screen", "Native", "Auto"] {
+            let next = state.step_value(1, FRONTEND_LABELS[9].len(), values.raw(9));
+            values.set(9, next);
+            assert_eq!(values.label(9), expected);
+        }
+        assert_eq!(values.indices()[8], values.audio_resampling as usize);
+        assert_eq!(values.indices()[9], values.core_sync as usize);
+        // Fuera de rango no rompe ni pisa otros campos.
+        values.set(99, 1);
+        assert_eq!(values.audio_resampling, 3);
+    }
+
+    #[test]
+    fn clamp_selection_reacota_tras_reduccion_de_filas() {
+        let mut state = InGameOptionsState {
+            selected: 7,
+            ..InGameOptionsState::default()
+        };
+        state.clamp_selection(3);
+        assert_eq!(state.selected, 2);
+        state.clamp_selection(10);
+        assert_eq!(state.selected, 2, "dentro de rango no se toca");
+        state.selected = 5;
+        state.clamp_selection(0);
+        assert_eq!(state.selected, 0);
     }
 
     #[test]
@@ -736,15 +869,30 @@ cpu_speed=1
 
     #[test]
     fn screen_effect_row_only_visible_on_handheld_systems() {
-        // Ítem 1 = Screen Effect en FRONTEND_ITEMS.
-        assert_eq!(FRONTEND_ITEMS[1], "Screen Effect");
+        // Screen Effect se busca por nombre (ítem 2 tras PR-2), no por
+        // posición fija. Screen Sharpness sí es visible en todo sistema.
+        let effect_item = FRONTEND_ITEMS
+            .iter()
+            .position(|&name| name == SCREEN_EFFECT_ITEM)
+            .unwrap();
+        assert_eq!(FRONTEND_ITEMS[effect_item], "Screen Effect");
+        assert_eq!(frontend_field_index(effect_item), 2);
+        let sharpness_item = FRONTEND_ITEMS
+            .iter()
+            .position(|&name| name == "Screen Sharpness")
+            .unwrap();
+        assert_eq!(frontend_field_index(sharpness_item), 1);
         for tag in [
             "GB", "GBC", "GBA", "GG", "NGP", "NGPC", "WS", "WSC", "LYNX", "PCE",
         ] {
             assert!(is_handheld_system(tag), "{tag} must be handheld");
             assert!(
-                frontend_visible_items(tag).contains(&1),
+                frontend_visible_items(tag).contains(&effect_item),
                 "{tag} must show the Screen Effect row"
+            );
+            assert!(
+                frontend_visible_items(tag).contains(&sharpness_item),
+                "{tag} must show the Screen Sharpness row"
             );
             assert_eq!(frontend_visible_items(tag).len(), FRONTEND_ITEMS.len());
         }
@@ -752,8 +900,12 @@ cpu_speed=1
             assert!(!is_handheld_system(tag), "{tag} must not be handheld");
             let visible = frontend_visible_items(tag);
             assert!(
-                !visible.contains(&1),
+                !visible.contains(&effect_item),
                 "{tag} must hide the Screen Effect row"
+            );
+            assert!(
+                visible.contains(&sharpness_item),
+                "{tag} must show the Screen Sharpness row"
             );
             assert_eq!(visible.len(), FRONTEND_ITEMS.len() - 1);
         }

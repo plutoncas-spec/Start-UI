@@ -11,6 +11,10 @@ pub struct CoreOption {
     pub key: String,
     pub label: String,
     pub desc: String,
+    /// Texto descriptivo largo (`info`/`info_categorized` de la ABI, si el
+    /// core lo declara): se muestra al pie del menú Emulator. `None` si el
+    /// core no lo declara (p. ej. `SET_VARIABLES` legacy).
+    pub info: Option<String>,
     pub category_key: String,
     pub category_desc: String,
     /// Pares `(valor crudo, etiqueta visible)`, en el orden declarado.
@@ -24,6 +28,9 @@ pub struct CoreOption {
 pub struct CoreCategory {
     pub key: String,
     pub desc: String,
+    /// Texto descriptivo de la categoría (`category.info` de la ABI V2),
+    /// si el core lo declara.
+    pub info: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +47,9 @@ pub struct OptionRow {
     pub key: String,
     pub label: String,
     pub value: String,
+    /// Texto al pie para la fila seleccionada: la `info` de la opción
+    /// (`Value`) o de su categoría (`Category`); `None` si no hay.
+    pub desc: Option<String>,
 }
 
 impl CoreOption {
@@ -61,6 +71,8 @@ impl CoreOption {
             key: key.to_owned(),
             label: label.trim().to_owned(),
             desc: String::new(),
+            // Legacy `SET_VARIABLES`: la ABI no trae `info`.
+            info: None,
             category_key: String::new(),
             category_desc: String::new(),
             values,
@@ -88,6 +100,7 @@ impl CoreOption {
             key,
             label,
             desc,
+            info: None,
             category_key,
             category_desc,
             values,
@@ -95,6 +108,13 @@ impl CoreOption {
             current_value,
             hidden: false,
         }
+    }
+
+    /// Fija el texto descriptivo (`info` de la ABI) tras construir; el
+    /// constructor clásico no cambia para no romper a los llamantes.
+    pub fn with_info(mut self, info: Option<String>) -> Self {
+        self.info = info;
+        self
     }
 
     pub fn is_valid(&self, value: &str) -> bool {
@@ -123,6 +143,7 @@ impl CoreOption {
                 &self.label
             }),
             value: self.label_for(&self.current_value).to_owned(),
+            desc: self.info.clone(),
         }
     }
 }
@@ -203,326 +224,45 @@ pub fn next_value(option: &CoreOption, delta: i32) -> Option<&str> {
 /// Estado puro de las variables del core. El host de libretro sólo traduce
 /// estas tablas a punteros C estables; toda la lógica (defaults, overrides,
 /// visibilidad y señal de actualización) vive aquí y se prueba sin ABI.
-/// Claves `gambatte_*` visibles en `Settings -> Emulator`, con la
-/// etiqueta limpia que ve el usuario. Cualquier otra clave `gambatte_*`
-/// queda oculta (ruido técnico o ya fijada abajo).
-const GAMBATTE_VISIBLE: [(&str, &str); 4] = [
-    ("gambatte_gb_colorization", "GB Colorization"),
-    ("gambatte_gb_internal_palette", "Internal Palette"),
-    ("gambatte_gbc_color_correction", "Color Correction"),
-    ("gambatte_mix_frames", "Interframe Blending"),
+/// Semillas de seguridad por clave: se siembran por encima del default
+/// declarado del core y por debajo del override guardado en el TOML del
+/// usuario (precedencia: declarado < semilla < guardado). NO bloquean:
+/// el usuario puede editarlas en el menú y su valor guardado manda en
+/// arranques siguientes. Son los antiguos valores forzados de curaduría,
+/// degradados a semillas (instalación limpia = comportamiento seguro).
+/// Cada lista se prueba contra los valores que el core declara de verdad
+/// y se toma el primer candidato válido.
+const SECURITY_SEEDS: [(&str, &[&str]); 24] = [
+    // gambatte
+    ("gambatte_gb_hwmode", &["Auto"]),
+    ("gambatte_gb_bootloader", &["enabled"]),
+    ("gambatte_gbc_color_correction_mode", &["accurate"]),
+    ("gambatte_dark_filter_level", &["0"]),
+    ("gambatte_gbc_frontlight_position", &["central"]),
+    ("gambatte_log", &["disabled"]),
+    ("gambatte_up_down_allowed", &["enabled"]),
+    ("gambatte_show_gb_link_settings", &["disabled"]),
+    ("gambatte_audio_resampler", &["Cosine", "cosine"]),
+    // mgba
+    ("mgba_sgb_borders", &["OFF"]),
+    ("mgba_force_gbp", &["OFF"]),
+    ("mgba_gb_model", &["Autodetect"]),
+    ("mgba_interframe_blending", &["mix", "Mix"]),
+    // snes9x (primero la forma minúscula que declara el core actual)
+    ("snes9x_region", &["auto", "Auto"]),
+    ("snes9x_hires_blend", &["disabled", "Disabled"]),
+    ("snes9x_mode7_hires", &["disabled", "Disabled"]),
+    ("snes9x_mode7_hires_bilinear", &["disabled", "Disabled"]),
+    ("snes9x_reduce_sprite_flicker", &["disabled", "Disabled"]),
+    // picodrive
+    ("picodrive_region", &["Auto"]),
+    ("picodrive_renderer", &["Accurate"]),
+    ("picodrive_drc", &["enabled"]),
+    ("picodrive_ramcart", &["enabled"]),
+    ("picodrive_smsfm", &["enabled"]),
+    // pcsx_rearmed
+    ("pcsx_rearmed_drc", &["enabled", "on", "ON"]),
 ];
-
-/// Valores seguros forzados para gambatte: ganan siempre al TOML
-/// guardado y no se pueden cambiar desde el menú (también ocultas).
-const GAMBATTE_FORCED: [(&str, &str); 8] = [
-    ("gambatte_gb_hwmode", "Auto"),
-    ("gambatte_gb_bootloader", "enabled"),
-    ("gambatte_gbc_color_correction_mode", "accurate"),
-    ("gambatte_dark_filter_level", "0"),
-    ("gambatte_gbc_frontlight_position", "central"),
-    ("gambatte_log", "disabled"),
-    ("gambatte_up_down_allowed", "enabled"),
-    ("gambatte_show_gb_link_settings", "disabled"),
-];
-
-fn gambatte_visible_label(key: &str) -> Option<&'static str> {
-    GAMBATTE_VISIBLE
-        .iter()
-        .find(|(candidate, _)| *candidate == key)
-        .map(|(_, label)| *label)
-}
-
-/// Claves `mgba_*` visibles en `Settings -> Emulator`, con la etiqueta
-/// limpia que ve el usuario: las 3 primeras sin categoría (raíz) y el
-/// resto en sus categorías V2 `Audio`/`Performance` del core. Cualquier
-/// otra clave `mgba_*` queda oculta.
-const MGBA_VISIBLE: [(&str, &str); 10] = [
-    ("mgba_color_correction", "Color Correction"),
-    ("mgba_interframe_blending", "Interframe Blending"),
-    ("mgba_solar_sensor_level", "Solar Sensor"),
-    ("mgba_skip_bios", "Skip BIOS"),
-    ("mgba_audio_low_pass_filter", "Audio Low-Pass Filter"),
-    ("mgba_audio_low_pass_range", "Low-Pass Filter Range"),
-    ("mgba_frameskip", "Frameskip"),
-    ("mgba_frameskip_threshold", "Frameskip Threshold"),
-    ("mgba_frameskip_interval", "Frameskip Interval"),
-    ("mgba_idle_optimization", "Idle Loop Removal"),
-];
-
-/// Valores seguros forzados para mgba: ganan siempre al TOML guardado
-/// y no se pueden cambiar desde el menú (también ocultas).
-const MGBA_FORCED: [(&str, &str); 3] = [
-    ("mgba_sgb_borders", "OFF"),
-    ("mgba_force_gbp", "OFF"),
-    ("mgba_gb_model", "Autodetect"),
-];
-
-/// Valores sembrados por defecto para mgba cuando el usuario no ha
-/// guardado override: Mix en interframe blending suaviza las
-/// transparencias de GBA sin estela. Se prueba cada candidato contra
-/// la lista real del core (`mix`/`Mix` según declare el .so).
-const MGBA_SEEDED_DEFAULTS: [(&str, &[&str]); 1] = [("mgba_interframe_blending", &["mix", "Mix"])];
-
-/// Claves `snes9x_*` visibles en `Settings -> Emulator`, con la etiqueta
-/// limpia que ve el usuario. Las tres se promueven a la raíz (sin
-/// categoría). Cualquier otra clave `snes9x_*` queda oculta.
-const SNES9X_VISIBLE: [(&str, &str); 2] = [
-    ("snes9x_overscan", "Overscan Trim"),
-    ("snes9x_reduce_sprite_flicker", "Reduce Sprite Flicker"),
-];
-
-/// Valores seguros forzados para snes9x: estado de la región siempre
-/// autodetectado por el core (forzar NTSC/PAL a mano desincroniza la
-/// velocidad). Se prueba cada candidato contra la lista del core.
-const SNES9X_FORCED: [(&str, &[&str]); 1] = [("snes9x_region", &["Auto", "auto"])];
-
-/// Claves `picodrive_*` visibles en `Settings -> Emulator`, con la
-/// etiqueta limpia que ve el usuario. Las cuatro se promueven a la
-/// raíz (sin categoría). Cualquier otra clave `picodrive_*` queda
-/// oculta (salvo las forzadas de abajo, también ocultas).
-const PICODRIVE_VISIBLE: [(&str, &str); 5] = [
-    // En este build la clave real del filtro LCD es `picodrive_ggghost`
-    // (verificado en el .so); se acepta también el alias `lcdfilter`
-    // por robustez entre builds.
-    ("picodrive_ggghost", "LCD Ghosting Filter"),
-    ("picodrive_lcdfilter", "LCD Ghosting Filter"),
-    ("picodrive_lowpass_range", "Low-Pass Filter %"),
-    ("picodrive_sprlim", "No Sprite Limit"),
-    ("picodrive_overclk68k", "68K Overclock"),
-];
-
-/// Valores seguros forzados para picodrive: ganan siempre al TOML
-/// guardado y no se pueden cambiar desde el menú (también ocultas).
-/// Región autodetectada, renderer accurate, dynarec de 68k encendido,
-/// RAM cart del Sega CD y sonido FM de Master System activos.
-const PICODRIVE_FORCED: [(&str, &str); 5] = [
-    ("picodrive_region", "Auto"),
-    ("picodrive_renderer", "Accurate"),
-    ("picodrive_drc", "enabled"),
-    ("picodrive_ramcart", "enabled"),
-    ("picodrive_smsfm", "enabled"),
-];
-
-fn picodrive_visible_label(key: &str) -> Option<&'static str> {
-    PICODRIVE_VISIBLE
-        .iter()
-        .find(|(candidate, _)| *candidate == key)
-        .map(|(_, label)| *label)
-}
-
-fn snes9x_visible_label(key: &str) -> Option<&'static str> {
-    SNES9X_VISIBLE
-        .iter()
-        .find(|(candidate, _)| *candidate == key)
-        .map(|(_, label)| *label)
-}
-
-/// Opciones de audio problemáticas/redundantes de otros cores: se
-/// ocultan siempre (sin forzar valor; manda el default seguro del
-/// core) para que ni el menú ni un TOML antiguo puedan activar
-/// resamplers pesados, reverb, SPU asíncrona o canales mudos.
-/// Las de mgba no están aquí a propósito (curaduría propia, visibles).
-const AUDIO_HIDDEN_KEYS: [&str; 17] = [
-    "snes9x_audio_interpolation",
-    "snes9x_msu1_enhanced_audio",
-    "fceumm_sndlowpass",
-    "fceumm_sndstereodelay",
-    "fceumm_removetrianglenoise",
-    "fceumm_reducedmcpopping",
-    "fceumm_swapduty",
-    "fceumm_advance_sound_options",
-    "fceumm_show_adv_sound_options",
-    "picodrive_audio_filter",
-    "picodrive_fm_filter",
-    "picodrive_sound_rate",
-    "pcsx_rearmed_spu_interpolation",
-    "pcsx_rearmed_spu_reverb",
-    "pcsx_rearmed_spu_thread",
-    "pcsx_rearmed_nocdaudio",
-    "pcsx_rearmed_noxadecoding",
-];
-
-/// Prefijos de claves de audio a ocultar siempre (canales/volúmenes
-/// por canal de SNES y canales APU de NES).
-const AUDIO_HIDDEN_PREFIXES: [&str; 2] = ["snes9x_sndchan_", "fceumm_apu_"];
-
-/// Únicas opciones de audio de fceumm visibles en `Settings ->
-/// Emulator` (categoría Audio del core), con su etiqueta limpia. El
-/// resto del bloque de audio de NES queda oculto sin forzar valores.
-const FCEUMM_AUDIO_VISIBLE: [(&str, &str); 3] = [
-    ("fceumm_sndrate_hint", "Sound Sample Rate"),
-    ("fceumm_sndquality", "Sound Quality"),
-    ("fceumm_sndvolume", "Master Volume"),
-];
-
-/// Únicas opciones de entrada de fceumm visibles en la categoría
-/// `Input` del core, con su etiqueta limpia. El resto del bloque de
-/// entrada (Zapper, Arkanoid, ratón, crosshair, `up_down_allowed`)
-/// queda oculto sin forzar valores: mandan los defaults del core.
-const FCEUMM_INPUT_VISIBLE: [(&str, &str); 2] = [
-    ("fceumm_turbo_enable", "Turbo Enable"),
-    ("fceumm_turbo_delay", "Turbo Delay"),
-];
-
-const FCEUMM_INPUT_HIDDEN: [&str; 8] = [
-    "fceumm_zapper_mode",
-    "fceumm_zapper_tolerance",
-    "fceumm_zapper_sensor",
-    "fceumm_zapper_trigger",
-    "fceumm_arkanoid_mode",
-    "fceumm_mouse_sensitivity",
-    "fceumm_show_crosshair",
-    "fceumm_up_down_allowed",
-];
-
-fn fceumm_input_visible_label(key: &str) -> Option<&'static str> {
-    FCEUMM_INPUT_VISIBLE
-        .iter()
-        .find(|(candidate, _)| *candidate == key)
-        .map(|(_, label)| *label)
-}
-
-fn fceumm_input_hidden_key(key: &str) -> bool {
-    FCEUMM_INPUT_HIDDEN.contains(&key)
-}
-
-/// Claves sueltas de fceumm ocultas sin forzar (default del core
-/// intacto): el estado de RAM al encender puede dejar glitches en
-/// juegos que asumen RAM limpia, sin beneficio para el usuario.
-const FCEUMM_HIDDEN_EXTRA: [&str; 1] = ["fceumm_ramstate"];
-
-fn fceumm_hidden_extra_key(key: &str) -> bool {
-    FCEUMM_HIDDEN_EXTRA.contains(&key)
-}
-
-/// ¿Es una opción de fceumm declarada bajo la categoría `System` del
-/// core? Toda esa categoría se oculta (región, Game Genie, HD packs,
-/// flash, puertas avanzadas, dipswitches…); sin forzar valores.
-fn fceumm_system_category_option(option: &CoreOption) -> bool {
-    option.key.starts_with("fceumm_")
-        && (option.category_key.eq_ignore_ascii_case("system")
-            || option.category_desc.eq_ignore_ascii_case("system"))
-}
-
-/// Claves `pcsx_rearmed_*` de vídeo/GPU visibles en `Settings ->
-/// Emulator`, con la etiqueta limpia que ve el usuario. Las cuatro se
-/// promueven a la raíz (sin categoría) para no dejar la carpeta
-/// técnica `GPU Plugin` a la vista. El resto de vídeo/GPU (abajo)
-/// queda oculto sin forzar valores.
-const PCSX_VIDEO_VISIBLE: [(&str, &str); 3] = [
-    (
-        "pcsx_rearmed_neon_enhancement_enable",
-        "Enhanced Resolution",
-    ),
-    (
-        "pcsx_rearmed_neon_enhancement_no_main",
-        "Enhanced Res. Speed Hack",
-    ),
-    (
-        "pcsx_rearmed_neon_interlace_enable_v2",
-        "Show Interlaced Video",
-    ),
-];
-
-/// Opciones de vídeo/GPU de pcsx_rearmed siempre ocultas (sin forzar:
-/// mandan los defaults seguros del core).
-const PCSX_VIDEO_HIDDEN: [&str; 22] = [
-    "pcsx_rearmed_dithering",
-    "pcsx_rearmed_rgb32_output",
-    "pcsx_rearmed_scale_hires",
-    "pcsx_rearmed_neon_enhancement_tex_adj_v2",
-    "pcsx_rearmed_gpu_slow_llists",
-    "pcsx_rearmed_gpu_thread_rendering",
-    "pcsx_rearmed_alt_flip",
-    "pcsx_rearmed_screen_centering",
-    "pcsx_rearmed_screen_centering_x",
-    "pcsx_rearmed_screen_centering_y",
-    "pcsx_rearmed_screen_centering_h_adj",
-    "pcsx_rearmed_show_overscan",
-    "pcsx_rearmed_display_fps_v2",
-    "pcsx_rearmed_display_internal_fps",
-    "pcsx_rearmed_display_info",
-    "pcsx_rearmed_frameskip",
-    "pcsx_rearmed_frameskip_type",
-    "pcsx_rearmed_frameskip_threshold",
-    "pcsx_rearmed_frameskip_interval",
-    "pcsx_rearmed_fractional_framerate",
-    "pcsx_rearmed_show_gpu_peops_settings",
-    "pcsx_rearmed_show_gpu_unai_settings",
-];
-
-fn pcsx_video_visible_label(key: &str) -> Option<&'static str> {
-    PCSX_VIDEO_VISIBLE
-        .iter()
-        .find(|(candidate, _)| *candidate == key)
-        .map(|(_, label)| *label)
-}
-
-fn pcsx_video_hidden_key(key: &str) -> bool {
-    PCSX_VIDEO_HIDDEN.contains(&key)
-}
-
-/// Claves de System de pcsx_rearmed siempre ocultas sin forzar: mandan
-/// los defaults seguros del core (readahead/threading del dynarec).
-const PCSX_SYSTEM_HIDDEN: [&str; 2] = ["pcsx_rearmed_cd_readahead", "pcsx_rearmed_drc_thread"];
-
-/// Valores seguros forzados para pcsx_rearmed (System): el dynarec
-/// siempre encendido —desactivarlo deja PS1 a ~5 FPS en H700—. Se
-/// prueba cada candidato contra la lista declarada por el core.
-const PCSX_FORCED: [(&str, &[&str]); 1] = [("pcsx_rearmed_drc", &["enabled", "on", "ON"])];
-
-fn pcsx_system_hidden_key(key: &str) -> bool {
-    PCSX_SYSTEM_HIDDEN.contains(&key) || key == "pcsx_rearmed_drc"
-}
-
-/// ¿Es una opción de pcsx_rearmed declarada bajo la categoría `Input`
-/// del core? Toda esa categoría se oculta (tipos de pad, negcon,
-/// ajustes de guncon, sensibilidad, vibración…); sin forzar valores.
-/// ¿Es una opción de pcsx_rearmed declarada bajo la categoría
-/// `Compatibility Fixes` del core (`compat_hack`)? Toda esa categoría
-/// se oculta (hacks por juego: stalls, load delays, flags GTE…); sin
-/// forzar valores: mandan los defaults seguros del core.
-fn pcsx_compat_category_option(option: &CoreOption) -> bool {
-    option.key.starts_with("pcsx_rearmed_")
-        && (option.category_key.eq_ignore_ascii_case("compat_hack")
-            || option
-                .category_key
-                .eq_ignore_ascii_case("compatibility fixes")
-            || option
-                .category_desc
-                .eq_ignore_ascii_case("compatibility fixes"))
-}
-
-/// ¿Es una opción de pcsx_rearmed declarada bajo la categoría
-/// `Audio` del core? Toda esa categoría se oculta (XA decoding,
-/// interpolación/reverb/thread de SPU, CD audio…); sin forzar valores:
-/// mandan los defaults seguros del core (XA Decoding activo).
-fn pcsx_audio_category_option(option: &CoreOption) -> bool {
-    option.key.starts_with("pcsx_rearmed_")
-        && (option.category_key.eq_ignore_ascii_case("audio")
-            || option.category_desc.eq_ignore_ascii_case("audio"))
-}
-
-fn pcsx_input_category_option(option: &CoreOption) -> bool {
-    option.key.starts_with("pcsx_rearmed_")
-        && (option.category_key.eq_ignore_ascii_case("input")
-            || option.category_desc.eq_ignore_ascii_case("input"))
-}
-
-fn audio_hidden_key(key: &str) -> bool {
-    AUDIO_HIDDEN_KEYS.contains(&key)
-        || AUDIO_HIDDEN_PREFIXES
-            .iter()
-            .any(|prefix| key.starts_with(prefix))
-}
-
-fn mgba_visible_label(key: &str) -> Option<&'static str> {
-    MGBA_VISIBLE
-        .iter()
-        .find(|(candidate, _)| *candidate == key)
-        .map(|(_, label)| *label)
-}
 
 #[derive(Debug, Default)]
 pub struct CoreOptionTable {
@@ -530,266 +270,82 @@ pub struct CoreOptionTable {
     categories: Vec<CoreCategory>,
     values: BTreeMap<String, String>,
     saved: BTreeMap<String, String>,
-    /// Valores forzados por curaduría (clave → valor seguro): se
-    /// reaplican tras cada siembra, por encima de lo guardado.
-    forced: BTreeMap<String, String>,
+    /// Semillas de seguridad resueltas contra la lista declarada
+    /// (clave a valor semilla): tras el default declarado y antes del
+    /// override guardado; nunca bloquean `set`.
+    seeds: BTreeMap<String, String>,
     dirty: bool,
 }
 
 impl CoreOptionTable {
-    /// Declaración V1/V2/legacy: siembra defaults y aplica encima los valores
-    /// guardados **antes** de `retro_load_game`, y avisa al core del cambio.
+    /// Declaración V1/V2/legacy: TODAS las opciones y categorías que
+    /// declara el `.so` quedan visibles y editables, respetando solo la
+    /// visibilidad dinámica que el propio core pida vía
+    /// `SET_CORE_OPTIONS_DISPLAY` (`hidden`, ver `set_display`).
+    ///
+    /// Precedencia de valores: default declarado del core < semillas de
+    /// seguridad (`SECURITY_SEEDS`) < override guardado en TOML. En una
+    /// re-declaración en ejecución (`SET_VARIABLES`) se preservan además
+    /// los valores corrientes de las claves que sobrevivan (incluidos
+    /// cambios aún no guardados): se fusionan en el mapa de overrides
+    /// antes de reemplazar la lista. Una clave que desaparece del core
+    /// se descarta sin error.
     pub fn declare(&mut self, options: Vec<CoreOption>, categories: Option<Vec<CoreCategory>>) {
         if options.is_empty() {
             return;
+        }
+        // Preservar valores corrientes de claves supervivientes.
+        for old in &self.options {
+            if options.iter().any(|new| new.key == old.key) {
+                self.saved
+                    .insert(old.key.clone(), old.current_value.clone());
+            }
         }
         if let Some(categories) = categories {
             self.categories = categories;
         }
         self.options = options;
-        self.forced.clear();
-        self.curate_gambatte();
-        self.curate_mgba();
-        self.curate_fceumm_audio_labels();
-        self.curate_fceumm_input();
-        self.curate_snes9x();
-        self.curate_picodrive();
-        self.curate_pcsx_video();
-        self.curate_pcsx_system();
+        // Renombre de paridad NextUI: etiqueta visible, misma clave.
         for option in &mut self.options {
-            if audio_hidden_key(&option.key)
-                || fceumm_hidden_extra_key(&option.key)
-                || fceumm_system_category_option(option)
-                || pcsx_input_category_option(option)
-                || pcsx_compat_category_option(option)
-                || pcsx_audio_category_option(option)
-            {
-                option.hidden = true;
+            if option.key == "pcsx_rearmed_analog_combo" {
+                option.label = "DualShock Toggle Combo".to_owned();
+            }
+        }
+        // Resolver semillas contra los valores declarados por el core.
+        self.seeds.clear();
+        for (key, candidates) in SECURITY_SEEDS {
+            if let Some(option) = self.options.iter().find(|o| o.key == key) {
+                if let Some(value) = candidates.iter().find(|c| option.is_valid(c)) {
+                    self.seeds.insert(key.to_owned(), value.to_string());
+                }
             }
         }
         self.reseed();
         self.dirty = true;
     }
 
-    /// Curaduría de gambatte (GB/GBC): renombra las 4 opciones visibles,
-    /// oculta el resto de claves `gambatte_*` y registra los valores
-    /// forzados seguros. No toca ninguna otra clave de otros cores.
-    fn curate_gambatte(&mut self) {
-        for option in &mut self.options {
-            if !option.key.starts_with("gambatte_") {
-                continue;
-            }
-            match gambatte_visible_label(&option.key) {
-                Some(label) => option.label = label.to_owned(),
-                None => option.hidden = true,
-            }
-            if let Some((_, safe)) = GAMBATTE_FORCED
-                .iter()
-                .find(|(candidate, _)| *candidate == option.key)
-            {
-                if option.is_valid(safe) {
-                    self.forced.insert(option.key.clone(), safe.to_string());
-                }
-            }
-            // Resampler siempre Cosine (el Sinc del core cuesta CPU en
-            // H700 y puede entrecortar): se fuerza al candidato válido.
-            if option.key == "gambatte_audio_resampler" {
-                for candidate in ["Cosine", "cosine"] {
-                    if option.is_valid(candidate) {
-                        self.forced
-                            .insert(option.key.clone(), candidate.to_string());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Curaduría de mgba (GBA): renombra las opciones visibles (raíz y
-    /// categorías Audio/Performance tal como las declara el core),
-    /// oculta el resto de claves `mgba_*` y registra los valores
-    /// forzados seguros. No toca ninguna otra clave de otros cores.
-    fn curate_mgba(&mut self) {
-        for option in &mut self.options {
-            if !option.key.starts_with("mgba_") {
-                continue;
-            }
-            match mgba_visible_label(&option.key) {
-                Some(label) => {
-                    option.label = label.to_owned();
-                    // Solar Sensor y Skip BIOS salen de su subcategoría
-                    // del core (System/Input) a la raíz de Emulator.
-                    if matches!(
-                        option.key.as_str(),
-                        "mgba_solar_sensor_level" | "mgba_skip_bios"
-                    ) {
-                        option.category_key.clear();
-                        option.category_desc.clear();
-                    }
-                }
-                None => option.hidden = true,
-            }
-            if let Some((_, safe)) = MGBA_FORCED
-                .iter()
-                .find(|(candidate, _)| *candidate == option.key)
-            {
-                if option.is_valid(safe) {
-                    self.forced.insert(option.key.clone(), safe.to_string());
-                }
-            }
-        }
-    }
-
-    /// Renombra las 3 opciones de audio visibles de fceumm; el resto
-    /// del bloque lo oculta el bucle `audio_hidden_key` de `declare`.
-    /// No toca categorías ni valores de ninguna otra opción de NES.
-    fn curate_fceumm_audio_labels(&mut self) {
-        for option in &mut self.options {
-            if let Some((_, label)) = FCEUMM_AUDIO_VISIBLE
-                .iter()
-                .find(|(candidate, _)| *candidate == option.key)
-            {
-                option.label = label.to_string();
-            }
-        }
-    }
-
-    /// Input de NES solo deja Turbo visible (etiquetas limpias); el
-    /// resto de dispositivos de entrada queda oculto sin forzar.
-    fn curate_fceumm_input(&mut self) {
-        for option in &mut self.options {
-            if let Some(label) = fceumm_input_visible_label(&option.key) {
-                option.label = label.to_string();
-            }
-            if fceumm_input_hidden_key(&option.key) {
-                option.hidden = true;
-            }
-        }
-    }
-
-    /// Curaduría de snes9x (SNES): las 3 visibles se promueven a la
-    /// raíz sin categoría, se registra la región forzada a Auto y el
-    /// resto de claves `snes9x_*` queda oculto sin forzar valores.
-    fn curate_snes9x(&mut self) {
-        for option in &mut self.options {
-            if !option.key.starts_with("snes9x_") {
-                continue;
-            }
-            match snes9x_visible_label(&option.key) {
-                Some(label) => {
-                    option.label = label.to_owned();
-                    option.category_key.clear();
-                    option.category_desc.clear();
-                }
-                None => option.hidden = true,
-            }
-            if let Some((_, candidates)) = SNES9X_FORCED
-                .iter()
-                .find(|(candidate, _)| *candidate == option.key)
-            {
-                if let Some(value) = candidates
-                    .iter()
-                    .find(|candidate| option.is_valid(candidate))
-                {
-                    self.forced.insert(option.key.clone(), value.to_string());
-                }
-            }
-        }
-    }
-
-    /// Video/GPU de pcsx_rearmed: las 4 visibles se renombran y se
-    /// promueven a la raíz sin categoría; el resto de claves de
-    /// vídeo/GPU de la lista queda oculto sin forzar valores. System,
-    /// Input, Compatibility Fixes y Audio no se tocan aquí.
-    fn curate_pcsx_video(&mut self) {
-        for option in &mut self.options {
-            if !option.key.starts_with("pcsx_rearmed_") {
-                continue;
-            }
-            if let Some(label) = pcsx_video_visible_label(&option.key) {
-                option.label = label.to_owned();
-                option.category_key.clear();
-                option.category_desc.clear();
-            } else if pcsx_video_hidden_key(&option.key) {
-                option.hidden = true;
-            }
-        }
-    }
-
-    /// System de pcsx_rearmed: dynarec forzado encendido y oculto;
-    /// cd_readahead/drc_thread ocultos sin forzar. El resto de System
-    /// (CPU clock, memory cards, BIOS…) no se toca en esta curaduría.
-    fn curate_pcsx_system(&mut self) {
-        for option in &mut self.options {
-            if !option.key.starts_with("pcsx_rearmed_") {
-                continue;
-            }
-            if pcsx_system_hidden_key(&option.key) {
-                option.hidden = true;
-            }
-            if let Some((_, candidates)) = PCSX_FORCED
-                .iter()
-                .find(|(candidate, _)| *candidate == option.key)
-            {
-                if let Some(value) = candidates
-                    .iter()
-                    .find(|candidate| option.is_valid(candidate))
-                {
-                    self.forced.insert(option.key.clone(), value.to_string());
-                }
-            }
-        }
-    }
-
-    /// Curaduría de picodrive (Genesis/MS/GG/Sega CD): las 4 visibles
-    /// se promueven a la raíz sin categoría, se registran los valores
-    /// forzados seguros y el resto de claves `picodrive_*` queda
-    /// oculto sin forzar. No toca ninguna otra clave de otros cores.
-    fn curate_picodrive(&mut self) {
-        for option in &mut self.options {
-            if !option.key.starts_with("picodrive_") {
-                continue;
-            }
-            match picodrive_visible_label(&option.key) {
-                Some(label) => {
-                    option.label = label.to_owned();
-                    option.category_key.clear();
-                    option.category_desc.clear();
-                }
-                None => option.hidden = true,
-            }
-            if let Some((_, safe)) = PICODRIVE_FORCED
-                .iter()
-                .find(|(candidate, _)| *candidate == option.key)
-            {
-                if option.is_valid(safe) {
-                    self.forced.insert(option.key.clone(), safe.to_string());
-                }
-            }
-        }
-    }
-
     fn reseed(&mut self) {
-        seed_defaults(&mut self.options, &self.saved);
-        // Siembra por defecto sin override guardado (p. ej. Mix en mgba).
-        for (key, candidates) in MGBA_SEEDED_DEFAULTS {
-            if self.saved.contains_key(key) {
-                continue;
-            }
-            if let Some(option) = self.options.iter_mut().find(|option| option.key == key) {
-                if let Some(value) = candidates
-                    .iter()
-                    .find(|candidate| option.is_valid(candidate))
-                {
-                    option.current_value = value.to_string();
+        for option in &mut self.options {
+            // 1) Default declarado del core (o primer valor válido).
+            option.current_value = if option.is_valid(&option.default_value) {
+                option.default_value.clone()
+            } else {
+                option
+                    .values
+                    .first()
+                    .map(|(v, _)| v.clone())
+                    .unwrap_or_default()
+            };
+            // 2) Semilla de seguridad (por debajo del override guardado).
+            if let Some(seed) = self.seeds.get(&option.key) {
+                if option.is_valid(seed) {
+                    option.current_value = seed.clone();
                 }
             }
-        }
-        // Lo forzado por curaduría gana siempre a lo guardado en TOML.
-        for option in &mut self.options {
-            if let Some(safe) = self.forced.get(&option.key) {
-                if option.is_valid(safe) {
-                    option.current_value = safe.clone();
+            // 3) Override guardado en TOML (máxima precedencia).
+            if let Some(saved) = self.saved.get(&option.key) {
+                if option.is_valid(saved) {
+                    option.current_value = saved.clone();
                 }
             }
         }
@@ -815,9 +371,6 @@ impl CoreOptionTable {
     }
 
     pub fn set(&mut self, key: &str, value: &str) -> bool {
-        if self.forced.contains_key(key) {
-            return false;
-        }
         let Some(option) = self.options.iter_mut().find(|o| o.key == key) else {
             return false;
         };
@@ -830,37 +383,11 @@ impl CoreOptionTable {
         true
     }
 
+    /// Visibilidad dinámica pedida por el core (`SET_CORE_OPTIONS_DISPLAY`
+    /// y el callback de actualización): se respeta tal cual —ocultar un
+    /// hijo por un toggle padre lo esconde y volver a mostrarlo lo
+    /// restaura—, sin vetos de curaduría.
     pub fn set_display(&mut self, key: &str, visible: bool) -> bool {
-        // La curaduría (gambatte/mgba/snes9x/audio) manda sobre el callback de
-        // visibilidad del core: lo no visible nunca reaparece por esa vía.
-        if (key.starts_with("gambatte_") && gambatte_visible_label(key).is_none())
-            || (key.starts_with("mgba_") && mgba_visible_label(key).is_none())
-            || (key.starts_with("snes9x_") && snes9x_visible_label(key).is_none())
-            || (key.starts_with("picodrive_") && picodrive_visible_label(key).is_none())
-            || pcsx_video_hidden_key(key)
-            || pcsx_system_hidden_key(key)
-            || audio_hidden_key(key)
-            || fceumm_input_hidden_key(key)
-            || fceumm_hidden_extra_key(key)
-            || self
-                .options
-                .iter()
-                .any(|option| option.key == key && fceumm_system_category_option(option))
-            || self
-                .options
-                .iter()
-                .any(|option| option.key == key && pcsx_input_category_option(option))
-            || self
-                .options
-                .iter()
-                .any(|option| option.key == key && pcsx_compat_category_option(option))
-            || self
-                .options
-                .iter()
-                .any(|option| option.key == key && pcsx_audio_category_option(option))
-        {
-            return self.options.iter().any(|option| option.key == key);
-        }
         match self.options.iter_mut().find(|o| o.key == key) {
             Some(option) => {
                 option.hidden = !visible;
@@ -897,22 +424,29 @@ impl CoreOptionTable {
     pub fn map(&self) -> BTreeMap<String, String> {
         self.options
             .iter()
-            .filter(|option| !option.hidden)
             .map(|option| (option.key.clone(), option.current_value.clone()))
             .collect()
     }
 }
 
-/// Filas visibles de la raíz o de una categoría. La raíz muestra primero las
-/// opciones sin categoría y después las categorías disponibles. Las opciones
-/// `hidden` nunca aparecen en la UI, pero siguen respondiendo a `GET_VARIABLE`.
+/// Texto al pie para una fila seleccionada: la `info` de la opción o de
+/// la categoría, vacía si la fila no declara ninguna (la presentación
+/// trunca/multilínea en `start-ui`; aquí solo se resuelve el texto).
+pub fn row_detail(row: &OptionRow) -> &str {
+    row.desc.as_deref().unwrap_or("")
+}
+
+/// Filas visibles de la raíz o de una categoría. En la raíz van PRIMERO
+/// las categorías con contenido y DESPUÉS las opciones sin categoría
+/// (espejo de NextUI `ma_frontend_opts.c`). Las opciones `hidden` (solo
+/// por visibilidad dinámica pedida por el core) nunca aparecen en la UI,
+/// pero siguen respondiendo a `GET_VARIABLE` y se persisten en `map()`.
 pub fn visible_rows(
     options: &[CoreOption],
     categories: &[CoreCategory],
     category: Option<&str>,
 ) -> Vec<OptionRow> {
     let visible = |option: &CoreOption| !option.hidden && !option.values.is_empty();
-    // En una categoría, se muestra todo (navegación V2); la curación aplica a la raíz.
     if let Some(key) = category {
         return options
             .iter()
@@ -920,14 +454,8 @@ pub fn visible_rows(
             .map(CoreOption::row)
             .collect();
     }
-    // Sin ocultamiento: se muestran todas las opciones/categorías normales
-    // (Video, Audio, Emulation Hacks, ...). Solo `hidden` y vacías se excluyen.
-    let mut rows: Vec<OptionRow> = options
-        .iter()
-        .filter(|o| visible(o) && o.category_key.is_empty())
-        .map(CoreOption::row)
-        .collect();
-    // Categorías V2 se muestran siempre (navegación).
+    // Primero las categorías con opciones visibles (el ">" lo pinta la UI).
+    let mut rows: Vec<OptionRow> = Vec::new();
     for cat in categories {
         let count = options
             .iter()
@@ -939,9 +467,17 @@ pub fn visible_rows(
                 key: cat.key.clone(),
                 label: cat.desc.clone(),
                 value: String::new(),
+                desc: cat.info.clone(),
             });
         }
     }
+    // Después, las opciones sin categoría.
+    rows.extend(
+        options
+            .iter()
+            .filter(|o| visible(o) && o.category_key.is_empty())
+            .map(CoreOption::row),
+    );
     rows
 }
 
@@ -1003,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn root_shows_uncategorized_then_categories_and_hides_hidden_options() {
+    fn root_shows_categories_first_then_uncategorized_and_hides_hidden_options() {
         let mut options = vec![CoreOption::new(
             "gamma".into(),
             "Gamma".into(),
@@ -1037,20 +573,52 @@ mod tests {
         let categories = vec![CoreCategory {
             key: "core".into(),
             desc: "Core tweaks".into(),
+            info: Some("Ajustes del nucleo".into()),
         }];
 
+        // Orden raiz PR-1: PRIMERO categorias, DESPUES sin categoria.
         let rows = visible_rows(&options, &categories, None);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].kind, OptionRowKind::Value);
-        assert_eq!(rows[0].label, "Gamma");
-        assert_eq!(rows[1].kind, OptionRowKind::Category);
-        assert_eq!(rows[1].label, "Core tweaks");
+        assert_eq!(rows[0].kind, OptionRowKind::Category);
+        assert_eq!(rows[0].label, "Core tweaks");
+        assert_eq!(rows[0].desc.as_deref(), Some("Ajustes del nucleo"));
+        assert_eq!(rows[1].kind, OptionRowKind::Value);
+        assert_eq!(rows[1].label, "Gamma");
 
         let rows = visible_rows(&options, &categories, Some("core"));
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].label, "CPU", "sin prefijo redundante de categoría");
+        assert_eq!(rows[0].label, "CPU", "sin prefijo redundante de categoria");
     }
 
+    #[test]
+    fn option_info_flows_to_row_desc_and_footer_detail() {
+        // La `info` de la opcion llega a OptionRow.desc y al pie (row_detail);
+        // sin info el pie es vacio, nunca un error.
+        let mut option = CoreOption::new(
+            "fceumm_palette".into(),
+            "Palette".into(),
+            "Palette".into(),
+            String::new(),
+            String::new(),
+            vec![("default".into(), "Default".into())],
+            "default".into(),
+        )
+        .with_info(Some("Paleta de color de la NES".into()));
+        let row = option.row();
+        assert_eq!(row.desc.as_deref(), Some("Paleta de color de la NES"));
+        assert_eq!(row_detail(&row), "Paleta de color de la NES");
+        option.info = None;
+        assert_eq!(row_detail(&option.row()), "");
+        // Categoria sin info: pie vacio.
+        let cat_row = OptionRow {
+            kind: OptionRowKind::Category,
+            key: "video".into(),
+            label: "Video".into(),
+            value: String::new(),
+            desc: None,
+        };
+        assert_eq!(row_detail(&cat_row), "");
+    }
     #[test]
     fn table_seeds_defaults_before_load_and_get_variable_never_returns_null() {
         let mut table = CoreOptionTable::default();
@@ -1107,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn table_display_hides_rows_but_keeps_the_variable() {
+    fn table_display_hides_rows_but_keeps_variable_and_persists_it() {
         let mut table = CoreOptionTable::default();
         table.declare(
             vec![CoreOption::new(
@@ -1123,9 +691,15 @@ mod tests {
         );
         assert!(table.set_display("secret", false));
         assert!(table.get("secret").is_some());
-        assert!(table.map().is_empty());
+        // PR-1: map() ya no filtra por hidden: lo oculto dinamicamente
+        // se sigue guardando (no se pierden claves al persistir).
+        assert_eq!(table.map().get("secret").map(String::as_str), Some("on"));
         let rows = visible_rows(table.options(), table.categories(), None);
         assert!(rows.is_empty());
+        // Y al volver a mostrarla, reaparece (toggle padre del core).
+        assert!(table.set_display("secret", true));
+        let rows = visible_rows(table.options(), table.categories(), None);
+        assert_eq!(rows.len(), 1);
     }
     #[test]
     fn fceumm_sndvolume_defaults_to_10_when_no_saved_override() {
@@ -1301,49 +875,51 @@ mod tests {
     }
 
     #[test]
-    fn gambatte_curation_shows_only_the_four_clean_options() {
+    fn gambatte_all_declared_options_are_visible() {
+        // PR-1 (paridad NextUI): sin curaduria. TODA clave gambatte_*
+        // declarada por el .so aparece, con su etiqueta declarada.
         let mut table = CoreOptionTable::default();
         table.declare(gambatte_fixture(), None);
-
         let rows = visible_rows(table.options(), table.categories(), None);
-        let visible: Vec<(&str, &str)> = rows
+        let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+        for expected in [
+            "gambatte_gb_colorization",
+            "gambatte_gb_internal_palette",
+            "gambatte_gbc_color_correction",
+            "gambatte_mix_frames",
+            "gambatte_gb_hwmode",
+            "gambatte_gb_bootloader",
+            "gambatte_gbc_color_correction_mode",
+            "gambatte_dark_filter_level",
+            "gambatte_gbc_frontlight_position",
+            "gambatte_log",
+            "gambatte_up_down_allowed",
+            "gambatte_show_gb_link_settings",
+            "gambatte_audio_resampler",
+            "gambatte_gb_palette_twb64_1",
+            "gambatte_rumble_level",
+            "gambatte_turbo_period",
+            "gambatte_future_key",
+            "mgba_color_correction",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "{expected} debe ser visible: {keys:?}"
+            );
+        }
+        // Etiquetas tal como las declara el core (sin renombre de curaduria).
+        let colorization = rows
             .iter()
-            .map(|row| (row.key.as_str(), row.label.as_str()))
-            .collect();
-        assert_eq!(
-            visible,
-            [
-                ("gambatte_gb_colorization", "GB Colorization"),
-                ("gambatte_gb_internal_palette", "Internal Palette"),
-                ("gambatte_gbc_color_correction", "Color Correction"),
-                ("gambatte_mix_frames", "Interframe Blending"),
-                ("mgba_color_correction", "Color Correction"),
-            ]
-        );
+            .find(|row| row.key == "gambatte_gb_colorization")
+            .unwrap();
+        assert_eq!(colorization.label, "GB Colorization (core)");
     }
-
     #[test]
-    fn gambatte_forced_values_win_over_saved_toml() {
+    fn gambatte_seeds_apply_without_saved_and_saved_wins_and_set_is_allowed() {
+        // Semillas (no forzados): sin TOML mandan las semillas de seguridad;
+        // con TOML del usuario manda lo guardado; set() ya no rechaza.
         let mut table = CoreOptionTable::default();
         table.declare(gambatte_fixture(), None);
-        // Un TOML antiguo con valores inseguros guardados.
-        let saved: BTreeMap<String, String> = [
-            ("gambatte_gb_hwmode", "GB"),
-            ("gambatte_gb_bootloader", "disabled"),
-            ("gambatte_gbc_color_correction_mode", "fast"),
-            ("gambatte_dark_filter_level", "5"),
-            ("gambatte_gbc_frontlight_position", "top"),
-            ("gambatte_log", "info"),
-            ("gambatte_up_down_allowed", "disabled"),
-            ("gambatte_show_gb_link_settings", "enabled"),
-            ("gambatte_gb_colorization", "internal"),
-            ("gambatte_audio_resampler", "sinc"),
-        ]
-        .iter()
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-        table.apply_saved(&saved);
-
         assert_eq!(table.get("gambatte_gb_hwmode"), Some("Auto"));
         assert_eq!(table.get("gambatte_gb_bootloader"), Some("enabled"));
         assert_eq!(
@@ -1361,31 +937,44 @@ mod tests {
             table.get("gambatte_show_gb_link_settings"),
             Some("disabled")
         );
-        // Las visibles sí respetan lo guardado; el ruido conserva su
-        // default/saved pero sigue oculto y no cambiable si es forzado.
-        assert_eq!(table.get("gambatte_gb_colorization"), Some("internal"));
+        // Resampler Cosine sembrado (el fixture declara sinc por defecto,
+        // en minuscula: el candidato "cosine" es el valido).
         assert_eq!(table.get("gambatte_audio_resampler"), Some("cosine"));
-        assert!(!table.set("gambatte_gb_hwmode", "GB"));
-        assert_eq!(table.get("gambatte_gb_hwmode"), Some("Auto"));
-        // Restore defaults tampoco rompe lo forzado.
+        assert_eq!(table.get("gambatte_gb_colorization"), Some("GBC"));
+
+        // Un TOML del usuario con otros valores se respeta en las semillas
+        // y en el resto; y set() puede cambiar cualquier clave.
+        let saved: BTreeMap<String, String> = [
+            ("gambatte_gb_hwmode", "GB"),
+            ("gambatte_gb_bootloader", "disabled"),
+            ("gambatte_dark_filter_level", "5"),
+            ("gambatte_audio_resampler", "sinc"),
+            ("gambatte_gb_colorization", "internal"),
+        ]
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        table.apply_saved(&saved);
+        assert_eq!(table.get("gambatte_gb_hwmode"), Some("GB"));
+        assert_eq!(table.get("gambatte_gb_bootloader"), Some("disabled"));
+        assert_eq!(table.get("gambatte_dark_filter_level"), Some("5"));
+        assert_eq!(table.get("gambatte_audio_resampler"), Some("sinc"));
+        assert_eq!(table.get("gambatte_gb_colorization"), Some("internal"));
+        assert!(table.set("gambatte_gb_hwmode", "GBC"));
+        assert_eq!(table.get("gambatte_gb_hwmode"), Some("GBC"));
+
+        // Restore defaults: sin override guardado vuelven las semillas.
         table.restore_defaults();
         assert_eq!(table.get("gambatte_dark_filter_level"), Some("0"));
         assert_eq!(table.get("gambatte_gb_hwmode"), Some("Auto"));
+        assert_eq!(table.get("gambatte_audio_resampler"), Some("cosine"));
     }
-
     #[test]
-    fn gambatte_hidden_keys_stay_hidden_against_core_display_callback() {
+    fn gambatte_display_callback_hides_and_shows_dynamically() {
+        // Sin veto de curaduria: el callback del core oculta y muestra
+        // cualquier clave (p. ej. paleta solo con colorization=internal).
         let mut table = CoreOptionTable::default();
         table.declare(gambatte_fixture(), None);
-        // El core intenta mostrar una opción curada oculta: se ignora.
-        assert!(table.set_display("gambatte_audio_resampler", true));
-        assert!(table.set_display("gambatte_future_key", true));
-        let rows = visible_rows(table.options(), table.categories(), None);
-        assert!(!rows
-            .iter()
-            .any(|row| row.key == "gambatte_audio_resampler" || row.key == "gambatte_future_key"));
-        // Las visibles sí obedecen al callback (p. ej. la paleta interna
-        // solo con colorization=internal, como declara el core).
         assert!(table.set_display("gambatte_gb_internal_palette", false));
         let rows = visible_rows(table.options(), table.categories(), None);
         assert!(!rows
@@ -1396,6 +985,14 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.key == "gambatte_gb_internal_palette"));
+        // Claves antes ocultas por curaduria obedecen igual al callback.
+        assert!(table.set_display("gambatte_audio_resampler", false));
+        let rows = visible_rows(table.options(), table.categories(), None);
+        assert!(!rows.iter().any(|row| row.key == "gambatte_audio_resampler"));
+        assert!(table.set_display("gambatte_audio_resampler", true));
+        let rows = visible_rows(table.options(), table.categories(), None);
+        assert!(rows.iter().any(|row| row.key == "gambatte_audio_resampler"));
+        assert_eq!(table.get("gambatte_audio_resampler"), Some("cosine"));
     }
     fn mgba_fixture() -> (Vec<CoreOption>, Vec<CoreCategory>) {
         let opt = |key: &str, label: &str, category: &str, values: &[&str], default: &str| {
@@ -1416,14 +1013,17 @@ mod tests {
             CoreCategory {
                 key: "audio".into(),
                 desc: "Audio".into(),
+                info: None,
             },
             CoreCategory {
                 key: "performance".into(),
                 desc: "Performance".into(),
+                info: None,
             },
             CoreCategory {
                 key: "system".into(),
                 desc: "System".into(),
+                info: None,
             },
         ];
         let options = vec![
@@ -1545,88 +1145,74 @@ mod tests {
     }
 
     #[test]
-    fn mgba_curation_root_shows_three_options_and_two_categories() {
+    fn mgba_root_shows_categories_first_then_uncategorized_options() {
+        // PR-1: categorias primero (orden declarado), despues las sin
+        // categoria; System ya no se vacia promoviendo a la raiz.
         let (options, categories) = mgba_fixture();
         let mut table = CoreOptionTable::default();
         table.declare(options, Some(categories));
-
         let rows = visible_rows(table.options(), table.categories(), None);
-        let visible: Vec<(OptionRowKind, &str, &str)> = rows
+        let visible: Vec<(OptionRowKind, &str)> = rows
             .iter()
-            .map(|row| (row.kind, row.key.as_str(), row.label.as_str()))
+            .map(|row| (row.kind, row.key.as_str()))
             .collect();
         assert_eq!(
             visible,
             [
-                (
-                    OptionRowKind::Value,
-                    "mgba_color_correction",
-                    "Color Correction"
-                ),
-                (
-                    OptionRowKind::Value,
-                    "mgba_interframe_blending",
-                    "Interframe Blending"
-                ),
-                (
-                    OptionRowKind::Value,
-                    "mgba_solar_sensor_level",
-                    "Solar Sensor"
-                ),
-                (OptionRowKind::Value, "mgba_skip_bios", "Skip BIOS"),
-                (OptionRowKind::Category, "audio", "Audio"),
-                (OptionRowKind::Category, "performance", "Performance"),
+                (OptionRowKind::Category, "audio"),
+                (OptionRowKind::Category, "performance"),
+                (OptionRowKind::Category, "system"),
+                (OptionRowKind::Value, "mgba_color_correction"),
+                (OptionRowKind::Value, "mgba_interframe_blending"),
+                (OptionRowKind::Value, "mgba_allow_opposing_directions"),
+                (OptionRowKind::Value, "mgba_future_key"),
             ]
         );
-        // Sin carpeta System residual: Skip BIOS ascendió a la raíz.
-        assert!(!visible.iter().any(|&(_, key, _)| key == "system"));
     }
-
     #[test]
-    fn mgba_curation_category_rows_have_clean_labels() {
+    fn mgba_categories_show_all_their_declared_options() {
+        // Etiquetas declaradas por el core (sin renombre) y System con
+        // todo su contenido (solar/skip ya no ascienden a la raiz).
         let (options, categories) = mgba_fixture();
         let mut table = CoreOptionTable::default();
         table.declare(options, Some(categories));
 
         let audio = visible_rows(table.options(), table.categories(), Some("audio"));
-        let audio: Vec<(&str, &str)> = audio
-            .iter()
-            .map(|row| (row.key.as_str(), row.label.as_str()))
-            .collect();
+        let audio: Vec<&str> = audio.iter().map(|row| row.key.as_str()).collect();
         assert_eq!(
             audio,
-            [
-                ("mgba_audio_low_pass_filter", "Audio Low-Pass Filter"),
-                ("mgba_audio_low_pass_range", "Low-Pass Filter Range"),
-            ]
+            ["mgba_audio_low_pass_filter", "mgba_audio_low_pass_range"]
         );
 
         let performance = visible_rows(table.options(), table.categories(), Some("performance"));
-        let performance: Vec<(&str, &str)> = performance
-            .iter()
-            .map(|row| (row.key.as_str(), row.label.as_str()))
-            .collect();
+        let performance: Vec<&str> = performance.iter().map(|row| row.key.as_str()).collect();
         assert_eq!(
             performance,
             [
-                ("mgba_frameskip", "Frameskip"),
-                ("mgba_frameskip_threshold", "Frameskip Threshold"),
-                ("mgba_frameskip_interval", "Frameskip Interval"),
-                ("mgba_idle_optimization", "Idle Loop Removal"),
+                "mgba_frameskip",
+                "mgba_frameskip_threshold",
+                "mgba_frameskip_interval",
+                "mgba_idle_optimization",
             ]
         );
 
-        // Skip BIOS ascendió a la raíz: la categoría System queda
-        // vacía tras la curaduría y no aparece en la raíz.
         let system = visible_rows(table.options(), table.categories(), Some("system"));
-        assert!(system.is_empty());
-        let root = visible_rows(table.options(), table.categories(), None);
-        assert!(!root.iter().any(|row| row.key == "system"));
-        assert!(root
-            .iter()
-            .any(|row| row.key == "mgba_skip_bios" && row.kind == OptionRowKind::Value));
+        let system: Vec<&str> = system.iter().map(|row| row.key.as_str()).collect();
+        for expected in [
+            "mgba_solar_sensor_level",
+            "mgba_sgb_borders",
+            "mgba_force_gbp",
+            "mgba_gb_model",
+            "mgba_use_bios",
+            "mgba_skip_bios",
+            "mgba_gb_colors",
+        ] {
+            assert!(
+                system.contains(&expected),
+                "{expected} en System: {system:?}"
+            );
+        }
     }
-
     #[test]
     fn mgba_interframe_blending_seeds_mix_without_saved_override() {
         let (options, categories) = mgba_fixture();
@@ -1645,10 +1231,23 @@ mod tests {
     }
 
     #[test]
-    fn mgba_forced_values_win_over_saved_toml_and_hidden_stays_hidden() {
+    fn mgba_seeds_apply_without_saved_saved_wins_and_all_keys_editable() {
         let (options, categories) = mgba_fixture();
         let mut table = CoreOptionTable::default();
         table.declare(options, Some(categories));
+        // Semillas sin TOML (los fixtures declaran valores inseguros).
+        assert_eq!(table.get("mgba_sgb_borders"), Some("OFF"));
+        assert_eq!(table.get("mgba_force_gbp"), Some("OFF"));
+        assert_eq!(table.get("mgba_gb_model"), Some("Autodetect"));
+        // Resto: defaults declarados intactos.
+        assert_eq!(table.get("mgba_use_bios"), Some("disabled"));
+        assert_eq!(table.get("mgba_solar_sensor_level"), Some("5"));
+        assert_eq!(table.get("mgba_skip_bios"), Some("enabled"));
+        // set() ya no rechaza las antiguas forzadas.
+        assert!(table.set("mgba_sgb_borders", "ON"));
+        assert_eq!(table.get("mgba_sgb_borders"), Some("ON"));
+
+        // Con TOML del usuario manda lo guardado (semilla < guardado).
         let saved: BTreeMap<String, String> = [
             ("mgba_sgb_borders", "ON"),
             ("mgba_force_gbp", "ON"),
@@ -1661,43 +1260,30 @@ mod tests {
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
         table.apply_saved(&saved);
-
-        assert_eq!(table.get("mgba_sgb_borders"), Some("OFF"));
-        assert_eq!(table.get("mgba_force_gbp"), Some("OFF"));
-        assert_eq!(table.get("mgba_gb_model"), Some("Autodetect"));
-        // No forzadas: el guardado se respeta, pero siguen ocultas.
+        assert_eq!(table.get("mgba_sgb_borders"), Some("ON"));
+        assert_eq!(table.get("mgba_force_gbp"), Some("ON"));
+        assert_eq!(table.get("mgba_gb_model"), Some("Game Boy"));
         assert_eq!(table.get("mgba_use_bios"), Some("enabled"));
         assert_eq!(table.get("mgba_gb_colors"), Some("SGB 1-A"));
-        // Solar Sensor: visible en raíz y sin forzar (default del core intacto).
-        assert_eq!(table.get("mgba_solar_sensor_level"), Some("5"));
-        // Skip BIOS: visible y libre (sin forzar): el usuario lo alterna.
-        assert_eq!(table.get("mgba_skip_bios"), Some("enabled"));
-        assert!(table.set("mgba_skip_bios", "disabled"));
-        assert_eq!(table.get("mgba_skip_bios"), Some("disabled"));
         assert_eq!(table.get("mgba_color_correction"), Some("Auto"));
-        assert!(!table.set("mgba_sgb_borders", "ON"));
-        assert_eq!(table.get("mgba_sgb_borders"), Some("OFF"));
-        // El callback de visibilidad del core no resucita ocultas.
+        assert!(table.set("mgba_skip_bios", "disabled"));
+
+        // Visibilidad dinamica del core: oculta y vuelve a mostrar.
+        assert!(table.set_display("mgba_use_bios", false));
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert!(!system.iter().any(|row| row.key == "mgba_use_bios"));
+        assert_eq!(
+            table.map().get("mgba_use_bios").map(String::as_str),
+            Some("enabled")
+        );
         assert!(table.set_display("mgba_use_bios", true));
-        assert!(table.set_display("mgba_future_key", true));
-        for category in [None, Some("audio"), Some("performance"), Some("system")] {
-            let rows = visible_rows(table.options(), table.categories(), category);
-            for hidden in [
-                "mgba_use_bios",
-                "mgba_gb_colors",
-                "mgba_allow_opposing_directions",
-                "mgba_future_key",
-                "mgba_sgb_borders",
-            ] {
-                assert!(
-                    !rows.iter().any(|row| row.key == hidden),
-                    "{hidden} must stay hidden (category {category:?})"
-                );
-            }
-        }
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert!(system.iter().any(|row| row.key == "mgba_use_bios"));
     }
     #[test]
-    fn audio_curation_hides_problematic_options_from_other_cores() {
+    fn audio_options_from_all_cores_are_visible() {
+        // PR-1: ya no hay claves de audio ocultas por curaduria; todas
+        // las declaradas aparecen en su categoria Audio.
         let opt = |key: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -1715,6 +1301,7 @@ mod tests {
         let categories = vec![CoreCategory {
             key: "audio".into(),
             desc: "Audio".into(),
+            info: None,
         }];
         let options = vec![
             opt(
@@ -1748,7 +1335,6 @@ mod tests {
             opt("pcsx_rearmed_spu_reverb", "audio", &["off", "on"], "off"),
             opt("pcsx_rearmed_spu_thread", "audio", &["off", "on"], "on"),
             opt("pcsx_rearmed_nocdaudio", "audio", &["off", "on"], "off"),
-            // Las seguras de mgba deben seguir visibles en su categoría.
             opt(
                 "mgba_audio_low_pass_filter",
                 "audio",
@@ -1759,34 +1345,39 @@ mod tests {
         ];
         let mut table = CoreOptionTable::default();
         table.declare(options, Some(categories));
-
         let audio = visible_rows(table.options(), table.categories(), Some("audio"));
         let audio_keys: Vec<&str> = audio.iter().map(|row| row.key.as_str()).collect();
-        assert_eq!(
-            audio_keys,
-            ["mgba_audio_low_pass_filter", "mgba_audio_low_pass_range"]
-        );
-        // Sin defaults forzados en estos cores: el valor declarado manda.
-        assert_eq!(table.get("picodrive_sound_rate"), Some("44100"));
-        assert_eq!(table.get("snes9x_audio_interpolation"), Some("sinc"));
-        // Ni la raíz ni la categoría resucitan ocultas, ni por callback.
-        assert!(table.set_display("pcsx_rearmed_spu_thread", true));
-        assert!(table.set_display("snes9x_sndchan_volume_1", true));
-        let root = visible_rows(table.options(), table.categories(), None);
-        assert!(root
-            .iter()
-            .any(|row| row.key == "audio" && row.kind == OptionRowKind::Category));
-        for row in &root {
+        for expected in [
+            "snes9x_audio_interpolation",
+            "snes9x_msu1_enhanced_audio",
+            "picodrive_audio_filter",
+            "picodrive_fm_filter",
+            "picodrive_sound_rate",
+            "pcsx_rearmed_spu_interpolation",
+            "pcsx_rearmed_spu_reverb",
+            "pcsx_rearmed_spu_thread",
+            "pcsx_rearmed_nocdaudio",
+            "mgba_audio_low_pass_filter",
+            "mgba_audio_low_pass_range",
+        ] {
             assert!(
-                !audio_hidden_key(&row.key),
-                "hidden audio key leaked into root: {}",
-                row.key
+                audio_keys.contains(&expected),
+                "{expected} visible: {audio_keys:?}"
             );
         }
+        // Sin semillas para estas claves: el default declarado manda.
+        assert_eq!(table.get("picodrive_sound_rate"), Some("44100"));
+        assert_eq!(table.get("snes9x_audio_interpolation"), Some("sinc"));
+        // Raiz: categoria Audio primero; las de canal (sin categoria) despues.
+        let root = visible_rows(table.options(), table.categories(), None);
+        assert_eq!(root[0].kind, OptionRowKind::Category);
+        assert_eq!(root[0].key, "audio");
+        assert!(root.iter().any(|row| row.key == "snes9x_sndchan_volume_1"));
     }
-
     #[test]
-    fn audio_curation_without_mgba_leaves_no_empty_audio_category() {
+    fn audio_category_appears_with_options_even_without_mgba() {
+        // Antes quedaba vacia sin mgba (todo oculto); ahora sus opciones
+        // de snes9x/picodrive la hacen aparecer en la raiz.
         let opt = |key: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -1804,6 +1395,7 @@ mod tests {
         let categories = vec![CoreCategory {
             key: "audio".into(),
             desc: "Audio".into(),
+            info: None,
         }];
         let mut table = CoreOptionTable::default();
         table.declare(
@@ -1814,13 +1406,16 @@ mod tests {
             Some(categories),
         );
         let root = visible_rows(table.options(), table.categories(), None);
-        assert!(
-            root.is_empty(),
-            "empty Audio category must not appear: {root:?}"
-        );
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].kind, OptionRowKind::Category);
+        assert_eq!(root[0].key, "audio");
+        let audio = visible_rows(table.options(), table.categories(), Some("audio"));
+        assert_eq!(audio.len(), 2);
     }
     #[test]
-    fn fceumm_audio_category_shows_only_three_curated_options() {
+    fn fceumm_audio_category_shows_all_declared_options() {
+        // PR-1: todo el bloque de audio de NES es visible (incl. los
+        // antiguos ocultos sndlowpass/apu_*), con etiquetas del core.
         let opt = |key: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -1839,10 +1434,12 @@ mod tests {
             CoreCategory {
                 key: "audio".into(),
                 desc: "Audio".into(),
+                info: None,
             },
             CoreCategory {
                 key: "video".into(),
                 desc: "Video".into(),
+                info: None,
             },
         ];
         let mut table = CoreOptionTable::default();
@@ -1881,7 +1478,6 @@ mod tests {
                 opt("fceumm_apu_1", "audio", &["on", "off"], "on"),
                 opt("fceumm_apu_fds", "audio", &["on", "off"], "on"),
                 opt("fceumm_apu_x", "audio", &["on", "off"], "on"),
-                // Una opción no-audio de NES: debe seguir visible.
                 opt(
                     "fceumm_palette",
                     "video",
@@ -1891,34 +1487,33 @@ mod tests {
             ],
             Some(categories),
         );
-
         let audio = visible_rows(table.options(), table.categories(), Some("audio"));
-        let audio: Vec<(&str, &str)> = audio
-            .iter()
-            .map(|row| (row.key.as_str(), row.label.as_str()))
-            .collect();
+        let audio_keys: Vec<&str> = audio.iter().map(|row| row.key.as_str()).collect();
         assert_eq!(
-            audio,
-            [
-                ("fceumm_sndrate_hint", "Sound Sample Rate"),
-                ("fceumm_sndquality", "Sound Quality"),
-                ("fceumm_sndvolume", "Master Volume"),
-            ]
+            audio_keys.len(),
+            13,
+            "todo el bloque audio visible: {audio_keys:?}"
         );
-        // Sin forzar: el default declarado del core se conserva.
+        for expected in ["fceumm_sndlowpass", "fceumm_apu_1", "fceumm_sndvolume"] {
+            assert!(audio_keys.contains(&expected), "{expected}: {audio_keys:?}");
+        }
+        // Sin semilla en la tabla: el default declarado se conserva aqui
+        // (el "10" de fceumm_sndvolume lo inyecta Host en saved, no esto).
         assert_eq!(table.get("fceumm_sndvolume"), Some("100"));
         assert_eq!(table.get("fceumm_sndrate_hint"), Some("48KHz"));
-        // El resto de categorías/opciones de NES no se toca.
         let video = visible_rows(table.options(), table.categories(), Some("video"));
         assert_eq!(video.len(), 1);
         assert_eq!(video[0].key, "fceumm_palette");
-        // Y el callback del core no resucita las ocultas de audio.
-        assert!(table.set_display("fceumm_apu_1", true));
+        // Toggle del core: oculta un canal APU y lo vuelve a mostrar.
+        assert!(table.set_display("fceumm_apu_1", false));
         let audio = visible_rows(table.options(), table.categories(), Some("audio"));
         assert!(!audio.iter().any(|row| row.key == "fceumm_apu_1"));
+        assert!(table.set_display("fceumm_apu_1", true));
+        let audio = visible_rows(table.options(), table.categories(), Some("audio"));
+        assert!(audio.iter().any(|row| row.key == "fceumm_apu_1"));
     }
     #[test]
-    fn fceumm_input_category_shows_only_turbo_options() {
+    fn fceumm_input_category_shows_all_declared_options() {
         let opt = |key: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -1936,6 +1531,7 @@ mod tests {
         let categories = vec![CoreCategory {
             key: "input".into(),
             desc: "Input".into(),
+            info: None,
         }];
         let mut table = CoreOptionTable::default();
         table.declare(
@@ -1961,30 +1557,32 @@ mod tests {
             ],
             Some(categories),
         );
-
         let input = visible_rows(table.options(), table.categories(), Some("input"));
-        let input: Vec<(&str, &str)> = input
-            .iter()
-            .map(|row| (row.key.as_str(), row.label.as_str()))
-            .collect();
         assert_eq!(
-            input,
-            [
-                ("fceumm_turbo_enable", "Turbo Enable"),
-                ("fceumm_turbo_delay", "Turbo Delay"),
-            ]
+            input.len(),
+            10,
+            "todo Input visible: {:?}",
+            input.iter().map(|r| &r.key).collect::<Vec<_>>()
         );
-        // Sin forzar: los defaults declarados por el core se conservan.
+        for expected in [
+            "fceumm_turbo_enable",
+            "fceumm_zapper_mode",
+            "fceumm_show_crosshair",
+        ] {
+            assert!(input.iter().any(|row| row.key == expected), "{expected}");
+        }
         assert_eq!(table.get("fceumm_zapper_mode"), Some("mouse"));
         assert_eq!(table.get("fceumm_turbo_enable"), Some("off"));
-        // El callback del core no resucita las ocultas de entrada.
-        assert!(table.set_display("fceumm_zapper_mode", true));
-        assert!(table.set_display("fceumm_show_crosshair", true));
+        // El toggle del core manda: zapper oculto por el core, y vuelve.
+        assert!(table.set_display("fceumm_zapper_mode", false));
         let input = visible_rows(table.options(), table.categories(), Some("input"));
-        assert_eq!(input.len(), 2);
+        assert_eq!(input.len(), 9);
+        assert!(table.set_display("fceumm_zapper_mode", true));
+        let input = visible_rows(table.options(), table.categories(), Some("input"));
+        assert_eq!(input.len(), 10);
     }
     #[test]
-    fn fceumm_ramstate_hidden_while_other_hacks_stay_visible() {
+    fn fceumm_ramstate_is_visible_like_other_hacks() {
         let opt = |key: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -2002,6 +1600,7 @@ mod tests {
         let categories = vec![CoreCategory {
             key: "hacks".into(),
             desc: "Emulation Hacks".into(),
+            info: None,
         }];
         let mut table = CoreOptionTable::default();
         table.declare(
@@ -2022,22 +1621,25 @@ mod tests {
             ],
             Some(categories),
         );
-
-        // Ramstate oculta y sin forzar (default del core intacto).
         assert_eq!(table.get("fceumm_ramstate"), Some("default"));
         let hacks = visible_rows(table.options(), table.categories(), Some("hacks"));
         let hacks: Vec<&str> = hacks.iter().map(|row| row.key.as_str()).collect();
-        assert_eq!(hacks, ["fceumm_overclocking"]);
-        // El callback del core no la resucita.
-        assert!(table.set_display("fceumm_ramstate", true));
+        assert_eq!(hacks, ["fceumm_overclocking", "fceumm_ramstate"]);
+        // Solo el core puede ocultarla (toggle dinamico), y se persiste.
+        assert!(table.set_display("fceumm_ramstate", false));
         let hacks = visible_rows(table.options(), table.categories(), Some("hacks"));
-        assert!(!hacks.iter().any(|row| row.key == "fceumm_ramstate"));
-        // Y sigue visible en raíz el límite de sprites (sin cambios).
+        let hacks: Vec<&str> = hacks.iter().map(|row| row.key.as_str()).collect();
+        assert_eq!(hacks, ["fceumm_overclocking"]);
+        assert_eq!(
+            table.map().get("fceumm_ramstate").map(String::as_str),
+            Some("default")
+        );
         let root = visible_rows(table.options(), table.categories(), None);
+        assert_eq!(root[0].kind, OptionRowKind::Category);
         assert!(root.iter().any(|row| row.key == "fceumm_nospritelimit"));
     }
     #[test]
-    fn fceumm_system_category_is_fully_hidden_without_forcing() {
+    fn fceumm_system_category_is_visible_without_forcing() {
         let opt = |key: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -2056,10 +1658,12 @@ mod tests {
             CoreCategory {
                 key: "system".into(),
                 desc: "System".into(),
+                info: None,
             },
             CoreCategory {
                 key: "video".into(),
                 desc: "Video".into(),
+                info: None,
             },
         ];
         let mut table = CoreOptionTable::default();
@@ -2082,54 +1686,33 @@ mod tests {
                     "false",
                 ),
                 opt("fceumm_dipswitch_nwc", "system", &["off", "on"], "off"),
-                opt("fceumm_future_system_key", "System", &["a", "b"], "a"),
+                opt("fceumm_future_system_key", "system", &["a", "b"], "a"),
             ],
             Some(categories),
         );
-
-        // Sin forzar: los defaults declarados se conservan.
         assert_eq!(table.get("fceumm_region"), Some("Auto"));
-        // Ni la raíz ni la categoría System muestran esas opciones.
+        // Raiz: System y Video (orden declarado), ambas con contenido.
         let root = visible_rows(table.options(), table.categories(), None);
-        assert!(!root.iter().any(|row| row.key == "system"));
-        assert!(
-            root.iter()
-                .any(|row| row.key == "video" && row.kind == OptionRowKind::Category),
-            "Video category must remain: {root:?}"
-        );
+        let root_keys: Vec<&str> = root.iter().map(|row| row.key.as_str()).collect();
+        assert_eq!(root_keys, ["system", "video"]);
         let system = visible_rows(table.options(), table.categories(), Some("system"));
-        assert!(system.is_empty());
-        for category in [None, Some("system"), Some("video")] {
-            let rows = visible_rows(table.options(), table.categories(), category);
-            for hidden in [
-                "fceumm_region",
-                "fceumm_game_genie",
-                "fceumm_hdpacks",
-                "fceumm_flash_buf",
-                "fceumm_show_adv_system_options",
-                "fceumm_dipswitch_nwc",
-                "fceumm_future_system_key",
-            ] {
-                assert!(
-                    !rows.iter().any(|row| row.key == hidden),
-                    "{hidden} must stay hidden (category {category:?})"
-                );
-            }
-        }
+        assert_eq!(system.len(), 7);
         assert!(rows_contain_video(&table));
-        // El callback del core tampoco las resucita.
+        // El core puede ocultar una clave de System y volver a mostrarla.
+        assert!(table.set_display("fceumm_region", false));
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert_eq!(system.len(), 6);
         assert!(table.set_display("fceumm_region", true));
         let system = visible_rows(table.options(), table.categories(), Some("system"));
-        assert!(system.is_empty());
+        assert_eq!(system.len(), 7);
     }
-
     fn rows_contain_video(table: &CoreOptionTable) -> bool {
         visible_rows(table.options(), table.categories(), Some("video"))
             .iter()
             .any(|row| row.key == "fceumm_palette")
     }
     #[test]
-    fn snes9x_curation_root_and_forced_region() {
+    fn snes9x_all_visible_and_region_hires_are_seeds_not_forced() {
         let opt = |key: &str, label: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -2144,14 +1727,27 @@ mod tests {
                 default.into(),
             )
         };
+        // Todas las categorias que usa el fixture, como declara un V2 real.
         let categories = vec![
             CoreCategory {
                 key: "video".into(),
                 desc: "Video".into(),
+                info: None,
             },
             CoreCategory {
                 key: "hacks".into(),
                 desc: "Emulation Hacks".into(),
+                info: None,
+            },
+            CoreCategory {
+                key: "system".into(),
+                desc: "System".into(),
+                info: None,
+            },
+            CoreCategory {
+                key: "input".into(),
+                desc: "Input".into(),
+                info: None,
             },
         ];
         let mut table = CoreOptionTable::default();
@@ -2168,8 +1764,8 @@ mod tests {
                     "snes9x_reduce_sprite_flicker",
                     "Reduce Sprite Flicker (core)",
                     "hacks",
-                    &["off", "on"],
-                    "off",
+                    &["disabled", "enabled"],
+                    "enabled",
                 ),
                 opt(
                     "snes9x_blargg",
@@ -2224,15 +1820,22 @@ mod tests {
                     "snes9x_hires_blend",
                     "Hires Blend",
                     "video",
-                    &["off", "on"],
-                    "on",
+                    &["disabled", "merge", "blur"],
+                    "merge",
                 ),
                 opt(
                     "snes9x_mode7_hires",
                     "Mode7 Hires",
                     "video",
-                    &["off", "on"],
-                    "off",
+                    &["disabled", "2x", "4x"],
+                    "2x",
+                ),
+                opt(
+                    "snes9x_mode7_hires_bilinear",
+                    "Mode7 Hires Bilinear",
+                    "video",
+                    &["disabled", "stable", "smooth"],
+                    "smooth",
                 ),
                 opt(
                     "snes9x_show_advanced_av_settings",
@@ -2245,68 +1848,89 @@ mod tests {
             ],
             Some(categories),
         );
-
-        // Raíz: solo las 3 visibles promovidas, sin categorías residuales.
-        let rows = visible_rows(table.options(), table.categories(), None);
-        let visible: Vec<(OptionRowKind, &str, &str)> = rows
-            .iter()
-            .map(|row| (row.kind, row.key.as_str(), row.label.as_str()))
-            .collect();
+        // Raiz PR-1: categorias primero, luego la opcion sin categoria.
+        // Nada queda oculto por curaduria: cada clave es alcanzable.
+        let root = visible_rows(table.options(), table.categories(), None);
+        let root_keys: Vec<&str> = root.iter().map(|row| row.key.as_str()).collect();
         assert_eq!(
-            visible,
+            root_keys,
             [
-                (OptionRowKind::Value, "snes9x_overscan", "Overscan Trim"),
-                (
-                    OptionRowKind::Value,
-                    "snes9x_reduce_sprite_flicker",
-                    "Reduce Sprite Flicker"
-                ),
+                "video",
+                "hacks",
+                "system",
+                "input",
+                "snes9x_show_advanced_av_settings"
             ]
         );
-        // Blargg oculto y sin forzar: conserva el default del core.
+        for category in ["video", "hacks", "system", "input"] {
+            assert!(
+                !visible_rows(table.options(), table.categories(), Some(category)).is_empty(),
+                "categoria {category} con filas"
+            );
+        }
         assert_eq!(table.get("snes9x_blargg"), Some("off"));
-        // Región forzada a Auto pese al default declarado PAL.
+        // Semillas sin TOML: region Auto y rutas hi-res en disabled.
         assert_eq!(table.get("snes9x_region"), Some("Auto"));
-        // Sin forzar el resto: defaults del core intactos.
+        for key in [
+            "snes9x_hires_blend",
+            "snes9x_mode7_hires",
+            "snes9x_mode7_hires_bilinear",
+            "snes9x_reduce_sprite_flicker",
+        ] {
+            assert_eq!(table.get(key), Some("disabled"), "{key} sembrada");
+        }
         assert_eq!(table.get("snes9x_superfx_overclock"), Some("off"));
         assert_eq!(table.get("snes9x_layer_1"), Some("on"));
 
-        // Un TOML previo no puede romper lo forzado ni resucitar ocultas.
+        // Con TOML del usuario a valores pesados: MANDA lo guardado
+        // (semilla < guardado) y set() ya no rechaza estas claves.
         let saved: BTreeMap<String, String> = [
             ("snes9x_region", "System: PAL"),
             ("snes9x_superfx_overclock", "on"),
+            ("snes9x_hires_blend", "merge"),
+            ("snes9x_mode7_hires", "4x"),
+            ("snes9x_mode7_hires_bilinear", "smooth"),
+            ("snes9x_reduce_sprite_flicker", "enabled"),
         ]
         .iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
         table.apply_saved(&saved);
-        assert_eq!(table.get("snes9x_region"), Some("Auto"));
-        assert!(!table.set("snes9x_region", "System: PAL"));
-        assert!(table.set_display("snes9x_lightgun_mode", true));
-        for category in [None, Some("video"), Some("hacks")] {
-            let rows = visible_rows(table.options(), table.categories(), category);
-            for hidden in [
-                "snes9x_blargg",
-                "snes9x_region",
-                "snes9x_superfx_overclock",
-                "snes9x_overclock_cycles",
-                "snes9x_lightgun_mode",
-                "snes9x_superscope_crosshair",
-                "snes9x_aspect",
-                "snes9x_hires_blend",
-                "snes9x_mode7_hires",
-                "snes9x_show_advanced_av_settings",
-                "snes9x_layer_1",
-            ] {
-                assert!(
-                    !rows.iter().any(|row| row.key == hidden),
-                    "{hidden} must stay hidden (category {category:?})"
-                );
-            }
+        assert_eq!(table.get("snes9x_region"), Some("System: PAL"));
+        assert!(table.set("snes9x_region", "Auto"));
+        for (key, heavy) in [
+            ("snes9x_hires_blend", "merge"),
+            ("snes9x_mode7_hires", "4x"),
+            ("snes9x_mode7_hires_bilinear", "smooth"),
+            ("snes9x_reduce_sprite_flicker", "enabled"),
+        ] {
+            assert_eq!(table.get(key), Some(heavy), "{key} guardado manda");
+            assert!(table.set(key, "disabled"), "{key} editable");
         }
+        // Sin TOML (mapa vacio) vuelven las semillas.
+        table.apply_saved(&BTreeMap::new());
+        for key in [
+            "snes9x_hires_blend",
+            "snes9x_mode7_hires",
+            "snes9x_mode7_hires_bilinear",
+            "snes9x_reduce_sprite_flicker",
+        ] {
+            assert_eq!(table.get(key), Some("disabled"), "{key} semilla sin TOML");
+        }
+        // Toggle dinamico del core sobre una antigua forzada.
+        assert!(table.set_display("snes9x_reduce_sprite_flicker", false));
+        let hacks = visible_rows(table.options(), table.categories(), Some("hacks"));
+        assert!(!hacks
+            .iter()
+            .any(|row| row.key == "snes9x_reduce_sprite_flicker"));
+        assert!(table.set_display("snes9x_reduce_sprite_flicker", true));
+        let hacks = visible_rows(table.options(), table.categories(), Some("hacks"));
+        assert!(hacks
+            .iter()
+            .any(|row| row.key == "snes9x_reduce_sprite_flicker"));
     }
     #[test]
-    fn pcsx_video_curation_shows_only_three_options_at_root() {
+    fn pcsx_all_categories_visible_without_forcing() {
         let opt = |key: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -2325,18 +1949,22 @@ mod tests {
             CoreCategory {
                 key: "gpu_neon".into(),
                 desc: "GPU Plugin".into(),
+                info: None,
             },
             CoreCategory {
                 key: "video".into(),
                 desc: "Video".into(),
+                info: None,
             },
             CoreCategory {
                 key: "system".into(),
                 desc: "System".into(),
+                info: None,
             },
             CoreCategory {
                 key: "compat_hack".into(),
                 desc: "Compatibility Fixes".into(),
+                info: None,
             },
         ];
         let mut table = CoreOptionTable::default();
@@ -2365,12 +1993,6 @@ mod tests {
                     "gpu_neon",
                     &["off", "on"],
                     "off",
-                ),
-                opt(
-                    "pcsx_rearmed_dithering",
-                    "video",
-                    &["off", "on", "force"],
-                    "on",
                 ),
                 opt("pcsx_rearmed_rgb32_output", "video", &["off", "on"], "off"),
                 opt("pcsx_rearmed_alt_flip", "video", &["off", "on"], "off"),
@@ -2405,7 +2027,6 @@ mod tests {
                     &["off", "on"],
                     "off",
                 ),
-                // System intacta; Compat oculta por su propia regla.
                 opt("pcsx_rearmed_psxclock", "system", &["100%"], "100%"),
                 opt(
                     "pcsx_rearmed_nostalls",
@@ -2413,76 +2034,52 @@ mod tests {
                     &["off", "on"],
                     "off",
                 ),
+                opt("pcsx_rearmed_analog_combo", "input", &["off", "on"], "off"),
             ],
             Some(categories),
         );
-
-        let rows = visible_rows(table.options(), table.categories(), None);
-        let visible: Vec<(OptionRowKind, &str, &str)> = rows
-            .iter()
-            .map(|row| (row.kind, row.key.as_str(), row.label.as_str()))
-            .collect();
-        assert_eq!(
-            visible,
-            [
-                (
-                    OptionRowKind::Value,
-                    "pcsx_rearmed_neon_enhancement_enable",
-                    "Enhanced Resolution"
-                ),
-                (
-                    OptionRowKind::Value,
-                    "pcsx_rearmed_neon_enhancement_no_main",
-                    "Enhanced Res. Speed Hack"
-                ),
-                (
-                    OptionRowKind::Value,
-                    "pcsx_rearmed_neon_interlace_enable_v2",
-                    "Show Interlaced Video"
-                ),
-                (OptionRowKind::Category, "system", "System"),
-            ]
-        );
-        // Sin carpeta GPU Plugin, Video ni Compatibility Fixes residuales.
-        assert!(!rows
-            .iter()
-            .any(|row| row.key == "gpu_neon" || row.key == "video" || row.key == "compat_hack"));
-        // Ocultas sin forzar: defaults del core intactos.
+        // Raiz: las 4 categorias declaradas, en orden; Input no esta en la
+        // lista de categorias del fixture (igual que un V2 incompleto), asi
+        // que su opcion queda fuera de la raiz pero en la tabla.
+        let root = visible_rows(table.options(), table.categories(), None);
+        let root_keys: Vec<&str> = root.iter().map(|row| row.key.as_str()).collect();
+        assert_eq!(root_keys, ["gpu_neon", "video", "system", "compat_hack"]);
+        // Cada categoria muestra todas sus opciones declaradas.
+        for (category, expected_count) in [
+            ("gpu_neon", 5usize),
+            ("video", 7),
+            ("system", 1),
+            ("compat_hack", 1),
+        ] {
+            let rows = visible_rows(table.options(), table.categories(), Some(category));
+            assert_eq!(
+                rows.len(),
+                expected_count,
+                "{category}: {:?}",
+                rows.iter().map(|r| &r.key).collect::<Vec<_>>()
+            );
+        }
+        // Renombre NextUI de analog_combo (etiqueta, misma clave).
+        let input_row = visible_rows(table.options(), table.categories(), Some("input"));
+        assert_eq!(input_row.len(), 1);
+        assert_eq!(input_row[0].label, "DualShock Toggle Combo");
+        assert_eq!(input_row[0].key, "pcsx_rearmed_analog_combo");
+        // Sin forzar fuera de semillas: defaults declarados intactos.
         assert_eq!(table.get("pcsx_rearmed_rgb32_output"), Some("off"));
-        // Dithering oculto sin forzar: conserva el default declarado.
         assert_eq!(table.get("pcsx_rearmed_dithering"), Some("on"));
         assert_eq!(table.get("pcsx_rearmed_frameskip"), Some("off"));
         assert_eq!(table.get("pcsx_rearmed_psxclock"), Some("100%"));
-        // El callback del core no resucita las ocultas de vídeo/GPU.
-        assert!(table.set_display("pcsx_rearmed_gpu_thread_rendering", true));
-        assert!(table.set_display("pcsx_rearmed_show_gpu_peops_settings", true));
-        for category in [None, Some("gpu_neon"), Some("video")] {
-            let rows = visible_rows(table.options(), table.categories(), category);
-            for hidden in [
-                "pcsx_rearmed_dithering",
-                "pcsx_rearmed_rgb32_output",
-                "pcsx_rearmed_alt_flip",
-                "pcsx_rearmed_frameskip",
-                "pcsx_rearmed_screen_centering",
-                "pcsx_rearmed_gpu_thread_rendering",
-                "pcsx_rearmed_show_gpu_peops_settings",
-            ] {
-                assert!(
-                    !rows.iter().any(|row| row.key == hidden),
-                    "{hidden} must stay hidden (category {category:?})"
-                );
-            }
-        }
-        // System sigue visible; Compatibility Fixes queda vacía y
-        // oculta, sin forzar el default declarado del core.
-        let system = visible_rows(table.options(), table.categories(), Some("system"));
-        assert!(system.iter().any(|row| row.key == "pcsx_rearmed_psxclock"));
-        let compat = visible_rows(table.options(), table.categories(), Some("compat_hack"));
-        assert!(compat.is_empty());
         assert_eq!(table.get("pcsx_rearmed_nostalls"), Some("off"));
+        // Toggle dinamico del core sobre una antigua oculta de GPU.
+        assert!(table.set_display("pcsx_rearmed_gpu_thread_rendering", false));
+        let gpu = visible_rows(table.options(), table.categories(), Some("gpu_neon"));
+        assert_eq!(gpu.len(), 4);
+        assert!(table.set_display("pcsx_rearmed_gpu_thread_rendering", true));
+        let gpu = visible_rows(table.options(), table.categories(), Some("gpu_neon"));
+        assert_eq!(gpu.len(), 5);
     }
     #[test]
-    fn pcsx_input_category_is_fully_hidden_without_forcing() {
+    fn pcsx_input_category_is_visible_without_forcing() {
         let opt = |key: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -2501,10 +2098,12 @@ mod tests {
             CoreCategory {
                 key: "input".into(),
                 desc: "Input".into(),
+                info: None,
             },
             CoreCategory {
                 key: "system".into(),
                 desc: "System".into(),
+                info: None,
             },
         ];
         let mut table = CoreOptionTable::default();
@@ -2550,29 +2149,30 @@ mod tests {
                     &["off", "on"],
                     "off",
                 ),
-                // Control: System sigue visible, sin tocar.
                 opt("pcsx_rearmed_psxclock", "system", &["100%"], "100%"),
             ],
             Some(categories),
         );
-
-        // Sin forzar: los defaults declarados se conservan.
         assert_eq!(table.get("pcsx_rearmed_pad1type"), Some("analog"));
         assert_eq!(table.get("pcsx_rearmed_vibration"), Some("on"));
-        // Input no aparece en la raíz ni tiene filas visibles.
         let root = visible_rows(table.options(), table.categories(), None);
-        assert!(!root.iter().any(|row| row.key == "input"));
+        assert!(root
+            .iter()
+            .any(|row| row.key == "input" && row.kind == OptionRowKind::Category));
         assert!(root.iter().any(|row| row.key == "system"));
+        // pad2type declara categoria "Input" (distinta clave): visible por
+        // su propia categoria, como haria el core real si la declara asi.
         let input = visible_rows(table.options(), table.categories(), Some("input"));
-        assert!(input.is_empty());
-        // El callback del core no resucita ninguna opción de Input.
-        assert!(table.set_display("pcsx_rearmed_pad1type", true));
-        assert!(table.set_display("pcsx_rearmed_vibration", true));
+        assert_eq!(input.len(), 9);
+        assert!(input.iter().any(|row| row.key == "pcsx_rearmed_pad1type"));
+        assert!(input.iter().any(|row| row.key == "pcsx_rearmed_vibration"));
+        // Toggle dinamico del core.
+        assert!(table.set_display("pcsx_rearmed_vibration", false));
         let input = visible_rows(table.options(), table.categories(), Some("input"));
-        assert!(input.is_empty());
+        assert_eq!(input.len(), 8);
     }
     #[test]
-    fn pcsx_audio_category_is_fully_hidden_without_forcing() {
+    fn pcsx_audio_category_is_visible_without_forcing() {
         let opt = |key: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -2591,10 +2191,12 @@ mod tests {
             CoreCategory {
                 key: "audio".into(),
                 desc: "Audio".into(),
+                info: None,
             },
             CoreCategory {
                 key: "system".into(),
                 desc: "System".into(),
+                info: None,
             },
         ];
         let mut table = CoreOptionTable::default();
@@ -2616,28 +2218,30 @@ mod tests {
                 opt("pcsx_rearmed_spu_thread", "audio", &["off", "on"], "on"),
                 opt("pcsx_rearmed_nocdaudio", "audio", &["off", "on"], "off"),
                 opt("pcsx_rearmed_future_audio_key", "audio", &["a", "b"], "a"),
-                // Control: System sigue visible, sin tocar.
                 opt("pcsx_rearmed_psxclock", "system", &["100%"], "100%"),
             ],
             Some(categories),
         );
-
-        // Sin forzar: el default declarado se conserva (XA Decoding activo).
         assert_eq!(table.get("pcsx_rearmed_noxadecoding"), Some("enabled"));
-        // Audio no aparece en la raíz ni tiene filas visibles.
         let root = visible_rows(table.options(), table.categories(), None);
-        assert!(!root.iter().any(|row| row.key == "audio"));
+        assert!(root
+            .iter()
+            .any(|row| row.key == "audio" && row.kind == OptionRowKind::Category));
         assert!(root.iter().any(|row| row.key == "system"));
         let audio = visible_rows(table.options(), table.categories(), Some("audio"));
-        assert!(audio.is_empty());
-        // El callback del core no resucita ninguna oculta de Audio.
-        assert!(table.set_display("pcsx_rearmed_noxadecoding", true));
-        assert!(table.set_display("pcsx_rearmed_spu_reverb", true));
+        assert_eq!(audio.len(), 5);
+        for expected in ["pcsx_rearmed_spu_reverb", "pcsx_rearmed_noxadecoding"] {
+            // spu_reverb declara categoria "Audio" (clave distinta): se
+            // expone en la tabla y en map() aunque esa fila no cuelgue
+            // de la categoria "audio" del fixture.
+            assert!(table.get(expected).is_some(), "{expected} en tabla");
+        }
+        assert!(table.set_display("pcsx_rearmed_spu_thread", false));
         let audio = visible_rows(table.options(), table.categories(), Some("audio"));
-        assert!(audio.is_empty());
+        assert_eq!(audio.len(), 4);
     }
     #[test]
-    fn pcsx_drc_forced_on_and_readahead_thread_hidden() {
+    fn pcsx_drc_seeded_enabled_and_saved_can_disable_it() {
         let opt = |key: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -2655,6 +2259,7 @@ mod tests {
         let categories = vec![CoreCategory {
             key: "system".into(),
             desc: "System".into(),
+            info: None,
         }];
         let mut table = CoreOptionTable::default();
         table.declare(
@@ -2667,45 +2272,29 @@ mod tests {
             ],
             Some(categories),
         );
-        // Forzado desde la declaración (default declarado inseguros).
+        // Semilla sin TOML: dynarec encendido; readahead/thread visibles
+        // con sus defaults declarados (ya no ocultos).
         assert_eq!(table.get("pcsx_rearmed_drc"), Some("enabled"));
-        assert!(!table.set("pcsx_rearmed_drc", "disabled"));
-
-        // Un TOML previo no puede apagar el dynarec.
+        assert_eq!(table.get("pcsx_rearmed_cd_readahead"), Some("on"));
+        assert_eq!(table.get("pcsx_rearmed_drc_thread"), Some("off"));
+        let system = visible_rows(table.options(), table.categories(), Some("system"));
+        assert_eq!(system.len(), 5);
+        // set() ya no rechaza la antigua forzada.
+        assert!(table.set("pcsx_rearmed_drc", "disabled"));
+        assert_eq!(table.get("pcsx_rearmed_drc"), Some("disabled"));
+        // Un TOML del usuario a disabled se respeta (semilla < guardado).
         let saved: BTreeMap<String, String> =
             [("pcsx_rearmed_drc".to_string(), "disabled".to_string())]
                 .into_iter()
                 .collect();
         table.apply_saved(&saved);
+        assert_eq!(table.get("pcsx_rearmed_drc"), Some("disabled"));
+        // Sin TOML vuelve la semilla enabled.
+        table.apply_saved(&BTreeMap::new());
         assert_eq!(table.get("pcsx_rearmed_drc"), Some("enabled"));
-        // Sin forzar readahead/thread: defaults del core intactos.
-        assert_eq!(table.get("pcsx_rearmed_cd_readahead"), Some("on"));
-        assert_eq!(table.get("pcsx_rearmed_drc_thread"), Some("off"));
-
-        for category in [None, Some("system")] {
-            let rows = visible_rows(table.options(), table.categories(), category);
-            for hidden in [
-                "pcsx_rearmed_drc",
-                "pcsx_rearmed_cd_readahead",
-                "pcsx_rearmed_drc_thread",
-            ] {
-                assert!(
-                    !rows.iter().any(|row| row.key == hidden),
-                    "{hidden} must stay hidden (category {category:?})"
-                );
-            }
-        }
-        // El resto de System sigue visible e intacto.
-        let system = visible_rows(table.options(), table.categories(), Some("system"));
-        assert!(system.iter().any(|row| row.key == "pcsx_rearmed_psxclock"));
-        assert!(system.iter().any(|row| row.key == "pcsx_rearmed_memcard2"));
-        // El callback del core no resucita el dynarec oculto.
-        assert!(table.set_display("pcsx_rearmed_drc", true));
-        let system = visible_rows(table.options(), table.categories(), Some("system"));
-        assert!(!system.iter().any(|row| row.key == "pcsx_rearmed_drc"));
     }
     #[test]
-    fn picodrive_curation_root_forced_and_hidden() {
+    fn picodrive_all_visible_and_forced_values_are_seeds() {
         let opt = |key: &str, category: &str, values: &[&str], default: &str| {
             CoreOption::new(
                 key.into(),
@@ -2724,10 +2313,22 @@ mod tests {
             CoreCategory {
                 key: "video".into(),
                 desc: "Video".into(),
+                info: None,
             },
             CoreCategory {
                 key: "audio".into(),
                 desc: "Audio".into(),
+                info: None,
+            },
+            CoreCategory {
+                key: "system".into(),
+                desc: "System".into(),
+                info: None,
+            },
+            CoreCategory {
+                key: "input".into(),
+                desc: "Input".into(),
+                info: None,
             },
         ];
         let mut table = CoreOptionTable::default();
@@ -2737,7 +2338,6 @@ mod tests {
                 opt("picodrive_lowpass_range", "audio", &["0", "50"], "0"),
                 opt("picodrive_sprlim", "video", &["off", "on"], "off"),
                 opt("picodrive_overclk68k", "system", &["100%", "200%"], "100%"),
-                // Forzadas (defaults declarados inseguros a propósito).
                 opt(
                     "picodrive_region",
                     "system",
@@ -2768,7 +2368,6 @@ mod tests {
                     &["disabled", "enabled"],
                     "disabled",
                 ),
-                // Ocultas sin forzar.
                 opt("picodrive_aspect", "video", &["4:3", "8:7"], "4:3"),
                 opt("picodrive_frameskip", "video", &["off", "auto"], "off"),
                 opt("picodrive_smsmapper", "system", &["auto", "mapper"], "auto"),
@@ -2777,45 +2376,27 @@ mod tests {
             ],
             Some(categories),
         );
-
-        // Raíz: únicamente las 4 visibles promovidas, sin subcarpetas.
-        let rows = visible_rows(table.options(), table.categories(), None);
-        let visible: Vec<(OptionRowKind, &str, &str)> = rows
-            .iter()
-            .map(|row| (row.kind, row.key.as_str(), row.label.as_str()))
-            .collect();
-        assert_eq!(
-            visible,
-            [
-                (
-                    OptionRowKind::Value,
-                    "picodrive_ggghost",
-                    "LCD Ghosting Filter"
-                ),
-                (
-                    OptionRowKind::Value,
-                    "picodrive_lowpass_range",
-                    "Low-Pass Filter %"
-                ),
-                (OptionRowKind::Value, "picodrive_sprlim", "No Sprite Limit"),
-                (
-                    OptionRowKind::Value,
-                    "picodrive_overclk68k",
-                    "68K Overclock"
-                ),
-            ]
-        );
-        // Forzadas ya aplicadas desde la declaración.
+        // Raiz: las 4 categorias primero (nada promovido ni oculto).
+        let root = visible_rows(table.options(), table.categories(), None);
+        let root_keys: Vec<&str> = root.iter().map(|row| row.key.as_str()).collect();
+        assert_eq!(root_keys, ["video", "audio", "system", "input"]);
+        for category in ["video", "audio", "system", "input"] {
+            assert!(
+                !visible_rows(table.options(), table.categories(), Some(category)).is_empty(),
+                "{category} con filas"
+            );
+        }
+        // Semillas sin TOML.
         assert_eq!(table.get("picodrive_region"), Some("Auto"));
         assert_eq!(table.get("picodrive_renderer"), Some("Accurate"));
         assert_eq!(table.get("picodrive_drc"), Some("enabled"));
         assert_eq!(table.get("picodrive_ramcart"), Some("enabled"));
         assert_eq!(table.get("picodrive_smsfm"), Some("enabled"));
-        // Sin forzar el resto: defaults del core intactos.
+        // Resto: defaults declarados intactos.
         assert_eq!(table.get("picodrive_aspect"), Some("4:3"));
         assert_eq!(table.get("picodrive_input1"), Some("gamepad"));
 
-        // Un TOML previo no puede romper lo forzado ni resucitar ocultas.
+        // Con TOML del usuario mandan los valores guardados; set() libre.
         let saved: BTreeMap<String, String> = [
             ("picodrive_region", "PAL"),
             ("picodrive_renderer", "OpenGL"),
@@ -2827,14 +2408,146 @@ mod tests {
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
         table.apply_saved(&saved);
-        assert_eq!(table.get("picodrive_region"), Some("Auto"));
-        assert_eq!(table.get("picodrive_renderer"), Some("Accurate"));
-        assert_eq!(table.get("picodrive_drc"), Some("enabled"));
-        assert_eq!(table.get("picodrive_ramcart"), Some("enabled"));
-        assert_eq!(table.get("picodrive_smsfm"), Some("enabled"));
-        assert!(!table.set("picodrive_drc", "disabled"));
+        assert_eq!(table.get("picodrive_region"), Some("PAL"));
+        assert_eq!(table.get("picodrive_renderer"), Some("OpenGL"));
+        assert_eq!(table.get("picodrive_drc"), Some("disabled"));
+        assert_eq!(table.get("picodrive_ramcart"), Some("disabled"));
+        assert_eq!(table.get("picodrive_smsfm"), Some("disabled"));
+        assert!(table.set("picodrive_drc", "enabled"));
+        // Toggle dinamico del core sobre una antigua oculta.
+        assert!(table.set_display("picodrive_aspect", false));
+        let video = visible_rows(table.options(), table.categories(), Some("video"));
+        assert!(!video.iter().any(|row| row.key == "picodrive_aspect"));
         assert!(table.set_display("picodrive_aspect", true));
-        let rows = visible_rows(table.options(), table.categories(), None);
-        assert_eq!(rows.len(), 4);
+        let video = visible_rows(table.options(), table.categories(), Some("video"));
+        assert!(video.iter().any(|row| row.key == "picodrive_aspect"));
+    }
+    #[test]
+    fn redeclare_preserves_current_values_of_surviving_keys() {
+        // SET_VARIABLES en runtime: un cambio aun no guardado (set) y un
+        // valor guardado en TOML sobreviven a la re-declaracion; una
+        // clave que desaparece se descarta sin error.
+        let opt = |key: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|v| (v.to_string(), v.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let mut table = CoreOptionTable::default();
+        let saved: BTreeMap<String, String> = [("keep_saved".to_string(), "b".to_string())]
+            .into_iter()
+            .collect();
+        table.apply_saved(&saved);
+        table.declare(
+            vec![
+                opt("keep_saved", &["a", "b"], "a"),
+                opt("keep_current", &["x", "y"], "x"),
+                opt("disappears", &["1", "2"], "1"),
+            ],
+            None,
+        );
+        assert_eq!(table.get("keep_saved"), Some("b"));
+        // Cambio del usuario aun no persistido en TOML.
+        assert!(table.set("keep_current", "y"));
+        assert!(table.set("disappears", "2"));
+
+        // Re-declaracion: keep_current/keep_saved sobreviven, disappears no.
+        table.declare(
+            vec![
+                opt("keep_saved", &["a", "b"], "a"),
+                opt("keep_current", &["x", "y"], "x"),
+                opt("brand_new", &["n1", "n2"], "n2"),
+            ],
+            None,
+        );
+        assert_eq!(
+            table.get("keep_current"),
+            Some("y"),
+            "valor corriente preservado"
+        );
+        assert_eq!(table.get("keep_saved"), Some("b"));
+        assert_eq!(table.get("disappears"), None);
+        assert_eq!(table.get("brand_new"), Some("n2"));
+        // map() no incluye la desaparecida y si las supervivientes.
+        let map = table.map();
+        assert!(!map.contains_key("disappears"));
+        assert_eq!(map.get("keep_current").map(String::as_str), Some("y"));
+    }
+
+    #[test]
+    fn map_roundtrip_keeps_dynamically_hidden_keys() {
+        // Ocultar dinamicamente no pierde la clave al persistir ni al
+        // re-sembrar desde ese mapa.
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                CoreOption::new(
+                    "child".into(),
+                    "Child".into(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    vec![("off".into(), "Off".into()), ("on".into(), "On".into())],
+                    "off".into(),
+                ),
+                CoreOption::new(
+                    "parent".into(),
+                    "Parent".into(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    vec![("off".into(), "Off".into()), ("on".into(), "On".into())],
+                    "on".into(),
+                ),
+            ],
+            None,
+        );
+        assert!(table.set("child", "on"));
+        // El core oculta el hijo al apagar el padre: sigue en map().
+        assert!(table.set_display("child", false));
+        let saved = table.map();
+        assert_eq!(saved.get("child").map(String::as_str), Some("on"));
+        table.apply_saved(&saved);
+        assert_eq!(table.get("child"), Some("on"));
+        assert!(
+            table
+                .options()
+                .iter()
+                .find(|o| o.key == "child")
+                .unwrap()
+                .hidden
+        );
+    }
+
+    #[test]
+    fn saved_map_with_unknown_keys_does_not_break_reseed() {
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![CoreOption::new(
+                "known".into(),
+                "Known".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+                "a".into(),
+            )],
+            None,
+        );
+        let mut saved = BTreeMap::new();
+        saved.insert("no_such_key".to_owned(), "whatever".to_owned());
+        saved.insert("known".to_owned(), "b".to_owned());
+        table.apply_saved(&saved);
+        assert_eq!(table.get("known"), Some("b"));
+        assert_eq!(table.get("no_such_key"), None);
+        assert!(!table.map().contains_key("no_such_key"));
     }
 }

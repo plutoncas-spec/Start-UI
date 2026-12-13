@@ -207,6 +207,13 @@ pub struct Gpu {
     /// sleep para cores sub-60 Hz, ver `swap_interval_for_fps`).
     swap_interval: i32,
     vbo: GLuint,
+    /// Últimos vértices subidos a `vbo` por [`ensure_quad_vbo`]: si el
+    /// quad nuevo es idéntico, se omite la re-subida (`glBufferData`).
+    /// `None` fuerza la primera subida. Es la única caché del buffer:
+    /// todo camino que escribe en `vbo` pasa por el helper, así que un
+    /// quad del OSD/bezel/píldora entre frames invalida la igualdad
+    /// por comparación y el quad del juego se re-sube correctamente.
+    last_quad_vertices: Option<[f32; 16]>,
     /// `None` = camino histórico exacto, sin coste extra por frame.
     shader: Option<ShaderChain>,
     // EGL
@@ -280,7 +287,6 @@ pub struct Gpu {
     gl_enable: unsafe extern "C" fn(GLenum),
     gl_disable: unsafe extern "C" fn(GLenum),
     gl_blend_func: unsafe extern "C" fn(GLenum, GLenum),
-    gl_finish: Option<unsafe extern "C" fn()>,
     gl_delete_program: Option<unsafe extern "C" fn(GLuint)>,
     // FBO para cadenas de shaders (GLES2 los incluye en el core).
     gl_gen_framebuffers: Option<unsafe extern "C" fn(GLsizei, *mut GLuint)>,
@@ -495,8 +501,6 @@ impl Gpu {
             let gl_enable: unsafe extern "C" fn(GLenum) = gs!(b"glEnable\0");
             let gl_disable: unsafe extern "C" fn(GLenum) = gs!(b"glDisable\0");
             let gl_blend_func: unsafe extern "C" fn(GLenum, GLenum) = gs!(b"glBlendFunc\0");
-            let gl_finish: Option<unsafe extern "C" fn()> =
-                sym::<unsafe extern "C" fn()>(&gles, b"glFinish\0").ok();
             let gl_delete_program: Option<unsafe extern "C" fn(GLuint)> =
                 sym(&gles, b"glDeleteProgram\0").ok();
             let gl_gen_framebuffers: Option<unsafe extern "C" fn(GLsizei, *mut GLuint)> =
@@ -766,6 +770,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 front_effect: 0,
                 swap_interval: 1,
                 vbo,
+                last_quad_vertices: None,
                 shader: None,
                 egl_get_display,
                 egl_initialize,
@@ -814,7 +819,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 gl_enable,
                 gl_disable,
                 gl_blend_func,
-                gl_finish,
                 gl_delete_program,
                 gl_gen_framebuffers,
                 gl_bind_framebuffer,
@@ -840,8 +844,9 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
 
     /// Opciones seguras de `Frontend` (Fase B). `smooth == false` y
     /// `scaling == 1` (Aspect) reproducen exactamente el camino histórico.
-    /// Sólo cambia el estado del filtro y del rectángulo; el `glFinish` y el
-    /// `eglSwapBuffers` de `present_scaled_bright_phosphor` siguen intactos.
+    /// Sólo cambia el estado del filtro y del rectángulo; el
+    /// `eglSwapBuffers` de `present_scaled_bright_phosphor` sigue intacto
+    /// (sincroniza el frame, sin forzar vaciado por frame).
     pub fn set_frontend_options(&mut self, smooth: bool, scaling: u8, effect: u8) {
         let filter = if smooth {
             0x2601 /* GL_LINEAR */
@@ -1236,9 +1241,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                                 self.draw_osd_quad(ov);
                             }
                             (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
-                            if let Some(gl_finish) = self.gl_finish {
-                                gl_finish();
-                            }
                             (self.egl_swap_buffers)(self.display, self.surface);
                             return;
                         }
@@ -1296,12 +1298,12 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                     let pass_verts: [f32; 16] = [
                         -1., -1., 0., 1., 1., -1., 1., 1., -1., 1., 0., 0., 1., 1., 1., 0.,
                     ];
-                    (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-                    (self.gl_buffer_data)(
-                        GL_ARRAY_BUFFER,
-                        (pass_verts.len() * 4) as isize,
-                        pass_verts.as_ptr().cast(),
-                        GL_STATIC_DRAW,
+                    ensure_quad_vbo(
+                        &mut self.last_quad_vertices,
+                        self.vbo,
+                        self.gl_bind_buffer,
+                        self.gl_buffer_data,
+                        &pass_verts,
                     );
                     if program.a_pos >= 0 {
                         (self.gl_enable_vertex_attrib_array)(program.a_pos as GLuint);
@@ -1348,12 +1350,12 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 (self.gl_uniform1f)(self.u_saturation, self.saturation);
                 (self.gl_uniform1f)(self.u_contrast, self.contrast);
                 self.set_effect_uniforms(sw, sh, dst_x, dst_y, dst_w, dst_h, self.front_effect);
-                (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-                (self.gl_buffer_data)(
-                    GL_ARRAY_BUFFER,
-                    (verts.len() * 4) as isize,
-                    verts.as_ptr().cast(),
-                    GL_STATIC_DRAW,
+                ensure_quad_vbo(
+                    &mut self.last_quad_vertices,
+                    self.vbo,
+                    self.gl_bind_buffer,
+                    self.gl_buffer_data,
+                    &verts,
                 );
                 (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
                 (self.gl_vertex_attrib_pointer)(
@@ -1384,9 +1386,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             // deja en el rect del juego y el siguiente present (UI, otra
             // sesión) heredaría ese recorte.
             (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
-            if let Some(gl_finish) = self.gl_finish {
-                gl_finish();
-            }
             (self.egl_swap_buffers)(self.display, self.surface);
         }
     }
@@ -1498,12 +1497,12 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                     overlay.rgba.as_ptr().cast(),
                 );
             }
-            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-            (self.gl_buffer_data)(
-                GL_ARRAY_BUFFER,
-                (verts.len() * 4) as isize,
-                verts.as_ptr().cast(),
-                GL_STATIC_DRAW,
+            ensure_quad_vbo(
+                &mut self.last_quad_vertices,
+                self.vbo,
+                self.gl_bind_buffer,
+                self.gl_buffer_data,
+                &verts,
             );
             (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
             (self.gl_vertex_attrib_pointer)(
@@ -1593,12 +1592,12 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             (self.gl_uniform1f)(self.u_osd_alpha, 1.0);
             (self.gl_active_texture)(GL_TEXTURE0);
             (self.gl_bind_texture)(GL_TEXTURE_2D, self.bezel_tex);
-            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-            (self.gl_buffer_data)(
-                GL_ARRAY_BUFFER,
-                (verts.len() * 4) as isize,
-                verts.as_ptr().cast(),
-                GL_STATIC_DRAW,
+            ensure_quad_vbo(
+                &mut self.last_quad_vertices,
+                self.vbo,
+                self.gl_bind_buffer,
+                self.gl_buffer_data,
+                &verts,
             );
             (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
             (self.gl_vertex_attrib_pointer)(
@@ -1689,12 +1688,12 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             (self.gl_uniform1f)(self.u_osd_alpha, 1.0);
             (self.gl_active_texture)(GL_TEXTURE0);
             (self.gl_bind_texture)(GL_TEXTURE_2D, self.pill_tex);
-            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-            (self.gl_buffer_data)(
-                GL_ARRAY_BUFFER,
-                (verts.len() * 4) as isize,
-                verts.as_ptr().cast(),
-                GL_STATIC_DRAW,
+            ensure_quad_vbo(
+                &mut self.last_quad_vertices,
+                self.vbo,
+                self.gl_bind_buffer,
+                self.gl_buffer_data,
+                &verts,
             );
             (self.gl_enable_vertex_attrib_array)(self.a_pos as GLuint);
             (self.gl_vertex_attrib_pointer)(
@@ -1836,12 +1835,12 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             // efecto LCD aunque quede un `front_effect` de la sesión.
             self.set_effect_uniforms(sw, sh, dst_x, dst_y, dst_w, dst_h, 0);
             let verts = game_quad_verts(dst_x, dst_y, dst_w, dst_h, self.w, self.h);
-            (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-            (self.gl_buffer_data)(
-                GL_ARRAY_BUFFER,
-                (verts.len() * 4) as isize,
-                verts.as_ptr().cast(),
-                GL_STATIC_DRAW,
+            ensure_quad_vbo(
+                &mut self.last_quad_vertices,
+                self.vbo,
+                self.gl_bind_buffer,
+                self.gl_buffer_data,
+                &verts,
             );
             (self.gl_vertex_attrib_pointer)(
                 self.a_pos as GLuint,
@@ -1860,9 +1859,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 UV_ATTRIB_OFFSET as *const c_void,
             );
             (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-            if let Some(gl_finish) = self.gl_finish {
-                gl_finish();
-            }
             (self.egl_swap_buffers)(self.display, self.surface);
         }
     }
@@ -1983,7 +1979,7 @@ fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
 ///   y recorta los bordes sobrantes.
 /// - `3` Fullscreen: ocupa todo el panel estirado.
 ///
-/// No se toca `glFinish`/swap.
+/// No se toca el swap.
 fn frontend_rect(
     scaling: u8,
     aspect: f32,
@@ -2033,6 +2029,45 @@ fn frontend_rect(
         }
         3 => (0.0, 0.0, out_w as f32, out_h as f32),
         _ => fit_rect(aspect, out_w, out_h),
+    }
+}
+
+/// ¿Hay que re-subir el quad a la GPU? Sí si aún no se subió nada
+/// (`None`) o si los vértices nuevos difieren de los cacheados; no si
+/// son exactamente los mismos 16 valores (64 B) ya presentes en el VBO.
+fn quad_needs_upload(cached: Option<&[f32; 16]>, new: &[f32; 16]) -> bool {
+    cached != Some(new)
+}
+
+/// Única subida de vértices al VBO compartido tras `Gpu::open`: enlaza
+/// el buffer y llama a `glBufferData` (`STATIC_DRAW`, 64 B) sólo si
+/// [`quad_needs_upload`] lo decide, actualizando la caché. Los
+/// llamadores conservan intactos su `glVertexAttribPointer` por uso
+/// (cada programa/pase puede tener otra ubicación de atributo: la
+/// caché guarda el *contenido* del buffer, no el estado de attribs).
+/// Pasar los campos del `Gpu` como argumentos (función libre, no
+/// método) permite usarla dentro de `present_gpu_frame` también con
+/// la cadena de shaders activa, donde `self.shader` está prestado.
+/// En estacionario (mismo quad frame tras frame, sin otro quad
+/// intermedio distinto) no hay rellamada al driver por frame.
+fn ensure_quad_vbo(
+    last_vertices: &mut Option<[f32; 16]>,
+    vbo: GLuint,
+    gl_bind_buffer: unsafe extern "C" fn(GLenum, GLuint),
+    gl_buffer_data: unsafe extern "C" fn(GLenum, isize, *const c_void, GLenum),
+    verts: &[f32; 16],
+) {
+    unsafe {
+        gl_bind_buffer(GL_ARRAY_BUFFER, vbo);
+        if quad_needs_upload(last_vertices.as_ref(), verts) {
+            gl_buffer_data(
+                GL_ARRAY_BUFFER,
+                (verts.len() * 4) as isize,
+                verts.as_ptr().cast(),
+                GL_STATIC_DRAW,
+            );
+            *last_vertices = Some(*verts);
+        }
     }
 }
 
@@ -2361,6 +2396,78 @@ mod tests {
         assert_eq!(swap_interval_for_fps(60.09), 1);
         assert_eq!(swap_interval_for_fps(f64::NAN), 1);
         assert_eq!(swap_interval_for_fps(0.0), 1);
+    }
+
+    #[test]
+    fn present_path_never_forces_a_flush_per_frame() {
+        // Sin GPU real ni mock de GL no se puede observar la llamada en
+        // ejecución; se vigila la fuente: la ruta de presentación no
+        // debe volver a cargar ni invocar el vaciado forzado por frame
+        // (sincroniza `eglSwapBuffers` con su intervalo). Las agujas se
+        // parten para no encontrarse a sí mismas en esta misma prueba.
+        let source = include_str!("gpu.rs");
+        let field = ["gl", "_finish"].concat();
+        let symbol = ["gl", "Finish"].concat();
+        assert!(
+            !source.contains(&field),
+            "la ruta de present no debe forzar el vaciado por frame"
+        );
+        assert!(
+            !source.contains(&symbol),
+            "la ruta de present no debe forzar el vaciado por frame"
+        );
+    }
+
+    #[test]
+    fn quad_upload_is_skipped_only_when_vertices_are_unchanged() {
+        let verts = game_quad_verts(85.5, 0.0, 549.0, 480.0, 720, 480);
+        let other = game_quad_verts(0.0, 0.0, 720.0, 480.0, 720, 480);
+        assert!(quad_needs_upload(None, &verts), "sin caché: primera subida");
+        assert!(
+            !quad_needs_upload(Some(&verts), &verts),
+            "mismos vértices: sin re-subida por frame"
+        );
+        assert!(
+            quad_needs_upload(Some(&other), &verts),
+            "geometría distinta (p. ej. otro quad intermedio): re-subir"
+        );
+    }
+
+    #[test]
+    fn present_gpu_frame_has_no_direct_buffer_upload() {
+        // Guardián por fuente, análogo a `present_path_never_forces_a_flush_per_frame`:
+        // el cuerpo de `present_gpu_frame` (ruta simple y ruta con cadena
+        // de shaders) no debe contener la llamada directa de subida; debe
+        // pasar por `ensure_quad_vbo`, que es quien la contiene y sólo
+        // bajo la condición de cambio (`quad_needs_upload`). Las agujas se
+        // parten para no encontrarse a sí mismas en esta misma prueba.
+        let source = include_str!("gpu.rs");
+        let slice = |start_marker: &str, end_marker: &str| {
+            let start = source.find(start_marker).unwrap();
+            let end = source[start..].find(end_marker).unwrap() + start;
+            &source[start..end]
+        };
+        let direct_call = ["(self.gl", "_buffer_data)("].concat();
+        let present = slice("fn present_gpu_frame", "\n    pub fn present(");
+        assert!(
+            !present.contains(&direct_call),
+            "present_gpu_frame no debe subir vértices directamente por frame"
+        );
+        assert!(
+            present.contains("ensure_quad_vbo"),
+            "present_gpu_frame debe usar la subida cacheada"
+        );
+        let helper_end = "\nfn game_quad_verts";
+        let helper = slice("fn ensure_quad_vbo", helper_end);
+        let helper_call = ["gl", "_buffer_data("].concat();
+        assert!(
+            helper.contains(&helper_call),
+            "el helper sí contiene la subida al VBO"
+        );
+        assert!(
+            helper.contains("quad_needs_upload"),
+            "el helper sólo sube cuando la geometría cambió"
+        );
     }
 
     #[test]

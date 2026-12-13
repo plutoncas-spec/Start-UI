@@ -226,10 +226,11 @@ pub fn run(
     // antes de gobernador, fbdev o GPU (idempotente si ya vino del splash
     // temprano: es un solo ioctl con el mismo valor).
     apply_saved_brightness_early(&paths);
-    // Start-UI fija el modo reposo (schedutil + GPU a máximo) al arrancar;
+    // El launcher arranca en Auto idle (CPU schedutil con ventana
+    // completa, GPU relajada al mínimo): menú con consumo mínimo.
     // start-player alterna `performance` mientras dura el juego. Sin shell.
-    if let Err(error) = start_platform::governor::apply(start_platform::governor::CpuMode::Auto) {
-        log::warn!("cannot apply auto CPU governor at startup: {error}");
+    if let Err(error) = start_platform::governor::apply_auto_idle() {
+        log::warn!("cannot apply auto-idle CPU governor at startup: {error}");
     }
 
     // Vídeo primero, sesión después. `main` ya abrió fbdev y presentó la
@@ -585,16 +586,25 @@ pub fn run(
                         if let Some(g) = gpu.as_mut() {
                             g.reset_gl_state_for_ui();
                         }
-                        session.finish_launch_session(Instant::now());
+                        // Fase 1 del retorno: memoria + HAL, sin escrituras
+                        // atómicas; save_recent/save_settings quedan
+                        // pendientes hasta tras el primer present.
+                        session.prepare_launch_return(Instant::now());
                         if deferred_forced_clock {
                             deferred_forced_clock = false;
                             show_deferred_forced_clock(&mut session);
                         }
-                        session.resync();
-                        // Resetear last_input_at; dibujar; presentar vía `present`.
+                        // Resetear last_input_at; dibujar y presentar el
+                        // PRIMER frame del launcher antes de persistir, para
+                        // que los `sync_all` no congelen esa vuelta.
                         session.last_input_at = Instant::now();
                         session.draw(Instant::now());
-                        present(&mut gpu, &mut presenter, &session.fb)?;
+                        let present_result = present(&mut gpu, &mut presenter, &session.fb);
+                        // Fase 2: recientes + ajustes en disco, una sola
+                        // vez, incluso si el present falló (el error se
+                        // propaga a continuación, igual que antes).
+                        session.flush_pending_launch_return_persist();
+                        present_result?;
                         last_present = Instant::now();
                         session.state.dirty = false;
                     }
@@ -607,16 +617,22 @@ pub fn run(
                             g.reset_gl_state_for_ui();
                         }
                         log::error!("start-player failed: {error}");
-                        session.finish_launch_session(Instant::now());
+                        // Fase 1 del retorno: memoria + HAL, sin escrituras
+                        // atómicas; save_recent/save_settings quedan
+                        // pendientes hasta tras el primer present.
+                        session.prepare_launch_return(Instant::now());
                         if deferred_forced_clock {
                             deferred_forced_clock = false;
                             show_deferred_forced_clock(&mut session);
                         }
                         session.launch_failed(&error.to_string(), now);
-                        session.resync();
+                        // Dibujar y presentar el PRIMER frame del launcher
+                        // antes de persistir (ver la rama `Ok`).
                         session.last_input_at = Instant::now();
                         session.draw(Instant::now());
-                        present(&mut gpu, &mut presenter, &session.fb)?;
+                        let present_result = present(&mut gpu, &mut presenter, &session.fb);
+                        session.flush_pending_launch_return_persist();
+                        present_result?;
                         last_present = Instant::now();
                         session.state.dirty = false;
                     }
@@ -625,7 +641,7 @@ pub fn run(
             Outcome::None => {}
         }
 
-        // Cambios de ruta y de juego: instantáneos, sin fundido; la
+        // Cambios de ruta del carrusel: instantáneos (sin animación); la
         // portada llega vía `CoverCache::poll` en `tick` (marca `dirty`).
         // El BaseOS puede repintar el bootlogo tarde durante el arranque:
         // refrescamos sin entrada durante 1,2 s, pero a cadencia de frame
@@ -646,10 +662,9 @@ pub fn run(
             session.state.dirty = false;
         }
 
-        // Con portadas pendientes se sondea el trabajador cada 4 ms para
-        // presentarlas en cuanto llegan; sin nada pendiente se ahorra CPU.
-        // Durante el asentamiento, presupuesto de iteración de 16 ms
-        // (desde el `now` de esta vuelta) para no girar en ráfaga.
+        // Durante el asentamiento se itera a cadencia de frame (~16 ms);
+        // con portadas pendientes se sondea el trabajador cada 4 ms; sin
+        // nada pendiente se ahorra CPU.
         let sleep = if now < boot_settled_until {
             frame_budget_sleep(now.elapsed())
         } else if session.cover_cache.has_pending() {

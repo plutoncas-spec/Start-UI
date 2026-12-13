@@ -3,6 +3,7 @@
 //! Drawing is allocation-free and only borrows the state it needs. Image
 //! decoding and filesystem access happen once in `backdrop`, before drawing.
 
+pub mod anim;
 pub mod backdrop;
 pub mod i18n;
 pub mod layout;
@@ -10,6 +11,9 @@ pub mod osd;
 pub mod render;
 pub mod theme;
 
+pub use anim::{
+    compose_tab_slide, compose_tab_slide_region, cubic_out, tab_slide_offset, TAB_SLIDE_DURATION,
+};
 pub use backdrop::{
     decode_scaled_png, find_cover, log_cover_present, log_cover_telemetry, Backdrops, CoverCache,
     CoverImage, CoverTelemetry,

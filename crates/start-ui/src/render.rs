@@ -56,7 +56,7 @@ const HINT_CONFIRM: Hint = Hint {
 
 /// 12x12 cells at 3x3 px each: a crisp 36x36 pixel-art medallion.
 const BADGE_SCALE: i32 = 3;
-const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
+pub(crate) const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
 /// Grosor del contorno exterior negro opaco de los medallones inferiores.
 const BADGE_OUTLINE_PX: i32 = 2;
 /// Gap portada↔medallones inferiores: 10 px.
@@ -3332,13 +3332,13 @@ fn draw_status(
 
 /// Sombra paralela difuminada con los mismos parámetros que la portada:
 /// blur de caja de radio 6, negro puro, alfa máximo 120 y desplazamiento `y+2`.
-const DROP_SHADOW_OFFSET_Y: i32 = 2;
+pub(crate) const DROP_SHADOW_OFFSET_Y: i32 = 2;
 /// Margen de las texturas de sombra de texto/iconos: blur 6 + contorno 1 + offset 2.
 const DROP_SHADOW_MARGIN_PX: i32 = 9;
 const TEXT_SHADOW_CACHE_CAPACITY: usize = 32;
 const ICON_SHADOW_CACHE_CAPACITY: usize = 16;
 /// Margen de la sombra de medallón: blur 6 + contorno 2 + offset 2.
-const BADGE_SHADOW_MARGIN_PX: i32 = 10;
+pub(crate) const BADGE_SHADOW_MARGIN_PX: i32 = 10;
 
 fn dilate_mask(mask: &[u8], width: usize, height: usize, radius: i32) -> Vec<u8> {
     if radius <= 0 || width == 0 || height == 0 || mask.len() != width * height {
@@ -3932,6 +3932,13 @@ fn draw_hints(fb: &mut Framebuffer, text: &TextRenderer, hints: &[Hint], layout:
     }
 }
 
+/// Y superior del relleno del medallón inferior: anclado al borde inferior
+/// de la pantalla (`height − diámetro − 8`), no al rect nominal del pie.
+/// Única fuente de esta geometría para el dibujo del medallón.
+pub(crate) fn badge_top_y(height: i32) -> i32 {
+    (height - BADGE_DIAMETER - 8).max(0)
+}
+
 /// Draws one medallion in an explicit cell. The Power screen needs `[B] BACK`
 /// at the far right and `[A] SELECT` immediately to its left, instead of the
 /// global A-first packing used by the rest of the UI.
@@ -3943,7 +3950,7 @@ fn draw_hint_in_cell(
     layout: &Layout,
 ) {
     let label_style = HINT_LABEL_STYLE;
-    let badge_y = (layout.height - BADGE_DIAMETER - 8).max(0);
+    let badge_y = badge_top_y(layout.height);
     let label_y = badge_y + (BADGE_DIAMETER - text.line_height(label_style)) / 2;
     let is_pair = hint.key == "LR";
     let badge_w = if is_pair {
@@ -5875,7 +5882,7 @@ fn game_block_top_bound(layout: &Layout, text: &TextRenderer) -> i32 {
 /// Límite inferior libre del bloque de juegos: borde superior de los
 /// medallones de la barra inferior.
 fn game_block_bottom_bound(layout: &Layout) -> i32 {
-    (layout.height - BADGE_DIAMETER - 8).max(0)
+    badge_top_y(layout.height)
 }
 
 /// Rectángulo de la portada de juegos: pegada al margen derecho
@@ -5962,6 +5969,7 @@ fn shown_cover(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_favorites_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -6024,6 +6032,7 @@ fn draw_favorites_screen(
 }
 
 /// Screen Recent Games: estética idéntica a Games, con fuente en state.recent_games.
+#[allow(clippy::too_many_arguments)]
 fn draw_recent_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -7389,6 +7398,7 @@ fn draw_list_text_impl(
         text.draw_truncated(fb, style, text_x, text_y, max_w, label, color);
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn draw_games_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -7465,6 +7475,7 @@ fn draw_games_screen(
 
 /// Global list of every game across systems. Same geometry, counter, cover and
 /// row style as `Games`; only the source list and its own cursor change.
+#[allow(clippy::too_many_arguments)]
 fn draw_all_games_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -8547,6 +8558,130 @@ mod tests {
                 (wifi_center - title_center).abs() <= 3,
                 "wifi icon center {wifi_center} must sit on title ink center {title_center}"
             );
+        }
+    }
+
+    #[test]
+    fn medallion_paint_starts_at_its_real_top_row() {
+        // Censo de píxeles: con el footer del carrusel completo dibujado
+        // sobre un centinela, la primera fila tocada no puede subir del
+        // borde inferior de la banda (428), y la 427 queda intacta.
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = Catalog::default();
+        let layout = Layout::new(720, 480);
+        let state = AppState::new(start_core::PlatformSnapshot::mock());
+        let sentinel = Color::rgb(0x11, 0x22, 0x33);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(sentinel);
+        draw_carousel_footer(&mut fb, &text, &state, &catalog, &layout, true);
+
+        let paint_top = (badge_top_y(480) - BADGE_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y) as usize;
+        assert_eq!(paint_top, 428);
+        let first_painted = (0..480)
+            .find(|&y| (0..720).any(|x| fb.pixels()[y * 720 + x] != sentinel.0))
+            .expect("el footer debe pintar algo");
+        assert!(
+            first_painted >= paint_top,
+            "el medallón pinta desde {first_painted}, por encima de {paint_top}"
+        );
+        assert_eq!(first_painted, paint_top + 2);
+        // Y sí hay tinta de medallón en las filas del pie (control de cordura).
+        assert!((428..472).any(|y| { (0..720).any(|x| fb.pixels()[y * 720 + x] != sentinel.0) }));
+    }
+
+    #[test]
+    fn carousel_bodies_paint_nothing_at_or_below_the_medallion_top() {
+        // Censo por vista: el cuerpo de cada ruta del carrusel (también los
+        // estados vacíos y el panel de estadísticas) no pinta ninguna fila
+        // >= y_bottom sobre un lienzo centinela.
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let y_bottom = (badge_top_y(480) - BADGE_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y) as usize;
+        let sentinel = Color::rgb(0x11, 0x22, 0x33);
+        let now = Instant::now();
+        let catalog = catalog_with_system("Game Boy Advance");
+
+        let check = |label: &str, fb: &Framebuffer| {
+            for y in y_bottom..480 {
+                assert!(
+                    (0..720).all(|x| fb.pixels()[y * 720 + x] == sentinel.0),
+                    "{label} pintó en la fila {y} (>= {y_bottom})"
+                );
+            }
+        };
+
+        for route in [
+            Route::Systems,
+            Route::AllGames,
+            Route::Favorites,
+            Route::RecentGames,
+        ] {
+            let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+            state.route = route;
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(sentinel);
+            match route {
+                Route::Systems => {
+                    draw_systems_screen(&mut fb, &text, &state, &catalog, &layout, now)
+                }
+                Route::AllGames => {
+                    draw_all_games_screen(&mut fb, &text, &state, &catalog, &layout, None, now)
+                }
+                Route::Favorites => {
+                    draw_favorites_screen(&mut fb, &text, &state, &catalog, &layout, None, now)
+                }
+                _ => draw_recent_screen(&mut fb, &text, &state, &catalog, &layout, None, now),
+            }
+            check(
+                match route {
+                    Route::Systems => "Systems",
+                    Route::AllGames => "AllGames",
+                    Route::Favorites => "Favorites",
+                    _ => "RecentGames",
+                },
+                &fb,
+            );
+        }
+
+        // Panel de estadísticas abierto sobre la tarjeta de metadatos.
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::AllGames;
+        state.open_stats_panel(vec!["core-a".to_string(), "core-b".to_string()], 0);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(sentinel);
+        draw_all_games_screen(&mut fb, &text, &state, &catalog, &layout, None, now);
+        check("AllGames+stats", &fb);
+    }
+
+    #[test]
+    fn header_paint_stays_above_the_band_top() {
+        // Censo de cabecera: ninguna fila >= y_top (44) recibe tinta de
+        // `draw_header` (título, pin y cluster de estado incluidos).
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let y_top = layout.header.bottom() as u32;
+        let sentinel = Color::rgb(0x11, 0x22, 0x33);
+        for route in [
+            Route::Systems,
+            Route::AllGames,
+            Route::Favorites,
+            Route::RecentGames,
+        ] {
+            let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+            state.route = route;
+            state.status.battery_percent = Some(87);
+            state.status.wifi = Some(true);
+            state.status.bluetooth = Some(true);
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(sentinel);
+            draw_header(&mut fb, &text, &state, &catalog, &layout, Instant::now());
+            for y in y_top as usize..480 {
+                assert!(
+                    (0..720).all(|x| fb.pixels()[y * 720 + x] == sentinel.0),
+                    "la cabecera ({route:?}) pintó en la fila {y} (>= {y_top})"
+                );
+            }
         }
     }
 
@@ -13768,10 +13903,25 @@ mod tests {
         // toast se compone encima de la pantalla, sin borrar el resto.
         fb.clear(Color::WHITE);
         draw_toast(&mut fb, &text, "Enabling WiFi...", &layout);
-        let cx = (layout.width / 2) as usize;
-        let cy = (layout.height / 2) as usize;
-        let center = fb.pixels()[cy * layout.width as usize + cx];
-        assert_ne!(center, Color::WHITE.0, "the toast must darken the center");
+        // El píxel central exacto puede caer sobre la tinta de un glifo
+        // (el espacio ya no ocupa un ancho completo), y la tinta es blanca
+        // como el fondo: se comprueba el panel en su banda superior, por
+        // encima del texto, recalculando la geometría desde measure()
+        // igual que en draw_toast.
+        let pad = theme::ROW_TEXT_PAD;
+        let panel_w =
+            (text.measure(TextStyle::Body, "Enabling WiFi...") + 2 * pad).min(layout.width);
+        let panel_h = text.line_height(TextStyle::Body) + 2 * pad;
+        let panel_x = (layout.width - panel_w) / 2;
+        let panel_y = layout.height / 2 - panel_h / 2;
+        let probe_x = (panel_x + panel_w / 2) as usize;
+        let probe_y = (panel_y + pad / 2) as usize;
+        let panel_px = fb.pixels()[probe_y * layout.width as usize + probe_x];
+        assert_ne!(
+            panel_px,
+            Color::WHITE.0,
+            "the toast must darken its panel above the text"
+        );
         assert!(
             fb.pixels().contains(&theme::SELECTED.0),
             "the message must be drawn in white ink"
@@ -14078,10 +14228,19 @@ mod tests {
             layout.play_x - (layout.sprite_x + SPLASH_START_SPRITE_WIDTH_PX),
             SPLASH_START_SPRITE_GAP_PX
         );
+        let total_w = press_w
+            + SPLASH_START_SPRITE_GAP_PX
+            + SPLASH_START_SPRITE_WIDTH_PX
+            + SPLASH_START_SPRITE_GAP_PX
+            + play_w;
         assert_eq!(
             layout.press_x,
-            720 - (layout.play_x + play_w),
-            "el conjunto queda centrado horizontalmente"
+            (720 - total_w) / 2,
+            "el conjunto queda centrado horizontalmente respecto a measure()"
+        );
+        assert!(
+            (layout.press_x - (720 - (layout.play_x + play_w))).abs() <= 1,
+            "los márgenes quedan simétricos salvo el redondeo de 1 px del total impar"
         );
         let (text_offset, text_h) =
             ink_bounds_parts(splash_text, TextStyle::Title, &["PRESS", "TO PLAY"]);

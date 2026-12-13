@@ -50,6 +50,26 @@ fn is_ro_fs(e: &io::Error) -> bool {
 }
 
 pub(crate) fn sync_dir(dir: &Path) {
+    // `sync_resume_dirs` lista siempre `Saves/<TAG>` (el padre real de
+    // la `.sav`), pero una pasada sin SRAM escrita (core sin
+    // `MEMORY_SAVE_RAM` válida) nunca creó ese directorio y el
+    // `File::open` de abajo caía en ENOENT con aviso. Crearlo aquí
+    // deja el sync real sobre un directorio ya existente y listo para
+    // la futura `.sav`; el único error ignorado es el ya-existe de
+    // una creación concurrente, porque el directorio queda usable.
+    if !dir.exists() {
+        match fs::create_dir_all(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                eprintln!(
+                    "start-player: persist create_dir_all failed dir={}: {error}",
+                    dir.display()
+                );
+                return;
+            }
+        }
+    }
     match File::open(dir).and_then(|d| d.sync_all()) {
         Ok(()) => {}
         Err(error) => eprintln!(
@@ -57,6 +77,20 @@ pub(crate) fn sync_dir(dir: &Path) {
             dir.display()
         ),
     }
+}
+
+/// Directorios distintos, en orden de primera aparición, a sincronizar una
+/// sola vez al final de un guardado (`.sav`, estado/miniatura y marcadores
+/// viven en directorios distintos; cada uno necesita exactamente un
+/// `sync_dir`, nunca uno por archivo).
+pub(crate) fn distinct_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if !out.iter().any(|seen| seen == dir) {
+            out.push(dir.clone());
+        }
+    }
+    out
 }
 
 fn should_retry_write(e: &io::Error) -> bool {
@@ -133,6 +167,19 @@ pub fn atomic_write_data(path: &Path, data: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Como [`atomic_write_data`] (temporal + `sync_data` + `rename`) pero SIN
+/// sincronizar el directorio padre: lo difiere al sync_dir único final del
+/// guardado completo (ver `Store::sync_resume_dirs`). La atomicidad por
+/// archivo no cambia; solo se pospone el flush del directorio.
+pub(crate) fn atomic_write_data_deferred(path: &Path, data: &[u8]) -> io::Result<()> {
+    match atomic_write_data_deferred_once(path, data) {
+        Err(e) if should_retry_write(&e) => {
+            retry_atomic_write(path, data, &e, atomic_write_data_deferred_once)
+        }
+        other => other,
+    }
+}
+
 fn tmp_path_for(path: &Path) -> PathBuf {
     let name = path
         .file_name()
@@ -142,14 +189,23 @@ fn tmp_path_for(path: &Path) -> PathBuf {
 }
 
 fn atomic_write_once(path: &Path, data: &[u8]) -> io::Result<()> {
-    atomic_write_inner(path, data, false)
+    atomic_write_inner(path, data, false, true)
 }
 
 fn atomic_write_data_once(path: &Path, data: &[u8]) -> io::Result<()> {
-    atomic_write_inner(path, data, true)
+    atomic_write_inner(path, data, true, true)
 }
 
-fn atomic_write_inner(path: &Path, data: &[u8], data_only: bool) -> io::Result<()> {
+fn atomic_write_data_deferred_once(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_inner(path, data, true, false)
+}
+
+fn atomic_write_inner(
+    path: &Path,
+    data: &[u8],
+    data_only: bool,
+    sync_parent: bool,
+) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -167,8 +223,10 @@ fn atomic_write_inner(path: &Path, data: &[u8], data_only: bool) -> io::Result<(
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
-    if let Some(parent) = path.parent() {
-        sync_dir(parent);
+    if sync_parent {
+        if let Some(parent) = path.parent() {
+            sync_dir(parent);
+        }
     }
     Ok(())
 }
@@ -541,6 +599,13 @@ impl Store {
         atomic_write_data(&self.sram_path(), data)
     }
 
+    /// Como [`Store::save_sram`] pero sin `sync_dir` inmediato: el caller
+    /// sincroniza todos los directorios una sola vez al final del guardado
+    /// completo con [`Store::sync_resume_dirs`].
+    pub(crate) fn save_sram_deferred_dir_sync(&self, data: &[u8]) -> io::Result<()> {
+        atomic_write_data_deferred(&self.sram_path(), data)
+    }
+
     pub fn load_state(&self, slot: u8) -> Option<Vec<u8>> {
         read_file(&self.state_path(slot))
     }
@@ -548,6 +613,30 @@ impl Store {
     pub fn save_state(&self, slot: u8, state: &[u8]) -> io::Result<()> {
         // Solo `sync_data` de este archivo (ver `atomic_write_data`).
         atomic_write_data(&self.state_path(slot), state)
+    }
+
+    /// Como [`Store::save_state`] pero difiriendo el `sync_dir` al final
+    /// único del guardado completo (ver [`Store::sync_resume_dirs`]).
+    pub(crate) fn save_state_deferred_dir_sync(&self, slot: u8, state: &[u8]) -> io::Result<()> {
+        atomic_write_data_deferred(&self.state_path(slot), state)
+    }
+
+    /// Sincroniza UNA vez cada directorio afectado por un guardado de
+    /// resume: el de la SRAM (`.sav`), el del estado/miniatura
+    /// (`resume.state` + `.thumb.png`, el mismo) y, si se indica, el de
+    /// los marcadores de auto-resume (`.system/h700/`). Es el sync_dir
+    /// final único que sustituye a un flush de directorio por archivo.
+    pub(crate) fn sync_resume_dirs(&self, marker_dir: Option<&Path>) {
+        let mut dirs = vec![self.save_dir()];
+        if let Some(state_dir) = self.state_path(0).parent() {
+            dirs.push(state_dir.to_path_buf());
+        }
+        if let Some(marker_dir) = marker_dir {
+            dirs.push(marker_dir.to_path_buf());
+        }
+        for dir in distinct_dirs(&dirs) {
+            sync_dir(&dir);
+        }
     }
 
     /// Guarda el estado y una miniatura PNG del último frame limpio del core.
@@ -576,14 +665,44 @@ impl Store {
     }
 
     /// Escribe sólo la miniatura PNG. Separada de `save_state` para que el
-    /// guardado final pueda tratar su fallo como no fatal.
+    /// guardado final pueda tratar su fallo como no fatal. Usa la misma
+    /// ruta `sync_data` que la SRAM y el estado (`atomic_write_data`),
+    /// nunca el `sync_all` completo de [`atomic_write`].
     pub fn save_thumb(&self, slot: u8, frame: &[u32], width: u32, height: u32) -> io::Result<()> {
+        self.save_thumb_inner(slot, frame, width, height, false)
+    }
+
+    /// Como [`Store::save_thumb`] pero difiriendo el `sync_dir` al final
+    /// único del guardado completo (ver [`Store::sync_resume_dirs`]).
+    pub(crate) fn save_thumb_deferred_dir_sync(
+        &self,
+        slot: u8,
+        frame: &[u32],
+        width: u32,
+        height: u32,
+    ) -> io::Result<()> {
+        self.save_thumb_inner(slot, frame, width, height, true)
+    }
+
+    fn save_thumb_inner(
+        &self,
+        slot: u8,
+        frame: &[u32],
+        width: u32,
+        height: u32,
+        deferred_dir_sync: bool,
+    ) -> io::Result<()> {
         let (thumb_w, thumb_h) = state_thumb_size(&self.system);
         let rgb = thumbnail_rgb(frame, width, height, thumb_w, thumb_h);
         if rgb.is_empty() {
             return Ok(());
         }
-        atomic_write(&self.thumb_path(slot), &png_rgb(thumb_w, thumb_h, &rgb))
+        let png = png_rgb(thumb_w, thumb_h, &rgb);
+        if deferred_dir_sync {
+            atomic_write_data_deferred(&self.thumb_path(slot), &png)
+        } else {
+            atomic_write_data(&self.thumb_path(slot), &png)
+        }
     }
 
     pub fn load_thumb(&self, slot: u8) -> Option<Vec<u8>> {
@@ -939,5 +1058,78 @@ mod tests {
     #[test]
     fn adler32_matches_wikipedia_example() {
         assert_eq!(adler32(b"Wikipedia"), 0x11e60398);
+    }
+
+    #[test]
+    fn atomic_write_data_deferred_roundtrips_without_temporary_files() {
+        // La variante diferida mantiene temporal + rename + sync_data por
+        // archivo (contenido íntegro) y solo pospone el sync_dir al final.
+        let root = temp_root();
+        let file = root.join("Saves").join("GB").join("game.sav");
+        atomic_write_data_deferred(&file, b"old").unwrap();
+        atomic_write_data_deferred(&file, b"new").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert!(fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_thumb_and_deferred_variant_write_a_valid_png() {
+        // `save_thumb` usa la ruta `sync_data` (`atomic_write_data`, como
+        // SRAM/estado) y su variante diferida escribe el mismo PNG sin
+        // perder la atomicidad por archivo. El syscall exacto
+        // (sync_data vs sync_all) no es observable sin mock de fs: se
+        // verifica el contrato (PNG válido vía ambas rutas).
+        let root = temp_root();
+        let store = Store::new(&root, "GBA", "ThumbGame");
+        let frame: Vec<u32> = (0..8 * 8).map(|i| 0x0011_2233u32.wrapping_add(i)).collect();
+        store.save_thumb(0, &frame, 8, 8).unwrap();
+        let png = store.load_thumb(0).unwrap();
+        assert_eq!(&png[..8], &PNG_SIGNATURE);
+        fs::remove_file(store.thumb_path(0)).unwrap();
+        store.save_thumb_deferred_dir_sync(0, &frame, 8, 8).unwrap();
+        // El caller sincroniza los directorios una sola vez al final.
+        store.sync_resume_dirs(None);
+        assert_eq!(store.load_thumb(0).unwrap(), png);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_dir_creates_missing_subdir_and_syncs_existing() {
+        // `Saves/<TAG>` puede no existir si la pasada no escribió
+        // `.sav`: sync_dir lo crea y sincroniza sin fallar; sobre un
+        // directorio existente el comportamiento es el de siempre.
+        let root = temp_root();
+        let dir = root.join("Saves").join("GBA");
+        assert!(!dir.exists());
+        sync_dir(&dir);
+        assert!(dir.is_dir());
+        sync_dir(&dir);
+        assert!(dir.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn distinct_dirs_deduplicates_preserving_first_seen_order() {
+        // El sync_dir final único recorre cada directorio afectado una
+        // sola vez: `.sav`, estado/miniatura (mismo dir) y marcadores.
+        let saves = PathBuf::from("/x/Saves/GB");
+        let states = PathBuf::from("/x/States/GB");
+        let markers = PathBuf::from("/x/.system/h700");
+        let dirs = vec![
+            saves.clone(),
+            states.clone(),
+            states.clone(),
+            markers.clone(),
+            saves.clone(),
+        ];
+        assert_eq!(distinct_dirs(&dirs), vec![saves, states, markers]);
+        assert!(distinct_dirs(&[]).is_empty());
     }
 }

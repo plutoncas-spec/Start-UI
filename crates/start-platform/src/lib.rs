@@ -21,6 +21,14 @@ pub use hal::{
     HalError, MockHal, WifiControl,
 };
 
+/// Refresco nominal del panel de la RG34XX (`720×480`, H700): `59,155 Hz`.
+/// Única fuente de verdad para la sincronización de núcleo (`Core Sync`):
+/// el periodo derivado es `1_000_000 / 59.155 ≈ 16.905 µs`.
+pub const PANEL_REFRESH_HZ: f64 = 59.155;
+
+/// Periodo del panel en microsegundos, derivado de [`PANEL_REFRESH_HZ`].
+pub const PANEL_PERIOD_US: f64 = 1_000_000.0 / PANEL_REFRESH_HZ;
+
 #[cfg(feature = "device")]
 pub use hal::linux::read_rtc1_utc;
 #[cfg(feature = "device")]

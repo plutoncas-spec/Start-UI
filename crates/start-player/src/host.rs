@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use libloading::Library;
 
-use crate::audio::{resample_and_push_level, Resampler, Sink, OUTPUT_HZ};
+use crate::audio::{
+    drc_target, primed_after_push, resample_and_push_level_primed, Resampler, Sink, OUTPUT_HZ,
+};
 use crate::core::{AvInfo, ButtonMask, CoreError, Geometry, PixelFormat, RetroCore};
 use crate::drc::Level;
 use crate::ffi::{
@@ -113,6 +115,29 @@ fn expand6(v: u32) -> u32 {
     (v << 2) | (v >> 4)
 }
 
+/// Un píxel RGB565 little-endian a `0x00RRGGBB`: misma expansión 5/6/5
+/// que la rama `Rgb565` de [`pixel_rgb`], extraída para que la ruta
+/// lenta y la rápida compartan una única fuente de verdad.
+#[inline]
+fn pixel_rgb565(p: u16) -> u32 {
+    let r = expand5(((p >> 11) & 0x1f) as u32);
+    let g = expand6(((p >> 5) & 0x3f) as u32);
+    let b = expand5((p & 0x1f) as u32);
+    (r << 16) | (g << 8) | b
+}
+
+/// Un píxel RGB1555 little-endian a `0x00RRGGBB`: misma expansión 5/5/5
+/// que la rama `Rgb1555` de [`pixel_rgb`]. El bit 15 (alpha de XRGB1555)
+/// se ignora por las máscaras `>>10`/`>>5`/`&0x1f`, igual que antes:
+/// sin sutileza de alpha ni de redondeo respecto a la ruta lenta.
+#[inline]
+fn pixel_rgb1555(p: u16) -> u32 {
+    let r = expand5(((p >> 10) & 0x1f) as u32);
+    let g = expand5(((p >> 5) & 0x1f) as u32);
+    let b = expand5((p & 0x1f) as u32);
+    (r << 16) | (g << 8) | b
+}
+
 /// Convierte un pixel del core a `0x00RRGGBB`, ignorando el alpha.
 ///
 /// Conversión limpia estilo unslot `convert_row`: sin post-procesado de color,
@@ -123,20 +148,125 @@ fn pixel_rgb(format: PixelFormat, bytes: &[u8]) -> u32 {
             ((bytes[2] as u32) << 16) | ((bytes[1] as u32) << 8) | bytes[0] as u32
         }
         PixelFormat::Rgb565 if bytes.len() >= 2 => {
-            let p = u16::from_le_bytes([bytes[0], bytes[1]]);
-            let r = expand5(((p >> 11) & 0x1f) as u32);
-            let g = expand6(((p >> 5) & 0x3f) as u32);
-            let b = expand5((p & 0x1f) as u32);
-            (r << 16) | (g << 8) | b
+            pixel_rgb565(u16::from_le_bytes([bytes[0], bytes[1]]))
         }
         PixelFormat::Rgb1555 if bytes.len() >= 2 => {
-            let p = u16::from_le_bytes([bytes[0], bytes[1]]);
-            let r = expand5(((p >> 10) & 0x1f) as u32);
-            let g = expand5(((p >> 5) & 0x1f) as u32);
-            let b = expand5((p & 0x1f) as u32);
-            (r << 16) | (g << 8) | b
+            pixel_rgb1555(u16::from_le_bytes([bytes[0], bytes[1]]))
         }
         _ => 0,
+    }
+}
+
+/// Vía rápida por slices para los formatos habituales cuando el stride
+/// es exactamente el ancho en bytes (sin padding): convierte el frame
+/// completo con `chunks_exact`, sin la llamada píxel a píxel de
+/// [`pixel_rgb`] y sin `try_from`/`TryInto` por píxel (un posible
+/// fallo por píxel impedía razonar la autovectorización en aarch64).
+/// El trabajo se desenrolla en bloques de 4 píxeles (XRGB8888) u 8
+/// píxeles (RGB565/RGB1555) con índices constantes sobre el bloque,
+/// más un resto escalar igual de directo. Todo Rust seguro: los
+/// `chunks_exact` garantizan la longitud de cada slice de bloque. La
+/// equivalencia es exacta byte a byte:
+///
+/// - `Xrgb8888`: [`pixel_rgb`] compone `(b2<<16)|(b1<<8)|b0`; el u32
+///   little-endian del píxel es `b0|(b1<<8)|(b2<<16)|(b3<<24)`, así que
+///   enmascarar con `0x00ff_ffff` reproduce el mismo resultado.
+/// - `Rgb565`: [`pixel_rgb565`], la misma expansión 5/6/5 que
+///   `pixel_rgb`, aplicada sobre bytes consecutivos del bloque.
+/// - `Rgb1555`: [`pixel_rgb1555`], la misma expansión 5/5/5 que
+///   `pixel_rgb` (bit 15/alpha ignorado por las máscaras): equivalencia
+///   directa verificada, sin sutileza de alpha ni de redondeo.
+///
+/// Devuelve `false` sin tocar `dst` si el stride no coincide o las
+/// longitudes no alcanzan: el caller usa entonces la ruta lenta
+/// píxel a píxel intacta.
+fn convert_frame_pixels(
+    format: PixelFormat,
+    src: &[u8],
+    cols: usize,
+    rows: usize,
+    stride: usize,
+    dst: &mut [u32],
+) -> bool {
+    let bpp = format.bytes_per_pixel();
+    let (Some(total), Some(needed)) = (
+        cols.checked_mul(rows),
+        cols.checked_mul(rows).and_then(|n| n.checked_mul(bpp)),
+    ) else {
+        return false;
+    };
+    if stride != cols.saturating_mul(bpp) || dst.len() < total || src.len() < needed {
+        return false;
+    }
+    match format {
+        PixelFormat::Xrgb8888 => {
+            let src = &src[..needed];
+            let dst = &mut dst[..total];
+            let mut src_blocks = src.chunks_exact(16);
+            let mut dst_blocks = dst.chunks_exact_mut(4);
+            for (out, pxs) in dst_blocks.by_ref().zip(src_blocks.by_ref()) {
+                out[0] = u32::from_le_bytes([pxs[0], pxs[1], pxs[2], pxs[3]]) & 0x00ff_ffff;
+                out[1] = u32::from_le_bytes([pxs[4], pxs[5], pxs[6], pxs[7]]) & 0x00ff_ffff;
+                out[2] = u32::from_le_bytes([pxs[8], pxs[9], pxs[10], pxs[11]]) & 0x00ff_ffff;
+                out[3] = u32::from_le_bytes([pxs[12], pxs[13], pxs[14], pxs[15]]) & 0x00ff_ffff;
+            }
+            for (out, px) in dst_blocks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_blocks.remainder().chunks_exact(4))
+            {
+                *out = u32::from_le_bytes([px[0], px[1], px[2], px[3]]) & 0x00ff_ffff;
+            }
+            true
+        }
+        PixelFormat::Rgb565 => {
+            let src = &src[..needed];
+            let dst = &mut dst[..total];
+            let mut src_blocks = src.chunks_exact(16);
+            let mut dst_blocks = dst.chunks_exact_mut(8);
+            for (out, pxs) in dst_blocks.by_ref().zip(src_blocks.by_ref()) {
+                out[0] = pixel_rgb565(u16::from_le_bytes([pxs[0], pxs[1]]));
+                out[1] = pixel_rgb565(u16::from_le_bytes([pxs[2], pxs[3]]));
+                out[2] = pixel_rgb565(u16::from_le_bytes([pxs[4], pxs[5]]));
+                out[3] = pixel_rgb565(u16::from_le_bytes([pxs[6], pxs[7]]));
+                out[4] = pixel_rgb565(u16::from_le_bytes([pxs[8], pxs[9]]));
+                out[5] = pixel_rgb565(u16::from_le_bytes([pxs[10], pxs[11]]));
+                out[6] = pixel_rgb565(u16::from_le_bytes([pxs[12], pxs[13]]));
+                out[7] = pixel_rgb565(u16::from_le_bytes([pxs[14], pxs[15]]));
+            }
+            for (out, px) in dst_blocks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_blocks.remainder().chunks_exact(2))
+            {
+                *out = pixel_rgb565(u16::from_le_bytes([px[0], px[1]]));
+            }
+            true
+        }
+        PixelFormat::Rgb1555 => {
+            let src = &src[..needed];
+            let dst = &mut dst[..total];
+            let mut src_blocks = src.chunks_exact(16);
+            let mut dst_blocks = dst.chunks_exact_mut(8);
+            for (out, pxs) in dst_blocks.by_ref().zip(src_blocks.by_ref()) {
+                out[0] = pixel_rgb1555(u16::from_le_bytes([pxs[0], pxs[1]]));
+                out[1] = pixel_rgb1555(u16::from_le_bytes([pxs[2], pxs[3]]));
+                out[2] = pixel_rgb1555(u16::from_le_bytes([pxs[4], pxs[5]]));
+                out[3] = pixel_rgb1555(u16::from_le_bytes([pxs[6], pxs[7]]));
+                out[4] = pixel_rgb1555(u16::from_le_bytes([pxs[8], pxs[9]]));
+                out[5] = pixel_rgb1555(u16::from_le_bytes([pxs[10], pxs[11]]));
+                out[6] = pixel_rgb1555(u16::from_le_bytes([pxs[12], pxs[13]]));
+                out[7] = pixel_rgb1555(u16::from_le_bytes([pxs[14], pxs[15]]));
+            }
+            for (out, px) in dst_blocks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_blocks.remainder().chunks_exact(2))
+            {
+                *out = pixel_rgb1555(u16::from_le_bytes([px[0], px[1]]));
+            }
+            true
+        }
     }
 }
 
@@ -339,14 +469,18 @@ impl Host {
         }
         let src = slice::from_raw_parts(data, stride.saturating_mul(rows));
         self.video.resize(cols.saturating_mul(rows), 0);
-        for y in 0..rows {
-            let start = y.saturating_mul(stride);
-            let Some(line) = src.get(start..start.saturating_add(row_bytes)) else {
-                break;
-            };
-            for x in 0..cols {
-                let pixel = pixel_rgb(self.format, &line[x * bpp..]);
-                self.video[y * cols + x] = pixel;
+        // Vía rápida por slices (XRGB8888/RGB565/RGB1555 con stride exacto);
+        // cualquier otro stride conserva la ruta lenta actual.
+        if !convert_frame_pixels(self.format, src, cols, rows, stride, &mut self.video) {
+            for y in 0..rows {
+                let start = y.saturating_mul(stride);
+                let Some(line) = src.get(start..start.saturating_add(row_bytes)) else {
+                    break;
+                };
+                for x in 0..cols {
+                    let pixel = pixel_rgb(self.format, &line[x * bpp..]);
+                    self.video[y * cols + x] = pixel;
+                }
             }
         }
         self.video_size = (width, height);
@@ -420,7 +554,8 @@ unsafe fn read_categories(ptr: *const CoreOptionV2Category) -> Vec<CoreCategory>
         let entry = &*ptr.add(index);
         let Some(key) = cstr(entry.key) else { break };
         let desc = cstr(entry.desc).unwrap_or_else(|| key.clone());
-        out.push(CoreCategory { key, desc });
+        let info = cstr(entry.info);
+        out.push(CoreCategory { key, desc, info });
     }
     out
 }
@@ -432,15 +567,18 @@ unsafe fn from_v1(def: &CoreOptionDefinition) -> Option<CoreOption> {
     }
     let desc = cstr(def.desc).unwrap_or_else(|| key.clone());
     let default_value = cstr(def.default_value).unwrap_or_default();
-    Some(CoreOption::new(
-        key,
-        desc.clone(),
-        desc,
-        String::new(),
-        String::new(),
-        read_values(&def.values),
-        default_value,
-    ))
+    Some(
+        CoreOption::new(
+            key,
+            desc.clone(),
+            desc,
+            String::new(),
+            String::new(),
+            read_values(&def.values),
+            default_value,
+        )
+        .with_info(cstr(def.info)),
+    )
 }
 
 unsafe fn from_v2(def: &CoreOptionV2Definition, categories: &[CoreCategory]) -> Option<CoreOption> {
@@ -461,15 +599,25 @@ unsafe fn from_v2(def: &CoreOptionV2Definition, categories: &[CoreCategory]) -> 
         cstr(def.desc_categorized).unwrap_or_else(|| desc.clone())
     };
     let default_value = cstr(def.default_value).unwrap_or_default();
-    Some(CoreOption::new(
-        key,
-        label,
-        desc,
-        category_key,
-        category_desc,
-        read_values(&def.values),
-        default_value,
-    ))
+    // `desc` plano se conserva como etiqueta base; la `info` prioriza la
+    // variante categorizada cuando la opción tiene categoría.
+    let info = if category_key.is_empty() {
+        cstr(def.info)
+    } else {
+        cstr(def.info_categorized).or_else(|| cstr(def.info))
+    };
+    Some(
+        CoreOption::new(
+            key,
+            label,
+            desc,
+            category_key,
+            category_desc,
+            read_values(&def.values),
+            default_value,
+        )
+        .with_info(info),
+    )
 }
 
 unsafe fn read_v1_table(ptr: *const CoreOptionDefinition) -> Vec<CoreOption> {
@@ -665,10 +813,12 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             // 53 es SET_CORE_OPTIONS_V2_INTL y se gestiona más abajo.
             if with_host(|h| h.legacy_core_options).unwrap_or(false) && cmd == 53 {
                 let intl = &*(data as *const CoreOptionsV2Intl);
-                let v2 = if !intl.local.is_null() {
-                    intl.local
-                } else {
+                // INTL: tabla `.us` primero (como NextUI); `.local` solo
+                // si `.us` es nula.
+                let v2 = if !intl.us.is_null() {
                     intl.us
+                } else {
+                    intl.local
                 };
                 if v2.is_null() {
                     return false;
@@ -691,10 +841,11 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         52 => {
             if with_host(|h| h.legacy_core_options).unwrap_or(false) {
                 let intl = &*(data as *const CoreOptionsIntl);
-                let table = if !intl.local.is_null() {
-                    intl.local
-                } else {
+                // INTL: tabla `.us` primero (como NextUI); `.local` solo si nula.
+                let table = if !intl.us.is_null() {
                     intl.us
+                } else {
+                    intl.local
                 };
                 let options = unsafe { read_v1_table(table) };
                 with_host(|h| h.apply_declaration(options, None)).is_some()
@@ -716,10 +867,11 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
                 .is_some()
             } else {
                 let intl = &*(data as *const CoreOptionsIntl);
-                let table = if !intl.local.is_null() {
-                    intl.local
-                } else {
+                // INTL: tabla `.us` primero (como NextUI); `.local` solo si nula.
+                let table = if !intl.us.is_null() {
                     intl.us
+                } else {
+                    intl.local
                 };
                 let options = unsafe { read_v1_table(table) };
                 with_host(|h| h.apply_declaration(options, None)).is_some()
@@ -742,10 +894,11 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         }
         68 => {
             let intl = &*(data as *const CoreOptionsV2Intl);
-            let v2 = if !intl.local.is_null() {
-                intl.local
-            } else {
+            // INTL: tabla `.us` primero (como NextUI); `.local` solo si nula.
+            let v2 = if !intl.us.is_null() {
                 intl.us
+            } else {
+                intl.local
             };
             if v2.is_null() {
                 return false;
@@ -877,13 +1030,34 @@ pub struct LibretroCore {
     loaded: bool,
     sink: Sink,
     resampler: Option<Resampler>,
+    /// Calidad de resampling elegida en `Frontend` (`0..=3`); se aplica
+    /// recreando solo el `Resampler`, nunca el `Sink` de ALSA.
+    audio_quality: u8,
     /// Tasa de muestreo actualmente usada por el `resampler`. Cambia si
     /// `SET_SYSTEM_AV_INFO` altera `host.av.sample_rate`.
     audio_rate: f64,
     /// DRC `Level` portado de unslot; ±0.5% pitch-bounded + aprendido.
     drc_level: Level,
+    /// Término DRC de ocupación suprimido hasta que el anillo alcanza
+    /// su objetivo (3200) en algún `pump_audio`: pegajoso dentro de la
+    /// sesión y reseteado a `false` en cada `start_audio` (arranque y
+    /// reanudación tras suspensión, donde la sesión vacía el anillo
+    /// antes de reabrir el audio). Sin primed manda solo `dt_scale`.
+    drc_primed: bool,
     /// Instante del último `pump_audio`, para `dt` del DRC.
     last_pump: Option<std::time::Instant>,
+}
+
+/// Devuelve el `Resampler` existente intacto si ya hay uno (p. ej. el
+/// creado por `set_audio_resampling_quality` justo antes de abrir) y
+/// solo construye uno nuevo cuando no había ninguno.
+fn resampler_or_new(
+    existing: Option<Resampler>,
+    src_hz: f64,
+    dst_hz: f64,
+    quality: u8,
+) -> Resampler {
+    existing.unwrap_or_else(|| Resampler::with_quality(src_hz, dst_hz, quality))
 }
 
 impl LibretroCore {
@@ -971,8 +1145,10 @@ impl LibretroCore {
             loaded: false,
             sink: Sink::new(),
             resampler: None,
+            audio_quality: crate::audio::RESAMPLER_QUALITY_HIGH,
             audio_rate: 0.0,
             drc_level: Level::new(),
+            drc_primed: false,
             last_pump: None,
         })
     }
@@ -983,12 +1159,40 @@ impl LibretroCore {
     }
 
     /// Abre ALSA a 48 kHz fijo y resamplea desde la tasa exacta del core.
+    /// El `Resampler` solo se crea si no existe todavía: el creado por
+    /// `set_audio_resampling_quality` antes de abrir se respeta intacto
+    /// (sin doble construcción en el arranque).
     pub fn start_audio(&mut self) -> Result<(), crate::audio::AudioError> {
         let rate = self.effective_audio_rate();
+        // Nuevo arranque de audio (también al reanudar tras suspensión,
+        // donde la sesión vacía el anillo antes de llamar aquí): el
+        // DRC de ocupación vuelve a esperar a que el anillo se llene
+        // hasta su objetivo antes de aplicar su término.
+        self.drc_primed = false;
         self.sink.open(OUTPUT_HZ)?;
         self.audio_rate = rate;
-        self.resampler = Some(Resampler::new(rate, f64::from(OUTPUT_HZ)));
+        self.resampler = Some(resampler_or_new(
+            self.resampler.take(),
+            rate,
+            f64::from(OUTPUT_HZ),
+            self.audio_quality,
+        ));
         Ok(())
+    }
+
+    /// Cambia la calidad de resampling en vivo recreando solo el
+    /// `Resampler` (mismo `Sink`/ring de ALSA, sin reabrir el dispositivo).
+    /// El historial del resampler se reinicia, igual que al cambiar la
+    /// tasa del core en `sync_audio_rate`.
+    pub fn set_audio_resampling_quality(&mut self, quality: u8) {
+        self.audio_quality = quality.min(crate::audio::RESAMPLER_QUALITY_MAX);
+        let rate = self.effective_audio_rate();
+        self.audio_rate = rate;
+        self.resampler = Some(Resampler::with_quality(
+            rate,
+            f64::from(OUTPUT_HZ),
+            self.audio_quality,
+        ));
     }
 
     /// Tasa efectiva del core: `host.av.sample_rate` si es válida, si no 48 kHz.
@@ -1007,7 +1211,11 @@ impl LibretroCore {
         let rate = self.effective_audio_rate();
         if self.audio_rate != rate {
             self.audio_rate = rate;
-            self.resampler = Some(Resampler::new(rate, f64::from(OUTPUT_HZ)));
+            self.resampler = Some(Resampler::with_quality(
+                rate,
+                f64::from(OUTPUT_HZ),
+                self.audio_quality,
+            ));
         }
     }
 
@@ -1024,14 +1232,26 @@ impl LibretroCore {
             .map(|t| now.duration_since(t).as_secs_f64())
             .unwrap_or(1.0 / 60.0);
         self.last_pump = Some(now);
+        // Antes de procesar este burst: con lo ya encolado se decide
+        // si el DRC de ocupación entra ya (anillo en su objetivo). En
+        // el push en el que se alcanza, `drc_ratio` vale ~1.0, así que
+        // no hay diferencia práctica; la semántica queda fijada igual.
+        let ring = self.sink.ring();
+        let queued_before_push = ring.queued_frames();
+        self.drc_primed = primed_after_push(
+            self.drc_primed,
+            queued_before_push,
+            drc_target(ring.capacity_frames()),
+        );
         if let Some(resampler) = self.resampler.as_mut() {
-            resample_and_push_level(
-                &self.sink.ring(),
+            resample_and_push_level_primed(
+                &ring,
                 resampler,
                 &mut self.drc_level,
                 &samples,
                 dt,
                 dt_scale,
+                self.drc_primed,
             );
         }
         let _ = volume;
@@ -1045,6 +1265,14 @@ impl LibretroCore {
 
     pub fn audio_sink(&self) -> &Sink {
         &self.sink
+    }
+
+    /// Estadísticas del anillo de audio para el diagnóstico de
+    /// arranque de la sesión: `(queued_frames, underruns, overruns)`,
+    /// reusando los accesores del `Ring` tras el `Sink`.
+    pub(crate) fn audio_ring_stats(&self) -> (usize, u64, u64) {
+        let ring = self.sink.ring();
+        (ring.queued_frames(), ring.underruns(), ring.overruns())
     }
 
     pub fn set_option(&mut self, key: &str, value: &str) {
@@ -1386,6 +1614,203 @@ mod tests {
         assert_eq!(pixel_rgb(PixelFormat::Rgb565, &[0x00, 0xf8]), 0xff0000);
     }
 
+    /// Referencia píxel a píxel: la misma lógica de la ruta lenta.
+    fn reference_frame(format: PixelFormat, src: &[u8], cols: usize, rows: usize) -> Vec<u32> {
+        let bpp = format.bytes_per_pixel();
+        let stride = cols * bpp;
+        let mut out = vec![0u32; cols * rows];
+        for y in 0..rows {
+            let line = &src[y * stride..(y + 1) * stride];
+            for x in 0..cols {
+                out[y * cols + x] = pixel_rgb(format, &line[x * bpp..]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fast_path_xrgb8888_matches_pixel_rgb_byte_exactly() {
+        // Imagen sintética 5x3 con bordes (primero/último píxel en
+        // extremos 0x00/0xff) y valores variados por byte.
+        let (cols, rows) = (5usize, 3usize);
+        let mut src: Vec<u8> = (0..cols * rows * 4)
+            .map(|i| (i as u32).wrapping_mul(37).wrapping_add(11) as u8)
+            .collect();
+        src[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        let last = src.len() - 4;
+        src[last..].copy_from_slice(&[0xff, 0x80, 0x01, 0x7e]);
+        let expected = reference_frame(PixelFormat::Xrgb8888, &src, cols, rows);
+        let mut dst = vec![0xdead_beefu32; cols * rows];
+        assert!(convert_frame_pixels(
+            PixelFormat::Xrgb8888,
+            &src,
+            cols,
+            rows,
+            cols * 4,
+            &mut dst
+        ));
+        assert_eq!(dst, expected);
+        assert_eq!(dst[0], 0x000000);
+        assert_eq!(dst[cols * rows - 1], 0x0180ff);
+    }
+
+    #[test]
+    fn fast_path_rgb565_matches_pixel_rgb_exactly() {
+        // Valores 565 de borde (negro/blanco/primarios) + patrón fijo.
+        let pixels: [u16; 12] = [
+            0x0000, 0xffff, 0xf800, 0x07e0, 0x001f, 0xffe0, 0x1234, 0xabcd, 0x8001, 0x4208, 0x0001,
+            0xf7df,
+        ];
+        let (cols, rows) = (6usize, 2usize);
+        let mut src = Vec::with_capacity(cols * rows * 2);
+        for p in pixels {
+            src.extend_from_slice(&p.to_le_bytes());
+        }
+        let expected = reference_frame(PixelFormat::Rgb565, &src, cols, rows);
+        let mut dst = vec![0xdead_beefu32; cols * rows];
+        assert!(convert_frame_pixels(
+            PixelFormat::Rgb565,
+            &src,
+            cols,
+            rows,
+            cols * 2,
+            &mut dst
+        ));
+        assert_eq!(dst, expected);
+        assert_eq!(dst[0], 0x000000);
+        assert_eq!(dst[1], 0xffffff);
+        assert_eq!(dst[2], 0xff0000);
+    }
+
+    #[test]
+    fn fast_path_rgb1555_matches_pixel_rgb_and_ignores_alpha_bit() {
+        // 13 píxeles: un bloque desenrollado de 8 + resto escalar de 5.
+        // El bit 15 no aporta nada: 0xffff (con alpha) es blanco y
+        // 0x8000 (sólo alpha) es negro, exactamente como `pixel_rgb`.
+        let pixels: [u16; 13] = [
+            0x0000, 0xffff, 0x8000, 0x7c00, 0x03e0, 0x001f, 0x1234, 0xabcd, 0x8001, 0x4208, 0x0001,
+            0xf7df, 0x55aa,
+        ];
+        let (cols, rows) = (13usize, 1usize);
+        let mut src = Vec::with_capacity(cols * rows * 2);
+        for p in pixels {
+            src.extend_from_slice(&p.to_le_bytes());
+        }
+        let expected = reference_frame(PixelFormat::Rgb1555, &src, cols, rows);
+        let mut dst = vec![0xdead_beefu32; cols * rows];
+        assert!(convert_frame_pixels(
+            PixelFormat::Rgb1555,
+            &src,
+            cols,
+            rows,
+            cols * 2,
+            &mut dst
+        ));
+        assert_eq!(dst, expected);
+        assert_eq!(dst[0], 0x000000);
+        assert_eq!(dst[1], 0xffffff, "bit 15 fijado: sigue blanco");
+        assert_eq!(dst[2], 0x000000, "sólo el bit de alpha: negro");
+        assert_eq!(dst[3], 0xff0000);
+        assert_eq!(dst[4], 0x00ff00);
+        assert_eq!(dst[5], 0x0000ff);
+    }
+
+    /// Bytes sintéticos deterministas (LCG) con bordes: primer píxel a
+    /// cero y último a `0xff`, que en los tres formatos dan `0x000000`
+    /// y `0xffffff` respectivamente.
+    fn synthetic_frame_bytes(format: PixelFormat, cols: usize, rows: usize) -> Vec<u8> {
+        let bpp = format.bytes_per_pixel();
+        let mut state = 0x9e37_79b9u32;
+        let mut src = Vec::with_capacity(cols * rows * bpp);
+        for _ in 0..cols * rows * bpp {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            src.push((state >> 24) as u8);
+        }
+        src[..bpp].fill(0);
+        let last = src.len() - bpp;
+        src[last..].fill(0xff);
+        src
+    }
+
+    #[test]
+    fn fast_path_512_wide_matches_pixel_rgb_for_all_formats() {
+        // Equivalencia byte a byte contra la referencia lenta a ancho
+        // 512 (típico de consola) en varias alturas y los tres formatos.
+        let cols = 512usize;
+        for format in [
+            PixelFormat::Xrgb8888,
+            PixelFormat::Rgb565,
+            PixelFormat::Rgb1555,
+        ] {
+            for rows in [1usize, 2, 3, 7] {
+                let src = synthetic_frame_bytes(format, cols, rows);
+                let expected = reference_frame(format, &src, cols, rows);
+                let mut dst = vec![0xdead_beefu32; cols * rows];
+                assert!(
+                    convert_frame_pixels(
+                        format,
+                        &src,
+                        cols,
+                        rows,
+                        cols * format.bytes_per_pixel(),
+                        &mut dst
+                    ),
+                    "{format:?} {cols}x{rows} debe usar la vía rápida"
+                );
+                assert_eq!(dst, expected, "{format:?} {cols}x{rows}");
+                assert_eq!(dst[0], 0x000000, "{format:?} {cols}x{rows}");
+                assert_eq!(
+                    dst[cols * rows - 1],
+                    0x00ff_ffff,
+                    "{format:?} {cols}x{rows}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_rejects_other_formats_strides_and_short_buffers() {
+        // Stride con padding y buffer corto devuelven false sin tocar
+        // dst: manda la ruta lenta. Los tres formatos tienen vía
+        // rápida, así que el rechazo ya no es por formato sino por
+        // stride/longitud (también para RGB1555).
+        let src = vec![0xabu8; 64];
+        let mut dst = vec![0x1122_3344u32; 16];
+        assert!(!convert_frame_pixels(
+            PixelFormat::Rgb1555,
+            &src,
+            4,
+            4,
+            9,
+            &mut dst
+        ));
+        assert!(!convert_frame_pixels(
+            PixelFormat::Rgb1555,
+            &src[..10],
+            4,
+            4,
+            8,
+            &mut dst
+        ));
+        assert!(!convert_frame_pixels(
+            PixelFormat::Xrgb8888,
+            &src,
+            4,
+            4,
+            20,
+            &mut dst
+        ));
+        assert!(!convert_frame_pixels(
+            PixelFormat::Rgb565,
+            &src[..10],
+            4,
+            4,
+            8,
+            &mut dst
+        ));
+        assert!(dst.iter().all(|p| *p == 0x1122_3344));
+    }
+
     #[test]
     fn default_dirs_prefers_bios_folder() {
         let root = Path::new("/mnt/sdcard");
@@ -1479,8 +1904,10 @@ mod tests {
             loaded: false,
             sink: Sink::new(),
             resampler: Some(Resampler::new(sample_rate, f64::from(OUTPUT_HZ))),
+            audio_quality: crate::audio::RESAMPLER_QUALITY_MAX,
             audio_rate: sample_rate,
             drc_level: Level::new(),
+            drc_primed: false,
             last_pump: None,
         }
     }
@@ -1731,10 +2158,17 @@ mod tests {
 
         let key = CString::new("mode").unwrap();
         let raw = CString::new("Mode; fast|slow").unwrap();
-        let variables = [Variable {
-            key: key.as_ptr(),
-            value: raw.as_ptr(),
-        }];
+        // Terminador NULL: la ABI legacy lee hasta `key == NULL`.
+        let variables = [
+            Variable {
+                key: key.as_ptr(),
+                value: raw.as_ptr(),
+            },
+            Variable {
+                key: ptr::null(),
+                value: ptr::null(),
+            },
+        ];
         assert!(unsafe { environment(ffi::SET_VARIABLES, variables.as_ptr() as *mut c_void,) });
         assert_eq!(
             unsafe { get_variable(&host, &key) }.as_deref(),
@@ -1872,6 +2306,244 @@ mod tests {
     }
 
     #[test]
+    fn v1_info_is_copied_to_the_option() {
+        let key = CString::new("mode").unwrap();
+        let desc = CString::new("Mode").unwrap();
+        let info = CString::new("Info de la opcion V1").unwrap();
+        let fast = CString::new("fast").unwrap();
+        let mut definition = CoreOptionDefinition {
+            key: key.as_ptr(),
+            desc: desc.as_ptr(),
+            info: info.as_ptr(),
+            default_value: fast.as_ptr(),
+            ..CoreOptionDefinition::default()
+        };
+        definition.values[0] = CoreOptionValue {
+            value: fast.as_ptr(),
+            label: fast.as_ptr(),
+        };
+        let option = unsafe { from_v1(&definition) }.unwrap();
+        assert_eq!(option.info.as_deref(), Some("Info de la opcion V1"));
+        assert_eq!(option.desc, "Mode");
+    }
+
+    #[test]
+    fn v2_info_prioritizes_categorized_and_category_info_is_copied() {
+        let cat_key = CString::new("video").unwrap();
+        let cat_desc = CString::new("Video").unwrap();
+        let cat_info = CString::new("Info de la categoria").unwrap();
+        let category = CoreOptionV2Category {
+            key: cat_key.as_ptr(),
+            desc: cat_desc.as_ptr(),
+            info: cat_info.as_ptr(),
+        };
+        let categories = [category, CoreOptionV2Category::default()];
+        let cats = unsafe { read_categories(categories.as_ptr()) };
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].info.as_deref(), Some("Info de la categoria"));
+
+        let key = CString::new("scale").unwrap();
+        let desc = CString::new("Scaling").unwrap();
+        let desc_cat = CString::new("Internal scaling").unwrap();
+        let info = CString::new("Info plana").unwrap();
+        let info_cat = CString::new("Info categorizada").unwrap();
+        let one = CString::new("1x").unwrap();
+        let mut definition = CoreOptionV2Definition {
+            key: key.as_ptr(),
+            desc: desc.as_ptr(),
+            desc_categorized: desc_cat.as_ptr(),
+            info: info.as_ptr(),
+            info_categorized: info_cat.as_ptr(),
+            category_key: cat_key.as_ptr(),
+            default_value: one.as_ptr(),
+            ..CoreOptionV2Definition::default()
+        };
+        definition.values[0] = CoreOptionValue {
+            value: one.as_ptr(),
+            label: one.as_ptr(),
+        };
+        let option = unsafe { from_v2(&definition, &cats) }.unwrap();
+        assert_eq!(option.info.as_deref(), Some("Info categorizada"));
+        assert_eq!(option.desc, "Scaling", "desc plano como etiqueta base");
+
+        // Sin categoria: manda info plana aunque haya info_categorized.
+        let mut free_def = definition;
+        free_def.category_key = ptr::null();
+        let free = unsafe { from_v2(&free_def, &cats) }.unwrap();
+        assert_eq!(free.info.as_deref(), Some("Info plana"));
+    }
+
+    #[test]
+    fn intl_prefers_us_table_over_local() {
+        // CMD 54 moderno (INTL V1): con .us y .local no nulas, gana .us.
+        let mut host = stub_host(&BTreeMap::new());
+        let _active = unsafe { Active::new(&mut host as *mut Host) };
+        unsafe { variable_update(&host) };
+        let key = CString::new("mode").unwrap();
+        let desc_us = CString::new("US mode").unwrap();
+        let desc_local = CString::new("Local mode").unwrap();
+        let fast = CString::new("fast").unwrap();
+        let slow = CString::new("slow").unwrap();
+        let make_def = |desc: &CString, default: &CString| {
+            let mut definition = CoreOptionDefinition {
+                key: key.as_ptr(),
+                desc: desc.as_ptr(),
+                default_value: default.as_ptr(),
+                ..CoreOptionDefinition::default()
+            };
+            definition.values[0] = CoreOptionValue {
+                value: fast.as_ptr(),
+                label: fast.as_ptr(),
+            };
+            definition.values[1] = CoreOptionValue {
+                value: slow.as_ptr(),
+                label: slow.as_ptr(),
+            };
+            definition
+        };
+        let mut us_defs = [make_def(&desc_us, &fast), CoreOptionDefinition::default()];
+        let mut local_defs = [
+            make_def(&desc_local, &slow),
+            CoreOptionDefinition::default(),
+        ];
+        let intl = CoreOptionsIntl {
+            us: us_defs.as_mut_ptr(),
+            local: local_defs.as_mut_ptr(),
+        };
+        assert!(unsafe {
+            environment(
+                ffi::SET_CORE_OPTIONS_INTL_MODERN,
+                (&intl as *const CoreOptionsIntl)
+                    .cast_mut()
+                    .cast::<c_void>(),
+            )
+        });
+        assert_eq!(host.table.options()[0].desc, "US mode");
+        assert_eq!(
+            unsafe { get_variable(&host, &key) }.as_deref(),
+            Some("fast")
+        );
+    }
+
+    #[test]
+    fn set_variables_redeclare_preserves_current_value() {
+        // Re-declaracion legacy en runtime: el valor corriente (cambiado
+        // por el usuario, aun sin guardar) no vuelve al default.
+        let mut host = stub_host(&BTreeMap::new());
+        let _active = unsafe { Active::new(&mut host as *mut Host) };
+        unsafe { variable_update(&host) };
+        let key = CString::new("mode").unwrap();
+        let raw = CString::new("Mode; fast|slow").unwrap();
+        // Terminador NULL: la ABI legacy lee hasta `key == NULL`.
+        let variables = [
+            Variable {
+                key: key.as_ptr(),
+                value: raw.as_ptr(),
+            },
+            Variable {
+                key: ptr::null(),
+                value: ptr::null(),
+            },
+        ];
+        assert!(unsafe { environment(ffi::SET_VARIABLES, variables.as_ptr() as *mut c_void) });
+        assert_eq!(
+            unsafe { get_variable(&host, &key) }.as_deref(),
+            Some("fast")
+        );
+        // El usuario cambia el valor en el menu...
+        host.store_value("mode", "slow");
+        // ...y el core re-declara las mismas variables.
+        assert!(unsafe { environment(ffi::SET_VARIABLES, variables.as_ptr() as *mut c_void) });
+        assert_eq!(
+            unsafe { get_variable(&host, &key) }.as_deref(),
+            Some("slow")
+        );
+        // La informacion legacy sigue siendo None (sin info en la ABI vieja).
+        assert_eq!(host.table.options()[0].info, None);
+    }
+
+    #[test]
+    fn set_audio_resampling_quality_recreates_only_the_resampler() {
+        let mut core = stub_libretro_core(44_100.0);
+        assert_eq!(core.resampler.as_ref().unwrap().quality(), 3);
+        core.set_audio_resampling_quality(0);
+        let r = core.resampler.as_ref().unwrap();
+        assert_eq!(r.quality(), 0);
+        assert!(r.is_linear());
+        assert_eq!(core.audio_rate, 44_100.0);
+        // Un cambio de tasa posterior conserva la calidad elegida.
+        core.host.av.sample_rate = 48_000.0;
+        core.sync_audio_rate();
+        assert_eq!(core.resampler.as_ref().unwrap().quality(), 0);
+        assert_eq!(core.audio_rate, 48_000.0);
+        // Valores fuera de rango clamplen a Max.
+        core.set_audio_resampling_quality(99);
+        assert_eq!(core.resampler.as_ref().unwrap().quality(), 3);
+    }
+
+    #[test]
+    fn resampler_or_new_preserves_existing_and_creates_only_when_absent() {
+        // Existente Low ya usado (ratio aplicado e historial avanzado):
+        // debe sobrevivir intacto aunque se pida otra calidad/tasa.
+        let mut existing = Resampler::with_quality(44_100.0, f64::from(OUTPUT_HZ), 0);
+        existing.set_ratio(1.003);
+        let src: Vec<i16> = (0..256).flat_map(|i| [i, i]).collect();
+        let mut out = Vec::new();
+        existing.process(&src, &mut out);
+        let kept = resampler_or_new(Some(existing), 48_000.0, f64::from(OUTPUT_HZ), 3);
+        assert_eq!(kept.quality(), 0);
+        assert!(kept.is_linear());
+        assert!((kept.ratio() - 1.003).abs() < 1e-9);
+        // Sin existente se crea uno nuevo con la calidad/tasa pedidas.
+        let created = resampler_or_new(None, 44_100.0, f64::from(OUTPUT_HZ), 2);
+        assert_eq!(created.quality(), 2);
+        assert_eq!(created.taps(), 32);
+        assert!((created.ratio() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pump_audio_primes_drc_only_when_ring_reaches_target_and_sticks() {
+        // Integración sin ALSA: el `Sink` de stub solo aporta su ring
+        // en memoria; `pump_audio` decide `drc_primed` con lo encolado
+        // ANTES de cada burst, como en la sesión real.
+        let mut core = stub_libretro_core(48_000.0);
+        assert!(!core.drc_primed, "recién abierto: sin primed");
+        assert_eq!(core.audio_ring_stats(), (0, 0, 0));
+        let burst = vec![0i16; 512 * 2];
+        let push_frames = |core: &LibretroCore, frames: usize| {
+            core.sink.ring().push(&vec![0i16; frames * 2]);
+        };
+
+        // Anillo vacío: sin primed y ratio solo `dt_scale`.
+        core.host.audio = burst.clone();
+        core.pump_audio(20, 1.01);
+        assert!(!core.drc_primed, "queued=0 no prima");
+        let ratio = core.resampler.as_ref().unwrap().ratio();
+        assert!((ratio - 1.01).abs() < 1e-12, "sin primed ratio={ratio}");
+
+        // Justo bajo el objetivo (3199 < 3200): sigue sin primar.
+        core.sink.ring().clear();
+        push_frames(&core, 3_199);
+        core.host.audio = burst.clone();
+        core.pump_audio(20, 1.01);
+        assert!(!core.drc_primed, "queued=3199 no prima");
+
+        // En el objetivo: prima antes de procesar este burst.
+        core.sink.ring().clear();
+        push_frames(&core, 3_200);
+        core.host.audio = burst.clone();
+        core.pump_audio(20, 1.01);
+        assert!(core.drc_primed, "queued=3200 prima");
+
+        // Pegajosa en la sesión: vaciar el anillo no la desarma (el
+        // único reset es `start_audio`, no unit-testeable sin ALSA).
+        core.sink.ring().clear();
+        core.host.audio = burst;
+        core.pump_audio(20, 1.01);
+        assert!(core.drc_primed, "primed se mantiene aunque queued baje a 0");
+    }
+
+    #[test]
     fn analog_state_uses_libretro_port_index_and_axis_order() {
         let analog = [[[10, -20], [30, -40]], [[0, 0], [0, 0]]];
         assert_eq!(analog_value(&analog, 0, 0, ffi::ANALOG_X), 10);
@@ -1942,8 +2614,10 @@ mod tests {
             loaded: false,
             sink: Sink::new(),
             resampler: None,
+            audio_quality: crate::audio::RESAMPLER_QUALITY_HIGH,
             audio_rate: 0.0,
             drc_level: Level::new(),
+            drc_primed: false,
             last_pump: None,
         }
     }

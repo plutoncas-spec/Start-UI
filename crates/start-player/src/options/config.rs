@@ -102,6 +102,14 @@ impl OptionsConfig {
     /// sobremesa. Un archivo guardado por el usuario siempre manda sobre
     /// esta siembra (ver `load`); el usuario puede cambiar entre los
     /// cuatro modos al gusto.
+    ///
+    /// `cpu_speed`/`core_sync`/`audio_resampling`: uniformes en los
+    /// siete sistemas soportados (GB/GBC/GBA/NES/SNES/SG/PS) y en
+    /// cualquier otro `tag`: `Auto` (0), `Auto` (0) y `High` (2),
+    /// los mismos valores de `FrontendValues::default()`; no hay
+    /// excepción por sistema. Un TOML guardado (juego > consola)
+    /// nunca se pisa con esta siembra porque `load` solo la usa sin
+    /// archivos.
     pub fn defaults_for(tag: &str) -> Self {
         let mut config = Self::defaults();
         config.frontend.screen_effect = if is_portable_tag(tag) {
@@ -109,6 +117,12 @@ impl OptionsConfig {
         } else {
             0 // None
         };
+        // Siembra uniforme, sin filtro por tag/core: los tres valores
+        // coinciden con `FrontendValues::default()` y se fijan aquí
+        // para que el contrato quede explícito en este único punto.
+        config.frontend.cpu_speed = 0; // Auto
+        config.frontend.core_sync = 0; // Auto
+        config.frontend.audio_resampling = 2; // High
         config
     }
 
@@ -148,12 +162,17 @@ impl OptionsConfig {
             // TOMLs antiguos con modos eliminados (>=4) ⇒ Grid seguro.
             config.frontend.sanitize_screen_effect();
             config.frontend.sanitize_overlay();
+            // Triggers Turbo saneados y destinos TurboX legados migrados
+            // a botón normal + trigger (idempotente; `sanitize_for_tag`
+            // en sesión repite la misma normalización sin daño).
+            config.controls.normalize_turbo_triggers();
             return (config, ConfigSource::Game);
         }
         let console = Self::console_path(userdata, tag, core);
         if let Some(mut config) = read_config(&console) {
             config.frontend.sanitize_screen_effect();
             config.frontend.sanitize_overlay();
+            config.controls.normalize_turbo_triggers();
             return (config, ConfigSource::Console);
         }
         (Self::defaults_for(tag), ConfigSource::Defaults)
@@ -284,6 +303,102 @@ mod tests {
         assert_eq!(OptionsConfig::defaults_for("MD").frontend.screen_effect, 0);
         // `defaults()` genérico (fallback de deserialización) sigue en None.
         assert_eq!(OptionsConfig::defaults().frontend.screen_effect, 0);
+    }
+
+    #[test]
+    fn defaults_for_seeds_cpu_speed_auto_for_all_systems() {
+        // Uniforme: Auto (0) en los siete sistemas, en cualquier
+        // capitalización; PS ya no siembra Performance.
+        for tag in ["GB", "GBC", "GBA", "NES", "SNES", "SG", "PS", "ps", "Ps"] {
+            assert_eq!(
+                OptionsConfig::defaults_for(tag).frontend.cpu_speed,
+                0,
+                "{tag} debe sembrar CPU Speed en Auto"
+            );
+            assert_eq!(
+                OptionsConfig::defaults_for(tag).frontend.label(5),
+                "Auto",
+                "{tag} debe mostrar Auto"
+            );
+        }
+        // Tag desconocido y default global: también Auto.
+        assert_eq!(OptionsConfig::defaults_for("MD").frontend.cpu_speed, 0);
+        assert_eq!(OptionsConfig::defaults_for("XYZ").frontend.cpu_speed, 0);
+        assert_eq!(OptionsConfig::defaults().frontend.cpu_speed, 0);
+    }
+
+    #[test]
+    fn defaults_for_seeds_uniform_frontend_triple_for_all_systems() {
+        // Contrato global (0, 0, 2) para los siete tags, uno
+        // desconocido y minúsculas: sin filtro por tag/core.
+        for tag in [
+            "GB", "GBC", "GBA", "NES", "SNES", "SG", "PS", "XYZ", "gb", "gba", "ps",
+        ] {
+            let frontend = OptionsConfig::defaults_for(tag).frontend;
+            assert_eq!(frontend.cpu_speed, 0, "{tag}: cpu_speed debe ser Auto");
+            assert_eq!(frontend.core_sync, 0, "{tag}: core_sync debe ser Auto");
+            assert_eq!(
+                frontend.audio_resampling, 2,
+                "{tag}: audio_resampling debe ser High"
+            );
+            assert_eq!(frontend.label(5), "Auto", "{tag}: etiqueta CPU Speed");
+            assert_eq!(frontend.label(9), "Auto", "{tag}: etiqueta Core Sync");
+            assert_eq!(
+                frontend.label(8),
+                "High",
+                "{tag}: etiqueta Audio Resampling"
+            );
+        }
+        // El default global y el serde por defecto sin los campos
+        // comparten el mismo triple.
+        let global = FrontendValues::default();
+        assert_eq!(
+            (global.cpu_speed, global.core_sync, global.audio_resampling),
+            (0, 0, 2)
+        );
+        let sin_campos: FrontendValues = toml::from_str("screen_scaling=1\n").unwrap();
+        assert_eq!(
+            (
+                sin_campos.cpu_speed,
+                sin_campos.core_sync,
+                sin_campos.audio_resampling
+            ),
+            (0, 0, 2)
+        );
+    }
+
+    #[test]
+    fn saved_cpu_speed_wins_over_per_system_seed() {
+        // Precedencia intacta: un TOML guardado (consola o juego) manda
+        // sobre la siembra por sistema y nunca se pisa al cargar.
+        let root = tempfile::tempdir().unwrap();
+        let userdata = root.path();
+
+        let mut console = OptionsConfig::defaults();
+        console.frontend.cpu_speed = 2; // Power Save guardado en un GBA
+        console
+            .save_atomic(&OptionsConfig::console_path(userdata, "GBA", "mgba"))
+            .unwrap();
+        let (loaded, source) = OptionsConfig::load(userdata, "GBA", "mgba", "Mario");
+        assert_eq!(source, ConfigSource::Console);
+        assert_eq!(loaded.frontend.cpu_speed, 2);
+
+        let mut game = OptionsConfig::defaults();
+        game.frontend.cpu_speed = 1; // Performance guardado por juego
+        game.save_atomic(&OptionsConfig::game_path(userdata, "GBA", "mgba", "Mario"))
+            .unwrap();
+        let (loaded, source) = OptionsConfig::load(userdata, "GBA", "mgba", "Mario");
+        assert_eq!(source, ConfigSource::Game);
+        assert_eq!(loaded.frontend.cpu_speed, 1);
+
+        // Sin archivos: PS siembra Auto igual que GBA (sin excepción).
+        // (El caso GBA de abajo sigue ganando el TOML guardado de consola.)
+        let (loaded, source) = OptionsConfig::load(userdata, "PS", "pcsx", "Game");
+        assert_eq!(source, ConfigSource::Defaults);
+        assert_eq!(loaded.frontend.cpu_speed, 0);
+        let (loaded, source) = OptionsConfig::load(userdata, "GBA", "mgba", "Zelda");
+        assert_eq!(source, ConfigSource::Console);
+        assert_eq!(loaded.frontend.cpu_speed, 2);
     }
 
     #[test]
@@ -444,13 +559,16 @@ mod tests {
     #[test]
     fn controls_and_shortcuts_roundtrip_through_options_toml() {
         use crate::combo::ShortcutAction;
+        use crate::input::BindTarget;
         use start_core::input::Button;
 
         let root = tempfile::tempdir().unwrap();
         let mut config = OptionsConfig::defaults();
-        config.controls.mappings[0].logical = Button::X;
+        config.controls.mappings[0].logical = BindTarget::X;
         config.controls.mappings[0].modifier = true;
-        config.controls.mappings[1].turbo = true;
+        // Modelo independiente: R2 conserva su mapeo normal y dispara
+        // además el Turbo A.
+        config.controls.turbo_a = Some(Button::R2);
         config.controls.dpad_as_left_stick = true;
         config.controls.deadzone = 2;
         config.shortcuts.actions[0] = ShortcutAction::SaveState;
@@ -471,6 +589,30 @@ mod tests {
         assert_eq!(loaded.shortcuts.label(0), "M + B");
         assert_eq!(loaded.shortcuts.label(3), "M + Y");
         assert!(loaded.shortcuts.ff_audio);
+        assert_eq!(loaded.controls.turbo_a, Some(Button::R2));
+        assert_eq!(loaded.controls.mappings[7].logical, BindTarget::R2);
+    }
+
+    #[test]
+    fn legacy_turbo_target_in_saved_toml_normalizes_on_load() {
+        use crate::input::BindTarget;
+        use start_core::input::Button;
+
+        // Un TOML guardado por la build anterior trae
+        // `logical = "TurboA"` en el slot de R2 y ningún campo turbo_*:
+        // debe cargar sin error y normalizarse a R2 normal + disparador.
+        let root = tempfile::tempdir().unwrap();
+        let mut legacy = OptionsConfig::defaults();
+        legacy.controls.mappings[7].logical = BindTarget::TurboA; // R2 físico
+        legacy
+            .save_atomic(&OptionsConfig::console_path(root.path(), "GBA", "mgba"))
+            .unwrap();
+
+        let (loaded, source) = OptionsConfig::load(root.path(), "GBA", "mgba", "Mario");
+        assert_eq!(source, ConfigSource::Console);
+        assert_eq!(loaded.controls.mappings[7].logical, BindTarget::R2);
+        assert_eq!(loaded.controls.turbo_a, Some(Button::R2));
+        assert_eq!(loaded.controls.turbo_b, None);
     }
 
     #[test]
@@ -501,7 +643,7 @@ mod tests {
     #[test]
     fn all_seven_sections_roundtrip_with_game_console_defaults_precedence() {
         use crate::combo::ShortcutAction;
-        use start_core::input::Button;
+        use crate::input::BindTarget;
 
         let root = tempfile::tempdir().unwrap();
         let userdata = root.path();
@@ -528,7 +670,7 @@ mod tests {
         game.shaders.params.insert("p0_glow".into(), 0.75);
         game.cheats.file = "game.cht".into();
         game.cheats.enabled = vec![true, false];
-        game.controls.mappings[0].logical = Button::X;
+        game.controls.mappings[0].logical = BindTarget::X;
         game.shortcuts.actions[0] = ShortcutAction::LoadState;
         game.save_changes.last_action = "Save for game".into();
         game.save_atomic(&OptionsConfig::game_path(userdata, "GBA", "mgba", "Game"))

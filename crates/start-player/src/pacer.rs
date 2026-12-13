@@ -3,6 +3,32 @@ use std::time::{Duration, Instant};
 const VBLANK_MARGIN: Duration = Duration::from_millis(5);
 const WORK_WINDOW: usize = 32;
 
+/// Modos de `Core Sync` de `Frontend` (`0`=Auto por defecto, `1`=Screen,
+/// `2`=Native). Cualquier otro valor se trata como Auto.
+pub const CORE_SYNC_AUTO: u8 = 0;
+pub const CORE_SYNC_SCREEN: u8 = 1;
+pub const CORE_SYNC_NATIVE: u8 = 2;
+
+/// Periodo objetivo en microsegundos para `fps` del core y el modo
+/// `core_sync`: Screen usa siempre el periodo del panel RG34XX
+/// (`59,155 Hz`, ver `start_platform::PANEL_PERIOD_US` ≈ 16.905 µs);
+/// Native usa el periodo nominal del core; Auto usa el panel si el core
+/// es NTSC (`fps > 55`) y el nominal si es PAL (~50 fps). Un `fps`
+/// inválido cae al periodo del panel (seguro). Función pura, sin hardware.
+pub fn target_period_us(fps: f64, core_sync: u8) -> f64 {
+    let nominal_us = if fps.is_finite() && fps > 1.0 {
+        1_000_000.0 / fps
+    } else {
+        return start_platform::PANEL_PERIOD_US;
+    };
+    match core_sync {
+        CORE_SYNC_SCREEN => start_platform::PANEL_PERIOD_US,
+        CORE_SYNC_NATIVE => nominal_us,
+        _ if fps > 55.0 => start_platform::PANEL_PERIOD_US,
+        _ => nominal_us,
+    }
+}
+
 pub struct Pacer {
     last_return: Option<Instant>,
     /// Periodo nominal del core (p. ej. 20 ms en PAL 50 Hz): el
@@ -17,8 +43,17 @@ pub struct Pacer {
     /// Con interval 0 la sesión lo pone a cero para no comer cadencia.
     sleep_margin: Duration,
     work: Duration,
+    /// Último trabajo real medido durante el warmup. Durante los
+    /// primeros `WORK_WINDOW` ciclos no se inserta en `works` (para no
+    /// contaminar el máximo de la ventana), pero `plan()` sí lo
+    /// descuenta desde el primer frame en vez de la siembra de 4 ms.
+    /// Tras el warmup deja de usarse: manda el máximo de la ventana.
+    last_work: Option<Duration>,
     works: [Duration; WORK_WINDOW],
     next: usize,
+    /// Ciclos `record`/`swapped` ya grabados; durante los primeros
+    /// `WORK_WINDOW` el Pacer está en warmup (ver `record`).
+    cycles: usize,
     learns: bool,
     vblank: Option<Instant>,
     aimed: Option<Instant>,
@@ -38,8 +73,10 @@ impl Pacer {
             period: nominal_period,
             sleep_margin: Duration::from_micros(1500),
             work: Duration::from_millis(4),
+            last_work: None,
             works: [Duration::from_millis(4); WORK_WINDOW],
             next: 0,
+            cycles: 0,
             learns: true,
             vblank: None,
             aimed: None,
@@ -84,9 +121,23 @@ impl Pacer {
         self.sleep_margin = margin;
     }
 
+    /// Trabajo que `plan()` descuenta del periodo. Durante el warmup
+    /// es el último trabajo real medido (`last_work`), o la siembra de
+    /// 4 ms si aún no se grabó ningún ciclo; tras el warmup es el
+    /// máximo de la ventana `works`, como históricamente. La
+    /// comparación es `cycles <= WORK_WINDOW` (no `<`): tras grabarse
+    /// los 32 ciclos de warmup, el `plan()` del frame `WORK_WINDOW`
+    /// aún debe descontar el último trabajo real, porque su inserción
+    /// en la ventana no ocurre hasta grabarse ese mismo frame; solo
+    /// entonces `cycles` pasa a 33 y manda el máximo de la ventana,
+    /// sin que la siembra vuelva a mandar ni un frame.
     #[allow(dead_code)]
     pub fn work(&self) -> Duration {
-        self.work
+        if self.cycles <= WORK_WINDOW {
+            self.last_work.unwrap_or(self.work)
+        } else {
+            self.work
+        }
     }
 
     #[allow(dead_code)]
@@ -111,17 +162,18 @@ impl Pacer {
             // pone el margen a cero y el sleep cubre el periodo exacto.
             let delay = self
                 .period
-                .saturating_sub(self.work)
+                .saturating_sub(self.work())
                 .saturating_sub(self.sleep_margin);
             return self.last_return.map(|last| last + delay);
         };
-        let mut earliest = now + self.work;
+        let work = self.work();
+        let mut earliest = now + work;
         if let Some(aimed) = self.aimed {
             earliest = earliest.max(aimed + self.period / 2);
         }
         let target = self.vblank_after(vblank, earliest);
         self.aimed = Some(target);
-        Some((target - self.work - VBLANK_MARGIN).max(now))
+        Some((target - work - VBLANK_MARGIN).max(now))
     }
 
     fn vblank_after(&self, vblank: Instant, t: Instant) -> Instant {
@@ -156,10 +208,26 @@ impl Pacer {
         seen: Option<Duration>,
         now: Instant,
     ) -> bool {
+        // Warmup de arranque (espejo acotado a nuestra ventana de 32
+        // del warmup de ~100 frames de NextUI): los primeros
+        // WORK_WINDOW ciclos no alimentan la EMA de periodo ni la
+        // ventana de trabajo y nunca cuentan como missed, para que el
+        // trabajo de arranque no contamine la media/max ni provoque
+        // frameskip en la primera muestra. Pero el último trabajo real
+        // sí se guarda en `last_work` y `plan()` lo descuenta desde el
+        // primer frame: sin esto, el plan dormía siempre
+        // `periodo - 4ms - margen` durante 32 ciclos aunque el trabajo
+        // real fuese 11-19 ms, estirando cada ciclo a 22-34 ms hasta
+        // que el frame 33 lo resolvía de golpe. En el primer ciclo no
+        // warmup (el de índice WORK_WINDOW al grabar) el trabajo por
+        // fin entra en la ventana y manda su máximo, como siempre.
+        let warming_up = self.cycles < WORK_WINDOW;
+        self.cycles = self.cycles.saturating_add(1);
         let mut missed = false;
         if let Some(seen) = seen {
-            missed = seen > self.period.mul_f64(1.5);
-            if self.learns
+            missed = !warming_up && seen > self.period.mul_f64(1.5);
+            if !warming_up
+                && self.learns
                 && blocked
                 && seen > Duration::from_millis(12)
                 && seen < Duration::from_millis(22)
@@ -171,9 +239,15 @@ impl Pacer {
                 self.period = (self.period.mul_f64(0.95) + seen.mul_f64(0.05)).clamp(lo, hi);
             }
         }
-        self.works[self.next] = work;
-        self.next = (self.next + 1) % WORK_WINDOW;
-        self.work = self.works.iter().copied().max().unwrap_or(work);
+        if !warming_up {
+            self.works[self.next] = work;
+            self.next = (self.next + 1) % WORK_WINDOW;
+            self.work = self.works.iter().copied().max().unwrap_or(work);
+        } else {
+            // Warmup: sin insertar en la ventana, pero el trabajo real
+            // más reciente queda disponible para el siguiente `plan()`.
+            self.last_work = Some(work);
+        }
         self.last_return = Some(now);
         missed
     }
@@ -237,6 +311,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn target_period_us_follows_core_sync_rules() {
+        // Panel 59,155 Hz -> ~16.905 us (tolerancia +-2 us).
+        assert_eq!(start_platform::PANEL_REFRESH_HZ, 59.155);
+        let panel = start_platform::PANEL_PERIOD_US;
+        assert!((panel - 16_905.0).abs() <= 2.0, "panel={panel}");
+        // (60,0988, Auto) NTSC -> panel; (60,0988, Screen) -> panel.
+        for sync in [CORE_SYNC_AUTO, CORE_SYNC_SCREEN] {
+            let us = target_period_us(60.0988, sync);
+            assert!((us - 16_905.0).abs() <= 2.0, "NTSC sync={sync}: {us}");
+        }
+        // (50, Screen) PAL elegido a mano -> panel también.
+        let us = target_period_us(50.0, CORE_SYNC_SCREEN);
+        assert!((us - 16_905.0).abs() <= 2.0, "PAL Screen: {us}");
+        // (50, Auto) PAL -> nominal del core (20.000 us).
+        let us = target_period_us(50.0, CORE_SYNC_AUTO);
+        assert!((us - 20_000.0).abs() <= 2.0, "PAL Auto: {us}");
+        // (60, Native) -> nominal del core (16.666,7 us), no panel.
+        let us = target_period_us(60.0, CORE_SYNC_NATIVE);
+        assert!((us - 16_666.67).abs() <= 2.0, "Native 60: {us}");
+        let us = target_period_us(60.0988, CORE_SYNC_NATIVE);
+        assert!(
+            (us - 1_000_000.0 / 60.0988).abs() <= 2.0,
+            "Native NTSC: {us}"
+        );
+        // Valor desconocido = Auto; fps inválido = panel (seguro).
+        assert!((target_period_us(50.0, 99) - 20_000.0).abs() <= 2.0);
+        assert!((target_period_us(f64::NAN, CORE_SYNC_AUTO) - panel).abs() < 1e-9);
+        assert!((target_period_us(0.0, CORE_SYNC_NATIVE) - panel).abs() < 1e-9);
+        // Sin filtro por tag/core: la decisión depende solo del fps
+        // del core (semántica c). NTSC representativo de cada sistema
+        // (GB ~59,7; GBA ~59,8; NES ~60,1; SNES 60,0988; SG ~60;
+        // PS ~59,94) en Auto y en Screen cae al periodo de panel;
+        // PAL 50 en Auto y Native siempre al nominal del core.
+        let ntsc_por_sistema: [(&str, f64); 7] = [
+            ("GB", 59.7),
+            ("GBC", 59.7),
+            ("GBA", 59.8),
+            ("NES", 60.1),
+            ("SNES", 60.0988),
+            ("SG", 60.0),
+            ("PS", 59.94),
+        ];
+        for (sistema, fps) in ntsc_por_sistema {
+            for sync in [CORE_SYNC_AUTO, CORE_SYNC_SCREEN] {
+                let us = target_period_us(fps, sync);
+                assert!(
+                    (us - panel).abs() <= 2.0,
+                    "{sistema} NTSC fps={fps} sync={sync}: periodo de panel, got {us}"
+                );
+            }
+            let us_native = target_period_us(fps, CORE_SYNC_NATIVE);
+            assert!(
+                (us_native - 1_000_000.0 / fps).abs() <= 2.0,
+                "{sistema} Native fps={fps}: periodo nominal, got {us_native}"
+            );
+        }
+        let us_pal_auto = target_period_us(50.0, CORE_SYNC_AUTO);
+        assert!(
+            (us_pal_auto - 20_000.0).abs() <= 2.0,
+            "PAL 50 Auto: periodo nominal del core, got {us_pal_auto}"
+        );
+        let us_pal_native = target_period_us(50.0, CORE_SYNC_NATIVE);
+        assert!(
+            (us_pal_native - 20_000.0).abs() <= 2.0,
+            "PAL 50 Native: periodo nominal del core, got {us_pal_native}"
+        );
+    }
+
+    #[test]
     fn pal_pacer_never_drifts_to_panel_vsync() {
         // Core PAL 50 Hz (20 ms) con swaps bloqueados al grid de 60 Hz.
         let mut pacer = Pacer::new(Duration::from_millis(20));
@@ -289,6 +432,107 @@ mod tests {
         pacer.set_nominal_period(Duration::from_millis(20));
         assert_eq!(pacer.period, Duration::from_millis(20).mul_f64(0.98));
     }
+    #[test]
+    fn warmup_uses_last_real_work_but_ignores_window_and_ema() {
+        // Arranque contaminado (seen y work de ~40 ms) durante los
+        // primeros WORK_WINDOW ciclos, seguido de régimen a 16,9 ms.
+        let nominal = Duration::from_micros(16_900);
+        let mut pacer = Pacer::new(nominal);
+        // Sin ningún ciclo grabado aún manda la siembra de 4 ms.
+        assert_eq!(pacer.work(), Duration::from_millis(4));
+        for i in 0..WORK_WINDOW {
+            let missed =
+                pacer.swapped_after(Duration::from_millis(40), true, Duration::from_millis(40));
+            assert!(!missed, "warmup ciclo {i}: missed debe ser false");
+            // El trabajo real del último ciclo ya manda para el
+            // siguiente `plan()`, sin esperar al fin del warmup.
+            assert_eq!(
+                pacer.work(),
+                Duration::from_millis(40),
+                "warmup ciclo {i}: work() debe ser el último trabajo real"
+            );
+            // Ni la EMA ni la ventana se alimentan en warmup.
+            assert_eq!(pacer.period(), nominal, "warmup ciclo {i}: periodo intacto");
+        }
+        assert_eq!(pacer.cycles, WORK_WINDOW);
+        // Tras grabarse el warmup completo, el `plan()` del frame
+        // WORK_WINDOW sigue descontando el último trabajo real (la
+        // siembra no vuelve a mandar ni un frame) y el periodo sigue
+        // en el objetivo sembrado.
+        assert_eq!(pacer.period(), nominal);
+        assert_eq!(pacer.work(), Duration::from_millis(40));
+        // Régimen normal: a 16,9 ms no hay missed y el periodo se
+        // mantiene en el objetivo (± tolerancia de la EMA).
+        for _ in 0..32 {
+            let missed = pacer.swapped_after(
+                Duration::from_millis(4),
+                true,
+                Duration::from_micros(16_900),
+            );
+            assert!(!missed);
+        }
+        let period = pacer.period();
+        assert!(
+            period >= nominal.mul_f64(0.98) && period <= nominal.mul_f64(1.02),
+            "periodo tras el warmup en ±2 % del objetivo: {period:?}"
+        );
+        // Tras el warmup el trabajo vuelve a insertarse en la ventana.
+        pacer.swapped_after(
+            Duration::from_millis(7),
+            true,
+            Duration::from_micros(16_900),
+        );
+        assert_eq!(pacer.work(), Duration::from_millis(7));
+        // Y un seen muy superior al periodo vuelve a contar missed.
+        let missed = pacer.swapped_after(Duration::from_millis(4), true, Duration::from_millis(40));
+        assert!(missed, "tras el warmup seen > periodo*1,5 es missed");
+    }
+
+    #[test]
+    fn cadence_from_frame_zero_discounts_real_work_during_warmup() {
+        // Trabajo constante de ~11 ms con el periodo objetivo de panel
+        // (16,905 ms) en régimen sin bloqueo (margen 0, como el test
+        // PAL): si el warmup descontara la siembra de 4 ms, cada
+        // intervalo de los frames 1..32 saldría en ~periodo+7 ms
+        // (22-34 ms según el trabajo real) y se resolvería de golpe
+        // en el frame 33. Con `last_work`, el plan del frame siguiente
+        // ya descuenta los 11 ms reales desde el primer swapped.
+        let period = Duration::from_micros(16_905);
+        let work = Duration::from_millis(11);
+        let mut pacer = Pacer::new(period);
+        pacer.set_sleep_margin(Duration::ZERO);
+        let base = Instant::now();
+        // El frame 0 sigue sin dormir: sin retorno previo no hay plan.
+        assert_eq!(
+            pacer.plan(base),
+            None,
+            "frame 0 sin dormir (last_return=None)"
+        );
+        let mut t = base;
+        let mut last_present = base;
+        let mut presents = Vec::new();
+        for _ in 0..96 {
+            if let Some(at) = pacer.plan(t) {
+                t = at;
+            }
+            t += work;
+            let seen = t.duration_since(last_present);
+            pacer.record(work, false, Some(seen), t);
+            last_present = t;
+            presents.push(t);
+        }
+        let lo = period.mul_f64(0.98);
+        let hi = period.mul_f64(1.02);
+        for (i, pair) in presents.windows(2).enumerate() {
+            let interval = pair[1].duration_since(pair[0]);
+            assert!(
+                interval >= lo && interval <= hi,
+                "intervalo {i} fuera del ±2 % del periodo desde el frame 0: {interval:?} (periodo {:?})",
+                pacer.period()
+            );
+        }
+    }
+
     #[test]
     fn pal_cadence_stays_at_20ms_with_nonblocking_swaps() {
         // Simulación del bucle real con swap interval 0: se duerme hasta

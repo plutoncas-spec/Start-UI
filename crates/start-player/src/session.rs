@@ -43,12 +43,19 @@ pub fn write_auto_resume(sdcard: &std::path::Path, system: &str, rom: &std::path
     }
 }
 
-pub fn clear_auto_resume(sdcard: &std::path::Path) {
+/// Borra el marcador sin sincronizar su directorio: lo usa la salida
+/// M+Y, que ejecuta UN sync_dir final único tras escribir `.sav`,
+/// estado y miniatura y limpiar ambos marcadores.
+pub(crate) fn clear_auto_resume_deferred(sdcard: &std::path::Path) {
     let path = auto_resume_path(sdcard);
     let _ = std::fs::remove_file(&path);
+}
+
+pub fn clear_auto_resume(sdcard: &std::path::Path) {
+    clear_auto_resume_deferred(sdcard);
     // Sincronizar el directorio: sin esto, un corte de energía inmediato
     // puede resucitar un marcador ya borrado (Quit) en el siguiente boot.
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = auto_resume_path(sdcard).parent() {
         crate::persist::sync_dir(parent);
     }
 }
@@ -81,10 +88,16 @@ pub fn bump_auto_resume_attempts(sdcard: &std::path::Path) -> u32 {
     next
 }
 
-pub fn clear_auto_resume_attempts(sdcard: &std::path::Path) {
+/// Borra el contador de intentos sin sincronizar: ver
+/// `clear_auto_resume_deferred` (sync_dir final único en la salida).
+pub(crate) fn clear_auto_resume_attempts_deferred(sdcard: &std::path::Path) {
     let path = auto_resume_attempts_path(sdcard);
     let _ = std::fs::remove_file(&path);
-    if let Some(parent) = path.parent() {
+}
+
+pub fn clear_auto_resume_attempts(sdcard: &std::path::Path) {
+    clear_auto_resume_attempts_deferred(sdcard);
+    if let Some(parent) = auto_resume_attempts_path(sdcard).parent() {
         crate::persist::sync_dir(parent);
     }
 }
@@ -147,7 +160,7 @@ use crate::combo::{
     SHORTCUT_ITEMS,
 };
 use crate::core::ButtonMask;
-use crate::emu::{load_slot, save_resume, save_slot};
+use crate::emu::{load_slot, save_resume, save_resume_deferred_dir_sync, save_slot};
 
 /// Guardado síncrono justo antes de suspender. Escribe `.sav` y `resume.state`
 /// una sola vez y actualiza el marcador de auto-resume; no hay worker ni
@@ -172,16 +185,141 @@ fn save_before_suspend(
 fn exit_needs_final_save(resume_already_saved: bool) -> bool {
     !resume_already_saved
 }
+
+/// Milisegundos entre el origen (acorde M+Y o salida del bucle) y un
+/// instante dado, para las marcas `exit+<ms>` del cierre de sesión.
+fn exit_elapsed_ms(origin: Instant, now: Instant) -> u128 {
+    now.saturating_duration_since(origin).as_millis()
+}
+
+fn log_exit_mark(origin: Instant, label: &str) {
+    eprintln!(
+        "start-player: exit+{}ms {}",
+        exit_elapsed_ms(origin, Instant::now()),
+        label
+    );
+}
 use crate::host::{default_dirs, LibretroCore};
-use crate::input::{button_name, ControlValues, Pad, MAPPING_SLOTS, MAX_VOLUME};
+use crate::input::{
+    button_name, cycle_turbo_trigger, is_turbo_trigger_button, target_name, ControlValues, Pad,
+    TurboKind, MAX_VOLUME,
+};
 use crate::options::{
-    discover_shaders, frontend_visible_items, load_shader, next_value, shader_roots, visible_rows,
-    BezelImage, Cheat, CheatFile, CheatState, ConfigSource, FrontendValues, InGameOptionsState,
-    OptionRowKind, OptionsConfig, OptionsScreen, SaveChangesAction, ShaderEntry, ShaderPreset,
-    ShaderState, FRONTEND_ITEMS, FRONTEND_LABELS, MAX_SHADER_PASSES, SAVE_CHANGES_ITEMS,
+    discover_shaders, frontend_visible_items, load_shader, next_value, row_detail, shader_roots,
+    visible_rows, BezelImage, Cheat, CheatFile, CheatState, ConfigSource, FrontendValues,
+    InGameOptionsState, OptionRowKind, OptionsConfig, OptionsScreen, SaveChangesAction,
+    ShaderEntry, ShaderPreset, ShaderState, FRONTEND_ITEMS, FRONTEND_LABELS, MAX_SHADER_PASSES,
+    SAVE_CHANGES_ITEMS,
 };
 use crate::persist::{png_rgb, Store};
 use crate::{PlayerResult, RetroCore};
+
+/// Qué hace cada fila de `Controls`: el índice de fila ya no coincide con
+/// el índice de mapeo (orden visual distinto y filas Turbo intercaladas),
+/// así que el handler y la captura resuelven por este modelo, no por
+/// posición directa en `mappings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlRowKind {
+    /// Fila normal: índice en `default_mappings()`/`controls.mappings`.
+    Mapping(usize),
+    /// Fila Turbo independiente: selecciona el físico disparador; no es
+    /// un mapeo y no altera el mapeo normal de ese físico.
+    Turbo(TurboKind),
+    /// Opción no-mapeado, por su etiqueta visible (`cycle_control_option`).
+    Option(&'static str),
+    /// `Reset Defaults`, siempre la última fila.
+    Reset,
+}
+
+/// Orden exacto de filas según capacidades/tag: botones normales en orden
+/// Up, Down, Left, Right, A, B, X, Y, Turbo A/B/X/Y, Start, Select, L1,
+/// R1, L2, R2 (más L3/R3 tras R2 solo con analógicos; en RG34XX ocultos),
+/// luego las opciones de sticks/deadzone o `D-Pad as Left Stick` (solo PS
+/// sin analógicos) y `Reset Defaults` al final. `controls_rows` y el
+/// handler comparten esta secuencia para no desincronizarse.
+fn control_row_kinds(caps: HardwareCaps, tag: &str) -> Vec<ControlRowKind> {
+    // Índices de slot en default_mappings: A=0, B=1, X=2, Y=3, L1=4,
+    // R1=5, L2=6, R2=7, Start=8, Select=9, Up=10, Down=11, Left=12,
+    // Right=13, L3=14, R3=15.
+    let mut kinds = vec![
+        ControlRowKind::Mapping(10), // Up
+        ControlRowKind::Mapping(11), // Down
+        ControlRowKind::Mapping(12), // Left
+        ControlRowKind::Mapping(13), // Right
+        ControlRowKind::Mapping(0),  // A
+        ControlRowKind::Mapping(1),  // B
+        ControlRowKind::Mapping(2),  // X
+        ControlRowKind::Mapping(3),  // Y
+        ControlRowKind::Turbo(TurboKind::A),
+        ControlRowKind::Turbo(TurboKind::B),
+        ControlRowKind::Turbo(TurboKind::X),
+        ControlRowKind::Turbo(TurboKind::Y),
+        ControlRowKind::Mapping(8), // Start
+        ControlRowKind::Mapping(9), // Select
+        ControlRowKind::Mapping(4), // L1
+        ControlRowKind::Mapping(5), // R1
+        ControlRowKind::Mapping(6), // L2
+        ControlRowKind::Mapping(7), // R2
+    ];
+    // (los índices son de slot en default_mappings, no de fila)
+    if caps.has_analog() {
+        kinds.push(ControlRowKind::Mapping(14)); // L3
+        kinds.push(ControlRowKind::Mapping(15)); // R3
+        kinds.push(ControlRowKind::Option("Left Stick"));
+        kinds.push(ControlRowKind::Option("Right Stick"));
+        kinds.push(ControlRowKind::Option("Deadzone"));
+    } else if tag.eq_ignore_ascii_case("PS") {
+        // Sin sticks físicos, el dpad-como-stick solo tiene sentido en
+        // PS1 (único sistema soportado con stick analógico).
+        kinds.push(ControlRowKind::Option("D-Pad as Left Stick"));
+    }
+    kinds.push(ControlRowKind::Reset);
+    kinds
+}
+
+/// Aplica la pulsación capturada ("pulsa el físico a asignar") según la
+/// fila en captura. Devuelve `true` si hubo asignación.
+///
+/// - Fila normal: comportamiento histórico de intercambio — el físico
+///   pulsado recibe el `logical` de la fila y quien compartía ese destino
+///   recibe el `logical` anterior del pulsado. Ambos se normalizan con
+///   `as_normal()` para no propagar variantes Turbo legadas.
+/// - Fila Turbo: el físico pulsado pasa a ser el disparador (con limpieza
+///   de duplicados entre turbos) y ningún mapeo normal se intercambia.
+///   Un físico fuera de la lista permitida (p. ej. `L3`) no asigna nada.
+fn apply_controls_capture(
+    controls: &mut ControlValues,
+    kind: ControlRowKind,
+    pressed: Button,
+) -> bool {
+    match kind {
+        ControlRowKind::Mapping(slot) => {
+            let Some(phys_idx) = crate::input::default_mappings()
+                .iter()
+                .position(|mapping| mapping.physical == pressed)
+            else {
+                return false;
+            };
+            let target_logical = controls.mappings[slot].logical.as_normal();
+            let old_logical_of_pressed = controls.mappings[phys_idx].logical.as_normal();
+            for (other, mapping) in controls.mappings.iter_mut().enumerate() {
+                if other != phys_idx && mapping.logical.as_normal() == target_logical {
+                    mapping.logical = old_logical_of_pressed;
+                }
+            }
+            controls.mappings[phys_idx].logical = target_logical;
+            true
+        }
+        ControlRowKind::Turbo(turbo) => {
+            if !is_turbo_trigger_button(pressed) {
+                return false;
+            }
+            controls.set_turbo_trigger(turbo, Some(pressed));
+            true
+        }
+        ControlRowKind::Option(_) | ControlRowKind::Reset => false,
+    }
+}
 
 /// Filas de `Controls`, derivadas de las capacidades reales del hardware:
 /// las consolas sin sticks no muestran ni sus ejes ni `L3`/`R3`.
@@ -192,60 +330,48 @@ fn controls_rows(
 ) -> Vec<(&'static str, String)> {
     use crate::input::default_mappings;
     let defaults = default_mappings();
-    let visible = if caps.has_analog() { MAPPING_SLOTS } else { 14 };
-    let mut rows = Vec::with_capacity(visible + 8);
-    for (index, default) in defaults.iter().enumerate().take(visible) {
-        let mapping = controls.mappings[index];
-        let mut value = button_name(mapping.logical).to_owned();
-        if mapping.modifier {
-            value.push_str(" (M)");
-        }
-        if mapping.turbo {
-            value.push_str(" (Turbo)");
-        }
-        rows.push((button_name(default.physical), value));
-    }
-    // Turbo directo por botón principal (slots A/B/X/Y = 0..3).
-    for (label, slot) in [
-        ("Turbo A", 0),
-        ("Turbo B", 1),
-        ("Turbo X", 2),
-        ("Turbo Y", 3),
-    ] {
-        rows.push((
-            label,
-            if controls.mappings[slot].turbo {
-                "On"
-            } else {
-                "Off"
+    let kinds = control_row_kinds(caps, tag);
+    let mut rows = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let row = match kind {
+            ControlRowKind::Mapping(index) => {
+                let mapping = controls.mappings[index];
+                // Un destino Turbo legado sin normalizar (construcción
+                // directa) se muestra como su botón normal, que es como
+                // lo trata `mapped_mask`: nunca se ofrece como valor.
+                let mut value = target_name(mapping.logical.as_normal()).to_owned();
+                if mapping.modifier {
+                    value.push_str(" (M)");
+                }
+                (button_name(defaults[index].physical), value)
             }
-            .to_owned(),
-        ));
-    }
-    if caps.has_analog() {
-        rows.push((
-            "Left Stick",
-            if controls.left_stick { "On" } else { "Off" }.to_owned(),
-        ));
-        rows.push((
-            "Right Stick",
-            if controls.right_stick { "On" } else { "Off" }.to_owned(),
-        ));
-        rows.push(("Deadzone", controls.deadzone.to_string()));
-    } else if tag.eq_ignore_ascii_case("PS") {
-        // Sin sticks físicos, el dpad-como-stick solo tiene sentido en
-        // PS1 (único sistema soportado con stick analógico).
-        rows.push((
-            "D-Pad as Left Stick",
-            if controls.dpad_as_left_stick {
-                "On"
-            } else {
-                "Off"
+            ControlRowKind::Turbo(turbo) => {
+                let value = controls
+                    .turbo_trigger(turbo)
+                    .map(button_name)
+                    .unwrap_or("None")
+                    .to_owned();
+                (turbo.label(), value)
             }
-            .to_owned(),
-        ));
+            ControlRowKind::Option(label) => {
+                let value = match label {
+                    "Left Stick" => if controls.left_stick { "On" } else { "Off" }.to_owned(),
+                    "Right Stick" => if controls.right_stick { "On" } else { "Off" }.to_owned(),
+                    "Deadzone" => controls.deadzone.to_string(),
+                    "D-Pad as Left Stick" => if controls.dpad_as_left_stick {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                    .to_owned(),
+                    _ => String::new(),
+                };
+                (label, value)
+            }
+            ControlRowKind::Reset => ("Reset Defaults", String::new()),
+        };
+        rows.push(row);
     }
-    rows.push(("Reset Defaults", String::new()));
     rows
 }
 
@@ -414,37 +540,271 @@ fn apply_or_exit(
     exit
 }
 
-/// El launcher opera en `auto` (schedutil en H700); `performance` es sólo para
-/// el tiempo que dura el juego. `start-platform::governor` aplica CPU y GPU
-/// directamente desde Rust, sin `governor.sh` ni `sh`.
+/// Filtro de atajos para un físico suprimido al reanudar desde el menú:
+/// el detector de combos consume eventos crudos `(button, down)` antes
+/// que `Pad::apply_event`, así que reutiliza aquí la misma máscara de
+/// supresión del `Pad` en vez de leer el estado lógico ya filtrado. Solo
+/// se bloquea el flanco de bajada (disparar); la liberación no se
+/// bloquea: debe llegar al motor (limpia `consumed` y apaga Hold) y a
+/// `Pad` (limpia el bit suprimido al soltar). La repetición de atajos
+/// (`repeat` + `is_consumed`) consulta también `Pad::is_suppressed`
+/// para que un suprimido tampoco *mantenga* un atajo.
+fn shortcut_press_blocked(pad: &Pad, button: Button, down: bool) -> bool {
+    down && pad.is_suppressed(button)
+}
+
+/// Mapeo puro `cpu_speed` (Frontend) → modo de gobernador: el mismo
+/// que aplican la siembra temprana tras cargar la config y
+/// `apply_frontend_live` en vivo.
+fn cpu_mode_for_speed(cpu_speed: u8) -> CpuMode {
+    match cpu_speed {
+        0 => CpuMode::Auto,
+        2 => CpuMode::Powersave,
+        _ => CpuMode::Performance,
+    }
+}
+
+/// ¿Hay que reescribir el gobernador para `mode`? Puro: sin modo
+/// previo aplicado siempre sí; con el mismo modo ya aplicado, no.
+/// Solo gobierna la escritura de `governor::apply` dentro de
+/// `apply_frontend_live`; el resto de ajustes en vivo se aplica igual.
+fn governor_reapply_needed(previous: Option<CpuMode>, mode: CpuMode) -> bool {
+    match previous {
+        None => true,
+        Some(previous) => previous != mode,
+    }
+}
+
+/// Frames de bucle principal que dura el startup boost (0-based:
+/// activo en 0..120, restaura al llegar el frame 120; ~2 s a 60 Hz).
+const STARTUP_BOOST_FRAMES: u64 = 120;
+
+/// Acción única que el bucle debe ejecutar al recibirla de
+/// `StartupBoost::poll` (una escritura sysfs por acción, nunca por frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoostAction {
+    /// Elevar el suelo mínimo al máximo real (`governor::apply_startup_boost_floor`).
+    Apply,
+    /// Devolver el suelo mínimo a la mínima real (`governor::restore_scaling_min_freq`).
+    Restore,
+}
+
+/// Estado del startup boost: solo en modo `Auto`, eleva el suelo
+/// mínimo de CPU al máximo real durante los primeros
+/// `STARTUP_BOOST_FRAMES` frames del bucle para absorber el pico de
+/// warmup (unserialize/page-faults) sin caída de FPS. Puro y
+/// testeable: `poll` decide la acción; la escritura sysfs la hace el
+/// llamante una sola vez por transición.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupBoostState {
+    /// Aún sin aplicar: el modo puede no haber sido `Auto` todavía.
+    Pending,
+    /// Suelo elevado aplicado (o intentado): restaura al frame 120.
+    Active,
+    /// Terminado (restaurado, cancelado al salir de `Auto` o ventana
+    /// expirada sin aplicar): nunca se repite en la sesión.
+    Finished,
+}
+
+struct StartupBoost {
+    state: StartupBoostState,
+}
+
+impl StartupBoost {
+    fn new() -> Self {
+        Self {
+            state: StartupBoostState::Pending,
+        }
+    }
+
+    /// Avanza la máquina con el `frame_index` 0-based de la iteración
+    /// actual y el modo CPU efectivo (`cpu_mode_for_speed`, el mismo
+    /// mapeo que siembra/aplica en vivo; al cambiar de modo,
+    /// `apply_frontend_live` ya reescribió min/max vía
+    /// `governor_reapply_needed`/`governor_applied`, sin tracking
+    /// duplicado aquí). Devuelve `Some(Apply)` una sola vez,
+    /// `Some(Restore)` una sola vez al llegar al frame 120 en `Auto`,
+    /// y `None` en el resto de casos:
+    /// - Nunca aplica fuera de `Auto`; si entra en `Auto` antes del
+    ///   frame 120 aplica en ese poll (resto de la ventana desde el
+    ///   inicio del bucle), y con frame ≥ 120 ya no relanza.
+    /// - Si el modo sale de `Auto` estando activo, cancela SIN
+    ///   restore posterior (pisaría el suelo del nuevo modo) y queda
+    ///   `Finished` aunque vuelva a `Auto`.
+    /// - El paso que devuelve acción queda consumido aunque la
+    ///   escritura sysfs falle en el llamante (log sin reintentos por
+    ///   frame); el `Restore` programado sigue ocurriendo una vez.
+    fn poll(&mut self, frame_index: u64, mode: CpuMode) -> Option<BoostAction> {
+        match self.state {
+            StartupBoostState::Finished => None,
+            StartupBoostState::Pending => {
+                if mode != CpuMode::Auto {
+                    None
+                } else if frame_index >= STARTUP_BOOST_FRAMES {
+                    self.state = StartupBoostState::Finished;
+                    None
+                } else {
+                    self.state = StartupBoostState::Active;
+                    Some(BoostAction::Apply)
+                }
+            }
+            StartupBoostState::Active => {
+                if mode != CpuMode::Auto {
+                    self.state = StartupBoostState::Finished;
+                    None
+                } else if frame_index >= STARTUP_BOOST_FRAMES {
+                    self.state = StartupBoostState::Finished;
+                    Some(BoostAction::Restore)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Frames del bucle principal (índice 0-based, el mismo contador
+/// que el Startup Boost: iteraciones que ejecutan trabajo, sin las
+/// de espera en suspensión) en los que se emite la única línea
+/// diagnóstica de arranque por sesión: al cumplirse `frame == 32`
+/// (fin del warmup del Pacer, deltas desde el inicio de sesión) y
+/// `frame == 120` (fin del Startup Boost, deltas desde la línea
+/// anterior).
+const STARTUP_DIAG_FIRST_FRAME: u64 = 32;
+const STARTUP_DIAG_SECOND_FRAME: u64 = 120;
+
+/// Delta de un contador del anillo con saturación: si el contador
+/// se reinició (`actual < previous`) el delta es 0, nunca negativo
+/// ni envuelto. Puro.
+fn startup_diag_delta(actual: u64, previous: u64) -> u64 {
+    actual.saturating_sub(previous)
+}
+
+/// `scaling_cur_freq` de cpu0 en kHz, o `-1` si no es legible o no
+/// parsea. Solo se llama desde el diagnóstico de arranque (dos
+/// lecturas por sesión como máximo); la guardia térmica no la usa.
+fn read_cur_freq_khz() -> i32 {
+    std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+        .unwrap_or(-1)
+}
+
+/// Estado del diagnóstico de arranque: guarda la línea base de
+/// contadores under/over del anillo (capturada tras `start_audio`,
+/// justo antes del bucle) y decide, de forma pura y una sola vez
+/// por frame objetivo, los deltas a loguear. En el frame 32 el
+/// delta es desde la línea base; en el 120, desde los valores de la
+/// línea del 32 (cada emisión actualiza la referencia). Si un
+/// contador se reinició entre líneas, su delta satura a 0 (ver
+/// `startup_diag_delta`).
+struct StartupDiag {
+    previous_underruns: u64,
+    previous_overruns: u64,
+    emitted_first: bool,
+    emitted_second: bool,
+}
+
+impl StartupDiag {
+    fn new(baseline_underruns: u64, baseline_overruns: u64) -> Self {
+        Self {
+            previous_underruns: baseline_underruns,
+            previous_overruns: baseline_overruns,
+            emitted_first: false,
+            emitted_second: false,
+        }
+    }
+
+    /// Recaptura la línea base y rearma las dos emisiones. Se usa al
+    /// entrar en el bucle, tras `start_audio`, para medir los deltas
+    /// desde el inicio real de sesión.
+    fn reset_baseline(&mut self, underruns: u64, overruns: u64) {
+        self.previous_underruns = underruns;
+        self.previous_overruns = overruns;
+        self.emitted_first = false;
+        self.emitted_second = false;
+    }
+
+    /// ¿Toca emitir en este `frame_index` 0-based? Solo en 32 y 120,
+    /// una vez cada uno. Puro.
+    fn due(&self, frame_index: u64) -> bool {
+        (frame_index == STARTUP_DIAG_FIRST_FRAME && !self.emitted_first)
+            || (frame_index == STARTUP_DIAG_SECOND_FRAME && !self.emitted_second)
+    }
+
+    /// Consume la emisión del frame si toca y devuelve
+    /// `(under_delta, over_delta)` con saturación; en cualquier otro
+    /// caso (incluida una segunda llamada en el mismo frame) `None`.
+    /// Puro: sin sysfs ni E/S.
+    fn poll(&mut self, frame_index: u64, underruns: u64, overruns: u64) -> Option<(u64, u64)> {
+        let emitted = match frame_index {
+            STARTUP_DIAG_FIRST_FRAME => &mut self.emitted_first,
+            STARTUP_DIAG_SECOND_FRAME => &mut self.emitted_second,
+            _ => return None,
+        };
+        if *emitted {
+            return None;
+        }
+        *emitted = true;
+        let deltas = (
+            startup_diag_delta(underruns, self.previous_underruns),
+            startup_diag_delta(overruns, self.previous_overruns),
+        );
+        self.previous_underruns = underruns;
+        self.previous_overruns = overruns;
+        Some(deltas)
+    }
+}
+
+/// Intervalo de la guardia térmica en partida: la comparación
+/// por frame es un `Instant` (coste cero); las dos lecturas sysfs
+/// solo ocurren al cumplirse este plazo (~2 s), nunca en cada
+/// frame de 60 Hz ni en `pump_audio`. No reutiliza el sondeo de
+/// 1 s de `Ui::refresh` (`STATUS_INTERVAL`) para mantener ~2 s.
+const THERMAL_GUARD_INTERVAL: Duration = Duration::from_secs(2);
+
+/// ¿Toca evaluar la guardia térmica en esta iteración? Puro.
+fn thermal_check_due(now: Instant, next_check: Instant) -> bool {
+    now >= next_check
+}
+
+/// La guardia térmica solo actúa con el modo `Auto` activo (en
+/// `Performance`/`Powersave` manda el techo de ese modo). Puro.
+fn thermal_guard_applies_to(mode: CpuMode) -> bool {
+    mode == CpuMode::Auto
+}
+
+/// Guardia del gobernador: ya NO fuerza `Performance` al arrancar (manda
+/// únicamente el perfil `cpu_speed` cargado, aplicado al leer la config);
+/// su única responsabilidad es restaurar al salir de la sesión el modo
+/// reposo para el launcher (`apply_auto_idle`: `schedutil` con techo
+/// fresco de menú ≤1008000 y suelo GPU al mínimo; véase
+/// `start-platform::governor`).
+/// `start-platform::governor` aplica CPU y GPU directamente desde Rust,
+/// sin `governor.sh` ni `sh`.
 struct CpuGovernor {
     restored: bool,
 }
 impl CpuGovernor {
-    fn performance() -> Self {
-        if let Err(error) = governor::apply(CpuMode::Performance) {
-            eprintln!("start-player: cannot set performance governor: {error}");
-        } else {
-            eprintln!("start-player: cpu/gpu governor verified: performance");
-        }
+    fn guard() -> Self {
         Self { restored: false }
     }
 
-    fn restore_auto(&mut self) {
+    fn restore_launcher_idle(&mut self) {
         if self.restored {
             return;
         }
-        if let Err(error) = governor::apply(CpuMode::Auto) {
-            eprintln!("start-player: cannot restore auto governor: {error}");
+        if let Err(error) = governor::apply_auto_idle() {
+            eprintln!("start-player: cannot restore launcher idle governor: {error}");
         } else {
-            eprintln!("start-player: cpu/gpu governor verified: auto");
+            eprintln!("start-player: cpu/gpu governor verified: auto idle (launcher)");
         }
         self.restored = true;
     }
 }
 impl Drop for CpuGovernor {
     fn drop(&mut self) {
-        self.restore_auto();
+        self.restore_launcher_idle();
     }
 }
 
@@ -514,6 +874,42 @@ impl FfState {
         } else {
             1
         }
+    }
+}
+
+/// Frameskip adaptativo suave: cuando el `Pacer` avisa de un frame
+/// perdido (`missed`), la presentación del siguiente frame puede
+/// saltarse UNA vez para recuperar cadencia sin dejar de ejecutar el
+/// core ni de bombear audio. Nunca hay dos saltos consecutivos: tras
+/// uno, la siguiente presentación es obligatoria (recuperación
+/// inmediata) aunque el aviso se repita.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FrameSkipState {
+    skipped_last: bool,
+}
+
+impl FrameSkipState {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decisión pura para el frame actual, a partir del `missed` que
+    /// devolvió `pacer.swapped` tras el frame anterior. `suppress`
+    /// (p. ej. Fast-Forward activo) nunca salta y resetea el estado:
+    /// el skip no interfiere con FF, screenshots ni Save & Quit (esas
+    /// rutas no pasan por la presentación del bucle de juego).
+    fn decide(&mut self, missed_prev: bool, suppress: bool) -> bool {
+        if suppress || !missed_prev {
+            self.skipped_last = false;
+            return false;
+        }
+        if self.skipped_last {
+            // El frame anterior ya se saltó: este se presenta sí o sí.
+            self.skipped_last = false;
+            return false;
+        }
+        self.skipped_last = true;
+        true
     }
 }
 
@@ -939,7 +1335,11 @@ pub fn run(
         .unwrap_or_default();
     TERM_REQUESTED.store(false, Ordering::Relaxed);
     install_term_handlers();
-    let _cpu = CpuGovernor::performance();
+    // Sin governor incondicional: el perfil real (`cpu_speed` ya
+    // cargado juego > consola > default por sistema) se aplica abajo
+    // en cuanto se lee la config, desde antes de abrir el core. Esta
+    // guardia solo restaura Auto al terminar la sesión.
+    let _cpu = CpuGovernor::guard();
     // Afinidad de hilos portada de unslot `slot/src/cpus.rs`: emu→último CPU,
     // presentación→penúltimo, resto→restantes; RT SCHED_RR para `emu`.
     let _cpus_confined = crate::cpus::plan().map(|plan| {
@@ -982,6 +1382,22 @@ pub fn run(
         game_stem: stem.clone(),
     };
     let loaded = OptionsConfig::load(&launch.userdata, &launch.system, &core_tag, &stem);
+    // Perfil CPU efectivo desde el primer instante (sin pasar por un
+    // Performance incondicional): el mismo mapeo que luego reaplica
+    // `apply_frontend_live` cuando el menú cambia el valor en vivo.
+    // El modo aplicado queda en `governor_applied` (solo si la siembra
+    // tuvo éxito; si falló, sigue a `None` y la aplicación en vivo lo
+    // reintenta) para no reescribir el gobernador cuando no cambia.
+    let mut governor_applied: Option<CpuMode> = None;
+    {
+        let mode = cpu_mode_for_speed(loaded.0.frontend.cpu_speed);
+        match governor::apply(mode) {
+            Ok(()) => governor_applied = Some(mode),
+            Err(error) => {
+                eprintln!("start-player: cannot apply frontend CPU speed {mode:?}: {error}");
+            }
+        }
+    }
     // Fase F: el archivo `.cht` se lee en Rust puro y los estados guardados se
     // aplican sólo si proceden exactamente del mismo archivo.
     let mut cheats = CheatFile::discover(&sdcard, &launch.system, &stem).unwrap_or_default();
@@ -1134,7 +1550,7 @@ pub fn run(
     ui.shaders = loaded.0.shaders;
     reload_shader_preset(&mut ui, &sdcard, system_path.as_deref());
     ui.options.loaded_from = loaded.1;
-    apply_frontend_live(&ui.frontend, gpu, &launch.system);
+    apply_frontend_live(&ui.frontend, gpu, &launch.system, &mut governor_applied);
     ui.overlay_entries = crate::options::discover_overlay_entries_in(
         &crate::options::overlay_dir_for_rom(&launch.rom),
     );
@@ -1149,12 +1565,19 @@ pub fn run(
     }
 
     let av = core.av_info();
-    let mut nominal_period = if av.fps.is_finite() && av.fps > 1.0 {
+    let core_nominal_period = if av.fps.is_finite() && av.fps > 1.0 {
         Duration::from_secs_f64(1.0 / av.fps)
     } else {
         Duration::from_micros(16_667)
     };
-    let mut nominal_secs = nominal_period.as_secs_f64().max(0.001);
+    // Core Sync (PR-3): el Pacer aprende alrededor del periodo objetivo
+    // (panel 59,155 Hz en Auto-NTSC/Screen, nominal del core en
+    // Auto-PAL/Native). `nominal_secs` conserva el periodo nominal DEL
+    // CORE como denominador del `dt_scale` de audio (absorbe, con su
+    // clamp ±2 % existente, la diferencia frente a 60,0988 Hz).
+    let target_us = crate::pacer::target_period_us(av.fps, ui.frontend.core_sync);
+    let mut nominal_period = Duration::from_micros(target_us.round().max(1.0) as u64);
+    let mut nominal_secs = core_nominal_period.as_secs_f64().max(0.001);
     // En H700 fbdev+Mali, eglSwapInterval(1) puede ser no-op/triple-buffer.
     // Usamos Pacer adaptativo estilo slot: aprende periodo real 12..22ms (EMA 95/5).
     let mut pacer = crate::pacer::Pacer::new(nominal_period);
@@ -1162,9 +1585,11 @@ pub fn run(
     // retro_run del grid de vsync del panel (ver EmuDeadline).
     let mut emu_deadline = crate::pacer::EmuDeadline::new(nominal_period);
     eprintln!(
-        "start-player: timing fps={:.4} nominal={:.3}ms pacer=adaptive",
+        "start-player: timing fps={:.4} nominal={:.3}ms target={:.3}ms sync={} pacer=adaptive",
         av.fps,
-        nominal_period.as_secs_f64() * 1000.0
+        core_nominal_period.as_secs_f64() * 1000.0,
+        nominal_period.as_secs_f64() * 1000.0,
+        ui.frontend.core_sync
     );
     // Cores sub-60 Hz (PAL): swap sin bloqueo, cadencia por sleep del
     // Pacer; el guard restaura el intervalo 1 al salir de la sesión.
@@ -1188,6 +1613,32 @@ pub fn run(
     // Un solo `swap` por ciclo del Pacer: FF ejecuta varios `retro_run` antes
     // de presentar. `audio=false` por defecto evita saturar el ring de ALSA.
     let mut ff = FfState::new(ui.frontend.max_ff_speed, ui.shortcuts.ff_audio);
+    // Frameskip adaptativo suave (ver `FrameSkipState`): solo omite la
+    // presentación; core y audio corren siempre en cada ciclo.
+    let mut frame_skip = FrameSkipState::new();
+    let mut frame_skip_prev_missed = false;
+    // Guardia térmica dinámica (solo Auto): estado puro en
+    // `governor::ThermalGuard`; aquí solo vive su vencimiento.
+    // Parte de `Full`: la siembra/aplicación del perfil ya escribió
+    // el techo completo del modo activo.
+    let mut thermal_guard = governor::ThermalGuard::new();
+    let mut next_thermal_check = Instant::now() + THERMAL_GUARD_INTERVAL;
+    // Startup boost (solo Auto, ver `StartupBoost`): el contador vive
+    // junto a la guardia térmica y se consulta/incrementa en el mismo
+    // punto del bucle cada iteración que llega a ejecutar trabajo
+    // (juego/menú/power), incluidas las de frameskip de presentación
+    // (el `retro_run` y el audio corren igual); las iteraciones de
+    // espera en suspensión salen antes por `continue` y no cuentan.
+    let mut startup_boost = StartupBoost::new();
+    let mut startup_boost_frame: u64 = 0;
+    // Índice 0-based de la iteración actual: es el mismo contador del
+    // boost (se asigna justo antes de incrementar), reutilizado por
+    // el diagnóstico de arranque en vez de duplicar un contador. La
+    // línea base de contadores del anillo se recaptura tras
+    // `start_audio`, justo antes de entrar en el bucle.
+    #[allow(unused_assignments)]
+    let mut current_frame_index: u64 = 0;
+    let mut startup_diag = StartupDiag::new(0, 0);
     let mut rewind = RewindState::new(ui.frontend.rewind == 1);
     let mut last_frame = Instant::now();
     // Cache de `osd_overlay` por (kind, value): la píldora es estática
@@ -1256,14 +1707,22 @@ pub fn run(
     // (como el guardado tras la animación de salida): audio ALSA y
     // marcador de auto-resume, justo antes del bucle principal. Durante
     // la Fase B no hay `retro_run`, así que el audio no pierde muestras.
-    let t_audio_start = Instant::now();
-    let _ = core.start_audio();
-    let t_audio = t_audio_start.elapsed();
+    // Calidad de resampling elegida en Frontend (recrea solo el Resampler).
+    core.set_audio_resampling_quality(ui.frontend.audio_resampling);
+    // Los discos síncronos van ANTES de abrir el audio: el hilo
+    // `start-audio` ya no consume un anillo vacío (ni cuenta underruns)
+    // mientras el marcador y el contador anti-bootloop tocan disco.
     write_auto_resume(&sdcard_root, &launch.system, &launch.rom);
     // La entrada superó la carga y presentó frames reales: el contador
     // anti-bootloop ya no hace falta (un crash posterior reescribe el
     // marcador arriba y el próximo arranque directo parte de cero).
     clear_auto_resume_attempts(&sdcard_root);
+    let t_audio_start = Instant::now();
+    let _ = core.start_audio();
+    // Línea base del diagnóstico de arranque, justo antes del bucle.
+    let (_, diag_base_under, diag_base_over) = core.audio_ring_stats();
+    startup_diag.reset_baseline(diag_base_under, diag_base_over);
+    let t_audio = t_audio_start.elapsed();
     eprintln!(
         "start-player: boot_open core={}ms rom={}ms state={}ms audio={}ms gpu={}ms total={}ms",
         t_core.as_millis(),
@@ -1275,10 +1734,15 @@ pub fn run(
     );
     let mut last_present = Instant::now();
     let mut voluntary_quit = false;
-    // El atajo Save & Quit ya serializó/escribió `.state`+`.sav` en este
-    // ciclo: el bloque de salida no debe repetir esa escritura (ver
-    // `exit_needs_final_save`). Solo se activa con guardado OK.
+    // El atajo Save & Quit ya no serializa en el bucle: el guardado
+    // único ocurre tras la Fase A (fundido a negro) en el bloque de
+    // salida, así que esta bandera permanece a false en esa ruta y
+    // `exit_needs_final_save` deja correr el guardado diferido una
+    // sola vez. Solo estaría a true si esa escritura ya hubiera
+    // tenido éxito (ver `exit_needs_final_save`).
     let mut resume_already_saved = false;
+    // Instante del acorde M+Y para las marcas `exit+<ms>` del cierre.
+    let mut exit_chord_at: Option<Instant> = None;
 
     'main: loop {
         if TERM_REQUESTED.load(Ordering::Relaxed) {
@@ -1373,7 +1837,17 @@ pub fn run(
                             ui.power_modal = None;
                             ui.power_countdown = None;
                             power_modal_triggered = false;
-                            pad.clear();
+                            if ui.menu {
+                                // Vuelve al menú in-game, no a la partida:
+                                // sin captura (ocurrirá al salir del menú).
+                                pad.clear();
+                            } else {
+                                // Vuelve a la partida: `held` ya está
+                                // actualizado por el `apply_event` de este
+                                // poll; capturar lo mantenido antes del
+                                // siguiente `retro_run`.
+                                pad.swallow_held_on_resume();
+                            }
                             combos.clear();
                             repeat = None;
                             core.set_input(0, ButtonMask::default());
@@ -1432,7 +1906,15 @@ pub fn run(
 
             // Cualquier combinación con M se consume aquí: ni llega al core ni
             // abre el menú al soltar M. El motor decide la acción configurada.
-            if let Some((action, pressed)) = combos.process(*button, *down) {
+            // Un físico suprimido al reanudar no dispara atajos con su flanco
+            // de bajada (ver `shortcut_press_blocked`); su liberación sí se
+            // procesa para limpiar consumidos/Hold.
+            let combo = if shortcut_press_blocked(&pad, *button, *down) {
+                None
+            } else {
+                combos.process(*button, *down)
+            };
+            if let Some((action, pressed)) = combo {
                 pad.clear_button(*button);
                 // Save & Quit solo en la raíz del menú (o en juego): en
                 // Settings/Controls el acorde se consume sin salir.
@@ -1451,6 +1933,7 @@ pub fn run(
                     &mut core,
                     &store,
                     gpu,
+                    &mut governor_applied,
                     &launch.userdata,
                     &sdcard_root,
                     &launch.system,
@@ -1471,6 +1954,10 @@ pub fn run(
                     pad.clear();
                     core.set_input(0, ButtonMask::default());
                     eprintln!("start-player: Save & Quit chord; saving resume.state and .sav");
+                    if action == ShortcutAction::SaveAndQuit {
+                        exit_chord_at = Some(now);
+                        log_exit_mark(now, "acorde M+Y detectado");
+                    }
                     voluntary_quit = true;
                     break 'main;
                 }
@@ -1523,21 +2010,16 @@ pub fn run(
                         button,
                         Button::Menu | Button::Power | Button::VolumeUp | Button::VolumeDown
                     ) {
-                        let visible = pad.controls().visible_slots(pad.caps());
-                        if ui.controls_selected < visible {
+                        // La fila en captura se resuelve por el row-model:
+                        // en una fila normal se intercambia el logical
+                        // (como siempre); en una fila Turbo la pulsación
+                        // asigna el disparador sin tocar mapeos normales.
+                        let kind = control_row_kinds(pad.caps(), &ui.system_tag)
+                            .get(ui.controls_selected)
+                            .copied();
+                        if let Some(kind) = kind {
                             let mut controls = pad.controls().clone();
-                            let target_logical = controls.mappings[ui.controls_selected].logical;
-                            if let Some(phys_idx) = crate::input::default_mappings()
-                                .iter()
-                                .position(|m| m.physical == *button)
-                            {
-                                let old_logical_of_pressed = controls.mappings[phys_idx].logical;
-                                for (slot, mapping) in controls.mappings.iter_mut().enumerate() {
-                                    if slot != phys_idx && mapping.logical == target_logical {
-                                        mapping.logical = old_logical_of_pressed;
-                                    }
-                                }
-                                controls.mappings[phys_idx].logical = target_logical;
+                            if apply_controls_capture(&mut controls, kind, *button) {
                                 pad.set_controls(controls);
                                 ui.options.dirty = true;
                                 refresh_controls(&mut ui, &pad);
@@ -1568,6 +2050,7 @@ pub fn run(
                         now,
                         &options_ctx,
                         gpu,
+                        &mut governor_applied,
                         &mut core,
                         &mut combos,
                         &sdcard_root,
@@ -1589,6 +2072,7 @@ pub fn run(
                     &system_tag,
                     &options_ctx,
                     gpu,
+                    &mut governor_applied,
                     &mut combos,
                     &mut ff,
                     &cheat_defaults,
@@ -1727,7 +2211,10 @@ pub fn run(
         if let Some(active) = repeat.as_mut() {
             if now >= active.next {
                 active.next = now + REPEAT_NEXT;
-                if combos.modifier_held() && combos.is_consumed(active.button) {
+                if !pad.is_suppressed(active.button)
+                    && combos.modifier_held()
+                    && combos.is_consumed(active.button)
+                {
                     let action = combos.repeat_action(active.button);
                     let fake = match action {
                         ShortcutAction::BrightnessUp => Button::Up,
@@ -1755,6 +2242,7 @@ pub fn run(
                             now,
                             &options_ctx,
                             gpu,
+                            &mut governor_applied,
                             &mut core,
                             &mut combos,
                             &sdcard_root,
@@ -1774,6 +2262,7 @@ pub fn run(
                             &system_tag,
                             &options_ctx,
                             gpu,
+                            &mut governor_applied,
                             &mut combos,
                             &mut ff,
                             &cheat_defaults,
@@ -1856,13 +2345,91 @@ pub fn run(
                 ui.options.leave();
                 ui.controls_mode = false;
                 ui.capturing = false;
-                pad.clear();
+                // Captura tras procesar todas las samples de este poll y
+                // antes del `retro_run` de juego de esta misma iteración:
+                // lo mantenido hasta soltarlo no llega al core. Sin
+                // `pad.clear()` aquí: olvidaría `held` y la supresión recién
+                // capturada (sí se usa al abrir el menú, arriba).
+                pad.swallow_held_on_resume();
                 combos.clear();
                 core.set_input(0, ButtonMask::default());
             }
         }
 
         ui.refresh(now);
+        // Guardia térmica (solo Auto): fuera de Auto se resetea a
+        // `Full` sin escribir (la aplicación de Performance/
+        // Powersave ya reescribió `scaling_max_freq` en
+        // `apply_frontend_live`); al volver a Auto parte del techo
+        // completo y la próxima evaluación vencida capa si toca.
+        // En Auto, solo cada ~2 s se leen las zonas sysfs; la
+        // escritura del cap ocurre únicamente en transiciones.
+        // Al salir de sesión no restaura nada aquí: el guard
+        // `CpuGovernor` reaplica el idle del launcher al caer.
+        {
+            let active_mode = cpu_mode_for_speed(ui.frontend.cpu_speed);
+            if !thermal_guard_applies_to(active_mode) {
+                thermal_guard.reset();
+            } else if thermal_check_due(now, next_thermal_check) {
+                next_thermal_check = now + THERMAL_GUARD_INTERVAL;
+                let temp = governor::read_soc_temp_millicelsius();
+                if let Some(new_cap) = thermal_guard.update(temp) {
+                    match governor::apply_thermal_cap(new_cap) {
+                        Ok(_) => eprintln!(
+                            "start-player: thermal cap {new_cap:?} applied (temp={temp:?} millicelsius)"
+                        ),
+                        Err(error) => {
+                            eprintln!(
+                                "start-player: cannot apply thermal cap {new_cap:?}: {error}"
+                            );
+                            // Reintento en la próxima evaluación: sin
+                            // esto, el estado ya avanzado no volvería
+                            // a escribir el mismo cap.
+                            thermal_guard.reset();
+                        }
+                    }
+                }
+            }
+            // Startup boost (solo Auto): una escritura sysfs por
+            // transición (Apply al entrar con Auto, Restore al frame
+            // 120), nunca por frame. Si el modo salió de Auto,
+            // `apply_frontend_live` ya reescribió min/max en esta
+            // misma iteración (vía `governor_applied`) y `poll`
+            // cancela sin restore. Un fallo de escritura se loguea y
+            // el paso queda consumido (sin reintentos por frame); el
+            // Restore programado sigue siendo una única escritura
+            // inocua a la mínima real del modo Auto.
+            // Mismo índice 0-based que recibe el poll del boost,
+            // capturado antes de incrementar para el diagnóstico de
+            // arranque de esta iteración (ver más abajo, solo juego).
+            current_frame_index = startup_boost_frame;
+            match startup_boost.poll(startup_boost_frame, active_mode) {
+                Some(BoostAction::Apply) => match governor::apply_startup_boost_floor() {
+                    Ok(true) => eprintln!(
+                        "start-player: startup boost aplicado (suelo mínimo temporal al máximo real)"
+                    ),
+                    Ok(false) => eprintln!(
+                        "start-player: startup boost omitido (sin nodos cpufreq)"
+                    ),
+                    Err(error) => eprintln!(
+                        "start-player: cannot apply startup boost floor: {error} (sin reintento)"
+                    ),
+                },
+                Some(BoostAction::Restore) => match governor::restore_scaling_min_freq() {
+                    Ok(true) => eprintln!(
+                        "start-player: startup boost restaurado (suelo mínimo a la mínima real)"
+                    ),
+                    Ok(false) => eprintln!(
+                        "start-player: startup boost restore omitido (sin nodos cpufreq)"
+                    ),
+                    Err(error) => eprintln!(
+                        "start-player: cannot restore startup boost floor: {error} (sin reintento)"
+                    ),
+                },
+                None => {}
+            }
+            startup_boost_frame = startup_boost_frame.saturating_add(1);
+        }
         pad.tick_turbo(now);
         let pv = pad.volume();
         if pv != ui.status.volume {
@@ -1964,11 +2531,15 @@ pub fn run(
             // de render sigue siendo pura (sólo recibe slices prestados).
             let emulator_rows = if ui.settings_mode && ui.options.screen == OptionsScreen::Emulator
             {
-                visible_rows(
+                let rows = visible_rows(
                     core.core_options(),
                     core.core_categories(),
                     ui.options.category.as_deref(),
-                )
+                );
+                // Una re-declaración del core pudo reducir las filas:
+                // re-acotar ANTES de pintar con esta selección.
+                ui.options.clamp_selection(rows.len());
+                rows
             } else {
                 Vec::new()
             };
@@ -2093,10 +2664,22 @@ pub fn run(
                     .collect(),
                 _ => Vec::new(),
             };
-            // Sin texto permanente de procedencia al pie: solo la ruta de
-            // Cheats (para el bloque de 3 líneas) y nada en el resto.
+            // Pie descriptivo: en Emulator, la `info` de la fila
+            // seleccionada (opción o categoría; vacía si no declara);
+            // en Cheats, la ruta del `.cht`; nada en el resto.
+            let emulator_detail: String = if ui.options.screen == OptionsScreen::Emulator {
+                emulator_rows
+                    .get(ui.options.selected)
+                    .map(row_detail)
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                String::new()
+            };
             let detail = if ui.options.screen == OptionsScreen::Cheats {
                 cheat_detail.as_str()
+            } else if ui.options.screen == OptionsScreen::Emulator {
+                emulator_detail.as_str()
             } else {
                 ""
             };
@@ -2205,11 +2788,21 @@ pub fn run(
             // el nominal sigue al core y el Pacer se re-acota a él.
             let av_now = core.av_info();
             if av_now.fps.is_finite() && av_now.fps > 1.0 {
-                let new_nominal = Duration::from_secs_f64(1.0 / av_now.fps);
-                if (new_nominal.as_secs_f64() / nominal_period.as_secs_f64() - 1.0).abs() > 0.005 {
-                    nominal_period = new_nominal;
-                    nominal_secs = new_nominal.as_secs_f64().max(0.001);
-                    pacer.set_nominal_period(new_nominal);
+                // El objetivo se recalcula con el Core Sync vigente: así
+                // un cambio en el menú (Auto/Screen/Native) también se
+                // aplica en vivo por esta misma vía de re-sincronización.
+                let new_core_nominal = Duration::from_secs_f64(1.0 / av_now.fps);
+                let new_target = Duration::from_micros(
+                    crate::pacer::target_period_us(av_now.fps, ui.frontend.core_sync)
+                        .round()
+                        .max(1.0) as u64,
+                );
+                if (new_target.as_secs_f64() / nominal_period.as_secs_f64() - 1.0).abs() > 0.005
+                    || (new_core_nominal.as_secs_f64() / nominal_secs - 1.0).abs() > 0.005
+                {
+                    nominal_period = new_target;
+                    nominal_secs = new_core_nominal.as_secs_f64().max(0.001);
+                    pacer.set_nominal_period(new_target);
                     swap_interval = crate::gpu::swap_interval_for_fps(av_now.fps);
                     if let Some(g) = gpu.as_mut() {
                         g.set_swap_interval(swap_interval);
@@ -2219,7 +2812,7 @@ pub fn run(
                     } else {
                         Duration::from_micros(1500)
                     });
-                    emu_deadline.set_period(new_nominal);
+                    emu_deadline.set_period(new_target);
                     eprintln!(
                         "start-player: timing resync fps={:.4} nominal={:.3}ms",
                         av_now.fps,
@@ -2239,6 +2832,31 @@ pub fn run(
                 // Se descartan las muestras generadas por los `retro_run`
                 // extra sin tocar `audio.rs`: FF sin audio es el default.
                 let _ = core.take_audio();
+            }
+            // Diagnóstico único de arranque (solo rama de juego, una
+            // vez por sesión en los frames 32 y 120 del contador del
+            // boost): `due` evita leer estadísticas en el resto de
+            // frames, y `scaling_cur_freq` solo se lee al emitir
+            // (dos lecturas por sesión). Los deltas son del anillo
+            // desde la línea base tras `start_audio` (frame 32) y
+            // desde esa línea (frame 120), con saturación ante reset
+            // de contadores (ver `StartupDiag`).
+            if startup_diag.due(current_frame_index) {
+                let (queued, underruns, overruns) = core.audio_ring_stats();
+                if let Some((under_delta, over_delta)) =
+                    startup_diag.poll(current_frame_index, underruns, overruns)
+                {
+                    eprintln!(
+                        "start-player: startup_diag frame={} period_us={} dt_scale={:.5} queued={} under_delta={} over_delta={} cur_freq={}",
+                        current_frame_index,
+                        pacer.period().as_micros(),
+                        dt_scale,
+                        queued,
+                        under_delta,
+                        over_delta,
+                        read_cur_freq_khz(),
+                    );
+                }
             }
             let t2 = Instant::now();
             let (pixels, fw, fh) = RetroCore::video(&core);
@@ -2301,31 +2919,64 @@ pub fn run(
                 }
             }
             let osd = ui.osd.visible(now);
-            if let Some(g) = gpu.as_mut() {
-                g.set_color_temperature(ui.status.color_temperature);
-                g.set_saturation_contrast(ui.saturation, ui.contrast);
-                if let Some((kind, value)) = osd {
-                    // Misma ruta GPU con y sin OSD (sin escalado por CPU):
-                    // la píldora estática cacheada se compone en GPU sobre
-                    // el pipeline habitual; coste cero por frame visible.
-                    let key = (kind, value);
-                    let need = !matches!(&osd_overlay_cache, Some((k, _)) if *k == key);
-                    if need {
-                        osd_overlay_cache =
-                            crate::session::osd_overlay(kind, value, &layout).map(|ov| (key, ov));
-                    }
-                    match osd_overlay_cache.as_ref() {
-                        Some((_, ov)) => g.present_with_active_shader_and_osd(
+            // Frameskip adaptativo: core (arriba) y audio (pump_audio
+            // arriba) ya han corrido en este ciclo pase lo que pase;
+            // como mucho se omite esta presentación. Con FF activo no
+            // se salta nunca (ver `FrameSkipState::decide`).
+            let skip_present = frame_skip.decide(frame_skip_prev_missed, ff.active());
+            if !skip_present {
+                if let Some(g) = gpu.as_mut() {
+                    g.set_color_temperature(ui.status.color_temperature);
+                    g.set_saturation_contrast(ui.saturation, ui.contrast);
+                    if let Some((kind, value)) = osd {
+                        // Misma ruta GPU con y sin OSD (sin escalado por CPU):
+                        // la píldora estática cacheada se compone en GPU sobre
+                        // el pipeline habitual; coste cero por frame visible.
+                        let key = (kind, value);
+                        let need = !matches!(&osd_overlay_cache, Some((k, _)) if *k == key);
+                        if need {
+                            osd_overlay_cache = crate::session::osd_overlay(kind, value, &layout)
+                                .map(|ov| (key, ov));
+                        }
+                        match osd_overlay_cache.as_ref() {
+                            Some((_, ov)) => g.present_with_active_shader_and_osd(
+                                pixels,
+                                fw,
+                                fh,
+                                aspect,
+                                Some(&ov.as_overlay()),
+                            ),
+                            None => {
+                                g.present_with_active_shader_and_osd(pixels, fw, fh, aspect, None)
+                            }
+                        }
+                    } else if ui.frontend.debug_hud == 1 {
+                        // Debug HUD conectado (no se borra): FPS + frametime, sin OSD.
+                        crate::video::blit_frontend(
                             pixels,
                             fw,
                             fh,
                             aspect,
-                            Some(&ov.as_overlay()),
-                        ),
-                        None => g.present_with_active_shader_and_osd(pixels, fw, fh, aspect, None),
+                            ui.frontend.screen_scaling,
+                            &mut game_frame,
+                        );
+                        render_debug_hud(&mut game_frame, text, fps, frametime_ms);
+                        // Frame ya escalado por `blit_frontend`: presentación directa
+                        // a panel completo, sin re-aplicar el `Screen Scaling`.
+                        g.present_scaled_bright(
+                            game_frame.pixels(),
+                            game_frame.width(),
+                            game_frame.height(),
+                            0.0,
+                            0.0,
+                            game_frame.width() as f32,
+                            game_frame.height() as f32,
+                            1.0,
+                        );
+                    } else {
+                        g.present_with_active_shader(pixels, fw, fh, aspect, 1.0);
                     }
-                } else if ui.frontend.debug_hud == 1 {
-                    // Debug HUD conectado (no se borra): FPS + frametime, sin OSD.
+                } else {
                     crate::video::blit_frontend(
                         pixels,
                         fw,
@@ -2334,41 +2985,17 @@ pub fn run(
                         ui.frontend.screen_scaling,
                         &mut game_frame,
                     );
-                    render_debug_hud(&mut game_frame, text, fps, frametime_ms);
-                    // Frame ya escalado por `blit_frontend`: presentación directa
-                    // a panel completo, sin re-aplicar el `Screen Scaling`.
-                    g.present_scaled_bright(
-                        game_frame.pixels(),
-                        game_frame.width(),
-                        game_frame.height(),
-                        0.0,
-                        0.0,
-                        game_frame.width() as f32,
-                        game_frame.height() as f32,
-                        1.0,
+                    if let Some((kind, value)) = osd {
+                        start_ui::draw_osd(&mut game_frame, &layout, kind, value);
+                    }
+                    game_frame.apply_color_grade(
+                        ui.status.color_temperature,
+                        ui.saturation,
+                        ui.contrast,
                     );
-                } else {
-                    g.present_with_active_shader(pixels, fw, fh, aspect, 1.0);
-                }
-            } else {
-                crate::video::blit_frontend(
-                    pixels,
-                    fw,
-                    fh,
-                    aspect,
-                    ui.frontend.screen_scaling,
-                    &mut game_frame,
-                );
-                if let Some((kind, value)) = osd {
-                    start_ui::draw_osd(&mut game_frame, &layout, kind, value);
-                }
-                game_frame.apply_color_grade(
-                    ui.status.color_temperature,
-                    ui.saturation,
-                    ui.contrast,
-                );
-                if let Some(device) = presenter.as_mut() {
-                    device.present(&game_frame)?;
+                    if let Some(device) = presenter.as_mut() {
+                        device.present(&game_frame)?;
+                    }
                 }
             }
             let t4 = Instant::now();
@@ -2388,7 +3015,11 @@ pub fn run(
             //   del periodo (dt_scale), y con interval 0 el ciclo
             //   completo es trabajo puro (upload+draw sin espera).
             let work = t4.saturating_duration_since(t0);
-            let _missed = pacer.swapped(work, swap_took > Duration::from_millis(1));
+            // El aviso de frame perdido alimenta el frameskip del
+            // siguiente ciclo. Con la presentación saltada,
+            // `swap_took` es el tiempo sin present (no bloqueante) y
+            // el Pacer sigue registrando el ciclo igual que siempre.
+            frame_skip_prev_missed = pacer.swapped(work, swap_took > Duration::from_millis(1));
             static mut N: u32 = 0;
             static mut RUN_US: u64 = 0;
             static mut AUD_US: u64 = 0;
@@ -2441,8 +3072,14 @@ pub fn run(
     // === Salida: Fase A (juego a negro) -> guardado único -> Fase B (UI) ===
     // El guardado entre fases ocurre con la pantalla ya en negro (sin
     // imagen congelada) y, al terminar la Fase B, la UI responde en 0 ms.
-    // Si el atajo Save & Quit ya guardó con éxito, aquí no se serializa ni
-    // se escribe por segunda vez (antes: doble escritura de ~4.6 MB en PS1).
+    // El atajo M+Y ya no guarda en el bucle: solo marca la salida, la
+    // Fase A se presenta al instante y este bloque ejecuta el ÚNICO
+    // guardado (antes: serialize+escritura síncronos antes de cualquier
+    // feedback visual, y doble escritura de ~4,6 MB en PS1 si el atajo
+    // había guardado). Marcas `exit+<ms>` desde el acorde para medir
+    // qué subpaso tarda en dispositivo.
+    let exit_origin = exit_chord_at.unwrap_or_else(Instant::now);
+    log_exit_mark(exit_origin, "salida del bucle principal");
     if let Some(g) = gpu.as_mut() {
         // Fase A (juego o menú in-game recogiéndose hacia el centro 1.00 -> 0.92, 6 frames `cubic_out`).
         if ui.menu {
@@ -2476,10 +3113,14 @@ pub fn run(
         }
     }
 
-    // Guardado único entre fases: `.sav` + `resume.state` con
-    // `sync_data` por archivo (ver `Store::save_sram`/`save_state`).
+    log_exit_mark(exit_origin, "fundido completado (Fase A)");
+    // Guardado único entre fases, tras el fundido: `.sav` +
+    // `resume.state` + miniatura con `sync_data` por archivo y el
+    // sync_dir DIFERIDO al final único de abajo (antes de los
+    // marcadores y de la Fase B). Si el acorde M+Y hubiera guardado
+    // ya con éxito (`resume_already_saved`), aquí no se repetiría.
     let saved_ok = if exit_needs_final_save(resume_already_saved) {
-        match save_resume(&mut core, &store) {
+        match save_resume_deferred_dir_sync(&mut core, &store, Some(exit_origin)) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!(
@@ -2497,15 +3138,32 @@ pub fn run(
     match exit_marker_action(voluntary_quit, saved_ok) {
         // Salida voluntaria: siempre se limpia, aunque el guardado haya
         // fallado (el estado anterior válido se conserva por atomicidad).
+        // Sin sync propio: lo ejecuta el sync_dir final único siguiente.
         ExitMarkerAction::Clear => {
-            clear_auto_resume(&sdcard_root);
-            clear_auto_resume_attempts(&sdcard_root);
+            clear_auto_resume_deferred(&sdcard_root);
+            clear_auto_resume_attempts_deferred(&sdcard_root);
+            log_exit_mark(exit_origin, "marcadores de auto-resume limpiados");
         }
         // Power/SIGTERM/cierre forzado: mantener auto_resume.txt para boot auto-launch.
         // (`write_auto_resume` ya sincroniza el propio archivo; sin sync global.)
-        ExitMarkerAction::Write => write_auto_resume(&sdcard_root, &system_tag, &launch.rom),
-        ExitMarkerAction::Keep => {}
+        ExitMarkerAction::Write => {
+            write_auto_resume(&sdcard_root, &system_tag, &launch.rom);
+            log_exit_mark(exit_origin, "marcador de auto-resume escrito");
+        }
+        ExitMarkerAction::Keep => {
+            log_exit_mark(exit_origin, "marcador de auto-resume conservado");
+        }
     }
+    // Sync_dir final ÚNICO por directorio afectado (`.sav`, estado/
+    // miniatura y marcadores), una vez escritos todos los archivos y
+    // limpiados los marcadores: sustituye a un flush por archivo.
+    {
+        let marker_dir = auto_resume_path(&sdcard_root)
+            .parent()
+            .map(|parent| parent.to_path_buf());
+        store.sync_resume_dirs(marker_dir.as_deref());
+    }
+    log_exit_mark(exit_origin, "sync_dir final completado");
 
     if let Some(g) = gpu.as_mut() {
         // Fase B (`to_ui` asentándose desde 1.06 -> 1.00, 6 frames `cubic_out`; último frame 1.0).
@@ -2544,6 +3202,11 @@ pub fn run(
     // Al salir, el LED vuelve encendido para la interfaz de Start-UI.
     ui.restore_work_led();
     persist_settings_dirty(&mut ui, &launch.userdata);
+    // Cierre acotado del hilo de audio (`snd_pcm_drop` + timeout en
+    // `Sink::close`): el drop posterior del core repite el cierre sin
+    // trabajo pendiente. La marca deja medida la espera real.
+    core.stop_audio();
+    log_exit_mark(exit_origin, "sesión cerrada (audio cerrado)");
     Ok(())
 }
 
@@ -2658,6 +3321,7 @@ fn apply_shortcut(
     core: &mut LibretroCore,
     store: &Store,
     gpu: &mut Option<crate::gpu::Gpu>,
+    governor_applied: &mut Option<CpuMode>,
     userdata: &Path,
     sdcard: &Path,
     system: &str,
@@ -2708,15 +3372,16 @@ fn apply_shortcut(
             ui.set_message("Reset", now);
         }
         ShortcutAction::SaveAndQuit => {
-            // Único guardado de la salida: si tiene éxito se marca para
-            // que el bloque de salida no serialice ni escriba otra vez
-            // los mismos ~4.6 MB (PS1). Si falla, la bandera queda a
-            // false y el bloque de salida reintentará una vez.
-            match save_resume(core, store) {
-                Ok(()) => *resume_already_saved = true,
-                Err(error) => eprintln!("start-player: Save & Quit failed: {error}"),
-            }
-            let _ = (sdcard, system);
+            // SIN guardar aquí: el acorde solo marca la salida. El
+            // bucle se rompe al instante, la Fase A (fundido a negro)
+            // se presenta primero y el bloque de salida ejecuta el
+            // ÚNICO guardado (antes: `save_resume` síncrono en el hilo
+            // principal antes de cualquier feedback visual). La
+            // bandera queda a false: `exit_needs_final_save` deja
+            // correr ese guardado diferido; solo estaría a true si ya
+            // hubiera tenido éxito, y aun así no se repetiría.
+            *resume_already_saved = false;
+            let _ = (core, store, sdcard, system);
             return Ok(true);
         }
         ShortcutAction::CycleScaling | ShortcutAction::CycleEffect => {
@@ -2728,7 +3393,7 @@ fn apply_shortcut(
             let next = (ui.frontend.raw(index) + 1) % FRONTEND_LABELS[index].len();
             ui.frontend.set(index, next);
             ui.options.dirty = true;
-            apply_frontend_live(&ui.frontend, gpu, system);
+            apply_frontend_live(&ui.frontend, gpu, system, governor_applied);
             ui.set_message(FRONTEND_LABELS[index][next], now);
         }
         ShortcutAction::ToggleFf => {
@@ -2799,7 +3464,12 @@ fn apply_shortcut(
 /// Aplica en tiempo real las opciones seguras de `Frontend`.
 /// El camino por defecto es el histórico: `Aspect` + `Sharp`, sin tocar
 /// `Pacer`, `audio.rs` ni el bucle de `retro_run`.
-fn apply_frontend_live(values: &FrontendValues, gpu: &mut Option<crate::gpu::Gpu>, tag: &str) {
+fn apply_frontend_live(
+    values: &FrontendValues,
+    gpu: &mut Option<crate::gpu::Gpu>,
+    tag: &str,
+    governor_applied: &mut Option<CpuMode>,
+) {
     if let Some(g) = gpu.as_mut() {
         g.set_frontend_options(
             values.screen_sharpness == 1,
@@ -2807,13 +3477,20 @@ fn apply_frontend_live(values: &FrontendValues, gpu: &mut Option<crate::gpu::Gpu
             values.effective_effect(tag),
         );
     }
-    let mode = match values.cpu_speed {
-        0 => CpuMode::Auto,
-        2 => CpuMode::Powersave,
-        _ => CpuMode::Performance,
-    };
-    if let Err(error) = governor::apply(mode) {
-        eprintln!("start-player: cannot apply frontend CPU speed {mode:?}: {error}");
+    // El bypass es exclusivo de la escritura del gobernador: GPU y el
+    // resto de ajustes se aplican siempre. Si el modo ya estaba
+    // aplicado (siembra de arranque o cambio previo), no se reescribe;
+    // al cambiar el CPU speed en el menú el modo difiere, se aplica y
+    // `governor_applied` queda actualizado en este mismo camino. Si la
+    // escritura falla, el modo previo se conserva para reintentar.
+    let mode = cpu_mode_for_speed(values.cpu_speed);
+    if governor_reapply_needed(*governor_applied, mode) {
+        match governor::apply(mode) {
+            Ok(()) => *governor_applied = Some(mode),
+            Err(error) => {
+                eprintln!("start-player: cannot apply frontend CPU speed {mode:?}: {error}");
+            }
+        }
     }
 }
 
@@ -3027,6 +3704,7 @@ fn handle_menu_action(
     system: &str,
     options_ctx: &OptionsContext,
     gpu: &mut Option<crate::gpu::Gpu>,
+    governor_applied: &mut Option<CpuMode>,
     combos: &mut ComboEngine,
     ff: &mut FfState,
     cheat_defaults: &[bool],
@@ -3042,6 +3720,7 @@ fn handle_menu_action(
             now,
             options_ctx,
             gpu,
+            governor_applied,
             core,
             combos,
             sdcard,
@@ -3072,6 +3751,9 @@ fn handle_menu_action(
         Button::B | Button::Menu => {
             ui.menu = false;
             ui.delete_armed = None;
+            // Salida a partida desde la raíz: `held` ya incluye este B
+            // (aplicado antes de despachar al menú en el bucle principal).
+            pad.swallow_held_on_resume();
         }
         Button::Y => {
             ui.delete_armed = None;
@@ -3109,6 +3791,9 @@ fn handle_menu_action(
                         if load_slot(core, store, ui.slot) {
                             core.audio_sink().ring().clear();
                             ui.menu = false;
+                            // Cargar un estado vuelve a la partida con el
+                            // A de esta acción aún mantenido: suprimirlo.
+                            pad.swallow_held_on_resume();
                         } else {
                             ui.set_message("Slot incompatible", now);
                         }
@@ -3136,6 +3821,8 @@ fn handle_menu_action(
                     clear_auto_resume(sdcard);
                     clear_auto_resume_attempts(sdcard);
                     ui.menu = false;
+                    // Reiniciar vuelve a la partida con A mantenido: suprimirlo.
+                    pad.swallow_held_on_resume();
                     ui.set_message("Reiniciado", now);
                 }
                 _ => {}
@@ -3190,6 +3877,8 @@ fn handle_emulator_action(
         core.core_categories(),
         ui.options.category.as_deref(),
     );
+    // Re-declaración que redujo filas: re-acotar antes de usar `selected`.
+    ui.options.clamp_selection(rows.len());
     match button {
         Button::Up => ui.options.move_selection(true, rows.len()),
         Button::Down => ui.options.move_selection(false, rows.len()),
@@ -3234,6 +3923,7 @@ fn handle_settings_action(
     now: Instant,
     ctx: &OptionsContext,
     gpu: &mut Option<crate::gpu::Gpu>,
+    governor_applied: &mut Option<CpuMode>,
     core: &mut LibretroCore,
     combos: &mut ComboEngine,
     sdcard: &Path,
@@ -3311,7 +4001,9 @@ fn handle_settings_action(
                             ui.options.loaded_from,
                         );
                         if removed.is_ok() {
-                            ui.frontend = FrontendValues::default();
+                            // Defaults DEL SISTEMA (uniformes en los
+                            // siete: Auto/0, Auto/0, High/2), no el global.
+                            ui.frontend = OptionsConfig::defaults_for(&ctx.system).frontend;
                             ui.shortcuts = ShortcutValues::default();
                             combos.set_values(ui.shortcuts.clone());
                             ff.enabled = false;
@@ -3331,7 +4023,8 @@ fn handle_settings_action(
                             reload_shader_preset(ui, sdcard, system_path);
                             ui.options.loaded_from = ConfigSource::Defaults;
                             ui.options.dirty = false;
-                            apply_frontend_live(&ui.frontend, gpu, &ctx.system);
+                            apply_frontend_live(&ui.frontend, gpu, &ctx.system, governor_applied);
+                            core.set_audio_resampling_quality(ui.frontend.audio_resampling);
                             refresh_bezel(ui, gpu);
                             apply_shader_live(ui, gpu, true);
                         }
@@ -3378,7 +4071,12 @@ fn handle_settings_action(
                     next_pos
                 };
                 ui.frontend.set(index, stored);
-                apply_frontend_live(&ui.frontend, gpu, &ctx.system);
+                apply_frontend_live(&ui.frontend, gpu, &ctx.system, governor_applied);
+                // Audio Resampling Quality (8): en vivo recreando solo el
+                // Resampler; el Sink de ALSA no se toca.
+                if index == 8 {
+                    core.set_audio_resampling_quality(ui.frontend.audio_resampling);
+                }
                 refresh_bezel(ui, gpu);
             }
             Button::A | Button::Left | Button::Right
@@ -3584,10 +4282,6 @@ fn cycle_control_option(controls: &mut ControlValues, label: &str, delta: i32) -
         *value = !*value;
     };
     match label {
-        "Turbo A" => toggle(&mut controls.mappings[0].turbo),
-        "Turbo B" => toggle(&mut controls.mappings[1].turbo),
-        "Turbo X" => toggle(&mut controls.mappings[2].turbo),
-        "Turbo Y" => toggle(&mut controls.mappings[3].turbo),
         "D-Pad as Left Stick" => toggle(&mut controls.dpad_as_left_stick),
         "Left Stick" => toggle(&mut controls.left_stick),
         "Right Stick" => toggle(&mut controls.right_stick),
@@ -3608,13 +4302,13 @@ fn handle_controls_action(
     _sdcard: &std::path::Path,
     _system: &str,
 ) -> PlayerResult<bool> {
-    let visible = pad.controls().visible_slots(pad.caps());
     match button {
         Button::Up => {
             ui.controls_selected = ui.controls_selected.saturating_sub(1);
         }
         Button::Down => {
-            ui.controls_selected = (ui.controls_selected + 1).min(ui.controls.len() - 1);
+            ui.controls_selected =
+                (ui.controls_selected + 1).min(ui.controls.len().saturating_sub(1));
         }
         Button::B | Button::Menu => {
             ui.controls_mode = false;
@@ -3625,14 +4319,17 @@ fn handle_controls_action(
             if ui.controls_selected >= ui.controls.len() {
                 return Ok(false);
             }
-            if ui.controls_selected >= visible {
-                if ui.controls[ui.controls_selected].0 == "Reset Defaults" {
+            let kind = control_row_kinds(pad.caps(), &ui.system_tag)
+                .get(ui.controls_selected)
+                .copied();
+            match kind {
+                Some(ControlRowKind::Reset) => {
                     pad.reset_mappings();
                     ui.options.dirty = true;
                     refresh_controls(ui, pad);
                     ui.set_message("Defaults restored", now);
-                } else {
-                    let label = ui.controls[ui.controls_selected].0;
+                }
+                Some(ControlRowKind::Option(label)) => {
                     let mut controls = pad.controls().clone();
                     if cycle_control_option(&mut controls, label, 1) {
                         pad.set_controls(controls);
@@ -3640,34 +4337,64 @@ fn handle_controls_action(
                         refresh_controls(ui, pad);
                     }
                 }
-            } else {
-                ui.capturing = true;
-                ui.set_message("A=Map  L/R=Modifier  X=Turbo", now);
+                Some(ControlRowKind::Mapping(_)) => {
+                    ui.capturing = true;
+                    ui.set_message("A=Map  L/R=Target  X=Modifier", now);
+                }
+                Some(ControlRowKind::Turbo(turbo)) => {
+                    ui.capturing = true;
+                    ui.set_message(format!("{}: press a button", turbo.label()), now);
+                }
+                None => {}
             }
         }
         Button::Left | Button::Right => {
-            if ui.controls_selected < visible {
-                let mut controls = pad.controls().clone();
-                let mapping = &mut controls.mappings[ui.controls_selected];
-                mapping.modifier = !mapping.modifier;
-                pad.set_controls(controls);
-                ui.options.dirty = true;
-                refresh_controls(ui, pad);
-            } else if let Some((label, _)) = ui.controls.get(ui.controls_selected) {
-                let delta = if button == Button::Left { -1 } else { 1 };
-                let mut controls = pad.controls().clone();
-                if cycle_control_option(&mut controls, label, delta) {
+            let kind = control_row_kinds(pad.caps(), &ui.system_tag)
+                .get(ui.controls_selected)
+                .copied();
+            let delta = if button == Button::Left { -1 } else { 1 };
+            match kind {
+                Some(ControlRowKind::Mapping(index)) => {
+                    let mut controls = pad.controls().clone();
+                    let mapping = &mut controls.mappings[index];
+                    // as_normal(): un destino Turbo legado cicla desde su
+                    // homónimo normal, nunca produce valores Turbo.
+                    mapping.logical = mapping.logical.as_normal().cycled(delta);
                     pad.set_controls(controls);
                     ui.options.dirty = true;
                     refresh_controls(ui, pad);
                 }
+                Some(ControlRowKind::Turbo(turbo)) => {
+                    let mut controls = pad.controls().clone();
+                    let next = cycle_turbo_trigger(controls.turbo_trigger(turbo), delta);
+                    controls.set_turbo_trigger(turbo, next);
+                    pad.set_controls(controls);
+                    ui.options.dirty = true;
+                    refresh_controls(ui, pad);
+                }
+                Some(ControlRowKind::Option(label)) => {
+                    let mut controls = pad.controls().clone();
+                    if cycle_control_option(&mut controls, label, delta) {
+                        pad.set_controls(controls);
+                        ui.options.dirty = true;
+                        refresh_controls(ui, pad);
+                    }
+                }
+                Some(ControlRowKind::Reset) | None => {}
             }
         }
         Button::X => {
-            if ui.controls_selected < visible {
+            // X solo alterna el modificador en filas normales. En filas
+            // Turbo (y en opciones/Reset) es un no-op: el disparador no
+            // tiene modificador propio; su compuerta es la del mapeo
+            // normal del físico disparador en `mapped_mask`.
+            let kind = control_row_kinds(pad.caps(), &ui.system_tag)
+                .get(ui.controls_selected)
+                .copied();
+            if let Some(ControlRowKind::Mapping(index)) = kind {
                 let mut controls = pad.controls().clone();
-                let mapping = &mut controls.mappings[ui.controls_selected];
-                mapping.turbo = !mapping.turbo;
+                let mapping = &mut controls.mappings[index];
+                mapping.modifier = !mapping.modifier;
                 pad.set_controls(controls);
                 ui.options.dirty = true;
                 refresh_controls(ui, pad);
@@ -3952,6 +4679,93 @@ mod tests {
     }
 
     #[test]
+    fn space_advance_plus_two_applies_to_in_game_menu_osd_and_hud_styles() {
+        // Desde el lado de start-player: el menú in-game (`render_in_game`
+        // en start-ui: Title/List/Body), la píldora de captura (Body vía
+        // `screenshot_pill_overlay`) y el HUD de debug (`render_debug_hud`:
+        // Small vía `draw_plain`) consumen el único `TextRenderer`
+        // compartido, sin cálculo de anchos propio. Este test fija que
+        // todos esos estilos ven el espacio con el mismo contrato que el
+        // launcher: su valor anterior (mitad del avance crudo) más +2 px
+        // exactos. Si la ruta compartida volviera a ese valor anterior o
+        // al avance crudo del espacio, fallaría.
+        let text = TextRenderer::embedded().expect("fuente embebida");
+        for (style, espacio_esperado) in [
+            (start_gfx::TextStyle::Small, 6),
+            (start_gfx::TextStyle::Body, 10),
+            (start_gfx::TextStyle::Title, 14),
+            (start_gfx::TextStyle::List, 14),
+        ] {
+            let full = text.measure(style, "A");
+            assert!(full > 1, "{style:?}: el glifo lleno debe medir > 1 px");
+            // La fuente embebida es de avance uniforme: `B` mide lo mismo
+            // que `A`, así que el avance crudo del espacio sería `full`
+            // y el almacenado debe ser `(full / 2).max(1) + 2`.
+            assert_eq!(text.measure(style, "B"), full, "{style:?}: avance uniforme");
+            let space = text.measure(style, " ");
+            assert_eq!(
+                space,
+                (full / 2).max(1) + 2,
+                "{style:?}: avance del espacio"
+            );
+            assert_eq!(space, espacio_esperado, "{style:?}: espacio exacto");
+            assert_eq!(
+                text.measure(style, "a b"),
+                text.measure(style, "a") + space + text.measure(style, "b"),
+                "{style:?}: medida de «a b»"
+            );
+        }
+        // Valores numéricos exactos de la fuente embebida: Small (HUD)
+        // 8 -> 6, Body (píldora de captura) 16 -> 10, Title y List
+        // 24 -> 14 (verificados por estilo en el bucle anterior).
+        assert_eq!(text.measure(start_gfx::TextStyle::Small, " "), 6);
+        assert_eq!(text.measure(start_gfx::TextStyle::Body, " "), 10);
+        assert_eq!(text.measure(start_gfx::TextStyle::Body, "a b"), 42);
+
+        // La pluma de las dos rutas de dibujo que usa start-player
+        // (`draw_plain` del HUD y `draw` de menú/píldora) avanza
+        // exactamente lo que mide, con el espacio (mitad + 2) incluido.
+        let mut fb = Framebuffer::new(220, 48);
+        fb.clear(Color::BLACK);
+        let expected = 10 + text.measure(start_gfx::TextStyle::Body, "a b");
+        assert_eq!(
+            text.draw_plain(
+                &mut fb,
+                start_gfx::TextStyle::Body,
+                10,
+                8,
+                "a b",
+                Color::WHITE
+            ),
+            expected
+        );
+        assert_eq!(
+            text.draw(
+                &mut fb,
+                start_gfx::TextStyle::Body,
+                10,
+                8,
+                "a b",
+                Color::WHITE
+            ),
+            expected
+        );
+
+        // La píldora OSD de captura que construye start-player se
+        // encoge con el texto: su ancho crece exactamente el espacio
+        // efectivo (mitad + 2) al introducir un espacio entre glifos.
+        let layout = Layout::new(720, 480);
+        let con_espacio =
+            screenshot_pill_overlay("a b", &text, &layout).expect("píldora con espacio");
+        let sin_espacio =
+            screenshot_pill_overlay("ab", &text, &layout).expect("píldora sin espacio");
+        assert_eq!(
+            con_espacio.w as i32 - sin_espacio.w as i32,
+            text.measure(start_gfx::TextStyle::Body, " ")
+        );
+    }
+
+    #[test]
     fn transition_step_counts_give_uniform_rhythm() {
         // Las tres transiciones comparten 6 pasos (~100 ms) por fase.
         assert_eq!(ENTRY_UI_EXIT_STEPS, 6);
@@ -4213,9 +5027,24 @@ mod tests {
         assert!(!labels.contains(&"Deadzone"));
         assert!(!labels.contains(&"L3"));
         assert!(!labels.contains(&"R3"));
-        // real buttons + remap + turbo + reset kept
-        assert!(labels.contains(&"Reset Defaults"));
-        assert!(rows.len() >= 14);
+        // Segmento de botones+turbos en el orden exacto exigido, contiguo:
+        // 14 físicos normales + 4 Turbo independientes = 18 filas.
+        assert_eq!(
+            &labels[..18],
+            [
+                "Up", "Down", "Left", "Right", "A", "B", "X", "Y", "Turbo A", "Turbo B", "Turbo X",
+                "Turbo Y", "Start", "Select", "L1", "R1", "L2", "R2",
+            ]
+            .as_slice()
+        );
+        assert_eq!(labels.last().copied(), Some("Reset Defaults"));
+        assert_eq!(rows.len(), 19, "18 botones+turbos + Reset Defaults");
+        // Por defecto los cuatro Turbo están en None y ningún valor de
+        // fila normal es un Turbo.
+        for turbo in ["Turbo A", "Turbo B", "Turbo X", "Turbo Y"] {
+            let (_, value) = rows.iter().find(|(label, _)| *label == turbo).unwrap();
+            assert_eq!(value, "None", "{turbo} por defecto");
+        }
     }
 
     #[test]
@@ -4246,6 +5075,30 @@ mod tests {
         assert!(!analog
             .iter()
             .any(|(label, _)| *label == "D-Pad as Left Stick"));
+        // Con analógicos: 16 mapeos + 4 Turbo + 3 opciones de stick +
+        // Reset = 24; L3/R3 van tras R2 y antes de las opciones de stick.
+        assert_eq!(analog.len(), 24);
+        let position = |label: &str| {
+            analog
+                .iter()
+                .position(|(row_label, _)| *row_label == label)
+                .unwrap()
+        };
+        assert!(position("R2") < position("L3"));
+        assert!(position("L3") < position("R3"));
+        assert!(position("R3") < position("Left Stick"));
+        assert!(position("Deadzone") < position("Reset Defaults"));
+        // PS sin analógicos: 18 botones+turbos + D-Pad + Reset = 20, con
+        // D-Pad tras R2 y Reset último.
+        assert_eq!(plain.len(), 20);
+        let plain_position = |label: &str| {
+            plain
+                .iter()
+                .position(|(row_label, _)| *row_label == label)
+                .unwrap()
+        };
+        assert!(plain_position("R2") < plain_position("D-Pad as Left Stick"));
+        assert!(plain_position("D-Pad as Left Stick") < plain_position("Reset Defaults"));
     }
 
     #[test]
@@ -4270,6 +5123,255 @@ mod tests {
             audio: false,
         };
         assert_eq!(ff.frames(), 4);
+    }
+
+    #[test]
+    fn frame_skip_caps_at_one_consecutive_and_recovers_immediately() {
+        // Simula el bucle: cada iteración decide con el `missed` del
+        // swapped anterior y luego ese missed pasa a ser el previo.
+        let mut state = FrameSkipState::new();
+        let mut missed_prev = false;
+        let mut presented = Vec::new();
+        for missed in [true, true, true, true, false, true] {
+            let skip = state.decide(missed_prev, false);
+            presented.push(!skip);
+            missed_prev = missed;
+        }
+        // P S P S P P: nunca dos saltos seguidos y, tras un salto, el
+        // frame siguiente se presenta sí o sí aunque siga llegando missed.
+        assert_eq!(presented, [true, false, true, false, true, true]);
+        assert!(
+            presented.windows(2).all(|pair| pair[0] || pair[1]),
+            "tope de 1 frame saltado consecutivo"
+        );
+        assert!(presented[2], "recuperación inmediata tras el salto");
+        assert!(presented[4], "recuperación inmediata tras el 2º salto");
+    }
+
+    #[test]
+    fn frame_skip_never_skips_on_missed_false_or_when_suppressed() {
+        let mut state = FrameSkipState::new();
+        for _ in 0..8 {
+            assert!(!state.decide(false, false), "missed=0 nunca salta");
+        }
+        // Suprimido (p. ej. FF activo): ni con missed repetido salta,
+        // y el presupuesto no se consume: al dejar de suprimir, el
+        // siguiente missed puede saltar una vez.
+        let mut state = FrameSkipState::new();
+        for _ in 0..4 {
+            assert!(!state.decide(true, true));
+        }
+        assert!(!state.decide(false, false));
+        assert!(state.decide(true, false));
+        assert!(!state.decide(true, false), "sin segundo salto consecutivo");
+    }
+
+    #[test]
+    fn cpu_mode_for_speed_maps_frontend_values() {
+        assert_eq!(cpu_mode_for_speed(0), CpuMode::Auto);
+        assert_eq!(cpu_mode_for_speed(1), CpuMode::Performance);
+        assert_eq!(cpu_mode_for_speed(2), CpuMode::Powersave);
+        // Valor fuera de tabla (TOML futuro): mismo fallback histórico.
+        assert_eq!(cpu_mode_for_speed(99), CpuMode::Performance);
+    }
+
+    #[test]
+    fn governor_reapply_needed_only_without_previous_or_on_change() {
+        assert!(governor_reapply_needed(None, CpuMode::Auto));
+        assert!(governor_reapply_needed(None, CpuMode::Performance));
+        assert!(governor_reapply_needed(None, CpuMode::Powersave));
+        assert!(!governor_reapply_needed(Some(CpuMode::Auto), CpuMode::Auto));
+        assert!(!governor_reapply_needed(
+            Some(CpuMode::Performance),
+            CpuMode::Performance
+        ));
+        assert!(!governor_reapply_needed(
+            Some(CpuMode::Powersave),
+            CpuMode::Powersave
+        ));
+        assert!(governor_reapply_needed(
+            Some(CpuMode::Auto),
+            CpuMode::Performance
+        ));
+        assert!(governor_reapply_needed(
+            Some(CpuMode::Performance),
+            CpuMode::Powersave
+        ));
+    }
+
+    #[test]
+    fn thermal_check_due_only_at_or_after_the_deadline() {
+        let start = Instant::now();
+        let due = start + THERMAL_GUARD_INTERVAL;
+        assert!(!thermal_check_due(start, due));
+        assert!(!thermal_check_due(start + Duration::from_millis(1999), due));
+        assert!(thermal_check_due(due, due));
+        assert!(thermal_check_due(start + Duration::from_secs(5), due));
+    }
+
+    #[test]
+    fn thermal_guard_applies_only_in_auto_mode() {
+        assert!(thermal_guard_applies_to(CpuMode::Auto));
+        assert!(!thermal_guard_applies_to(CpuMode::Performance));
+        assert!(!thermal_guard_applies_to(CpuMode::Powersave));
+        // El modo sale del mismo mapeo que siembra/aplica en vivo.
+        assert!(thermal_guard_applies_to(cpu_mode_for_speed(0)));
+        assert!(!thermal_guard_applies_to(cpu_mode_for_speed(1)));
+        assert!(!thermal_guard_applies_to(cpu_mode_for_speed(2)));
+    }
+
+    #[test]
+    fn startup_boost_applies_once_and_restores_at_frame_120_in_auto() {
+        assert_eq!(STARTUP_BOOST_FRAMES, 120);
+        let mut boost = StartupBoost::new();
+        assert_eq!(
+            boost.poll(0, CpuMode::Auto),
+            Some(BoostAction::Apply),
+            "al entrar con Auto aplica una sola vez"
+        );
+        for frame in 1..120 {
+            assert_eq!(boost.poll(frame, CpuMode::Auto), None, "frame {frame}");
+        }
+        assert_eq!(boost.poll(120, CpuMode::Auto), Some(BoostAction::Restore));
+        // Tras restaurar nunca se repite en la sesión.
+        assert_eq!(boost.poll(121, CpuMode::Auto), None);
+        assert_eq!(boost.poll(1_000, CpuMode::Auto), None);
+    }
+
+    #[test]
+    fn startup_boost_never_applies_outside_auto_and_expires_at_120() {
+        let mut boost = StartupBoost::new();
+        assert_eq!(boost.poll(0, CpuMode::Performance), None);
+        assert_eq!(boost.poll(1, CpuMode::Powersave), None);
+        assert_eq!(boost.poll(119, CpuMode::Performance), None);
+        // Con la ventana expirada, llegar a Auto ya no relanza nada.
+        assert_eq!(boost.poll(120, CpuMode::Auto), None);
+        assert_eq!(boost.poll(121, CpuMode::Auto), None);
+    }
+
+    #[test]
+    fn startup_boost_applies_if_auto_arrives_within_the_window() {
+        // Sesión que arranca fuera de Auto y pasa a Auto antes del
+        // frame 120: aplica en ese poll y restaura al 120 igual.
+        let mut boost = StartupBoost::new();
+        assert_eq!(boost.poll(0, CpuMode::Performance), None);
+        assert_eq!(boost.poll(5, CpuMode::Auto), Some(BoostAction::Apply));
+        assert_eq!(boost.poll(6, CpuMode::Auto), None);
+        assert_eq!(boost.poll(119, CpuMode::Auto), None);
+        assert_eq!(boost.poll(120, CpuMode::Auto), Some(BoostAction::Restore));
+        assert_eq!(boost.poll(121, CpuMode::Auto), None);
+    }
+
+    #[test]
+    fn startup_boost_cancels_without_restore_when_mode_leaves_auto() {
+        let mut boost = StartupBoost::new();
+        assert_eq!(boost.poll(0, CpuMode::Auto), Some(BoostAction::Apply));
+        assert_eq!(boost.poll(1, CpuMode::Auto), None);
+        // Salir de Auto durante el boost cancela SIN restore posterior
+        // (la aplicación del nuevo modo ya fijó su propio suelo).
+        assert_eq!(boost.poll(2, CpuMode::Performance), None);
+        // Volver a Auto tras cancelar no relanza ni restaura.
+        assert_eq!(boost.poll(3, CpuMode::Auto), None);
+        assert_eq!(boost.poll(119, CpuMode::Auto), None);
+        assert_eq!(boost.poll(120, CpuMode::Auto), None);
+        assert_eq!(boost.poll(121, CpuMode::Auto), None);
+    }
+
+    #[test]
+    fn startup_boost_uses_the_same_cpu_speed_mapping_as_live_apply() {
+        let mut boost = StartupBoost::new();
+        assert_eq!(
+            boost.poll(0, cpu_mode_for_speed(0)),
+            Some(BoostAction::Apply)
+        );
+        let mut boost = StartupBoost::new();
+        assert_eq!(boost.poll(0, cpu_mode_for_speed(1)), None);
+        assert_eq!(boost.poll(0, cpu_mode_for_speed(2)), None);
+    }
+
+    #[test]
+    fn startup_boost_activates_for_every_seeded_system_in_auto() {
+        // Sin filtro por tag: la siembra (`defaults_for`) da cpu_speed
+        // 0 (Auto) en los siete sistemas, y con ese modo efectivo el
+        // boost aplica en el frame 0 y restaura al 120 igual que el
+        // test agnóstico anterior (`poll` solo recibe el modo).
+        for tag in ["GB", "GBC", "GBA", "NES", "SNES", "SG", "PS"] {
+            let seeded_speed = OptionsConfig::defaults_for(tag).frontend.cpu_speed;
+            assert_eq!(seeded_speed, 0, "{tag} debe sembrar Auto");
+            let mode = cpu_mode_for_speed(seeded_speed);
+            assert_eq!(mode, CpuMode::Auto, "{tag} debe resolver a Auto");
+            let mut boost = StartupBoost::new();
+            assert_eq!(
+                boost.poll(0, mode),
+                Some(BoostAction::Apply),
+                "{tag}: el boost debe aplicar en Auto"
+            );
+            assert_eq!(boost.poll(1, mode), None, "{tag}: sin reaplicar");
+            assert_eq!(
+                boost.poll(STARTUP_BOOST_FRAMES, mode),
+                Some(BoostAction::Restore),
+                "{tag}: el boost debe restaurar al frame 120"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_diag_fires_once_at_frames_32_and_120_with_segment_deltas() {
+        assert_eq!(STARTUP_DIAG_FIRST_FRAME, 32);
+        assert_eq!(STARTUP_DIAG_SECOND_FRAME, 120);
+        // Línea base en (5, 7): el frame 32 mide desde ahí y el 120
+        // desde los valores de la línea del 32.
+        let mut diag = StartupDiag::new(5, 7);
+        let mut fired: Vec<(u64, (u64, u64))> = Vec::new();
+        for frame in 0..200u64 {
+            // Contadores crecientes: underruns = frame+5, overruns = 2*frame+7
+            // (en el 32 valen 37/71; en el 120, 125/247).
+            let under = frame + 5;
+            let over = frame * 2 + 7;
+            if let Some(deltas) = diag.poll(frame, under, over) {
+                fired.push((frame, deltas));
+            }
+        }
+        assert_eq!(
+            fired,
+            [(32, (32, 64)), (120, (88, 176))],
+            "solo dispara en 32/120, una vez cada uno; deltas por segmento"
+        );
+        // Una segunda llamada en el mismo frame no vuelve a emitir.
+        assert!(!diag.due(32));
+        assert!(!diag.due(120));
+        assert_eq!(diag.poll(32, 999, 999), None);
+        assert_eq!(diag.poll(120, 999, 999), None);
+        assert!(!diag.due(31) && !diag.due(33) && !diag.due(119) && !diag.due(121));
+    }
+
+    #[test]
+    fn startup_diag_delta_saturates_when_counters_reset() {
+        // Delta puro con saturación ante reset (actual < previous).
+        assert_eq!(startup_diag_delta(10, 3), 7);
+        assert_eq!(startup_diag_delta(3, 10), 0);
+        assert_eq!(startup_diag_delta(0, 0), 0);
+        // Reset entre la línea base y el frame 32: delta 0 en ese
+        // contador; en el 120, otro reset vuelve a saturar a 0.
+        let mut diag = StartupDiag::new(100, 100);
+        assert_eq!(diag.poll(32, 10, 150), Some((0, 50)));
+        assert_eq!(diag.poll(120, 5, 140), Some((0, 0)));
+        // `reset_baseline` recaptura la referencia y rearma emisiones.
+        diag.reset_baseline(100, 100);
+        assert!(diag.due(32));
+        assert_eq!(diag.poll(32, 110, 90), Some((10, 0)));
+    }
+
+    #[test]
+    fn exit_elapsed_ms_measures_from_the_chord() {
+        let chord = Instant::now();
+        assert_eq!(exit_elapsed_ms(chord, chord), 0);
+        assert_eq!(
+            exit_elapsed_ms(chord, chord + Duration::from_millis(1500)),
+            1500
+        );
+        // Reloj posterior imposible en la práctica: saturación a 0.
+        assert_eq!(exit_elapsed_ms(chord + Duration::from_secs(1), chord), 0);
     }
 
     #[test]
@@ -4347,7 +5449,9 @@ mod tests {
         };
         let rows = controls_rows(&ControlValues::default(), caps, "GBA");
         // Sin ejes analógicos (RG34XX): L3/R3 ocultos aunque el driver
-        // anuncie los botones; quedan los 14 físicos reales + Turbo.
+        // anuncie los botones; quedan los 14 físicos reales, las 4 filas
+        // Turbo independientes y Reset. Ningún valor de fila normal es
+        // un Turbo por defecto.
         assert!(!rows.iter().any(|(label, _)| *label == "L3"));
         assert!(!rows.iter().any(|(label, _)| *label == "R3"));
         assert!(!rows.iter().any(|(label, _)| *label == "Deadzone"));
@@ -4356,10 +5460,17 @@ mod tests {
         for turbo in ["Turbo A", "Turbo B", "Turbo X", "Turbo Y"] {
             assert!(
                 rows.iter()
-                    .any(|(label, value)| *label == turbo && value == "Off"),
-                "{turbo} visible y en Off por defecto"
+                    .any(|(label, value)| *label == turbo && value == "None"),
+                "fila independiente {turbo} en None por defecto"
+            );
+            assert!(
+                !rows.iter().any(|(label, value)| {
+                    !["Turbo A", "Turbo B", "Turbo X", "Turbo Y"].contains(label) && value == turbo
+                }),
+                "por defecto ninguna fila normal vale {turbo}"
             );
         }
+        assert_eq!(rows.len(), 19, "14 físicos + 4 Turbo + Reset Defaults");
     }
 
     #[test]
@@ -4397,27 +5508,174 @@ mod tests {
     }
 
     #[test]
-    fn controls_rows_expose_turbo_abxy_toggles() {
+    fn controls_rows_show_turbo_as_assignable_target_values() {
         let caps = HardwareCaps::default();
-        let mut controls = ControlValues::default();
-        controls.mappings[0].turbo = true; // A
-        controls.mappings[2].turbo = true; // X
+        // Modelo independiente: Turbo A disparado por R2 y Turbo B por
+        // L1 en los campos trigger; los mapeos normales de R2/L1 quedan
+        // intactos (siguen valiendo R2/L1 en su propia fila).
+        let mut controls = ControlValues {
+            turbo_a: Some(Button::R2),
+            turbo_b: Some(Button::L1),
+            ..ControlValues::default()
+        };
         let rows = controls_rows(&controls, caps, "GBA");
-        let turbo = |label: &str| {
+        let value_of = |label: &str| {
             rows.iter()
                 .find(|(row_label, _)| *row_label == label)
                 .map(|(_, value)| value.as_str())
         };
-        assert_eq!(turbo("Turbo A"), Some("On"));
-        assert_eq!(turbo("Turbo B"), Some("Off"));
-        assert_eq!(turbo("Turbo X"), Some("On"));
-        assert_eq!(turbo("Turbo Y"), Some("Off"));
-        // Al alternar vía la opción se persiste en el mapeo (TOML lo
-        // serializa dentro de ControlValues).
-        assert!(cycle_control_option(&mut controls, "Turbo B", 1));
-        assert!(controls.mappings[1].turbo);
-        assert!(cycle_control_option(&mut controls, "Turbo A", -1));
-        assert!(!controls.mappings[0].turbo);
+        assert_eq!(value_of("Turbo A"), Some("R2"));
+        assert_eq!(value_of("Turbo B"), Some("L1"));
+        assert_eq!(value_of("Turbo X"), Some("None"));
+        assert_eq!(value_of("Turbo Y"), Some("None"));
+        assert_eq!(value_of("R2"), Some("R2"));
+        assert_eq!(value_of("L1"), Some("L1"));
+        assert!(!cycle_control_option(&mut controls, "Turbo A", 1));
+        assert_eq!(rows.len(), 19, "14 físicos + 4 Turbo + Reset Defaults");
+    }
+
+    #[test]
+    fn controls_handler_normal_rows_never_cycle_to_turbo_values() {
+        // Fila A (índice de fila 4): ◀/▶ solo produce destinos normales.
+        let mut ui = make_test_ui(5);
+        let mut pad = Pad::empty();
+        pad.set_controls(ControlValues::default());
+        refresh_controls(&mut ui, &pad);
+        ui.controls_selected = 4;
+        assert_eq!(ui.controls[4].0, "A");
+        let now = Instant::now();
+        let sdcard = std::path::Path::new("/tmp");
+        for _ in 0..15 {
+            handle_controls_action(Button::Right, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+            let logical = pad.controls().mappings[0].logical;
+            assert!(!logical.is_turbo(), "ciclo normal sin Turbo: {logical:?}");
+            assert!(
+                !ui.controls[4].1.starts_with("Turbo"),
+                "valor visible sin Turbo: {}",
+                ui.controls[4].1
+            );
+        }
+        // 15 pasos en un ciclo de 15 vuelven a A.
+        assert_eq!(
+            pad.controls().mappings[0].logical,
+            crate::input::BindTarget::A
+        );
+        // X en fila normal sigue alternando el modificador.
+        handle_controls_action(Button::X, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+        assert!(pad.controls().mappings[0].modifier);
+        handle_controls_action(Button::X, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+        assert!(!pad.controls().mappings[0].modifier);
+    }
+
+    #[test]
+    fn controls_handler_turbo_row_cycles_trigger_and_deduplicates() {
+        let mut ui = make_test_ui(5);
+        let mut pad = Pad::empty();
+        pad.set_controls(ControlValues::default());
+        refresh_controls(&mut ui, &pad);
+        let now = Instant::now();
+        let sdcard = std::path::Path::new("/tmp");
+
+        // Turbo A (índice de fila 8): ▶ desde None -> A -> B.
+        ui.controls_selected = 8;
+        assert_eq!(ui.controls[8].0, "Turbo A");
+        handle_controls_action(Button::Right, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+        assert_eq!(pad.controls().turbo_a, Some(Button::A));
+        handle_controls_action(Button::Right, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+        assert_eq!(pad.controls().turbo_a, Some(Button::B));
+        // X en fila Turbo: no-op (ni trigger ni modificadores cambian).
+        handle_controls_action(Button::X, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+        assert_eq!(pad.controls().turbo_a, Some(Button::B));
+        assert!(pad.controls().mappings.iter().all(|m| !m.modifier));
+
+        // Turbo B (índice 9): asignarle también B limpia Turbo A.
+        ui.controls_selected = 9;
+        assert_eq!(ui.controls[9].0, "Turbo B");
+        handle_controls_action(Button::Right, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+        handle_controls_action(Button::Right, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+        assert_eq!(pad.controls().turbo_b, Some(Button::B));
+        assert_eq!(pad.controls().turbo_a, None);
+        let value_of = |label: &str| {
+            ui.controls
+                .iter()
+                .find(|(row_label, _)| *row_label == label)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(value_of("Turbo A").as_deref(), Some("None"));
+        assert_eq!(value_of("Turbo B").as_deref(), Some("B"));
+
+        // ◀ desde None envuelve al último disparador (Right) y A/R2
+        // siguen capturando como antes (handler A en fila Turbo).
+        ui.controls_selected = 11;
+        assert_eq!(ui.controls[11].0, "Turbo Y");
+        handle_controls_action(Button::Left, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+        assert_eq!(pad.controls().turbo_y, Some(Button::Right));
+        handle_controls_action(Button::A, &mut ui, &mut pad, now, sdcard, "GBA").unwrap();
+        assert!(ui.capturing);
+    }
+
+    #[test]
+    fn controls_capture_assigns_turbo_trigger_without_swapping_normals() {
+        use crate::input::BindTarget;
+
+        let mut controls = ControlValues {
+            turbo_b: Some(Button::R2),
+            ..ControlValues::default()
+        };
+        // Captura en fila Turbo A pulsando R2: A lo reclama y B se limpia;
+        // ningún mapeo normal cambia (R2 sigue -> R2).
+        assert!(apply_controls_capture(
+            &mut controls,
+            ControlRowKind::Turbo(TurboKind::A),
+            Button::R2,
+        ));
+        assert_eq!(controls.turbo_a, Some(Button::R2));
+        assert_eq!(controls.turbo_b, None);
+        assert_eq!(controls.mappings[7].logical, BindTarget::R2);
+        // Físico fuera de la lista permitida (L3): sin asignación.
+        assert!(!apply_controls_capture(
+            &mut controls,
+            ControlRowKind::Turbo(TurboKind::A),
+            Button::L3,
+        ));
+        assert_eq!(controls.turbo_a, Some(Button::R2));
+
+        // Fila normal: el intercambio histórico se conserva (A<->B).
+        let mut controls = ControlValues::default();
+        assert!(apply_controls_capture(
+            &mut controls,
+            ControlRowKind::Mapping(0), // fila A
+            Button::B,
+        ));
+        assert_eq!(controls.mappings[0].logical, BindTarget::B);
+        assert_eq!(controls.mappings[1].logical, BindTarget::A);
+        assert_eq!(controls.turbo_triggers(), [None, None, None, None]);
+    }
+
+    #[test]
+    fn suppressed_physical_does_not_satisfy_shortcut_press() {
+        // El detector de combos de sesión consume eventos crudos, no la
+        // máscara del Pad: la garantía se prueba en el helper puro que el
+        // bucle consulta antes de `combos.process` (y en la repetición).
+        let mut pad = Pad::empty();
+        pad.apply_event(Button::R1, true);
+        assert!(pad.mask().has(ButtonMask::R));
+        pad.swallow_held_on_resume();
+        // Nivel Pad: el bit lógico de R1 ya no llega al core...
+        assert!(!pad.mask().has(ButtonMask::R));
+        // ...y su flanco de bajada no puede disparar un atajo (p. ej. el
+        // `M + R1` de Save State por defecto), aunque siga pulsado.
+        assert!(shortcut_press_blocked(&pad, Button::R1, true));
+        // La liberación no se bloquea: limpia consumidos/Hold y el bit.
+        assert!(!shortcut_press_blocked(&pad, Button::R1, false));
+        // Un físico no suprimido no se ve afectado.
+        assert!(!shortcut_press_blocked(&pad, Button::A, true));
+        // Al soltar, el bit se limpia y la siguiente pulsación pasa.
+        pad.apply_event(Button::R1, false);
+        assert!(!shortcut_press_blocked(&pad, Button::R1, true));
+        pad.apply_event(Button::R1, true);
+        assert!(!shortcut_press_blocked(&pad, Button::R1, true));
+        assert!(pad.mask().has(ButtonMask::R));
     }
 
     fn make_test_ui(brightness: u8) -> Ui {
