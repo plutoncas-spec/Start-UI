@@ -221,11 +221,25 @@ pub fn flush_pending_saves(timeout: Duration) -> bool {
     }
 }
 
+/// Snapshot de la configuración de opciones a auto-guardar en el worker
+/// cuando el usuario cambió opciones del core en sesión y salió sin usar
+/// *Save for console/game* a mano: se escribe en el origen cargado
+/// (`game.toml` si `loaded_from = Game`, si no `console.toml`).
+struct PendingOptionsSave {
+    config: OptionsConfig,
+    userdata: PathBuf,
+    system: String,
+    core_tag: String,
+    game_stem: String,
+    to_game: bool,
+}
+
 /// Lanza el worker que escribe el estado capturado en RAM: primero los
-/// archivos (`sync_data` + `rename` atómico por archivo), después los
-/// marcadores de auto-resume según el resultado, y al final el sync de
-/// directorios único. El hilo principal no espera: la salida al launcher
-/// ya no paga la latencia de la tarjeta SD.
+/// archivos (`sync_data` + `rename` atómico por archivo), después el
+/// auto-guardado de opciones si lo hay, los marcadores de auto-resume
+/// según el resultado, y al final el sync de directorios único. El hilo
+/// principal no espera: la salida al launcher ya no paga la latencia de
+/// la tarjeta SD.
 #[allow(clippy::too_many_arguments)]
 fn spawn_resume_save_worker(
     captured: crate::emu::CapturedResume,
@@ -234,6 +248,7 @@ fn spawn_resume_save_worker(
     sdcard_root: PathBuf,
     system_tag: String,
     rom: PathBuf,
+    options_save: Option<PendingOptionsSave>,
     exit_origin: Instant,
 ) {
     // Un worker anterior sin unir pierde su handle (sigue desacoplado);
@@ -246,6 +261,29 @@ fn spawn_resume_save_worker(
     std::thread::spawn(move || {
         let saved_ok =
             crate::emu::write_captured_resume(captured, &store, true, Some(exit_origin)).is_ok();
+        if let Some(save) = options_save {
+            let result = if save.to_game {
+                save.config.save_atomic(&OptionsConfig::game_path(
+                    &save.userdata,
+                    &save.system,
+                    &save.core_tag,
+                    &save.game_stem,
+                ))
+            } else {
+                save.config.save_for_console(
+                    &save.userdata,
+                    &save.system,
+                    &save.core_tag,
+                    &save.game_stem,
+                )
+            };
+            match result {
+                Ok(()) => log_exit_mark(exit_origin, "opciones guardadas (segundo plano)"),
+                Err(error) => {
+                    eprintln!("start-player: auto-guardado de opciones falló: {error}")
+                }
+            }
+        }
         match exit_marker_action(voluntary_quit, saved_ok) {
             ExitMarkerAction::Clear => {
                 clear_auto_resume_deferred(&sdcard_root);
@@ -1702,6 +1740,9 @@ pub fn run(
     } else {
         Duration::from_micros(16_667)
     };
+    // Cadencia turbo del frontend desde la opción de cadencia del core
+    // (`fceumm_turbo_delay`/`gambatte_turbo_period`), si el core la tiene.
+    apply_turbo_period_options(&core, &mut pad, core_nominal_period);
     // Core Sync (PR-3): el Pacer aprende alrededor del periodo objetivo
     // (panel 59,155 Hz en Auto-NTSC/Screen, nominal del core en
     // Auto-PAL/Native). PS con Auto es la excepción: periodo NOMINAL del
@@ -3320,6 +3361,33 @@ pub fn run(
     // launcher vuelve YA; `flush_pending_saves` une el worker antes de la
     // próxima sesión y antes de apagar/salir el launcher.
     if exit_needs_final_save(resume_already_saved) {
+        // Auto-guardado de opciones del core: si cambiaron en sesión y no
+        // se guardaron a mano, el worker las persiste en su origen
+        // cargado tras el rename del estado (sin espera en la salida).
+        let options_save = ui.options.dirty.then(|| PendingOptionsSave {
+            config: OptionsConfig {
+                frontend: ui.frontend,
+                core: core.core_option_map(),
+                shaders: ui
+                    .shader_preset
+                    .capture_state(&ui.shaders.file, &ui.shaders),
+                cheats: CheatState::from_file(&ui.cheats),
+                controls: pad.controls().clone(),
+                shortcuts: ui.shortcuts.clone(),
+                save_changes: crate::options::SaveChangesState {
+                    last_action: if matches!(ui.options.loaded_from, ConfigSource::Game) {
+                        "Save for game".to_owned()
+                    } else {
+                        "Save for console".to_owned()
+                    },
+                },
+            },
+            userdata: launch.userdata.clone(),
+            system: system_tag.clone(),
+            core_tag: core_tag.clone(),
+            game_stem: stem.clone(),
+            to_game: matches!(ui.options.loaded_from, ConfigSource::Game),
+        });
         spawn_resume_save_worker(
             captured,
             store,
@@ -3327,6 +3395,7 @@ pub fn run(
             sdcard_root.clone(),
             system_tag.clone(),
             launch.rom.clone(),
+            options_save,
             exit_origin,
         );
         log_exit_mark(exit_origin, "guardado delegado en segundo plano");
@@ -4104,11 +4173,41 @@ fn handle_menu_action(
     Ok(false)
 }
 
+/// Periodo turbo del frontend derivado de una opción de cadencia del
+/// core (`fceumm_turbo_delay` / `gambatte_turbo_period`, en frames):
+/// frames × duración nominal del core, acotado a [1 frame, 1 s]. `None`
+/// si la clave no es de cadencia, no parsea, vale 0 o la duración no es
+/// válida (se conserva el periodo actual del `Pad`).
+fn turbo_period_for_option(key: &str, value: &str, frame: Duration) -> Option<Duration> {
+    if !matches!(key, "fceumm_turbo_delay" | "gambatte_turbo_period") {
+        return None;
+    }
+    let frames: u32 = value.trim().parse().ok()?;
+    if frames == 0 || frame.is_zero() {
+        return None;
+    }
+    let period = frame.checked_mul(frames)?;
+    Some(
+        period
+            .min(Duration::from_secs(1))
+            .max(frame.min(Duration::from_secs(1))),
+    )
+}
+
+/// Aplica la cadencia turbo del core vigente (mapa ya sembrado) al `Pad`.
+fn apply_turbo_period_options(core: &LibretroCore, pad: &mut Pad, frame: Duration) {
+    for (key, value) in core.core_option_map() {
+        if let Some(period) = turbo_period_for_option(&key, &value, frame) {
+            pad.set_turbo_period(period);
+        }
+    }
+}
+
 /// Subpantalla `Settings`. Sólo `Controls` cambia de pantalla; el resto de
 /// entradas quedan como espacios reservados y no tocan audio, Pacer ni guardados.
 /// Mueve una opción del core al siguiente valor válido. Devuelve `true` si
 /// cambió, para marcar `dirty` y activar `GET_VARIABLE_UPDATE`.
-fn step_core_option(core: &mut LibretroCore, key: &str, delta: i32) -> bool {
+fn step_core_option(core: &mut LibretroCore, pad: &mut Pad, key: &str, delta: i32) -> bool {
     let next = core
         .core_options()
         .iter()
@@ -4118,6 +4217,19 @@ fn step_core_option(core: &mut LibretroCore, key: &str, delta: i32) -> bool {
     match next {
         Some(value) => {
             core.set_option(key, &value);
+            // Si la opción es la cadencia turbo del core, el oscilador del
+            // frontend la sigue en caliente (mismo periodo en ambas capas).
+            let frame = {
+                let av = core.av_info();
+                if av.fps.is_finite() && av.fps > 1.0 {
+                    Duration::from_secs_f64(1.0 / av.fps)
+                } else {
+                    Duration::from_micros(16_667)
+                }
+            };
+            if let Some(period) = turbo_period_for_option(key, &value, frame) {
+                pad.set_turbo_period(period);
+            }
             true
         }
         None => false,
@@ -4154,7 +4266,7 @@ fn handle_emulator_action(
             if let Some(row) = rows.get(ui.options.selected) {
                 if row.kind == OptionRowKind::Category {
                     ui.options.enter_category(&row.key);
-                } else if step_core_option(core, &row.key, 1) {
+                } else if step_core_option(core, pad, &row.key, 1) {
                     ui.options.dirty = true;
                 }
             }
@@ -4163,7 +4275,7 @@ fn handle_emulator_action(
             if let Some(row) = rows.get(ui.options.selected) {
                 if row.kind == OptionRowKind::Value {
                     let delta = if button == Button::Left { -1 } else { 1 };
-                    if step_core_option(core, &row.key, delta) {
+                    if step_core_option(core, pad, &row.key, delta) {
                         ui.options.dirty = true;
                     }
                 }
@@ -5556,6 +5668,40 @@ mod tests {
     }
 
     #[test]
+    fn turbo_period_for_option_maps_core_frames_with_limits() {
+        let frame = Duration::from_micros(16_667);
+        // 6 frames a ~60 Hz = 100 ms; 4 frames = 4× la duración nominal.
+        assert_eq!(
+            turbo_period_for_option("fceumm_turbo_delay", "6", frame),
+            Some(frame * 6)
+        );
+        assert_eq!(
+            turbo_period_for_option("gambatte_turbo_period", "4", frame),
+            Some(frame * 4)
+        );
+        // Claves ajenas, cero o no numéricas: sin cambio de periodo.
+        assert_eq!(turbo_period_for_option("fceumm_region", "6", frame), None);
+        assert_eq!(
+            turbo_period_for_option("fceumm_turbo_delay", "0", frame),
+            None
+        );
+        assert_eq!(
+            turbo_period_for_option("fceumm_turbo_delay", "auto", frame),
+            None
+        );
+        // Techo de seguridad: valores extremos se acotan a 1 s.
+        assert_eq!(
+            turbo_period_for_option("fceumm_turbo_delay", "9999", frame),
+            Some(Duration::from_secs(1))
+        );
+        // Duración nominal cero: sin mapeo (sin división por cero).
+        assert_eq!(
+            turbo_period_for_option("fceumm_turbo_delay", "6", Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
     fn volume_buttons_repeat_every_90ms_and_stop_at_the_limits() {
         // Ambos botones de volumen son repetibles al mantenerlos, con la
         // cadencia propia de volumen (90 ms) frente a la de menú (140 ms).
@@ -6115,6 +6261,24 @@ mod tests {
             state: Ok(vec![9u8; 64]),
             thumbnail: (vec![0u32; 320 * 240], 320, 240),
         };
+        let options_save = PendingOptionsSave {
+            config: OptionsConfig {
+                frontend: FrontendValues::default(),
+                core: [("fceumm_turbo_delay".to_owned(), "5".to_owned())].into(),
+                shaders: ShaderState::default(),
+                cheats: CheatState::from_file(&CheatFile::default()),
+                controls: ControlValues::default(),
+                shortcuts: ShortcutValues::default(),
+                save_changes: crate::options::SaveChangesState {
+                    last_action: "Save for console".to_owned(),
+                },
+            },
+            userdata: root.clone(),
+            system: "PS".to_string(),
+            core_tag: "pcsx_rearmed".to_string(),
+            game_stem: "Mega Man X4".to_string(),
+            to_game: false,
+        };
         spawn_resume_save_worker(
             captured,
             store.clone(),
@@ -6122,6 +6286,7 @@ mod tests {
             root.clone(),
             "PS".to_string(),
             PathBuf::from("/roms/Mega Man X4.chd"),
+            Some(options_save),
             Instant::now(),
         );
 
@@ -6131,6 +6296,15 @@ mod tests {
         assert!(
             !auto_resume_path(&root).exists(),
             "la salida voluntaria limpia el marcador tras escribir"
+        );
+        let console_toml = root
+            .join("options")
+            .join("PS-pcsx_rearmed")
+            .join("console.toml");
+        let text = std::fs::read_to_string(&console_toml).unwrap();
+        assert!(
+            text.contains("fceumm_turbo_delay = \"5\""),
+            "el auto-guardado persiste las opciones del core: {text}"
         );
     }
 

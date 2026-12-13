@@ -660,11 +660,16 @@ fn read_system_volume() -> Result<u8, String> {
 pub const TURBO_PERIOD: Duration = Duration::from_micros(33_334);
 const TURBO_HALF_PERIOD: Duration = Duration::from_micros(16_667);
 
-/// Fase ON del pulso turbo para un tiempo transcurrido: alterna cada
-/// `TURBO_HALF_PERIOD` dentro de cada `TURBO_PERIOD`. Función pura: todos
-/// los destinos turbo comparten esta misma fase (reloj global).
-pub fn turbo_pulse_on(elapsed: Duration) -> bool {
-    (elapsed.as_micros() % TURBO_PERIOD.as_micros()) < TURBO_HALF_PERIOD.as_micros()
+/// Fase ON del pulso turbo para un tiempo transcurrido y un periodo dado:
+/// alterna cada media periodo dentro de cada periodo completo. Función
+/// pura: todos los destinos turbo comparten esta misma fase (reloj
+/// global); el periodo lo fija `Pad::set_turbo_period` (p. ej. desde la
+/// opción de cadencia del core, `fceumm_turbo_delay`).
+pub fn turbo_pulse_on(elapsed: Duration, period: Duration) -> bool {
+    if period.is_zero() {
+        return true;
+    }
+    (elapsed.as_micros() % period.as_micros()) < (period.as_micros() / 2)
 }
 
 /// Estado libretro que resulta de los botones físicos pulsados, los mapeos
@@ -757,6 +762,7 @@ pub struct Pad {
     modifier_held: bool,
     turbo_on: bool,
     turbo_next: Instant,
+    turbo_period: Duration,
     last_rescan: Instant,
 }
 
@@ -791,6 +797,7 @@ impl Pad {
             modifier_held: false,
             turbo_on: true,
             turbo_next: Instant::now() + TURBO_HALF_PERIOD,
+            turbo_period: TURBO_PERIOD,
             last_rescan: Instant::now(),
         };
         pad.set_caps(caps);
@@ -899,13 +906,29 @@ impl Pad {
         self.recompute();
     }
 
-    /// Alterna la fase del turbo (mitad del periodo de 30 Hz). Llamado una
+    /// Fija el periodo completo del pulso turbo (defecto 30 Hz). La sesión
+    /// lo deriva de la opción de cadencia del core cuando existe
+    /// (`fceumm_turbo_delay`, `gambatte_turbo_period`); cero se ignora.
+    pub fn set_turbo_period(&mut self, period: Duration) {
+        if period.is_zero() {
+            return;
+        }
+        self.turbo_period = period;
+        self.turbo_next = Instant::now() + period / 2;
+    }
+
+    /// Periodo completo del pulso turbo vigente.
+    pub fn turbo_period(&self) -> Duration {
+        self.turbo_period
+    }
+
+    /// Alterna la fase del turbo (mitad del periodo vigente). Llamado una
     /// vez por ciclo del `Pacer`, sin hilos ni temporizadores externos.
     pub fn tick_turbo(&mut self, now: Instant) {
         if now < self.turbo_next {
             return;
         }
-        self.turbo_next = now + TURBO_HALF_PERIOD;
+        self.turbo_next = now + self.turbo_period / 2;
         self.turbo_on = !self.turbo_on;
         self.recompute();
     }
@@ -1362,13 +1385,40 @@ mod tests {
 
     #[test]
     fn turbo_pulse_alternates_on_off_at_30_hz() {
-        let on = |micros: u64| turbo_pulse_on(Duration::from_micros(micros));
+        let on = |micros: u64| turbo_pulse_on(Duration::from_micros(micros), TURBO_PERIOD);
         assert!(on(0));
         assert!(on(16_000));
         assert!(!on(17_000));
         assert!(!on(33_000));
         assert!(on(34_000), "segundo periodo empieza en ON");
         assert!(!on(50_500));
+    }
+
+    #[test]
+    fn turbo_pulse_respects_a_custom_period() {
+        // Periodo de 100 ms (p. ej. delay del core de 6 frames a 60 Hz):
+        // ON durante los primeros 50 ms de cada periodo.
+        let period = Duration::from_millis(100);
+        assert!(turbo_pulse_on(Duration::from_millis(49), period));
+        assert!(!turbo_pulse_on(Duration::from_millis(50), period));
+        assert!(!turbo_pulse_on(Duration::from_millis(99), period));
+        assert!(turbo_pulse_on(Duration::from_millis(100), period));
+        // Periodo cero: siempre ON (sin división por cero).
+        assert!(turbo_pulse_on(Duration::from_secs(9), Duration::ZERO));
+    }
+
+    #[test]
+    fn pad_set_turbo_period_ignores_zero_and_recomputation_uses_it() {
+        let mut pad = Pad::empty();
+        assert_eq!(pad.turbo_period(), TURBO_PERIOD);
+        pad.set_turbo_period(Duration::from_millis(100));
+        assert_eq!(pad.turbo_period(), Duration::from_millis(100));
+        pad.set_turbo_period(Duration::ZERO);
+        assert_eq!(
+            pad.turbo_period(),
+            Duration::from_millis(100),
+            "el cero se ignora"
+        );
     }
 
     #[test]

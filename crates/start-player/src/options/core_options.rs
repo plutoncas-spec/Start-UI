@@ -279,6 +279,9 @@ pub struct CoreOptionTable {
     /// (clave a valor semilla): tras el default declarado y antes del
     /// override guardado; nunca bloquean `set`.
     seeds: BTreeMap<String, String>,
+    /// Claves cuyo valor guardado ya no es válido y ya se registraron en
+    /// el log (una línea por clave, no una por arranque/reseed).
+    invalid_logged: std::collections::HashSet<String>,
     dirty: bool,
 }
 
@@ -347,10 +350,18 @@ impl CoreOptionTable {
                     option.current_value = seed.clone();
                 }
             }
-            // 3) Override guardado en TOML (máxima precedencia).
+            // 3) Override guardado en TOML (máxima precedencia). Si el
+            // valor guardado ya no existe en la declaración actual (el
+            // core renombró valores entre versiones), se cae al default
+            // pero se deja constancia una sola vez por clave.
             if let Some(saved) = self.saved.get(&option.key) {
                 if option.is_valid(saved) {
                     option.current_value = saved.clone();
+                } else if self.invalid_logged.insert(option.key.clone()) {
+                    eprintln!(
+                        "start-player: valor guardado {saved:?} de la opción {:?} ya no es válido; se usa el valor por defecto",
+                        option.key
+                    );
                 }
             }
         }
@@ -517,6 +528,33 @@ mod tests {
         assert_eq!(option.default_value, "fast");
         assert_eq!(option.current_value, "fast");
         assert_eq!(option.label_for("slow"), "slow");
+    }
+
+    #[test]
+    fn invalid_saved_value_falls_back_to_default_and_logs_once() {
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![CoreOption::new(
+                "foo_mode".into(),
+                "Mode".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                vec![
+                    ("fast".into(), "Fast".into()),
+                    ("slow".into(), "Slow".into()),
+                ],
+                "fast".into(),
+            )],
+            None,
+        );
+        let invalid = BTreeMap::from([("foo_mode".to_owned(), "turbo".to_owned())]);
+        table.apply_saved(&invalid);
+        assert_eq!(table.get("foo_mode"), Some("fast"));
+        assert!(table.invalid_logged.contains("foo_mode"));
+        // Una segunda aplicación idéntica no duplica el registro.
+        table.apply_saved(&invalid);
+        assert_eq!(table.invalid_logged.len(), 1);
     }
 
     #[test]
