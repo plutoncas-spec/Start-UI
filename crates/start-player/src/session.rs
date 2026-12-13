@@ -140,9 +140,8 @@ pub fn read_auto_resume(sdcard: &std::path::Path) -> Option<(String, PathBuf)> {
 use crate::gpu::OsdOverlay;
 use start_core::{
     countdown_for, countdown_seconds, in_resume_guard, is_short_power_release, move_selection,
-    state_view_inner_width, utc_minutes, AccentColor, BatteryPercentage, Button, ClockVisibility,
-    Osd, OsdKind, PlatformSnapshot, PowerChoice, ScreenTimeout, UserSettings, BRIGHTNESS_MAX,
-    POWER_HOLD,
+    state_view_inner_width, utc_minutes, BatteryPercentage, Button, ClockVisibility, Osd, OsdKind,
+    PlatformSnapshot, PowerChoice, ScreenTimeout, UserSettings, BRIGHTNESS_MAX, POWER_HOLD,
 };
 use start_gfx::TextRenderer;
 use start_gfx::{Color, Framebuffer, Rect};
@@ -1121,12 +1120,7 @@ struct Ui {
     /// para no clonar 1,38 MB de framebuffer en cada iteración.
     menu_backdrop: Vec<u32>,
     /// Preferencias leídas una sola vez al abrir el menú (no dos por frame).
-    menu_prefs: Option<(
-        BatteryPercentage,
-        ClockVisibility,
-        ScreenTimeout,
-        AccentColor,
-    )>,
+    menu_prefs: Option<(BatteryPercentage, ClockVisibility, ScreenTimeout)>,
     /// Navegación y valores del menú `Options` (Fases A/B).
     pub(crate) options: InGameOptionsState,
     pub(crate) frontend: FrontendValues,
@@ -2307,12 +2301,7 @@ pub fn run(
                 // Una sola copia del fondo limpio y una sola lectura de ajustes.
                 ui.menu_backdrop = game_frame.pixels().to_vec();
                 let prefs = UserSettings::load(&launch.userdata).unwrap_or_default();
-                ui.menu_prefs = Some((
-                    prefs.battery_percentage,
-                    prefs.clock,
-                    prefs.screen_timeout,
-                    prefs.accent_color,
-                ));
+                ui.menu_prefs = Some((prefs.battery_percentage, prefs.clock, prefs.screen_timeout));
                 ui.screen_timeout = prefs.screen_timeout;
                 ui.last_input_at = now;
                 // Fase 1: sin autosave en apertura de menú; sólo suspensión síncrona.
@@ -2326,8 +2315,7 @@ pub fn run(
                 combos.clear();
                 core.set_input(0, ButtonMask::default());
                 // Renderizar una vez el menú in-game sobre game_frame (render_in_game + color_temp).
-                let (battery_percentage, clock, _, accent_color) =
-                    ui.menu_prefs.unwrap_or_default();
+                let (battery_percentage, clock, _) = ui.menu_prefs.unwrap_or_default();
                 let controls_view: Vec<(&str, &str)> =
                     ui.controls.iter().map(|(l, v)| (*l, v.as_str())).collect();
                 let menu = InGameMenu {
@@ -2342,7 +2330,6 @@ pub fn run(
                     status: ui.status,
                     battery_percentage,
                     clock,
-                    accent_color,
                     message: ui.message.as_deref(),
                     settings_mode: ui.settings_mode,
                     settings_selected: ui.settings_selected,
@@ -2526,7 +2513,7 @@ pub fn run(
                     .and_then(|(path, w, h)| decode_scaled_png(path, *w, *h));
                 ui.preview_key = want_preview;
             }
-            let (battery_percentage, clock, _, accent_color) = ui.menu_prefs.unwrap_or_default();
+            let (battery_percentage, clock, _) = ui.menu_prefs.unwrap_or_default();
             let mut menu = InGameMenu {
                 title: &launch.game,
                 system: &system_tag,
@@ -2539,7 +2526,6 @@ pub fn run(
                 status: ui.status,
                 battery_percentage,
                 clock,
-                accent_color,
                 message,
                 settings_mode: ui.settings_mode,
                 settings_selected: ui.settings_selected,

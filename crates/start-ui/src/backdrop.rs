@@ -14,7 +14,6 @@ use std::thread;
 use std::time::{Instant, SystemTime};
 
 use image::ImageFormat;
-use start_core::AccentColor;
 use start_gfx::{Color, Framebuffer};
 
 /// Fondo predeterminado integrado (`assets/images/bg/bg.png`): se usa
@@ -1425,45 +1424,17 @@ const COVER_RING_MARGIN_PX: usize = 3;
 const COVER_RING_RADIUS_PX: i32 = 3;
 pub(crate) const COVER_RING_MAX_ALPHA: u16 = 62;
 
-static COVER_RING_DEFAULT: OnceLock<CoverImage> = OnceLock::new();
-static COVER_RING_CORAL: OnceLock<CoverImage> = OnceLock::new();
-static COVER_RING_AMBER: OnceLock<CoverImage> = OnceLock::new();
-static COVER_RING_EMERALD: OnceLock<CoverImage> = OnceLock::new();
-static COVER_RING_CYAN: OnceLock<CoverImage> = OnceLock::new();
-static COVER_RING_COBALT: OnceLock<CoverImage> = OnceLock::new();
-static COVER_RING_VIOLET: OnceLock<CoverImage> = OnceLock::new();
-static COVER_RING_ROSE: OnceLock<CoverImage> = OnceLock::new();
+static COVER_RING: OnceLock<CoverImage> = OnceLock::new();
 
 /// Anillo exterior translúcido precalculado desde el alfa de `cover_mask.png`.
 ///
 /// Expansión radial (disco) de 3 px sobre la silueta suavizada menos la
 /// máscara original: el anillo queda por fuera del borde de la portada,
-/// translúcido con alfa máximo `COVER_RING_MAX_ALPHA` multiplicado por
+/// blanco translúcido con alfa máximo `COVER_RING_MAX_ALPHA` multiplicado por
 /// la cobertura `(expandida − original)`, siguiendo la curva con
-/// anti-aliasing. Se genera una sola vez por acento y se cachea; dibujarlo
-/// es un `blit_rgba` directo. El RGB es el tinte fuerte del acento elegido
-/// (blanco puro en `Default`, idéntico al comportamiento histórico).
-#[allow(dead_code)]
+/// anti-aliasing. Se genera una sola vez; dibujarlo es un `blit_rgba` directo.
 pub(crate) fn cover_ring() -> &'static CoverImage {
-    cover_ring_tinted(AccentColor::Default)
-}
-
-/// Anillo de portada con el tinte fuerte del acento dado (caché por acento:
-/// cada variante se genera una sola vez en todo el proceso).
-pub(crate) fn cover_ring_tinted(accent: AccentColor) -> &'static CoverImage {
-    let strong = crate::theme::accent_tints(accent).strong;
-    let rgb = [strong.r(), strong.g(), strong.b()];
-    let slot = match accent {
-        AccentColor::Default => &COVER_RING_DEFAULT,
-        AccentColor::Coral => &COVER_RING_CORAL,
-        AccentColor::Amber => &COVER_RING_AMBER,
-        AccentColor::Emerald => &COVER_RING_EMERALD,
-        AccentColor::Cyan => &COVER_RING_CYAN,
-        AccentColor::Cobalt => &COVER_RING_COBALT,
-        AccentColor::Violet => &COVER_RING_VIOLET,
-        AccentColor::Rose => &COVER_RING_ROSE,
-    };
-    slot.get_or_init(|| generate_cover_ring(rgb))
+    COVER_RING.get_or_init(|| generate_cover_ring([255, 255, 255]))
 }
 
 fn generate_cover_ring(rgb: [u8; 3]) -> CoverImage {
@@ -2802,36 +2773,6 @@ mod tests {
                     && p[3] > 0
             }),
             "blur must spill into the margin ring"
-        );
-    }
-
-    #[test]
-    fn cover_ring_tinted_uses_the_strong_accent_tint() {
-        // Coral fuerte #FF9B77 (78 %) con exactamente el mismo perfil alfa
-        // que la variante blanca histórica (solo cambia el RGB).
-        let tinted = cover_ring_tinted(AccentColor::Coral);
-        let plain = cover_ring();
-        assert_eq!(tinted.width, plain.width);
-        assert_eq!(tinted.height, plain.height);
-        let mut visible = 0;
-        for (t, p) in tinted.rgba.chunks_exact(4).zip(plain.rgba.chunks_exact(4)) {
-            assert_eq!(t[3], p[3], "tint must not change the alpha profile");
-            if t[3] > 0 {
-                visible += 1;
-                assert_eq!(
-                    &t[0..3],
-                    &[255, 155, 119],
-                    "visible ring pixels must use the strong tint"
-                );
-            }
-        }
-        assert!(visible > 0, "ring must be visible somewhere");
-        assert!(
-            plain
-                .rgba
-                .chunks_exact(4)
-                .any(|p| p[3] > 0 && p[0] == 255 && p[1] == 255 && p[2] == 255),
-            "the default ring stays pure white"
         );
     }
 

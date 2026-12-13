@@ -9,9 +9,9 @@ use start_platform::{netlink, wpa_ctrl};
 use start_core::state::RecentGame;
 use start_core::{
     countdown_for, countdown_seconds, hold_reached, in_resume_guard, is_short_power_release,
-    move_selection, timezone_by_name, timezone_by_offset, utc_minutes, AccentColor, Action,
-    AppState, BatteryPercentage, Button, Catalog, ClockAdjustment, ClockSettings, ClockVisibility,
-    Config, Effect, Navigation, OsdKind, PowerChoice, Repeat, ResolvedPaths, Route, ScreenTimeout,
+    move_selection, timezone_by_name, timezone_by_offset, utc_minutes, Action, AppState,
+    BatteryPercentage, Button, Catalog, ClockAdjustment, ClockSettings, ClockVisibility, Config,
+    Effect, Navigation, OsdKind, PowerChoice, Repeat, ResolvedPaths, Route, ScreenTimeout,
     UserSettings, WifiRadioState, BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, CONTRAST_MAX,
     DEFAULT_BRIGHTNESS, SATURATION_MAX, START_HOLD, VOLUME_MAX,
 };
@@ -496,7 +496,6 @@ impl Session {
                 network_time: false,
                 clock_set: false,
                 last_known_utc: None,
-                accent_color: AccentColor::Default,
             }
         };
         // En la interfaz el LED de estado va siempre encendido (la
@@ -542,7 +541,6 @@ impl Session {
             settings.auto_power_off_mins,
             settings.boot_splash,
             settings.game_led,
-            settings.accent_color,
         );
         // Fondos extra disponibles (sin `bg.png`: es el Default embebido,
         // slot 0 de la lista unificada): `<sdcard>/Wallpapers` o, en
@@ -1669,7 +1667,6 @@ impl Session {
         self.state.auto_power_off_mins = self.settings.auto_power_off_mins;
         self.state.boot_splash = self.settings.boot_splash;
         self.state.game_led = self.settings.game_led;
-        self.state.accent_color = self.settings.accent_color;
         self.state.saturation = self.settings.saturation;
         self.state.contrast = self.settings.contrast;
         self.state.pinned_route = self.settings.pinned_screen;
@@ -2303,7 +2300,6 @@ impl Session {
             self.settings.auto_power_off_mins,
             self.settings.boot_splash,
             self.settings.game_led,
-            self.settings.accent_color,
         );
         // Primera configuración (o RTC muerto < 2020): abrir Date & Time
         // directamente, como slot abre su pantalla de reloj al arrancar.
@@ -2479,13 +2475,6 @@ impl Session {
                 if let Err(error) = self.hal.set_work_led(true) {
                     log::warn!("cannot restore work LED in UI: {error}");
                 }
-                self.state.dirty = true;
-                Outcome::None
-            }
-            Effect::AccentColor(value) => {
-                self.state.accent_color = value;
-                self.settings.accent_color = value;
-                self.save_settings();
                 self.state.dirty = true;
                 Outcome::None
             }
@@ -4071,8 +4060,7 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.battery_percentage, BatteryPercentage::Hidden);
 
-        // Fila 0 Background, fila 1 Accent Color, fila 2 Game LED; bajar a Battery Percentage (fila 3).
-        session.dispatch(Action::Down, now);
+        // Fila 0 Background, fila 1 Game LED; bajar a Battery Percentage (fila 2).
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
@@ -4105,8 +4093,7 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.clock, ClockVisibility::Shown);
 
-        // Background/Accent/Game LED/Battery ocupan las filas 0-3; Clock es fila 4.
-        session.dispatch(Action::Down, now);
+        // Fila 0 Background, fila 1 Game LED, fila 2 Battery; Clock ahora es fila 3.
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
@@ -4243,17 +4230,17 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert!(session.state.boot_splash);
 
-        // Fila 6: Auto Power Off (Off -> 1 min) persiste en settings.toml.
-        for _ in 0..6 {
+        // Fila 5: Auto Power Off (Off -> 1 min) persiste en settings.toml.
+        for _ in 0..5 {
             session.dispatch(Action::Down, now);
         }
-        assert_eq!(session.state.customize_sel, 6);
+        assert_eq!(session.state.customize_sel, 5);
         session.dispatch(Action::Right, now);
         assert_eq!(session.state.auto_power_off_mins, 1);
         let saved_apo = UserSettings::load(&session.paths.userdata).unwrap();
         assert_eq!(saved_apo.auto_power_off_mins, 1);
 
-        // Fila 7: Boot Splash.
+        // Fila 6: Boot Splash.
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
         assert!(!session.state.boot_splash);
@@ -4262,37 +4249,6 @@ mod tests {
         assert!(!saved.boot_splash);
         let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
         assert!(raw.contains("boot_splash = false"), "{raw}");
-    }
-
-    #[test]
-    fn customize_persists_the_accent_color_and_survives_resync() {
-        let (_dir, mut session) = session();
-        let now = Instant::now();
-        session.dispatch(Action::Menu, now);
-        session.state.menu_sel = MENU_CUSTOMIZE;
-        session.dispatch(Action::Confirm, now);
-        assert_eq!(session.state.route, Route::Customize);
-
-        // Fila 1 (bajo Background): Accent Color; Default -> Coral persiste en disco.
-        session.dispatch(Action::Down, now);
-        assert_eq!(session.state.customize_sel, 1);
-        session.dispatch(Action::Right, now);
-        assert_eq!(session.state.accent_color, AccentColor::Coral);
-        assert_eq!(session.settings.accent_color, AccentColor::Coral);
-        let raw = std::fs::read_to_string(session.paths.userdata.join(UserSettings::FILE)).unwrap();
-        assert!(raw.contains("accent_color = \"coral\""), "{raw}");
-        assert_eq!(
-            UserSettings::load(&session.paths.userdata)
-                .unwrap()
-                .accent_color,
-            AccentColor::Coral
-        );
-
-        // Tras volver de una partida, `resync` recarga de disco: el acento
-        // elegido sobrevive aunque el espejo en memoria se haya perdido.
-        session.state.accent_color = AccentColor::Rose;
-        session.resync_inner(false);
-        assert_eq!(session.state.accent_color, AccentColor::Coral);
     }
 
     #[test]
@@ -5086,13 +5042,12 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.customize_sel, 0);
 
-        // Screen Timeout es fila 5 (tras Background/Accent/Game LED/Battery/Clock).
+        // Screen Timeout ahora es fila 4 (tras Background/Game LED/Battery/Clock).
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
-        session.dispatch(Action::Down, now);
-        assert_eq!(session.state.customize_sel, 5);
+        assert_eq!(session.state.customize_sel, 4);
         session.dispatch(Action::Right, now);
         assert_eq!(session.settings.screen_timeout, ScreenTimeout::TwoMin);
         assert_eq!(session.state.screen_timeout, ScreenTimeout::TwoMin);

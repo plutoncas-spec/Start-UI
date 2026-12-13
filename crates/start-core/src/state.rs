@@ -8,8 +8,7 @@ use crate::input::Action;
 use crate::osd::Osd;
 use crate::power::PowerChoice;
 use crate::settings::{
-    utc_minutes, AccentColor, BatteryPercentage, ClockAdjustment, ClockSettings, ClockVisibility,
-    ScreenTimeout,
+    utc_minutes, BatteryPercentage, ClockAdjustment, ClockSettings, ClockVisibility, ScreenTimeout,
 };
 use crate::status::PlatformSnapshot;
 use crate::timezone::Timezone;
@@ -28,9 +27,9 @@ pub const MENU_HELP: usize = 4;
 pub const MENU_ABOUT: usize = 5;
 pub const MENU_RESET: usize = 6;
 pub const MENU_POWER_OFF: usize = 7;
-/// Filas de `Customize`: Background, Accent Color, Game LED, Battery
-/// Percentage, Clock, Screen Timeout, Auto Power Off, Boot Splash.
-pub const CUSTOMIZE_ROWS: usize = 8;
+/// Filas de `Customize`: Background, Game LED, Battery Percentage, Clock,
+/// Screen Timeout, Auto Power Off, Boot Splash.
+pub const CUSTOMIZE_ROWS: usize = 7;
 /// Duración del fundido a negro al salir de `Route::Splash` con A/START.
 pub const SPLASH_FADE_DURATION: Duration = Duration::from_millis(150);
 /// Semiperíodo del parpadeo de `PRESS START TO PLAY` en `Route::Splash`:
@@ -140,8 +139,6 @@ pub enum Effect {
     BootSplash(bool),
     /// Persistir el LED de juego elegido en `Customize`.
     GameLed(bool),
-    /// Persistir el color de acento elegido en `Customize`.
-    AccentColor(AccentColor),
     Route(Route),
     /// Retrocede un nivel en la pila de navegación.
     Back,
@@ -817,9 +814,6 @@ pub struct AppState {
     pub boot_splash: bool,
     /// LED de juego de `Customize` / `settings.toml` (por defecto `true`).
     pub game_led: bool,
-    /// Color de acento aplicado a la UI, espejo de
-    /// `UserSettings.accent_color`.
-    pub accent_color: AccentColor,
     /// Saturation step aplicado a la UI (0..=9, 0 = Off), espejo de
     /// `UserSettings.saturation`.
     pub saturation: u8,
@@ -911,7 +905,6 @@ impl AppState {
             auto_power_off_mins: 0,
             boot_splash: true,
             game_led: true,
-            accent_color: AccentColor::Default,
             saturation: 0,
             contrast: 0,
             clock_picker: None,
@@ -1047,7 +1040,6 @@ impl AppState {
     }
 
     /// Aplica las preferencias persistidas de `Customize` antes del primer frame.
-    #[allow(clippy::too_many_arguments)]
     pub fn apply_customize_settings(
         &mut self,
         battery_percentage: BatteryPercentage,
@@ -1056,7 +1048,6 @@ impl AppState {
         auto_power_off_mins: u16,
         boot_splash: bool,
         game_led: bool,
-        accent_color: AccentColor,
     ) {
         self.battery_percentage = battery_percentage;
         self.clock = clock;
@@ -1064,7 +1055,6 @@ impl AppState {
         self.auto_power_off_mins = auto_power_off_mins;
         self.boot_splash = boot_splash;
         self.game_led = game_led;
-        self.accent_color = accent_color;
         // Sin reset de navegación: al arrancar debe sobrevivir la última
         // pantalla restaurada (ver `restore`), no volver siempre a Systems.
     }
@@ -2355,33 +2345,28 @@ impl AppState {
                     self.cycle_wallpaper(direction);
                     Effect::Wallpaper(self.wallpaper.clone())
                 }
-                2 => {
+                1 => {
                     self.game_led = !self.game_led;
                     Effect::GameLed(self.game_led)
                 }
-                3 => {
+                2 => {
                     self.battery_percentage = self.battery_percentage.toggle();
                     Effect::BatteryPercentage(self.battery_percentage)
                 }
-                4 => {
+                3 => {
                     self.clock = self.clock.toggle();
                     Effect::Clock(self.clock)
                 }
-                5 => {
+                4 => {
                     let direction = if action == Action::Left { -1 } else { 1 };
                     self.screen_timeout = self.screen_timeout.step(direction);
                     Effect::ScreenTimeout(self.screen_timeout)
                 }
-                6 => {
+                5 => {
                     let direction = if action == Action::Left { -1 } else { 1 };
                     self.auto_power_off_mins =
                         crate::settings::auto_power_off_step(self.auto_power_off_mins, direction);
                     Effect::AutoPowerOff(self.auto_power_off_mins)
-                }
-                1 => {
-                    let direction = if action == Action::Left { -1 } else { 1 };
-                    self.accent_color = self.accent_color.step(direction);
-                    Effect::AccentColor(self.accent_color)
                 }
                 _ => {
                     self.boot_splash = !self.boot_splash;
@@ -3325,7 +3310,7 @@ mod tests {
         );
         assert_eq!(state.route, Route::Customize);
         assert_eq!(state.customize_sel, 0);
-        assert_eq!(CUSTOMIZE_ROWS, 8);
+        assert_eq!(CUSTOMIZE_ROWS, 7);
 
         // Fila 0: Background. Sin fondos disponibles, cicla a `None`
         // y emite `Effect::Wallpaper(None)`.
@@ -3340,32 +3325,9 @@ mod tests {
             Effect::Wallpaper(None)
         );
 
-        // Fila 1: Accent Color, Default -> Coral -> Default -> Rose
-        // (wrap hacia atrás) -> Default (wrap hacia delante con A).
+        // Fila 1: Game LED, On -> Off -> On con Izquierda/Derecha/A.
         state.handle(Action::Down, &catalog, now);
         assert_eq!(state.customize_sel, 1);
-        assert_eq!(state.accent_color, AccentColor::Default);
-        assert_eq!(
-            state.handle(Action::Right, &catalog, now),
-            Effect::AccentColor(AccentColor::Coral)
-        );
-        assert_eq!(state.accent_color, AccentColor::Coral);
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::AccentColor(AccentColor::Default)
-        );
-        assert_eq!(
-            state.handle(Action::Left, &catalog, now),
-            Effect::AccentColor(AccentColor::Rose)
-        );
-        assert_eq!(
-            state.handle(Action::Confirm, &catalog, now),
-            Effect::AccentColor(AccentColor::Default)
-        );
-
-        // Fila 2: Game LED, On -> Off -> On con Izquierda/Derecha/A.
-        state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 2);
         assert!(state.game_led);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
@@ -3381,9 +3343,9 @@ mod tests {
             Effect::GameLed(false)
         );
 
-        // Fila 3: Battery Percentage, Hidden -> Shown -> Hidden.
+        // Fila 2: Battery Percentage, Hidden -> Shown -> Hidden.
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 3);
+        assert_eq!(state.customize_sel, 2);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
             Effect::BatteryPercentage(BatteryPercentage::Shown)
@@ -3398,9 +3360,9 @@ mod tests {
             Effect::BatteryPercentage(BatteryPercentage::Shown)
         );
 
-        // Fila 4: Clock, Shown -> Hidden con Izquierda/Derecha/A.
+        // Fila 3: Clock, Shown -> Hidden con Izquierda/Derecha/A.
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 4);
+        assert_eq!(state.customize_sel, 3);
         assert_eq!(state.clock, ClockVisibility::Shown);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
@@ -3416,9 +3378,9 @@ mod tests {
             Effect::Clock(ClockVisibility::Hidden)
         );
 
-        // Fila 5: Screen Timeout.
+        // Fila 4: Screen Timeout.
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 5);
+        assert_eq!(state.customize_sel, 4);
         assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
@@ -3428,9 +3390,9 @@ mod tests {
         state.handle(Action::Left, &catalog, now);
         assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
 
-        // Fila 6: Auto Power Off, Off -> 1 min -> Off ciclando pasos.
+        // Fila 5: Auto Power Off, Off -> 1 min -> Off ciclando pasos.
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 6);
+        assert_eq!(state.customize_sel, 5);
         assert_eq!(state.auto_power_off_mins, 0);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
@@ -3442,9 +3404,9 @@ mod tests {
             Effect::AutoPowerOff(0)
         );
 
-        // Fila 7: Boot Splash, On -> Off -> On con Izquierda/Derecha/A.
+        // Fila 6: Boot Splash, On -> Off -> On con Izquierda/Derecha/A.
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 7);
+        assert_eq!(state.customize_sel, 6);
         assert!(state.boot_splash);
         assert_eq!(
             state.handle(Action::Right, &catalog, now),
@@ -3460,7 +3422,7 @@ mod tests {
             Effect::BootSplash(false)
         );
 
-        for expected in [6, 5, 4, 3, 2, 1] {
+        for expected in [5, 4, 3, 2, 1] {
             state.handle(Action::Up, &catalog, now);
             assert_eq!(state.customize_sel, expected);
         }
@@ -3565,7 +3527,7 @@ mod tests {
         let now = Instant::now();
         let mut state = AppState::new(PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 5;
+        state.customize_sel = 4;
 
         assert_eq!(state.screen_timeout, ScreenTimeout::OneMin);
         for expected in [
@@ -3585,9 +3547,9 @@ mod tests {
             Effect::ScreenTimeout(ScreenTimeout::TenMin)
         );
         state.handle(Action::Up, &catalog, now);
-        assert_eq!(state.customize_sel, 4);
+        assert_eq!(state.customize_sel, 3);
         state.handle(Action::Down, &catalog, now);
-        assert_eq!(state.customize_sel, 5);
+        assert_eq!(state.customize_sel, 4);
     }
 
     #[test]
@@ -3782,7 +3744,6 @@ mod tests {
             5,
             false,
             false,
-            AccentColor::Violet,
         );
         assert!(!state.game_led);
         // Sin reset: la última pantalla restaurada sobrevive a las prefs,
@@ -3795,7 +3756,6 @@ mod tests {
         assert_eq!(state.screen_timeout, ScreenTimeout::FiveMin);
         assert_eq!(state.auto_power_off_mins, 5);
         assert!(!state.boot_splash);
-        assert_eq!(state.accent_color, AccentColor::Violet);
     }
 
     #[test]
@@ -4652,7 +4612,7 @@ name = "Pokemon"
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
 
         state.route = Route::Customize;
-        state.customize_sel = 5;
+        state.customize_sel = 4;
         let timeout = state.screen_timeout;
         assert_eq!(state.handle(Action::X, &catalog, now), Effect::None);
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
