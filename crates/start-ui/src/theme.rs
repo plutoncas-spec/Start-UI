@@ -60,6 +60,10 @@ pub const ACCENT_TINT_STRONG_PCT: u8 = 78;
 /// Gris azulado luminoso del título de cabecera cuando el acento activo
 /// es `Default` (con cualquier otro color se usa el tinte principal).
 pub const HEADER_DEFAULT: Color = Color::rgb(184, 196, 212);
+/// Gris azulado medio-claro de las etiquetas de acción de los medallones
+/// cuando el acento activo es `Default` (un paso más oscuro que la
+/// cabecera, para texto pequeño).
+pub const BADGE_LABEL_DEFAULT: Color = Color::rgb(168, 182, 198);
 
 /// Dos niveles de tinte derivados del acento elegido (o blanco puro con
 /// `AccentColor::Default`). Se calcula una vez por frame/sitio, nunca
