@@ -84,18 +84,6 @@ impl Module for AboutModule {
             draw_key_value(fb, text, area, y, label, value, false);
             y += ROW_HEIGHT;
         }
-
-        // Línea discreta de plataforma bajo las filas, en gris contenido
-        // y centrada, con aire sobre la zona de medallones inferiores.
-        let baseos = start_ui::i18n::about_baseos_text(start_ui::i18n::UiLang::current());
-        text.draw_centered(
-            fb,
-            start_gfx::TextStyle::Body,
-            area.x + area.w / 2,
-            y + 8,
-            baseos,
-            start_ui::theme::MUTED,
-        );
     }
 }
 
@@ -140,19 +128,13 @@ mod tests {
             .any(|x| (logo_y..logo_y + logo.height as i32).any(|y| px(x, y) != Color::BLACK.0));
         assert!(has_ink, "start-pixel logo should be drawn");
 
-        // Filas de información en blanco normal (FG) y línea BaseOS
-        // discreta en MUTED bajo las filas, sobre los medallones.
+        // Filas de información en blanco normal (FG), sin línea de
+        // plataforma: la mención a BaseOS vive solo en el README.
         let fg = start_ui::theme::FG.0;
-        let muted = start_ui::theme::MUTED.0;
         let rows_fg = (220..400).any(|yy| (0..720).any(|xx| px(xx, yy) == fg));
         assert!(
             rows_fg,
             "About info rows must use the normal foreground white"
-        );
-        let baseos_muted = (404..424).any(|yy| (0..720).any(|xx| px(xx, yy) == muted));
-        assert!(
-            baseos_muted,
-            "BaseOS line must be drawn discreetly below the rows"
         );
 
         assert_eq!(AboutModule::new().handle(Action::Back, &ctx), Effect::Back);

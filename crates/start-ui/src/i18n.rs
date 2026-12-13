@@ -202,14 +202,6 @@ const HELP_ES: &[&str] = &[
     "Turbo A/B/X/Y - En Controles",
 ];
 
-/// Línea discreta de plataforma bajo las filas de About.
-pub const fn about_baseos_text(lang: UiLang) -> &'static str {
-    match lang {
-        UiLang::En => "Runs on BaseOS",
-        UiLang::Es => "Corre sobre BaseOS",
-    }
-}
-
 /// Líneas de atajos de la pantalla Help en el idioma visible.
 pub const fn help_lines(lang: UiLang) -> &'static [&'static str] {
     match lang {
@@ -252,8 +244,6 @@ mod tests {
         );
         assert!(!en_text.contains("abc"), "EN sin teclas del OSK");
         assert!(!es_text.contains("abc"), "ES sin teclas del OSK");
-        assert_eq!(about_baseos_text(UiLang::En), "Runs on BaseOS");
-        assert_eq!(about_baseos_text(UiLang::Es), "Corre sobre BaseOS");
     }
 
     #[test]

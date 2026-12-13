@@ -113,6 +113,9 @@ and the generated SD layout).
 
 ### Prerequisites
 
+- Runtime target: a handheld running **BaseOS** — Start-UI runs on BaseOS
+  (RG34XX / Allwinner H700, 720×480 3:2 panel) over fbdev + EGL/GLES2; the
+  installed system needs no NextUI runtime on the card.
 - Rust stable (the workspace declares `rust-version = "1.85"`, edition 2021).
 - For the device build: a cross toolchain for
   `aarch64-unknown-linux-gnu` (the documented command below uses
