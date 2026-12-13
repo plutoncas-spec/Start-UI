@@ -16,6 +16,11 @@ pub const HEADER: Color = Color::WHITE;
 /// Gris intermedio anterior de cabeceras/etiquetas: 50/50 entre blanco (255,255,255) y gris original de etiquetas (DIM 90,90,90).
 /// ((255+90)/2, (255+90)/2, (255+90)/2) = (172,172,172)
 pub const BADGE_LABEL: Color = Color::WHITE;
+/// Gris neutro claro sin tinte azulado (`#B0B0B4`) para el título de la
+/// cabecera de sección (incluido el indicador de carrusel) y las etiquetas
+/// de acción junto a los medallones inferiores. El resto de textos de
+/// contenido sigue en blanco puro (`SELECTED`/`HEADER`/`BADGE_LABEL`).
+pub const HEADER_GRAY: Color = Color::rgb(176, 176, 180);
 /// "UI" en cabecera START-UI.
 pub const HEADER_UI: Color = Color::rgb(0x87, 0x4B, 0xFF);
 /// Color activo de switches ON: #874BFFFF (alfa 0xFF, opaco).
@@ -62,3 +67,17 @@ pub const HEADER_HEIGHT: i32 = 44;
 pub const FOOTER_HEIGHT: i32 = 28;
 pub const PANEL_TITLE_HEIGHT: i32 = 30;
 pub const LEFT_WIDTH_PERCENT: i32 = 40;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_gray_is_the_light_neutral_gray_and_scope_is_limited() {
+        assert_eq!(HEADER_GRAY, Color::rgb(176, 176, 180));
+        // El resto de superficies de texto de contenido sigue en blanco.
+        assert_eq!(SELECTED, Color::WHITE);
+        assert_eq!(HEADER, Color::WHITE);
+        assert_eq!(BADGE_LABEL, Color::WHITE);
+    }
+}

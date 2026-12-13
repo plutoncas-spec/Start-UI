@@ -2786,8 +2786,8 @@ fn draw_header(
     let y = HEADER_LINE_Y;
     let title_style = header_styles(state).0;
     let title = header_title(state, catalog);
-    // Título de cabecera de sección: blanco puro en todas las rutas.
-    let title_color = theme::HEADER;
+    // Título de cabecera de sección: gris neutro claro en todas las rutas.
+    let title_color = theme::HEADER_GRAY;
     // La casilla izquierda mide 480 px; nunca se invade la casilla derecha de
     // 240 px aunque el cluster visible sea más estrecho de lo previsto.
     let cell_w = (HEADER_TITLE_CELL - x)
@@ -2952,7 +2952,7 @@ fn draw_carousel_indicator(
         y,
         TextStyle::Title,
         label,
-        theme::HEADER,
+        theme::HEADER_GRAY,
         max_w.max(0),
     );
 }
@@ -4114,7 +4114,7 @@ fn draw_hint_in_cell(
         label_y,
         label_style,
         action,
-        theme::BADGE_LABEL,
+        theme::HEADER_GRAY,
         max_label_w,
     );
 }
@@ -11448,7 +11448,7 @@ mod tests {
                 hint_cell_width_for(slot, &layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
             let label_color = (label_x..label_x + max_label_w).any(|px_x| {
                 (label_y..label_y + text.line_height(TextStyle::Body))
-                    .any(|py| px(px_x, py) == theme::BADGE_LABEL.0)
+                    .any(|py| px(px_x, py) == theme::HEADER_GRAY.0)
             });
             assert!(
                 label_color,
@@ -11504,7 +11504,7 @@ mod tests {
             let leftmost = (label_x..layout.width)
                 .find(|&x| {
                     (badge_y..badge_y + BADGE_DIAMETER)
-                        .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::BADGE_LABEL.0)
+                        .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::HEADER_GRAY.0)
                 })
                 .expect("label must draw ink");
             assert!(
@@ -11581,7 +11581,7 @@ mod tests {
             let mut bottom = i32::MIN;
             for y in 0..layout.height {
                 for x in label_x..(label_x + max_w).min(layout.width) {
-                    if fb.pixels()[(y * layout.width + x) as usize] == theme::BADGE_LABEL.0 {
+                    if fb.pixels()[(y * layout.width + x) as usize] == theme::HEADER_GRAY.0 {
                         top = top.min(y);
                         bottom = bottom.max(y);
                     }
@@ -12824,7 +12824,7 @@ mod tests {
             .rev()
             .find(|&x| {
                 (y0..y0 + line_h)
-                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::BADGE_LABEL.0)
+                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::HEADER_GRAY.0)
             })
             .unwrap_or(-1)
     }
@@ -13373,15 +13373,15 @@ mod tests {
         );
         assert_eq!(theme::ACTIVE.0, Color::rgb(0x87, 0x4B, 0xFF).0);
 
-        // Header: CUSTOMIZE a 24 px (Title) en el gris neutro del
-        // acento `Default`, como SETTINGS.
+        // Header: CUSTOMIZE a 24 px (Title) en el gris neutro claro de
+        // cabecera (`HEADER_GRAY`), como SETTINGS.
         let header_w = text.measure(TextStyle::Title, "CUSTOMIZE");
         assert!(
             (16..16 + header_w).any(|x| {
                 (8..8 + text.line_height(style))
-                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::HEADER_GRAY.0)
             }),
-            "the CUSTOMIZE header must use white"
+            "the CUSTOMIZE header must use the header gray"
         );
 
         let line_h = text.line_height(style);
@@ -14337,7 +14337,7 @@ mod tests {
                     hint_cell_width_for(slot, &layout) - BADGE_DIAMETER - HINT_KEY_ACTION_GAP;
                 (x..x + max_label_w).any(|xx| {
                     (label_y..label_y + text.line_height(TextStyle::Body)).any(|yy| {
-                        fb.pixels()[(yy * layout.width + xx) as usize] == theme::BADGE_LABEL.0
+                        fb.pixels()[(yy * layout.width + xx) as usize] == theme::HEADER_GRAY.0
                     })
                 })
             };
