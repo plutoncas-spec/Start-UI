@@ -1,8 +1,10 @@
 //! Control nativo del mezclador ALSA de H700 (sin `amixer`).
 //!
 //! Sólo toca los controles de hardware que ya usaba NextUI:
-//! `digital volume` invertido, `lineout volume` directo y los switches
-//! `SPK`/`LINEOUT`. El pipeline PCM y el DRC viven en `start-player::audio`
+//! `digital volume` fijo al 100 % (raw 63, el mismo que los hooks de
+//! `/etc/asound.conf` imponen al abrir el PCM), `lineout volume` con curva
+//! progresiva y los switches `SPK`/`LINEOUT`. El pipeline PCM y el DRC
+//! viven en `start-player::audio`
 //! y no se modifican aquí. En escritorio, sin `libasound`, todo es no-op.
 
 use super::HalError;
@@ -17,22 +19,59 @@ pub const OUTPUT_SWITCHES: [&str; 3] = [
     "OutputR Mixer DACR",
 ];
 
-/// Valores derivados de un nivel 0..=20, idénticos a los antiguos `amixer`.
+/// Valores derivados de un nivel 0..=20.
+///
+/// Staging de ganancia orientado a SNR (antes se copiaba el mapeo de los
+/// antiguos `amixer` de NextUI: `lineout` directo y `digital` invertido):
+/// atenuar en digital ANTES del DAC solo puede empeorar la relación
+/// señal/ruido a igual loudness —el ruido analógico del DAC+amplificador
+/// escala con la ganancia analógica, no con la digital—, y además los
+/// hooks de `/etc/asound.conf` reescriben `digital volume=63` al abrir el
+/// PCM, así que el mapeo invertido ni siquiera era el que gobernaba la
+/// partida (y sí causaba saltos al cambiar de volumen en sesión). Ahora
+/// `digital` queda fijo al 100 % (raw 63, sin atenuación previa al DAC) y
+/// todo el control de nivel es analógico, con una curva progresiva suave
+/// en `lineout` que reparte mejor los pasos bajos/medios sin perder el
+/// máximo útil del nivel 20.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MixerLevels {
+    /// Porcentaje de `lineout volume` (ganancia analógica) del nivel.
     pub percent: u8,
-    /// `digital volume` va invertido en RG34XX.
+    /// Porcentaje de `digital volume`: siempre 100 (sin atenuación).
     pub digital: u8,
     pub switch_on: bool,
 }
 
 pub fn levels_for(level: u8) -> MixerLevels {
-    let percent = level.min(MAX_VOLUME) * 5;
+    let percent = percent_for_level(level.min(MAX_VOLUME));
     MixerLevels {
         percent,
-        digital: 100 - percent,
-        switch_on: percent > 0,
+        digital: 100,
+        switch_on: level.min(MAX_VOLUME) > 0,
     }
+}
+
+/// Porcentaje de `lineout volume` para un nivel 0..=20: curva progresiva
+/// suave (exponente 1,25) del 0 % al 100 %, con el primer nivel ya audible
+/// (mínimo 2 %, suficiente para el primer paso del registro 0..31).
+fn percent_for_level(level: u8) -> u8 {
+    let level = level.min(MAX_VOLUME);
+    if level == 0 {
+        return 0;
+    }
+    let percent = 100.0 * (f32::from(level) / f32::from(MAX_VOLUME)).powf(1.25);
+    percent.round().clamp(2.0, 100.0) as u8
+}
+
+/// Inversa de [`percent_for_level`]: nivel 0..=20 desde un porcentaje de
+/// `lineout volume` (para leer el nivel vigente del mixer en `system_volume`).
+#[cfg(any(feature = "device", test))]
+fn level_for_percent(percent: u8) -> u8 {
+    if percent == 0 {
+        return 0;
+    }
+    let level = 20.0 * (f32::from(percent) / 100.0).powf(0.8);
+    level.round().clamp(1.0, 20.0) as u8
 }
 
 #[cfg(feature = "device")]
@@ -75,7 +114,7 @@ mod alsa {
 
     use libloading::Library;
 
-    use super::{levels_for, HalError, MAX_VOLUME, OUTPUT_SWITCHES};
+    use super::{level_for_percent, levels_for, HalError, OUTPUT_SWITCHES};
 
     type Open = unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int;
     type Attach = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
@@ -309,7 +348,7 @@ mod alsa {
         let mixer = open_mixer(&alsa).ok()?;
         let element = find_element(&alsa, mixer.ptr, "lineout volume")?;
         let percent = read_volume_percent(&alsa, element)?;
-        Some((u16::from(percent) / 5).min(u16::from(MAX_VOLUME)) as u8)
+        Some(level_for_percent(percent))
     }
 }
 
@@ -318,7 +357,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn levels_match_nextui_h700_mapping() {
+    fn levels_keep_digital_at_full_scale_and_silence_everything_at_zero() {
+        // Nivel 0: silencio completo (lineout al 0 % y switches off).
         assert_eq!(
             levels_for(0),
             MixerLevels {
@@ -327,22 +367,54 @@ mod tests {
                 switch_on: false,
             }
         );
+        // Nivel 12 (el habitual): curva progresiva suave → 53 % analógico,
+        // digital siempre al 100 % (sin atenuación previa al DAC).
         assert_eq!(
             levels_for(12),
             MixerLevels {
-                percent: 60,
-                digital: 40,
+                percent: 53,
+                digital: 100,
                 switch_on: true,
             }
         );
+        // Nivel 20: máximo útil intacto (lineout 100 %, digital 100 %).
         assert_eq!(
             levels_for(20),
             MixerLevels {
                 percent: 100,
-                digital: 0,
+                digital: 100,
                 switch_on: true,
             }
         );
+        // Invariante en todo el rango audible: sin atenuación digital.
+        for level in 1..=MAX_VOLUME {
+            let levels = levels_for(level);
+            assert_eq!(levels.digital, 100, "nivel {level}: digital debe ser 100");
+            assert!(levels.switch_on, "nivel {level}: switches encendidos");
+            assert!(levels.percent >= 2, "nivel {level}: primer paso audible");
+        }
+        // La curva analógica es monótona creciente 0 % → 100 %.
+        for level in 0..MAX_VOLUME {
+            assert!(
+                levels_for(level).percent <= levels_for(level + 1).percent,
+                "percent debe crecer con el nivel ({level})"
+            );
+        }
+    }
+
+    #[test]
+    fn percent_for_level_round_trips_through_level_for_percent() {
+        // `system_volume()` lee el % de lineout y debe recuperar el nivel
+        // que `levels_for` escribió, en todo el rango 0..=20.
+        for level in 0..=MAX_VOLUME {
+            assert_eq!(
+                level_for_percent(levels_for(level).percent),
+                level,
+                "ida y vuelta nivel {level}"
+            );
+        }
+        assert_eq!(level_for_percent(0), 0);
+        assert_eq!(level_for_percent(100), MAX_VOLUME);
     }
 
     #[test]
