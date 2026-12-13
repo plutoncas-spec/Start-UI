@@ -148,6 +148,7 @@ pub enum Effect {
     WifiConnect,
     WifiOskBackspace,
     WifiOskConfirm,
+    WifiOskSubmit,
     WifiForget,
     /// Confirmado en el panel de estadísticas: alternar favorito del
     /// juego seleccionado (lo aplica y persiste la sesión).
@@ -300,13 +301,21 @@ impl WifiOskKey {
 pub const WIFI_OSK_ROWS: usize = 5;
 pub const WIFI_OSK_COLS: usize = 14;
 
-/// Teclado OSK limpio: sin SHIFT ni DEL en rejilla (Y/X físicos). SPACE y DONE son bloques únicos.
+/// Teclado OSK con la disposición exacta de NextUI (`keyboardprompt.cpp`):
+/// 3 modos cíclicos (`abc`/`ABC`/`123`) de 5 filas; la fila 4 lleva las
+/// teclas especiales como spans (SHIFT ×3, SPACE ×7, DONE ×4). `Char('\0')`
+/// es celda vacía de padding (se normaliza fuera por navegación/rescate).
 pub fn wifi_osk_layout(layout: WifiOskLayout) -> [[WifiOskKey; WIFI_OSK_COLS]; WIFI_OSK_ROWS] {
-    use WifiOskKey::{Char as C, Enter, Space};
+    use WifiOskKey::{Char as C, Enter, Shift, Space};
     let n = C('\0'); // celda vacía/no usada; se normaliza fuera
+    let special_row = [
+        Shift, Shift, Shift, Space, Space, Space, Space, Space, Space, Space, Enter, Enter, Enter,
+        Enter,
+    ];
     match layout {
         WifiOskLayout::Lower => [
             [
+                C('`'),
                 C('1'),
                 C('2'),
                 C('3'),
@@ -319,8 +328,7 @@ pub fn wifi_osk_layout(layout: WifiOskLayout) -> [[WifiOskKey; WIFI_OSK_COLS]; W
                 C('0'),
                 C('-'),
                 C('='),
-                C('['),
-                C(']'),
+                n,
             ],
             [
                 C('q'),
@@ -333,10 +341,10 @@ pub fn wifi_osk_layout(layout: WifiOskLayout) -> [[WifiOskKey; WIFI_OSK_COLS]; W
                 C('i'),
                 C('o'),
                 C('p'),
-                C(';'),
-                C('\''),
-                C('`'),
+                C('['),
+                C(']'),
                 C('\\'),
+                n,
             ],
             [
                 C('a'),
@@ -348,9 +356,9 @@ pub fn wifi_osk_layout(layout: WifiOskLayout) -> [[WifiOskKey; WIFI_OSK_COLS]; W
                 C('j'),
                 C('k'),
                 C('l'),
-                C(','),
-                C('.'),
-                C('/'),
+                C(';'),
+                C('\''),
+                n,
                 n,
                 n,
             ],
@@ -362,91 +370,19 @@ pub fn wifi_osk_layout(layout: WifiOskLayout) -> [[WifiOskKey; WIFI_OSK_COLS]; W
                 C('b'),
                 C('n'),
                 C('m'),
-                C('!'),
-                C('?'),
-                C('@'),
-                C('#'),
-                C('$'),
-                n,
-                n,
-            ],
-            [
-                Space, Space, Space, Space, Space, Space, Space, Space, Space, Space, Enter, Enter,
-                Enter, Enter,
-            ],
-        ],
-        WifiOskLayout::Upper => [
-            [
-                C('1'),
-                C('2'),
-                C('3'),
-                C('4'),
-                C('5'),
-                C('6'),
-                C('7'),
-                C('8'),
-                C('9'),
-                C('0'),
-                C('-'),
-                C('='),
-                C('['),
-                C(']'),
-            ],
-            [
-                C('Q'),
-                C('W'),
-                C('E'),
-                C('R'),
-                C('T'),
-                C('Y'),
-                C('U'),
-                C('I'),
-                C('O'),
-                C('P'),
-                C(';'),
-                C('\''),
-                C('`'),
-                C('\\'),
-            ],
-            [
-                C('A'),
-                C('S'),
-                C('D'),
-                C('F'),
-                C('G'),
-                C('H'),
-                C('J'),
-                C('K'),
-                C('L'),
                 C(','),
                 C('.'),
                 C('/'),
                 n,
                 n,
-            ],
-            [
-                C('Z'),
-                C('X'),
-                C('C'),
-                C('V'),
-                C('B'),
-                C('N'),
-                C('M'),
-                C('!'),
-                C('?'),
-                C('@'),
-                C('#'),
-                C('$'),
                 n,
                 n,
             ],
-            [
-                Space, Space, Space, Space, Space, Space, Space, Space, Space, Space, Enter, Enter,
-                Enter, Enter,
-            ],
+            special_row,
         ],
-        WifiOskLayout::Special => [
+        WifiOskLayout::Upper => [
             [
+                C('~'),
                 C('!'),
                 C('@'),
                 C('#'),
@@ -459,11 +395,78 @@ pub fn wifi_osk_layout(layout: WifiOskLayout) -> [[WifiOskKey; WIFI_OSK_COLS]; W
                 C(')'),
                 C('_'),
                 C('+'),
-                C('{'),
-                C('}'),
+                n,
             ],
             [
+                C('Q'),
+                C('W'),
+                C('E'),
+                C('R'),
+                C('T'),
+                C('Y'),
+                C('U'),
+                C('I'),
+                C('O'),
+                C('P'),
+                C('{'),
+                C('}'),
+                C('|'),
+                n,
+            ],
+            [
+                C('A'),
+                C('S'),
+                C('D'),
+                C('F'),
+                C('G'),
+                C('H'),
+                C('J'),
+                C('K'),
+                C('L'),
+                C(':'),
+                C('"'),
+                n,
+                n,
+                n,
+            ],
+            [
+                C('Z'),
+                C('X'),
+                C('C'),
+                C('V'),
+                C('B'),
+                C('N'),
+                C('M'),
+                C('<'),
+                C('>'),
+                C('?'),
+                n,
+                n,
+                n,
+                n,
+            ],
+            special_row,
+        ],
+        WifiOskLayout::Special => [
+            [
                 C('~'),
+                C('!'),
+                C('@'),
+                C('#'),
+                C('$'),
+                C('%'),
+                C('^'),
+                C('&'),
+                C('*'),
+                C('('),
+                C(')'),
+                C('_'),
+                C('+'),
+                n,
+            ],
+            [
+                C('{'),
+                C('}'),
                 C('|'),
                 C('\\'),
                 C('<'),
@@ -474,46 +477,42 @@ pub fn wifi_osk_layout(layout: WifiOskLayout) -> [[WifiOskKey; WIFI_OSK_COLS]; W
                 C(':'),
                 C('['),
                 C(']'),
-                C('/'),
-                C('='),
-                C('-'),
+                C('\\'),
+                n,
             ],
             [
-                C('`'),
-                C('\''),
-                C(','),
-                C('.'),
+                C('±'),
+                C('§'),
+                C('¶'),
+                C('©'),
+                C('®'),
+                C('™'),
                 C('€'),
                 C('£'),
                 C('¥'),
                 C('¢'),
+                C('¤'),
+                n,
+                n,
+                n,
+            ],
+            [
                 C('°'),
                 C('•'),
                 C('·'),
-                C('¿'),
-                n,
-                n,
-            ],
-            [
+                C('†'),
+                C('‡'),
+                C('¬'),
+                C('¦'),
                 C('¡'),
-                C('¤'),
-                C('§'),
-                C('±'),
-                C('×'),
-                C('÷'),
-                C('«'),
-                C('»'),
-                C('©'),
-                C('®'),
-                C('™'),
-                C('_'),
+                n,
+                n,
+                n,
+                n,
                 n,
                 n,
             ],
-            [
-                Space, Space, Space, Space, Space, Space, Space, Space, Space, Space, Enter, Enter,
-                Enter, Enter,
-            ],
+            special_row,
         ],
     }
 }
@@ -2526,17 +2525,11 @@ impl AppState {
     fn handle_wifi_password(&mut self, action: Action) -> Effect {
         match action {
             Action::Up => {
-                if self.wifi.osk_row > 0 {
-                    self.wifi.osk_row -= 1;
-                    self.wifi_normalize_osk_col();
-                }
+                self.wifi_move_osk_row(true);
                 Effect::None
             }
             Action::Down => {
-                if self.wifi.osk_row + 1 < WIFI_OSK_ROWS {
-                    self.wifi.osk_row += 1;
-                    self.wifi_normalize_osk_col();
-                }
+                self.wifi_move_osk_row(false);
                 Effect::None
             }
             Action::Left => {
@@ -2547,15 +2540,22 @@ impl AppState {
                 self.wifi_move_osk_col(1);
                 Effect::None
             }
-            Action::Y => {
+            // Y y Menu cancelan y vuelven a la lista de redes (NextUI:
+            // EXIT restaura el texto inicial; aquí la pila se limpia al
+            // reabrir la pantalla, ver `open_wifi_password` en start-app).
+            Action::Y | Action::Menu => Effect::Back,
+            Action::Select => {
                 self.wifi_cycle_layout();
                 Effect::None
             }
-            Action::X => Effect::WifiOskBackspace, // X físico = DEL
+            // X confirma y conecta, como la celda Enter (NextUI: ENTER).
+            Action::X => Effect::WifiOskSubmit,
+            // A activa la celda bajo el cursor (carácter/SHIFT/SPACE/DONE).
             Action::Confirm => Effect::WifiOskConfirm,
-            Action::Back => Effect::Back, // B vuelve a lista WI-FI
+            // B borra el último carácter (NextUI: DEL).
+            Action::Back => Effect::WifiOskBackspace,
             // Start nunca actúa como A: no conecta ni guarda desde el teclado.
-            Action::Menu | Action::Start => Effect::None,
+            Action::Start => Effect::None,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -2567,7 +2567,7 @@ impl AppState {
             WifiOskLayout::Upper => WifiOskLayout::Special,
             WifiOskLayout::Special => WifiOskLayout::Lower,
         };
-        self.wifi_normalize_osk_col();
+        self.wifi_cursor_rescue();
     }
 
     fn wifi_osk_key_at(&self, row: usize, col: usize) -> WifiOskKey {
@@ -2578,65 +2578,171 @@ impl AppState {
         matches!(key, WifiOskKey::Char('\0'))
     }
 
-    fn wifi_normalize_osk_col(&mut self) {
-        let row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1);
-        let layout = wifi_osk_layout(self.wifi.layout);
-        let mut col = self.wifi.osk_col.min(WIFI_OSK_COLS - 1);
-        if Self::wifi_is_blank_key(layout[row][col]) {
-            // buscar tecla válida más cercana en la misma fila
-            if let Some(c) = (0..WIFI_OSK_COLS)
-                .filter(|&c| !Self::wifi_is_blank_key(layout[row][c]))
-                .min_by_key(|&c| (c as i32 - col as i32).abs())
-            {
-                col = c;
+    /// Runs de teclas reales de una fila del OSK: `(columna inicial, tecla)`
+    /// por tecla lógica (los spans de la fila 4 y las celdas repetidas
+    /// cuentan como una sola tecla). Portado del modelo de NextUI, donde
+    /// cada fila es una lista de teclas y la fila 4 tiene 3.
+    fn wifi_osk_runs(
+        layout: &[[WifiOskKey; WIFI_OSK_COLS]; WIFI_OSK_ROWS],
+        row: usize,
+    ) -> Vec<(usize, WifiOskKey)> {
+        let mut runs = Vec::new();
+        for (col, &key) in layout[row].iter().enumerate() {
+            if Self::wifi_is_blank_key(key) {
+                continue;
+            }
+            let continues = col > 0 && layout[row][col - 1] == key;
+            if !continues {
+                runs.push((col, key));
             }
         }
-        let key = layout[row][col];
-        let mut c = col;
-        while c > 0 && layout[row][c - 1] == key {
-            c -= 1;
-        }
-        self.wifi.osk_col = c;
+        runs
     }
 
-    fn wifi_move_osk_col(&mut self, delta: i32) {
-        let row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1);
+    fn wifi_osk_row_len(layout: &[[WifiOskKey; WIFI_OSK_COLS]; WIFI_OSK_ROWS], row: usize) -> i32 {
+        Self::wifi_osk_runs(layout, row).len() as i32
+    }
+
+    /// Índice lógico (ordinal de tecla) de la run que contiene `col`.
+    fn wifi_osk_logical_index(
+        layout: &[[WifiOskKey; WIFI_OSK_COLS]; WIFI_OSK_ROWS],
+        row: usize,
+        col: usize,
+    ) -> usize {
+        Self::wifi_osk_runs(layout, row)
+            .iter()
+            .rposition(|&(start, _)| start <= col)
+            .unwrap_or(0)
+    }
+
+    fn wifi_osk_col_for_index(
+        layout: &[[WifiOskKey; WIFI_OSK_COLS]; WIFI_OSK_ROWS],
+        row: usize,
+        idx: usize,
+    ) -> usize {
+        Self::wifi_osk_runs(layout, row)
+            .get(idx)
+            .map(|&(start, _)| start)
+            .unwrap_or(0)
+    }
+
+    /// Compensación de columna entre filas de distinta longitud
+    /// (NextUI: `calculateColumnOffset`, centro de cada fila alineado).
+    fn wifi_calculate_column_offset(
+        layout: &[[WifiOskKey; WIFI_OSK_COLS]; WIFI_OSK_ROWS],
+        from_row: usize,
+        to_row: usize,
+    ) -> i32 {
+        (Self::wifi_osk_row_len(layout, to_row) - Self::wifi_osk_row_len(layout, from_row)) / 2
+    }
+
+    fn wifi_adjust_offset_exit_last_row(offset: i32, logical_col: i32) -> i32 {
+        match logical_col {
+            0 => offset - 1,
+            2 => offset + 1,
+            _ => offset,
+        }
+    }
+
+    fn wifi_adjust_offset_enter_last_row(offset: i32, logical_col: i32, center: i32) -> i32 {
+        if logical_col > center {
+            offset - 1
+        } else if logical_col < center {
+            offset + 1
+        } else {
+            offset
+        }
+    }
+
+    /// `cursorRescue` de NextUI en espacio lógico: fija fila/columna en
+    /// rango y deja el cursor sobre la última tecla válida de la fila.
+    fn wifi_cursor_rescue(&mut self) {
         let layout = wifi_osk_layout(self.wifi.layout);
-        self.wifi_normalize_osk_col();
-        let col = self.wifi.osk_col.min(WIFI_OSK_COLS - 1);
-        let cur = layout[row][col];
-        if Self::wifi_is_blank_key(cur) {
+        let row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1);
+        self.wifi.osk_row = row;
+        let len = Self::wifi_osk_row_len(&layout, row);
+        if len == 0 {
+            self.wifi.osk_col = 0;
             return;
         }
-        if delta > 0 {
-            let mut c = col + 1;
-            while c < WIFI_OSK_COLS && layout[row][c] == cur {
-                c += 1;
-            }
-            while c < WIFI_OSK_COLS && Self::wifi_is_blank_key(layout[row][c]) {
-                c += 1;
-            }
-            if c < WIFI_OSK_COLS {
-                self.wifi.osk_col = c;
-                self.wifi_normalize_osk_col();
-            }
-        } else {
-            if col == 0 {
-                return;
-            }
-            let mut c = col - 1;
-            while Self::wifi_is_blank_key(layout[row][c]) {
-                if c == 0 {
-                    return;
+        let logical =
+            Self::wifi_osk_logical_index(&layout, row, self.wifi.osk_col).min((len - 1) as usize);
+        self.wifi.osk_col = Self::wifi_osk_col_for_index(&layout, row, logical);
+    }
+
+    /// Arriba/Abajo con wrap-around y compensación de centro entre filas
+    /// (portado de `handleKeyboardInput` de NextUI, en espacio lógico).
+    fn wifi_move_osk_row(&mut self, up: bool) {
+        let layout = wifi_osk_layout(self.wifi.layout);
+        let max_row = WIFI_OSK_ROWS as i32;
+        let mut row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1) as i32;
+        let mut logical =
+            Self::wifi_osk_logical_index(&layout, row as usize, self.wifi.osk_col) as i32;
+        if up {
+            if row > 0 {
+                let mut offset =
+                    Self::wifi_calculate_column_offset(&layout, row as usize, (row - 1) as usize);
+                if row == max_row - 1 {
+                    offset = Self::wifi_adjust_offset_exit_last_row(offset, logical);
                 }
-                c -= 1;
+                logical += offset;
+                row -= 1;
+            } else {
+                let mut offset =
+                    Self::wifi_calculate_column_offset(&layout, 0, (max_row - 1) as usize);
+                let row_length = Self::wifi_osk_row_len(&layout, 0);
+                let center = (row_length - 1) / 2;
+                if !((row_length % 2 == 0) && logical == center - 1) {
+                    offset = Self::wifi_adjust_offset_enter_last_row(offset, logical, center);
+                }
+                logical += offset;
+                row = max_row - 1;
             }
-            let prev = layout[row][c];
-            while c > 0 && layout[row][c - 1] == prev {
-                c -= 1;
+        } else if row < max_row - 1 {
+            let mut offset =
+                Self::wifi_calculate_column_offset(&layout, row as usize, (row + 1) as usize);
+            let row_length = Self::wifi_osk_row_len(&layout, row as usize);
+            let center = (row_length - 1) / 2;
+            if row + 1 == max_row - 1
+                && (logical > center || (row_length % 2 == 1 && logical < center))
+            {
+                offset = Self::wifi_adjust_offset_enter_last_row(offset, logical, center);
             }
-            self.wifi.osk_col = c;
+            logical += offset;
+            row += 1;
+        } else {
+            let mut offset = Self::wifi_calculate_column_offset(&layout, (max_row - 1) as usize, 0);
+            offset = Self::wifi_adjust_offset_exit_last_row(offset, logical);
+            logical += offset;
+            row = 0;
         }
+        self.wifi.osk_row = row as usize;
+        let len = Self::wifi_osk_row_len(&layout, row as usize);
+        let logical = logical.clamp(0, (len - 1).max(0));
+        self.wifi.osk_col = Self::wifi_osk_col_for_index(&layout, row as usize, logical as usize);
+    }
+
+    /// Izquierda/Derecha por tecla lógica, con wrap-around en la fila.
+    fn wifi_move_osk_col(&mut self, delta: i32) {
+        let layout = wifi_osk_layout(self.wifi.layout);
+        let row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1);
+        let len = Self::wifi_osk_row_len(&layout, row);
+        if len == 0 {
+            return;
+        }
+        let logical = Self::wifi_osk_logical_index(&layout, row, self.wifi.osk_col) as i32;
+        let next = if delta < 0 {
+            if logical == 0 {
+                len - 1
+            } else {
+                logical - 1
+            }
+        } else if logical + 1 >= len {
+            0
+        } else {
+            logical + 1
+        };
+        self.wifi.osk_col = Self::wifi_osk_col_for_index(&layout, row, next as usize);
     }
 
     fn move_system(&mut self, delta: i32, count: usize) {
@@ -2804,7 +2910,7 @@ impl AppState {
         }
         self.wifi.osk_row = self.wifi.osk_row.min(WIFI_OSK_ROWS - 1);
         self.wifi.osk_col = self.wifi.osk_col.min(WIFI_OSK_COLS - 1);
-        self.wifi_normalize_osk_col();
+        self.wifi_cursor_rescue();
     }
 
     pub fn toast(&mut self, text: impl Into<String>, now: Instant, duration: Duration) {
@@ -4723,6 +4829,125 @@ name = "Pokemon"
     }
 
     #[test]
+    fn wifi_osk_tables_match_nextui_layouts() {
+        let row_chars = |layout: WifiOskLayout, row: usize| -> Vec<char> {
+            wifi_osk_layout(layout)[row]
+                .iter()
+                .filter_map(|key| match key {
+                    WifiOskKey::Char(c) if *c != '\0' => Some(*c),
+                    _ => None,
+                })
+                .collect()
+        };
+        let upper_symbols: Vec<char> = "~!@#$%^&*()_+".chars().collect();
+        assert_eq!(
+            row_chars(WifiOskLayout::Lower, 0),
+            "`1234567890-=".chars().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            row_chars(WifiOskLayout::Lower, 1),
+            "qwertyuiop[]\\".chars().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            row_chars(WifiOskLayout::Lower, 2),
+            "asdfghjkl;'".chars().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            row_chars(WifiOskLayout::Lower, 3),
+            "zxcvbnm,./".chars().collect::<Vec<_>>()
+        );
+        assert_eq!(row_chars(WifiOskLayout::Upper, 0), upper_symbols);
+        assert_eq!(
+            row_chars(WifiOskLayout::Upper, 1),
+            "QWERTYUIOP{}|".chars().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            row_chars(WifiOskLayout::Upper, 2),
+            "ASDFGHJKL:\"".chars().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            row_chars(WifiOskLayout::Upper, 3),
+            "ZXCVBNM<>?".chars().collect::<Vec<_>>()
+        );
+        assert_eq!(row_chars(WifiOskLayout::Special, 0), upper_symbols);
+        assert_eq!(
+            row_chars(WifiOskLayout::Special, 1),
+            "{}|\\<>?\";:[]\\".chars().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            row_chars(WifiOskLayout::Special, 2),
+            "±§¶©®™€£¥¢¤".chars().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            row_chars(WifiOskLayout::Special, 3),
+            "°•·†‡¬¦¡".chars().collect::<Vec<_>>()
+        );
+        // Fila 4 en los tres modos: SHIFT ×3, SPACE ×7, DONE ×4.
+        for layout in [
+            WifiOskLayout::Lower,
+            WifiOskLayout::Upper,
+            WifiOskLayout::Special,
+        ] {
+            let row = wifi_osk_layout(layout)[4];
+            assert_eq!(row[0], WifiOskKey::Shift);
+            assert_eq!(row[2], WifiOskKey::Shift);
+            assert_eq!(row[3], WifiOskKey::Space);
+            assert_eq!(row[9], WifiOskKey::Space);
+            assert_eq!(row[10], WifiOskKey::Enter);
+            assert_eq!(row[13], WifiOskKey::Enter);
+        }
+    }
+
+    #[test]
+    fn wifi_osk_navigation_wraps_and_compensates_last_row() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::WifiPassword;
+        let pos = |state: &AppState| (state.wifi.osk_row, state.wifi.osk_col);
+
+        // Wrap vertical: Arriba en la fila 0 cae en SHIFT (fila 4, col 0);
+        // Abajo desde ahí vuelve a la fila 0 con compensación de centro.
+        state.wifi.osk_row = 0;
+        state.wifi.osk_col = 0;
+        state.handle(Action::Up, &catalog, now);
+        assert_eq!(pos(&state), (4, 0));
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(pos(&state), (0, 4));
+
+        // Wrap horizontal: Izquierda en col 0 → última tecla ('=' col 12);
+        // Derecha al final → col 0.
+        state.wifi.osk_col = 0;
+        state.handle(Action::Left, &catalog, now);
+        assert_eq!(pos(&state), (0, 12));
+        state.handle(Action::Right, &catalog, now);
+        assert_eq!(pos(&state), (0, 0));
+
+        // Entrar a la fila 4 desde la lógica 5 de la fila 3 ('n') cae en
+        // SPACE (inicio de span col 3); salir desde ENTER (lógica 2)
+        // hacia arriba aterriza en la lógica 6 de la fila 3 ('m', col 6).
+        state.wifi.osk_row = 3;
+        state.wifi.osk_col = 5;
+        state.handle(Action::Down, &catalog, now);
+        assert_eq!(pos(&state), (4, 3));
+        state.wifi.osk_row = 4;
+        state.wifi.osk_col = 10;
+        state.handle(Action::Up, &catalog, now);
+        assert_eq!(pos(&state), (3, 6));
+
+        // Rescate tras ciclar de modo: la última columna lógica de Lower
+        // (fila 3, '/') no existe en Special (8 teclas) → clamp a '¡'.
+        state.wifi.layout = WifiOskLayout::Lower;
+        state.wifi.osk_row = 3;
+        state.wifi.osk_col = 9;
+        state.handle(Action::Select, &catalog, now);
+        assert_eq!(state.wifi.layout, WifiOskLayout::Upper);
+        state.handle(Action::Select, &catalog, now);
+        assert_eq!(state.wifi.layout, WifiOskLayout::Special);
+        assert_eq!(pos(&state), (3, 7));
+    }
+
+    #[test]
     fn x_and_start_never_duplicate_confirm_in_shell_routes() {
         let catalog = catalog();
         let now = Instant::now();
@@ -4748,14 +4973,27 @@ name = "Pokemon"
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
 
         state.route = Route::WifiPassword;
+        // Atajos físicos estilo NextUI: X confirma/envía, B borra,
+        // Y/Menu cancelan a la lista, Select cicla el modo, A activa la celda.
         assert_eq!(
             state.handle(Action::X, &catalog, now),
-            Effect::WifiOskBackspace
+            Effect::WifiOskSubmit
         );
         assert_eq!(
             state.handle(Action::Confirm, &catalog, now),
             Effect::WifiOskConfirm
         );
+        assert_eq!(
+            state.handle(Action::Back, &catalog, now),
+            Effect::WifiOskBackspace
+        );
+        assert_eq!(state.handle(Action::Menu, &catalog, now), Effect::Back);
+        state.route = Route::WifiPassword;
+        assert_eq!(state.handle(Action::Y, &catalog, now), Effect::Back);
+        state.route = Route::WifiPassword;
+        assert_eq!(state.wifi.layout, WifiOskLayout::Lower);
+        assert_eq!(state.handle(Action::Select, &catalog, now), Effect::None);
+        assert_eq!(state.wifi.layout, WifiOskLayout::Upper);
         assert_eq!(state.handle(Action::Start, &catalog, now), Effect::None);
 
         state.route = Route::WifiInfo;

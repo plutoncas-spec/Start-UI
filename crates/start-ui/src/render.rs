@@ -336,10 +336,10 @@ fn footer_hints<'a>(
             }
         }
         Route::WifiPassword => {
-            push("Y", "SHIFT");
-            push("X", "DEL");
-            push("B", "BACK");
-            push("A", "KEY");
+            push("Y", "EXIT");
+            push("X", "ENTER");
+            push("B", "DEL");
+            push("SELECT", "MODE");
         }
         Route::WifiInfo => {
             push("X", "FORGET");
@@ -7180,12 +7180,21 @@ fn draw_wifi_password_screen(
         ((layout.list.w - theme::ROW_TEXT_PAD * 2) / start_core::WIFI_OSK_COLS as i32).max(20);
     let cell_h = 32;
     let grid_x = layout.list.x + theme::ROW_TEXT_PAD;
+    let grid_w = cell_w * start_core::WIFI_OSK_COLS as i32;
 
     for (r, row_keys) in layout_keys
         .iter()
         .enumerate()
         .take(start_core::WIFI_OSK_ROWS)
     {
+        // Cada fila se centra según su longitud real (como en NextUI);
+        // la fila 4 ocupa las 14 columnas y queda a ancho completo.
+        let used_cols = row_keys
+            .iter()
+            .rposition(|key| !matches!(key, start_core::WifiOskKey::Char('\0')))
+            .map(|c| c + 1)
+            .unwrap_or(0) as i32;
+        let row_x = grid_x + ((grid_w - used_cols * cell_w) / 2).max(0);
         let mut c = 0usize;
         while c < start_core::WIFI_OSK_COLS {
             let key = row_keys[c];
@@ -7195,7 +7204,7 @@ fn draw_wifi_password_screen(
             }
             let is_blank = matches!(key, start_core::WifiOskKey::Char('\0'));
             if !is_blank {
-                let x = grid_x + c as i32 * cell_w;
+                let x = row_x + c as i32 * cell_w;
                 let y = grid_y + r as i32 * cell_h;
                 let w = (span as i32 * cell_w - 4).max(16);
                 let rect = Rect::new(x, y, w, cell_h - 4);
@@ -11309,6 +11318,43 @@ mod tests {
                 leftmost - label_x <= 2,
                 "{action} label must start right after the X badge (leftmost {leftmost}, label_x {label_x})"
             );
+        }
+    }
+
+    #[test]
+    fn wifi_osk_every_key_rasterizes_in_the_embedded_font() {
+        // Puerta de glifos del teclado Wi-Fi (tablas de NextUI): ningún
+        // carácter de los tres modos puede salir en blanco con la fuente
+        // embebida; si uno faltara, su celda debería ser padding ('\0').
+        let text = TextRenderer::embedded().unwrap();
+        for layout in [
+            start_core::WifiOskLayout::Lower,
+            start_core::WifiOskLayout::Upper,
+            start_core::WifiOskLayout::Special,
+        ] {
+            for row in start_core::wifi_osk_layout(layout) {
+                for key in row {
+                    if let start_core::WifiOskKey::Char(c) = key {
+                        if c == '\0' {
+                            continue;
+                        }
+                        let mut fb = Framebuffer::new(64, 64);
+                        fb.clear(Color::BLACK);
+                        text.draw_centered(
+                            &mut fb,
+                            TextStyle::Body,
+                            32,
+                            24,
+                            &c.to_string(),
+                            Color::WHITE,
+                        );
+                        assert!(
+                            fb.pixels().iter().any(|&p| p != Color::BLACK.0),
+                            "glyph {c:?} must rasterize in the embedded font"
+                        );
+                    }
+                }
+            }
         }
     }
 

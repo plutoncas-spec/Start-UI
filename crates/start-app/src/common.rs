@@ -2551,6 +2551,12 @@ impl Session {
                 self.wifi_osk_confirm();
                 Outcome::None
             }
+            // X físico (NextUI: ENTER): conecta directamente, sin
+            // importar la celda bajo el cursor.
+            Effect::WifiOskSubmit => {
+                self.wifi_connect_with_password();
+                Outcome::None
+            }
             Effect::WifiForget => {
                 self.wifi_forget();
                 Outcome::None
@@ -3196,11 +3202,8 @@ impl Session {
     }
 
     fn wifi_osk_backspace(&mut self) {
-        if self.state.wifi.password.is_empty() {
-            let _ = self.state.pop_nav();
-            self.state.dirty = true;
-            return;
-        }
+        // B = DEL (NextUI): con la pila vacía no hace nada; salir del
+        // teclado es Y/Menu (EXIT), no un B sobre texto vacío.
         self.state.wifi.password.pop();
         self.state.dirty = true;
     }
@@ -4074,6 +4077,22 @@ mod tests {
         session.state.route = Route::About;
         session.dispatch(Action::VolumeUp, now);
         assert_eq!(session.state.status.volume, 13);
+    }
+
+    #[test]
+    fn wifi_osk_backspace_on_empty_password_stays_on_the_keyboard() {
+        // B = DEL estilo NextUI: con la pila vacía no sale del teclado
+        // (salir es Y/Menu); con texto, borra el último carácter.
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.state.route = Route::WifiPassword;
+        session.state.wifi.password.clear();
+        session.dispatch(Action::Back, now);
+        assert_eq!(session.state.route, Route::WifiPassword);
+        session.state.wifi.password.push_str("ab");
+        session.dispatch(Action::Back, now);
+        assert_eq!(session.state.wifi.password, "a");
+        assert_eq!(session.state.route, Route::WifiPassword);
     }
 
     #[test]
