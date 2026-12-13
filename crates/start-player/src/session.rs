@@ -3165,17 +3165,30 @@ pub fn run(
     // había guardado). Marcas `exit+<ms>` desde el acorde para medir
     // qué subpaso tarda en dispositivo.
     let exit_origin = exit_chord_at.unwrap_or_else(Instant::now);
+    // Sin píldoras en la transición (atajo M+Y y cualquier otra salida):
+    // se apagan antes de la Fase A para que ningún frame del fundido las
+    // arrastre ni parpadeen contra el primer frame del launcher.
+    clear_osds_for_exit(&mut ui, exit_origin);
+    if let Some(g) = gpu.as_mut() {
+        g.set_screenshot_pill(None);
+    }
     log_exit_mark(exit_origin, "salida del bucle principal");
     if let Some(g) = gpu.as_mut() {
         // Fase A (juego o menú in-game recogiéndose hacia el centro 1.00 -> 0.92, 6 frames `cubic_out`).
         if ui.menu {
-            // Menú in-game activo: zoom-in + fade sobre `game_frame` CPU.
+            // Menú in-game activo: zoom-in + fade sobre el backdrop limpio
+            // del juego (sin menú ni píldoras OSD quemadas en `game_frame`).
+            let fade_source: &[u32] = if ui.menu_backdrop.is_empty() {
+                game_frame.pixels()
+            } else {
+                &ui.menu_backdrop
+            };
             for step in 1..=GAME_FADE_STEPS {
                 let t = crate::transition::cubic_out(step as f32 / GAME_FADE_STEPS as f32);
                 let scale = 1.0 - 0.08 * t;
                 let brightness = 1.0 - t;
                 g.present_framebuffer_zoom(
-                    game_frame.pixels(),
+                    fade_source,
                     game_frame.width(),
                     game_frame.height(),
                     scale,
@@ -3665,6 +3678,20 @@ fn volume_repeat_step(button: Button, volume: u8) -> Option<i8> {
 /// reemplazando el `UserSettings::load`+`save` síncrono por evento.
 /// Muestra la píldora inferior de notificación de captura (extracción
 /// doble pase una sola vez; el fade posterior solo re-escala el alfa).
+/// Apaga de inmediato todas las píldoras OSD de la sesión (volumen,
+/// brillo, temperatura, mensaje flotante y captura) al salir hacia el
+/// launcher. Sin esto, la píldora sólida del player seguía visible en los
+/// frames de la transición de salida y desaparecía de golpe al presentar
+/// el primer frame del launcher (parpadeo entre ambas píldoras). La
+/// textura GPU de la captura se apaga aparte en la entrada de salida
+/// (`set_screenshot_pill(None)`), porque vive en el renderer, no en `Ui`.
+fn clear_osds_for_exit(ui: &mut Ui, now: Instant) {
+    ui.osd.clear();
+    ui.screenshot_pill = None;
+    ui.message = None;
+    ui.message_until = now;
+}
+
 fn show_screenshot_pill(
     ui: &mut Ui,
     text: &TextRenderer,
@@ -6002,6 +6029,37 @@ mod tests {
         assert_eq!(saved.brightness, 7);
         assert_eq!(saved.volume, 20);
         assert_eq!(saved.color_temperature, 50);
+    }
+
+    #[test]
+    fn quick_exit_clears_every_osd_pill_immediately() {
+        // Simula el instante previo a una salida rápida (M+Y): píldora de
+        // volumen visible y píldora de captura activa. Al prepararse la
+        // salida, ambas deben desaparecer en el acto (sin esperar TTL).
+        let mut ui = make_test_ui(50);
+        let now = Instant::now();
+        ui.osd.show(OsdKind::Volume, 55, now);
+        ui.set_message("Guardando...", now);
+        ui.screenshot_pill = Some(ScreenshotPillState {
+            until: now + Duration::from_secs(2),
+            base_rgba: vec![0; 4],
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            last_alpha: 255,
+            id_base: 1,
+        });
+        assert_eq!(ui.osd.visible(now), Some((OsdKind::Volume, 55)));
+        assert!(ui.screenshot_pill.is_some());
+        assert!(ui.message.is_some());
+
+        clear_osds_for_exit(&mut ui, now);
+
+        assert_eq!(ui.osd.visible(now), None);
+        assert_eq!(ui.osd.message(now), None);
+        assert!(ui.screenshot_pill.is_none());
+        assert!(ui.message.is_none());
     }
 
     #[test]

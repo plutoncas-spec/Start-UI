@@ -2274,6 +2274,9 @@ impl Session {
         // la partida con la ruta aún en Splash.
         self.state.finish_splash_now();
         self.repeat.clear();
+        // El primer frame del launcher sale sin píldora heredada: nada de
+        // parpadeo contra el OSD sólido que pudiera quedar en el player.
+        self.state.osd.clear();
         let recent = self.record_finished_launch(now);
         self.pending_launch_return_persist = Some(PendingLaunchReturnPersist {
             recent,
