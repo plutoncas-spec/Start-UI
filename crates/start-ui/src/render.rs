@@ -125,23 +125,7 @@ const LR_SWITCH_LABEL: &str = "TAB";
 pub(crate) const IN_GAME_BAR_BG_ALPHA: u8 = 204;
 /// The `N GAMES` counter is a 2 px-block rectangle with one chamfered corner
 /// block on each end, not an oval and not a plain text run.
-#[allow(dead_code)]
-const GAMES_BADGE_PAD_X: i32 = 10;
-const GAMES_BADGE_PAD_Y: i32 = 6;
 pub(crate) const GAMES_BADGE_BLOCK: i32 = 2;
-
-/// El cursor triangular que precedía a las listas se eliminó por completo.
-/// Este símbolo permanece como no-op para que los módulos que aún lo importan
-/// sigan compilando. El selector `◀ opción ▶` es otro helper, específico de
-/// las filas ajustables con Izquierda/Derecha.
-pub fn draw_list_cursor(
-    _fb: &mut Framebuffer,
-    _text: &TextRenderer,
-    _text_x: i32,
-    _text_y: i32,
-    _style: TextStyle,
-) {
-}
 
 /// Altura del selector: la tinta de la `a` minúscula, siempre `5 * scale`.
 fn selector_scale(text: &TextRenderer, style: TextStyle) -> i32 {
@@ -2562,14 +2546,6 @@ fn selected_game_header_title<'a>(state: &'a AppState, catalog: &'a Catalog) -> 
     }
 }
 
-#[allow(dead_code)]
-fn is_game_list_route(route: Route) -> bool {
-    matches!(
-        route,
-        Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames
-    )
-}
-
 /// Desplazamiento vertical del título respecto a la cabecera (px).
 const GAME_TITLE_STRIP_TOP_OFFSET: i32 = 13;
 
@@ -3047,15 +3023,10 @@ fn carousel_tab_label(route: Route) -> &'static str {
 static WIFI_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 static BT_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 static PIN_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
-#[allow(dead_code)]
 static FAVORITE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
-#[allow(dead_code)]
 static UNFAVORITE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
-#[allow(dead_code)]
 static PLATFORM_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
-#[allow(dead_code)]
 static CLOCK_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
-#[allow(dead_code)]
 static CORE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
 
 fn wifi_rgba() -> &'static start_gfx::RgbaIcon {
@@ -3067,17 +3038,14 @@ fn bt_rgba() -> &'static start_gfx::RgbaIcon {
 fn pin_rgba() -> &'static start_gfx::RgbaIcon {
     PIN_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/pin.png")))
 }
-#[allow(dead_code)]
 fn favorite_rgba() -> &'static start_gfx::RgbaIcon {
     FAVORITE_RGBA
         .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/favorite.png")))
 }
-#[allow(dead_code)]
 fn unfavorite_rgba() -> &'static start_gfx::RgbaIcon {
     UNFAVORITE_RGBA
         .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/unfavorite.png")))
 }
-#[allow(dead_code)]
 fn save_rgba() -> &'static start_gfx::RgbaIcon {
     static SAVE_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
     SAVE_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/save.png")))
@@ -3148,11 +3116,9 @@ fn platform_rgba() -> &'static start_gfx::RgbaIcon {
     PLATFORM_RGBA
         .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/joystick.png")))
 }
-#[allow(dead_code)]
 fn clock_meta_rgba() -> &'static start_gfx::RgbaIcon {
     CLOCK_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/clock.png")))
 }
-#[allow(dead_code)]
 fn core_rgba() -> &'static start_gfx::RgbaIcon {
     CORE_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/core.png")))
 }
@@ -5224,60 +5190,6 @@ fn sample_bilinear(
 fn lerp_channel(a: u32, b: u32, t: f32) -> u32 {
     let v = a as f32 + (b as f32 - a as f32) * t;
     (v.round() as i32).clamp(0, 255) as u32
-}
-
-#[allow(dead_code)]
-fn draw_status_pill(
-    fb: &mut Framebuffer,
-    text: &TextRenderer,
-    right: i32,
-    y: i32,
-    label: &str,
-) -> Rect {
-    let text_w = text.measure(TextStyle::Counter, label);
-    let text_h = text.line_height(TextStyle::Counter);
-    let pad = GAMES_BADGE_PAD_Y; // uniforme en 4 lados
-    let w = ((text_w + 2 * pad) + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let h = ((text_h + 2 * pad) + GAMES_BADGE_BLOCK - 1) / GAMES_BADGE_BLOCK * GAMES_BADGE_BLOCK;
-    let x = right - w;
-
-    draw_chamfered_panel(fb, x, y, w, h, 160);
-
-    let text_x = x + (w - text_w) / 2;
-    let text_y = y + (h - text_h) / 2;
-    text.draw_plain(
-        fb,
-        TextStyle::Counter,
-        text_x,
-        text_y,
-        label,
-        theme::BADGE_LABEL,
-    );
-    Rect::new(x, y, w, h)
-}
-
-#[allow(dead_code)]
-fn game_row_text_max_w(text: &TextRenderer, max_w: i32, favorite: bool) -> i32 {
-    let reserved = if favorite {
-        text.measure(TextStyle::Small, "*") + 4
-    } else {
-        0
-    };
-    (max_w - reserved).max(0)
-}
-
-#[allow(dead_code)]
-fn draw_favorite_marker(fb: &mut Framebuffer, text: &TextRenderer, right_x: i32, y: i32) {
-    let marker = "*";
-    let w = text.measure(TextStyle::Small, marker);
-    text.draw(
-        fb,
-        TextStyle::Small,
-        right_x - w,
-        y,
-        marker,
-        theme::SELECTED,
-    );
 }
 
 fn draw_game_position_counter(

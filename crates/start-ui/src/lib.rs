@@ -21,7 +21,7 @@ pub use backdrop::{
 };
 pub use layout::{Layout, ListLayout, ListMetrics};
 pub use render::{
-    draw_adjustable_value, draw_install_screen, draw_list_cursor, draw_osd, draw_power_transition,
+    draw_adjustable_value, draw_install_screen, draw_osd, draw_power_transition,
     draw_splash_screen, draw_splash_text_screen, render, render_in_game, render_install_screen,
     render_overlays, render_power_screen, render_shell, render_splash_base,
     render_with_content_nudge, splash_text_renderer, InGameMenu, InGameOptionRowKind,
