@@ -57,6 +57,10 @@ pub const ACCENT_TINT_MEDIUM_PCT: u8 = 62;
 /// conserva ≥4,2:1 sobre negro incluso en el peor caso (Cobalt).
 pub const ACCENT_TINT_STRONG_PCT: u8 = 78;
 
+/// Gris azulado luminoso del título de cabecera cuando el acento activo
+/// es `Default` (con cualquier otro color se usa el tinte principal).
+pub const HEADER_DEFAULT: Color = Color::rgb(184, 196, 212);
+
 /// Dos niveles de tinte derivados del acento elegido (o blanco puro con
 /// `AccentColor::Default`). Se calcula una vez por frame/sitio, nunca
 /// píxel a píxel.

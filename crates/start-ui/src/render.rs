@@ -46,6 +46,16 @@ fn set_current_accent(accent: AccentColor) {
     CURRENT_TINTS.with(|tints| tints.set(theme::accent_tints(accent)));
 }
 
+/// Tono del título de cabecera de sección: gris azulado luminoso con el
+/// acento `Default`; tinte principal (62 %) con cualquier otro color.
+fn header_title_color() -> Color {
+    if current_accent() == AccentColor::Default {
+        theme::HEADER_DEFAULT
+    } else {
+        current_tints().medium
+    }
+}
+
 /// Ejecuta `f` con los tintes en blanco puro (anillos del OSD intactos,
 /// como en v1) y restaura el acento previo al salir.
 fn with_white_tints<R>(f: impl FnOnce() -> R) -> R {
@@ -123,11 +133,11 @@ const GAME_META_ICON_GAP: i32 = 15;
 const GAME_META_LIST_LEFT_PAD: i32 = 22;
 /// Iconos de la tarjeta: nativos `24×24`, `GAME_META_ICON_SIZE_PX`, `1:1`.
 const GAME_META_ICON_SIZE_PX: i32 = 24;
-// El divisor vertical central del medallón doble `L | R` es blanco puro,
-// como el relleno: los medallones no llevan tinte de acento.
-/// Gris oscuro del glifo interior del medallón (suaviza el contraste
-/// frente al negro puro sobre el relleno blanco).
-const BADGE_GLYPH_COLOR: Color = Color::rgb(42, 44, 48);
+// El divisor vertical central del medallón doble `L | R` usa el mismo
+// gris del glifo para seguir visible sobre el relleno blanco puro.
+/// Gris medio del glifo interior del medallón y del divisor `L | R`:
+/// legible sobre el relleno blanco sin el contraste duro del negro.
+const BADGE_GLYPH_COLOR: Color = Color::rgb(88, 92, 100);
 /// Estilo único de las etiquetas de acción de todos los medallones
 /// inferiores: el mismo de las etiquetas principales de `M`/`A`
 /// (`MENU`/`LAUNCH`), 16 px con contorno de 1 px. Lo usan capa 1 y
@@ -2262,7 +2272,7 @@ pub fn render_in_game(
         y,
         available,
         header,
-        current_tints().medium,
+        header_title_color(),
     );
     draw_status(
         fb,
@@ -2813,9 +2823,10 @@ fn draw_header(
     let y = HEADER_LINE_Y;
     let title_style = header_styles(state).0;
     let title = header_title(state, catalog);
-    // Título de cabecera de sección: tinte medio del acento en todas las
-    // rutas (también en Customize, para previsualizarlo allí al instante).
-    let title_color = current_tints().medium;
+    // Título de cabecera de sección: tinte principal del acento en todas
+    // las rutas (también en Customize, para previsualizarlo allí al
+    // instante); gris azulado luminoso con el acento `Default`.
+    let title_color = header_title_color();
     // La casilla izquierda mide 480 px; nunca se invade la casilla derecha de
     // 240 px aunque el cluster visible sea más estrecho de lo previsto.
     let cell_w = (HEADER_TITLE_CELL - x)
@@ -2971,7 +2982,7 @@ fn draw_carousel_indicator(
         y,
         TextStyle::Title,
         label,
-        current_tints().medium,
+        header_title_color(),
         max_w.max(0),
     );
 }
@@ -3878,7 +3889,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     let inset = scale; // 3 px arriba/abajo respecto al borde interior blanco.
     fb.fill_rect(
         Rect::new(x + total_w / 2 - 1, y + inset, 1, total_h - 2 * inset),
-        Color::WHITE,
+        BADGE_GLYPH_COLOR,
     );
 }
 
@@ -5681,10 +5692,10 @@ fn draw_game_metadata_card(
         GAME_CARD_RING_MAX_ALPHA,
     );
 
-    // Blanco puro para el texto de las filas; los iconos llevan el tinte
-    // principal del acento (como la cabecera y las etiquetas del pie).
+    // Blanco puro para texto e iconos de las filas, como antes del
+    // acento (solo cabecera, etiquetas del pie y marcos llevan tinte).
     let ink = theme::SELECTED;
-    let icon_ink = current_tints().medium;
+    let icon_ink = theme::SELECTED;
 
     // Panel contextual (long-press de Start): sustituye el contenido
     // de la tarjeta manteniendo fondo/anillo exactos.
@@ -5835,7 +5846,7 @@ fn draw_stats_panel_card(
     let draw_arrow = |fb: &mut Framebuffer, y: i32| {
         let ay = y + (row_h - arrow.height as i32) / 2;
         draw_icon_drop_shadow(fb, x0, ay, arrow, 0);
-        draw_rgba_icon(fb, x0, ay, arrow, current_tints().medium);
+        draw_rgba_icon(fb, x0, ay, arrow, ink);
     };
 
     match panel.phase {
@@ -5901,7 +5912,7 @@ fn draw_stats_panel_card(
                     let arrow_y = sel_y + (row_h - arrow.height as i32) / 2;
                     let arrow_x = tx - arrow_w - GAME_META_ICON_GAP;
                     draw_icon_drop_shadow(fb, arrow_x, arrow_y, arrow, 0);
-                    draw_rgba_icon(fb, arrow_x, arrow_y, arrow, current_tints().medium);
+                    draw_rgba_icon(fb, arrow_x, arrow_y, arrow, ink);
                 }
                 let ty = centered_text_y(
                     text,
@@ -5966,7 +5977,7 @@ fn draw_stats_panel_card(
                     if i == 1 && play_seconds == 0 {
                         theme::DIM
                     } else {
-                        current_tints().medium
+                        ink
                     },
                     row_color,
                     now,
@@ -10596,7 +10607,8 @@ mod tests {
             "badge fill must not be tinted"
         );
 
-        // Divisor central de la píldora `L | R`: blanco puro, como el relleno.
+        // Divisor central de la píldora `L | R`: gris medio del glifo,
+        // visible sobre el relleno blanco puro.
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_key_badge_pair(&mut fb, 100, 100);
@@ -10604,8 +10616,8 @@ mod tests {
         let divider_y = 100 + BADGE_DIAMETER / 2;
         assert_eq!(
             fb.pixels()[(divider_y * 720 + divider_x) as usize],
-            Color::WHITE.0,
-            "LR divider must be pure white like the fill"
+            Color::rgb(88, 92, 100).0,
+            "LR divider must use the medium glyph gray"
         );
 
         // Reborde opaco de la tarjeta seleccionada del menú: tinte fuerte
@@ -10701,8 +10713,8 @@ mod tests {
             "metadata card ink must stay pure white"
         );
         assert!(
-            fb.pixels().contains(&medium.0),
-            "metadata card icons must use the medium tint"
+            !fb.pixels().contains(&medium.0),
+            "metadata card icons must stay pure white"
         );
 
         // Etiqueta de acción junto al medallón (pie): tinte medio, como
@@ -10740,6 +10752,22 @@ mod tests {
             !fb.pixels().contains(&medium.0),
             "counter ink must not be tinted"
         );
+
+        // Con el acento `Default`, la cabecera (ruta normal y carrusel)
+        // va en gris azulado luminoso en vez de blanco.
+        set_current_accent(AccentColor::Default);
+        let default_header = Color::rgb(184, 196, 212);
+        for route in [Route::Customize, Route::Systems] {
+            let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+            state.route = route;
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::rgb(0x11, 0x22, 0x33));
+            draw_header(&mut fb, &text, &state, &catalog, &layout, Instant::now());
+            assert!(
+                fb.pixels().contains(&default_header.0),
+                "header title must use the blue-gray default tone ({route:?})"
+            );
+        }
 
         set_current_accent(AccentColor::Default);
     }
@@ -10928,8 +10956,8 @@ mod tests {
                 if before.pixels()[idx] != fb.pixels()[idx] {
                     assert_eq!(
                         fb.pixels()[idx],
-                        Color::rgb(42, 44, 48).0,
-                        "letter cutout stays dark gray"
+                        Color::rgb(88, 92, 100).0,
+                        "letter cutout stays medium gray"
                     );
                     cutout += 1;
                 }
@@ -12539,7 +12567,7 @@ mod tests {
     }
 
     #[test]
-    fn in_game_header_is_16px_white_and_list_starts_at_the_games_margin() {
+    fn in_game_header_is_16px_blue_gray_and_list_starts_at_the_games_margin() {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
         let menu = in_game_menu("Game", "GBA", 0);
@@ -12552,8 +12580,8 @@ mod tests {
         let header_w = text.measure(TextStyle::Body, "Game");
         assert_eq!(text.line_height(TextStyle::Body), 16);
         assert!(
-            (16..16 + header_w).any(|x| (8..24).any(|y| px(x, y) == white)),
-            "header must be pure white at badge-label size"
+            (16..16 + header_w).any(|x| (8..24).any(|y| px(x, y) == theme::HEADER_DEFAULT.0)),
+            "header must use the blue-gray default tone at badge-label size"
         );
 
         let text_x = layout.list.x + theme::ROW_TEXT_PAD;
@@ -12982,8 +13010,8 @@ mod tests {
 
         let header_w = text.measure(TextStyle::Title, "SETTINGS");
         assert!(
-            (16..16 + header_w).any(|x| (8..32).any(|y| px(x, y) == Color::WHITE.0)),
-            "SETTINGS header must be white 24 px"
+            (16..16 + header_w).any(|x| (8..32).any(|y| px(x, y) == theme::HEADER_DEFAULT.0)),
+            "SETTINGS header must use the blue-gray default tone at 24 px"
         );
 
         let style = TextStyle::List;
@@ -13259,14 +13287,15 @@ mod tests {
         );
         assert_eq!(theme::ACTIVE.0, Color::rgb(0x87, 0x4B, 0xFF).0);
 
-        // Header: CUSTOMIZE en blanco a 24 px (Title), como SETTINGS.
+        // Header: CUSTOMIZE a 24 px (Title) en el gris azulado del
+        // acento `Default`, como SETTINGS.
         let header_w = text.measure(TextStyle::Title, "CUSTOMIZE");
         assert!(
             (16..16 + header_w).any(|x| {
                 (8..8 + text.line_height(style))
-                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
+                    .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::HEADER_DEFAULT.0)
             }),
-            "the CUSTOMIZE header must be pure white"
+            "the CUSTOMIZE header must use the blue-gray default tone"
         );
 
         let line_h = text.line_height(style);
