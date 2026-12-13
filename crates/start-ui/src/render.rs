@@ -10,7 +10,7 @@ use start_core::{
 };
 use start_gfx::{
     draw_icon_24, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk, Rect, TextRenderer,
-    TextStyle, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
+    TextStyle, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_OFFSETS, TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
@@ -118,6 +118,9 @@ pub(crate) const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
 /// Grosor del contorno exterior de los medallones inferiores (su color
 /// es el trazo `badge_ink` del acento; ver `AccentTints`).
 const BADGE_OUTLINE_PX: i32 = 2;
+/// Gris neutro del contorno exterior adicional de 1 px del medallón y
+/// del contorno de 1 px alrededor de su glifo interior.
+const BADGE_OUTLINE_GRAY: Color = Color::rgb(84, 84, 88);
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Separación vertical entre `TARJETA` y `CONTADOR`; también es la
@@ -3792,7 +3795,7 @@ fn badge_shadow_texture() -> &'static crate::backdrop::CoverImage {
                 }
             }
         }
-        let mask = dilate_mask(&mask, size, size, BADGE_OUTLINE_PX);
+        let mask = dilate_mask(&mask, size, size, BADGE_OUTLINE_PX + 1);
         shadow_texture_from_mask(&mask, size, size)
     })
 }
@@ -3811,15 +3814,16 @@ fn lr_pair_shadow_texture() -> &'static crate::backdrop::CoverImage {
                 }
             }
         }
-        let mask = dilate_mask(&mask, width, height, BADGE_OUTLINE_PX);
+        let mask = dilate_mask(&mask, width, height, BADGE_OUTLINE_PX + 1);
         shadow_texture_from_mask(&mask, width, height)
     })
 }
 
 /// Exact 12x12 reference matrix at 3x3 px per cell: a crisp 36x36 pure-white
 /// medallion with the same stepped 8-bit edges as Press Start 2P at 24 px.
-/// Único contorno: dilatación exterior de 2 px (vecindario Chebyshev) en
-/// negro opaco, sin sombra interior ni halos.
+/// Doble contorno: anillo principal de 2 px (vecindario Chebyshev) en el
+/// trazo `badge_ink` del acento más 1 px exterior gris neutro, sin
+/// sombra interior ni halos.
 fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
     let shadow = badge_shadow_texture();
     fb.blit_rgba(
@@ -3835,6 +3839,29 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
         }
         KEY_BADGE[(py / BADGE_SCALE) as usize].as_bytes()[(px / BADGE_SCALE) as usize] == b'#'
     };
+    // Contorno exterior adicional de 1 px (gris neutro) fuera del anillo
+    // principal de 2 px: dilatación a 3 px menos la de 2 px.
+    for py in -(BADGE_OUTLINE_PX + 1)..=(BADGE_DIAMETER - 1 + BADGE_OUTLINE_PX + 1) {
+        for px in -(BADGE_OUTLINE_PX + 1)..=(BADGE_DIAMETER - 1 + BADGE_OUTLINE_PX + 1) {
+            if white_at(px, py) {
+                continue;
+            }
+            let touches_main = (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX).any(|dy| {
+                (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX)
+                    .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+            });
+            if touches_main {
+                continue;
+            }
+            let touches_outer = (-(BADGE_OUTLINE_PX + 1)..=(BADGE_OUTLINE_PX + 1)).any(|dy| {
+                (-(BADGE_OUTLINE_PX + 1)..=(BADGE_OUTLINE_PX + 1))
+                    .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+            });
+            if touches_outer {
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_OUTLINE_GRAY);
+            }
+        }
+    }
     for py in -BADGE_OUTLINE_PX..=(BADGE_DIAMETER - 1 + BADGE_OUTLINE_PX) {
         for px in -BADGE_OUTLINE_PX..=(BADGE_DIAMETER - 1 + BADGE_OUTLINE_PX) {
             if white_at(px, py) {
@@ -3889,8 +3916,9 @@ fn lr_capsule_cell_white(col: i32, row: i32) -> bool {
     dx * dx + dy * dy <= (rb as f64) * (rb as f64)
 }
 
-/// Píldora `L/R` continua: misma altura, relleno blanco y contorno exterior
-/// único de 2 px en negro opaco que `draw_key_badge`, sin sombra interior.
+/// Píldora `L/R` continua: misma altura, relleno blanco y doble contorno
+/// exterior (2 px `badge_ink` + 1 px gris neutro) que `draw_key_badge`,
+/// sin sombra interior.
 /// Bordes superior e inferior completamente rectos, extremos redondeados,
 /// **sin recortes ni muesca en el centro**. `L`/`R` en celdas de
 /// `BADGE_DIAMETER` con aire simétrico; divisor gris de 1 px
@@ -3914,13 +3942,36 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
         &shadow.rgba,
     );
 
-    // Único contorno exterior: dilatación de 2 px (vecindario Chebyshev) en negro opaco.
+    // Anillo principal: dilatación de 2 px (vecindario Chebyshev) en `badge_ink`.
     let white_at = |px: i32, py: i32| -> bool {
         if !(0..total_w).contains(&px) || !(0..total_h).contains(&py) {
             return false;
         }
         is_white(px / scale, py / scale)
     };
+    // Contorno exterior adicional de 1 px (gris neutro) fuera del anillo
+    // principal de 2 px: dilatación a 3 px menos la de 2 px.
+    for py in -(BADGE_OUTLINE_PX + 1)..=(total_h - 1 + BADGE_OUTLINE_PX + 1) {
+        for px in -(BADGE_OUTLINE_PX + 1)..=(total_w - 1 + BADGE_OUTLINE_PX + 1) {
+            if white_at(px, py) {
+                continue;
+            }
+            let touches_main = (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX).any(|dy| {
+                (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX)
+                    .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+            });
+            if touches_main {
+                continue;
+            }
+            let touches_outer = (-(BADGE_OUTLINE_PX + 1)..=(BADGE_OUTLINE_PX + 1)).any(|dy| {
+                (-(BADGE_OUTLINE_PX + 1)..=(BADGE_OUTLINE_PX + 1))
+                    .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+            });
+            if touches_outer {
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_OUTLINE_GRAY);
+            }
+        }
+    }
     for py in -BADGE_OUTLINE_PX..=(total_h - 1 + BADGE_OUTLINE_PX) {
         for px in -BADGE_OUTLINE_PX..=(total_w - 1 + BADGE_OUTLINE_PX) {
             if white_at(px, py) {
@@ -3990,6 +4041,19 @@ fn draw_key_letter(fb: &mut Framebuffer, text: &TextRenderer, x: i32, y: i32, ke
     } else {
         (2 * BADGE_SCALE, 2 * BADGE_SCALE)
     };
+    // Contorno de 1 px en gris neutro alrededor del glifo (copias en los
+    // 8 vecinos), igual que el contorno de la fuente; la letra va encima
+    // en el trazo `badge_ink` del acento.
+    for &(dx, dy) in &TEXT_OUTLINE_OFFSETS {
+        text.draw_badge_plain(
+            fb,
+            x + offset_x + dx,
+            y + offset_y + dy,
+            key,
+            BADGE_OUTLINE_GRAY,
+            sub_q,
+        );
+    }
     text.draw_badge_plain(
         fb,
         x + offset_x,
@@ -8888,7 +8952,9 @@ mod tests {
             first_painted >= paint_top,
             "el medallón pinta desde {first_painted}, por encima de {paint_top}"
         );
-        assert_eq!(first_painted, paint_top + 2);
+        // La silueta de sombra dilatada a 3 px (anillo extra incluido)
+        // alcanza una fila más arriba, sin bajar de la valla 428.
+        assert_eq!(first_painted, paint_top + 1);
         // Y sí hay tinta de medallón en las filas del pie (control de cordura).
         assert!((428..472).any(|y| { (0..720).any(|x| fb.pixels()[y * 720 + x] != sentinel.0) }));
     }
@@ -9647,15 +9713,19 @@ mod tests {
             "the title strip must uppercase before measuring and drawing"
         );
 
-        // En la fila central de la `M`, el contorno estándar deja 1 px negro
-        // a la izquierda del primer píxel blanco del relleno.
+        // En la fila central de la `M`, el contorno estándar deja 1 px gris
+        // medio a la izquierda del primer píxel blanco del relleno.
         let y = layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET;
         let mid_y = y + text.line_height(TextStyle::Display) / 2;
         let px = |x: i32| upper.pixels()[(mid_y * 720 + x) as usize];
         let first_white = (0..layout.width)
             .find(|&x| px(x) == theme::HEADER.0)
             .expect("uppercase title fill");
-        assert_eq!(px(first_white - 1), Color::BLACK.0, "standard outline");
+        assert_eq!(
+            px(first_white - 1),
+            Color::rgb(84, 84, 88).0,
+            "standard outline"
+        );
         assert!(
             px(first_white - 2) < background.0,
             "drop shadow darkens beyond the 1 px outline"
@@ -10732,6 +10802,11 @@ mod tests {
             Color::rgb(255, 176, 147).0,
             "badge outline must use the Coral badge ink"
         );
+        assert_eq!(
+            fb.pixels()[(100 * 720 + 109) as usize],
+            BADGE_OUTLINE_GRAY.0,
+            "extra outer outline must use the neutral gray"
+        );
 
         // Divisor central de la píldora `L | R`: trazo badge_ink del
         // acento (Coral), visible sobre el relleno blanco puro.
@@ -10879,6 +10954,24 @@ mod tests {
             "counter ink must not be tinted"
         );
 
+        // Contorno del glifo: gris neutro alrededor de la letra Coral
+        // (en la zona interior del medallón conviven ambos colores).
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_key_badge(&mut fb, 100, 100);
+        draw_key_letter(&mut fb, &text, 100, 100, "A");
+        let inner_has = |color: Color| {
+            (108..128).any(|x| (108..128).any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0))
+        };
+        assert!(
+            inner_has(Color::rgb(255, 176, 147)),
+            "badge glyph core must use the Coral badge ink"
+        );
+        assert!(
+            inner_has(BADGE_OUTLINE_GRAY),
+            "badge glyph outline must use the neutral gray"
+        );
+
         // Con el acento `Default`, la cabecera (ruta normal y carrusel)
         // va en gris neutro luminoso en vez de blanco.
         set_current_accent(AccentColor::Default);
@@ -10943,6 +11036,11 @@ mod tests {
                 });
                 if touches {
                     Color::rgb(84, 84, 88).0
+                } else if (-(BADGE_OUTLINE_PX + 1)..=(BADGE_OUTLINE_PX + 1)).any(|dy| {
+                    (-(BADGE_OUTLINE_PX + 1)..=(BADGE_OUTLINE_PX + 1))
+                        .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+                }) {
+                    BADGE_OUTLINE_GRAY.0
                 } else {
                     Color::BLACK.0
                 }
@@ -10990,9 +11088,15 @@ mod tests {
             Color::rgb(84, 84, 88).0,
             "second outline pixel at left"
         );
-        assert!(
-            opx(109, 100) < background.0,
-            "outline is only 2 px thick; the drop shadow darkens beyond it"
+        assert_eq!(
+            opx(109, 100),
+            BADGE_OUTLINE_GRAY.0,
+            "extra 1 px neutral outline outside the 2 px ring"
+        );
+        assert_eq!(
+            opx(108, 100),
+            BADGE_OUTLINE_GRAY.0,
+            "extra outline reaches here diagonally from the row below"
         );
         assert_eq!(opx(95, 95), background.0, "drop shadow fades by here");
         assert_eq!(opx(102, 112), fill, "middle cell interior stays pure white");
@@ -11008,15 +11112,19 @@ mod tests {
             Color::rgb(84, 84, 88).0,
             "second outline pixel at left"
         );
-        assert!(
-            opx(97, 112) < background.0,
-            "drop shadow beyond the outline"
+        assert_eq!(
+            opx(97, 112),
+            BADGE_OUTLINE_GRAY.0,
+            "extra outline pixel at left"
         );
         assert!(
             opx(96, 112) < background.0,
             "drop shadow beyond the outline"
         );
-        assert_eq!(opx(91, 112), background.0, "drop shadow support ends");
+        assert!(
+            opx(91, 112) <= background.0,
+            "drop shadow support ends (at most a faint fade remains)"
+        );
     }
 
     #[test]
@@ -11030,42 +11138,49 @@ mod tests {
         draw_key_badge_pair(&mut fb, 200, badge_y);
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
 
-        // Inferior: la silueta blanca acaba en `badge_y + 35`; el contorno de
-        // 2 px llega a `+37` (dentro de la pantalla) y la sombra difuminada
+        // Inferior: la silueta blanca acaba en `badge_y + 35`; el anillo
+        // principal de 2 px llega a `+37`, el contorno exterior extra de
+        // 1 px a `+38` (dentro de la pantalla) y la sombra difuminada
         // oscurece suavemente la primera fila siguiente.
-        assert!(badge_y + 37 < 480, "outline must stay on screen");
+        assert!(badge_y + 38 < 480, "extra outline must stay on screen");
         assert_eq!(px(112, badge_y + 36), Color::rgb(84, 84, 88).0);
         assert_eq!(px(112, badge_y + 37), Color::rgb(84, 84, 88).0);
-        assert!(px(112, badge_y + 38) < background.0, "drop shadow below");
+        assert_eq!(px(112, badge_y + 38), BADGE_OUTLINE_GRAY.0);
+        assert!(px(112, badge_y + 39) < background.0, "drop shadow below");
         assert_eq!(px(236, badge_y + 37), Color::rgb(84, 84, 88).0);
+        assert_eq!(px(236, badge_y + 38), BADGE_OUTLINE_GRAY.0);
         assert!(
-            px(236, badge_y + 38) < background.0,
+            px(236, badge_y + 39) < background.0,
             "pair drop shadow below"
         );
 
-        // Derecha: el contorno opaco acaba 6 px antes de la etiqueta; en ese
-        // hueco solo queda el desvanecido de la sombra, nunca el contorno.
+        // Derecha: el doble contorno acaba 6 px antes de la etiqueta; en
+        // ese hueco solo queda el desvanecido de la sombra.
         let mid_y = badge_y + BADGE_DIAMETER / 2;
         assert_eq!(px(137, mid_y), Color::rgb(84, 84, 88).0);
         assert_eq!(px(273, mid_y), Color::rgb(84, 84, 88).0);
-        for gx in 138..100 + BADGE_DIAMETER + HINT_KEY_ACTION_GAP {
+        assert_eq!(px(138, mid_y), BADGE_OUTLINE_GRAY.0);
+        assert_eq!(px(274, mid_y), BADGE_OUTLINE_GRAY.0);
+        for gx in 139..100 + BADGE_DIAMETER + HINT_KEY_ACTION_GAP {
             assert!(px(gx, mid_y) < background.0, "shadow fade at {gx}");
-            assert_ne!(
-                px(gx, mid_y),
-                Color::rgb(84, 84, 88).0,
-                "no outline at {gx}"
-            );
+            assert_ne!(px(gx, mid_y), BADGE_OUTLINE_GRAY.0, "no outline at {gx}");
         }
-        assert_eq!(px(144, mid_y), background.0, "label start is clear");
-        for gx in 274..200 + LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP {
+        assert!(
+            px(144, mid_y) <= background.0,
+            "label start carries at most shadow fade"
+        );
+        for gx in 275..200 + LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP {
             assert!(px(gx, mid_y) < background.0, "pair shadow fade at {gx}");
             assert_ne!(
                 px(gx, mid_y),
-                Color::rgb(84, 84, 88).0,
+                BADGE_OUTLINE_GRAY.0,
                 "no pair outline at {gx}"
             );
         }
-        assert_eq!(px(280, mid_y), background.0, "pair label start is clear");
+        assert!(
+            px(280, mid_y) <= background.0,
+            "pair label start carries at most shadow fade"
+        );
     }
 
     #[test]
@@ -13783,11 +13898,11 @@ mod tests {
         );
 
         // Las filas 3 y 4 quedan reservadas y no dibujan nada. El límite
-        // inferior excluye los medallones del footer y su contorno de 2 px,
-        // que asoman por encima de `footer.y` (36 px de badge en una barra
-        // de 28; la sombra difuminada sobre negro no se distingue).
+        // inferior excluye los medallones del footer y su doble contorno
+        // (2+1 px), que asoman por encima de `footer.y` (36 px de badge en
+        // una barra de 28; la sombra difuminada sobre negro no se distingue).
         let empty_top = grid_y + 2 * MENU_CELL_SIZE;
-        let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0) - BADGE_OUTLINE_PX;
+        let badge_top = (layout.height - BADGE_DIAMETER - 8).max(0) - BADGE_OUTLINE_PX - 1;
         assert!(
             (empty_top..badge_top).all(|y| {
                 (grid_x..grid_x + 4 * MENU_CELL_SIZE).all(|x| px(x, y) == Color::BLACK.0)

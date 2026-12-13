@@ -25,9 +25,23 @@ const COVERAGE_THRESHOLD: u8 = 128;
 /// needs one extra mask blit per glyph and never allocates.
 const OUTLINE_PX: usize = 1;
 pub const TEXT_OUTLINE_PX: i32 = OUTLINE_PX as i32;
-/// Contorno de texto: negro puro opaco.
-pub const TEXT_OUTLINE_COLOR: Color = Color::rgb(0, 0, 0);
+/// Contorno de texto: gris medio neutro opaco `rgb(84, 84, 88)` (el
+/// mismo gris que el trazo de medallón en `Default`).
+pub const TEXT_OUTLINE_COLOR: Color = Color::rgb(84, 84, 88);
 pub const TEXT_OUTLINE_ALPHA: u8 = 255;
+
+/// Contorno según el color del texto: el gris apagado sin foco
+/// (`MUTED`/`DIM` neutros oscuros) lleva contorno negro puro para
+/// maximizar la legibilidad; el resto (blanco, cabecera, etiquetas y
+/// colores de acento) lleva el gris medio neutro `TEXT_OUTLINE_COLOR`.
+fn outline_color_for(text_color: Color) -> Color {
+    if text_color.r() == text_color.g() && text_color.g() == text_color.b() && text_color.r() < 160
+    {
+        Color::BLACK
+    } else {
+        TEXT_OUTLINE_COLOR
+    }
+}
 /// The eight pixel-art neighbours used for the silhouette: the eight 1 px
 /// neighbours (±1, ±1), (±1, 0) and (0, ±1). No intermediate coverage values
 /// are ever generated.
@@ -745,7 +759,7 @@ impl TextRenderer {
     }
 
     /// Draw at `(x, y)` where `y` is the top of the line, with the
-    /// `TEXT_OUTLINE_PX` pure-black opaque silhouette behind every glyph.
+    /// `TEXT_OUTLINE_PX` medium-gray opaque silhouette behind every glyph.
     /// Returns the pen x.
     pub fn draw(
         &self,
@@ -789,6 +803,7 @@ impl TextRenderer {
         let baseline = y + atlas.ascent;
 
         if outlined {
+            let outline_color = outline_color_for(color);
             // First pass: every silhouette. Drawing them before any main glyph
             // keeps the outline of one character from covering its neighbour.
             let mut pen = x;
@@ -803,7 +818,7 @@ impl TextRenderer {
                         glyph.h as i32 + 2 * TEXT_OUTLINE_PX,
                         &atlas.outline_pixels[start..],
                         ATLAS_WIDTH,
-                        TEXT_OUTLINE_COLOR,
+                        outline_color,
                         TEXT_OUTLINE_ALPHA,
                     );
                 }
@@ -886,6 +901,7 @@ impl TextRenderer {
         let atlas = &self.atlases[style.index()];
         let baseline = y + atlas.ascent;
         let clip_h = fb.height() as i32;
+        let outline_color = outline_color_for(color);
 
         let mut pen = x;
         for ch in text.chars() {
@@ -899,7 +915,7 @@ impl TextRenderer {
                     glyph.h as i32 + 2 * TEXT_OUTLINE_PX,
                     &atlas.outline_pixels[start..],
                     ATLAS_WIDTH,
-                    TEXT_OUTLINE_COLOR,
+                    outline_color,
                     TEXT_OUTLINE_ALPHA,
                     clip_x,
                     0,
@@ -996,7 +1012,9 @@ impl TextRenderer {
         let baseline = y + atlas.ascent;
         let clip_h = fb.height() as i32;
 
-        // 1. Silueta negra al 50 %, igual que en `draw`/`draw_clipped`.
+        // 1. Silueta de contorno (negro en apagado, gris en activo),
+        // igual que en `draw`/`draw_clipped`.
+        let outline_color = outline_color_for(color);
         let mut pen = x;
         for ch in text.chars() {
             let glyph = atlas.glyph(ch);
@@ -1009,7 +1027,7 @@ impl TextRenderer {
                     glyph.h as i32 + 2 * TEXT_OUTLINE_PX,
                     &atlas.outline_pixels[start..],
                     ATLAS_WIDTH,
-                    TEXT_OUTLINE_COLOR,
+                    outline_color,
                     TEXT_OUTLINE_ALPHA,
                     clip_x,
                     0,
@@ -1284,6 +1302,35 @@ mod tests {
     }
 
     #[test]
+    fn dim_gray_text_gets_black_outline_bright_text_gets_gray_outline() {
+        let text = TextRenderer::embedded().unwrap();
+        let background = Color::rgb(40, 40, 40);
+        let ink = text.glyph_ink(TextStyle::Body, 'A');
+        let outline_px = |color: Color| {
+            let mut fb = Framebuffer::new(120, 40);
+            fb.clear(background);
+            text.draw(&mut fb, TextStyle::Body, 20, 8, "A", color);
+            let px = |x: i32, y: i32| fb.pixels()[(y * 120 + x) as usize];
+            let left = 20 + ink.offset_x;
+            let top = 8 + ink.offset_y;
+            let edge_row = (top..top + ink.height)
+                .find(|&py| px(left, py) == color.0)
+                .expect("glyph ink edge");
+            px(left - TEXT_OUTLINE_PX, edge_row)
+        };
+        assert_eq!(
+            outline_px(Color::rgb(114, 114, 114)),
+            Color::BLACK.0,
+            "dim gray text keeps the pure-black outline"
+        );
+        assert_eq!(
+            outline_px(Color::WHITE),
+            TEXT_OUTLINE_COLOR.0,
+            "bright text uses the medium gray outline"
+        );
+    }
+
+    #[test]
     fn draw_plain_skips_the_silhouette() {
         let text = TextRenderer::embedded().unwrap();
         let background = Color::rgb(40, 40, 40);
@@ -1313,10 +1360,10 @@ mod tests {
             Color::WHITE,
         );
         assert!(
-            fb.pixels()
-                .iter()
-                .all(|px| *px == Color::BLACK.0 || *px == Color::WHITE.0),
-            "no partially blended pixels are allowed"
+            fb.pixels().iter().all(|px| *px == Color::BLACK.0
+                || *px == Color::WHITE.0
+                || *px == TEXT_OUTLINE_COLOR.0),
+            "only background, requested color and outline pixels are allowed"
         );
     }
 
