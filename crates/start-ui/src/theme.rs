@@ -66,16 +66,18 @@ pub const BADGE_LABEL_DEFAULT: Color = Color::rgb(176, 176, 180);
 
 /// Tintes derivados del acento elegido: niveles principal y de marcos
 /// por mezcla desde blanco puro, más el trazo `badge_ink` fijo en el
-/// gris neutro `rgb(84, 84, 88)` en todos los temas (contorno, divisor
-/// `L | R` y glifo). Con
+/// gris neutro `rgb(84, 84, 88)` en todos los temas (contorno y
+/// divisor `L | R`) y el glifo `badge_glyph` en el color puro del
+/// acento (gris neutro en `Default`). Con
 /// `AccentColor::Default` ([`AccentTints::WHITE`]) los niveles son
-/// blanco puro; el trazo es el mismo gris neutro en todos los acentos. Se
-/// calcula una vez por frame/sitio, nunca píxel a píxel.
+/// blanco puro y ambos trazos son el mismo gris neutro. Se calcula
+/// una vez por frame/sitio, nunca píxel a píxel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccentTints {
     pub medium: Color,
     pub strong: Color,
     pub badge_ink: Color,
+    pub badge_glyph: Color,
 }
 
 impl AccentTints {
@@ -83,6 +85,7 @@ impl AccentTints {
         medium: Color::WHITE,
         strong: Color::WHITE,
         badge_ink: Color::rgb(84, 84, 88),
+        badge_glyph: Color::rgb(84, 84, 88),
     };
 }
 
@@ -98,6 +101,7 @@ pub fn accent_tints(accent: AccentColor) -> AccentTints {
         medium,
         strong: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_STRONG_PCT),
         badge_ink: Color::rgb(84, 84, 88),
+        badge_glyph: accent_color,
     }
 }
 
@@ -145,16 +149,30 @@ mod tests {
         assert_eq!(coral.medium, Color::rgb(255, 176, 147));
         assert_eq!(coral.strong, Color::rgb(255, 155, 119));
         assert_eq!(coral.badge_ink, Color::rgb(84, 84, 88));
+        assert_eq!(coral.badge_glyph, Color::rgb(255, 127, 80));
         let cobalt = accent_tints(AccentColor::Cobalt);
         assert_eq!(cobalt.medium, Color::rgb(97, 141, 203));
         assert_eq!(cobalt.strong, Color::rgb(56, 111, 189));
         assert_eq!(cobalt.badge_ink, Color::rgb(84, 84, 88));
-        // `badge_ink` es el gris neutro fijo en todos los temas.
+        assert_eq!(cobalt.badge_glyph, Color::rgb(0, 71, 171));
+        // `badge_ink` es el gris neutro fijo en todos los temas; el
+        // glifo usa el color puro del acento (gris neutro en `Default`).
         for accent in AccentColor::ALL {
+            let [r, g, b] = accent.rgb();
+            let expected_glyph = if accent == AccentColor::Default {
+                Color::rgb(84, 84, 88)
+            } else {
+                Color::rgb(r, g, b)
+            };
             assert_eq!(
                 accent_tints(accent).badge_ink,
                 Color::rgb(84, 84, 88),
-                "{accent:?}"
+                "{accent:?} badge_ink"
+            );
+            assert_eq!(
+                accent_tints(accent).badge_glyph,
+                expected_glyph,
+                "{accent:?} badge_glyph"
             );
         }
     }

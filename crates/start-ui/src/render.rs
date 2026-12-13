@@ -3996,7 +3996,7 @@ fn draw_key_letter(fb: &mut Framebuffer, text: &TextRenderer, x: i32, y: i32, ke
         x + offset_x,
         y + offset_y,
         key,
-        current_tints().badge_ink,
+        current_tints().badge_glyph,
         sub_q,
     );
 }
@@ -10879,6 +10879,24 @@ mod tests {
             "counter ink must not be tinted"
         );
 
+        // Glifo interior: color puro del acento (Coral) sin contorno
+        // propio; el anillo gris queda fuera de la zona interior.
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_key_badge(&mut fb, 100, 100);
+        draw_key_letter(&mut fb, &text, 100, 100, "A");
+        let inner_has = |color: Color| {
+            (108..128).any(|x| (108..128).any(|y| fb.pixels()[(y * 720 + x) as usize] == color.0))
+        };
+        assert!(
+            inner_has(Color::rgb(255, 127, 80)),
+            "badge glyph must use the pure Coral accent"
+        );
+        assert!(
+            !inner_has(Color::rgb(84, 84, 88)),
+            "badge glyph must have no neutral-gray core or outline"
+        );
+
         // Con el acento `Default`, la cabecera (ruta normal y carrusel)
         // va en gris neutro luminoso en vez de blanco.
         set_current_accent(AccentColor::Default);
@@ -11572,7 +11590,7 @@ mod tests {
             // Centrado por ink visible + nudge fino: base +1px derecha, X/Y -1px.
             let glyph_pixels: Vec<(i32, i32)> = (x..x + BADGE_DIAMETER)
                 .flat_map(|px_x| (badge_y..badge_y + BADGE_DIAMETER).map(move |px_y| (px_x, px_y)))
-                .filter(|&(px_x, px_y)| px(px_x, px_y) == current_tints().badge_ink.0)
+                .filter(|&(px_x, px_y)| px(px_x, px_y) == current_tints().badge_glyph.0)
                 .collect();
             assert!(
                 !glyph_pixels.is_empty(),
