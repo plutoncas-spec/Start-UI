@@ -2095,9 +2095,9 @@ impl Session {
                     self.state.wifi.status = if !message.is_empty() {
                         // Fallo de etapa (open/attach/scan/event/…): error
                         // visible y distinto del escaneo vacío legítimo.
-                        format!("Scan failed: {message}")
+                        format!("{}: {message}", self.wifi_texts().scan_failed)
                     } else if self.state.wifi.networks.is_empty() {
-                        "No networks found".into()
+                        self.wifi_texts().no_networks_found.into()
                     } else {
                         String::new()
                     };
@@ -2115,7 +2115,7 @@ impl Session {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.state.wifi.job = start_core::WifiJobState::Idle;
-                    self.state.wifi.status = "Scan failed".into();
+                    self.state.wifi.status = self.wifi_texts().scan_failed.into();
                     self.state.dirty = true;
                 }
             },
@@ -2151,7 +2151,7 @@ impl Session {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.state.wifi.job = start_core::WifiJobState::Idle;
-                    self.state.wifi.status = "Connection failed".into();
+                    self.state.wifi.status = self.wifi_texts().connection_failed.into();
                     self.state.dirty = true;
                 }
             },
@@ -2199,12 +2199,13 @@ impl Session {
                                 net.connected = false;
                             }
                         }
-                        self.state.wifi.status = "Network forgotten".into();
+                        self.state.wifi.status = self.wifi_texts().network_forgotten.into();
                         self.state.dirty = true;
                         self.wifi_scan();
                     } else {
                         log::warn!("cannot forget Wi-Fi network {ssid}: {message}");
-                        self.state.wifi.status = format!("Forget failed: {message}");
+                        self.state.wifi.status =
+                            format!("{}: {message}", self.wifi_texts().forget_failed);
                         self.state.dirty = true;
                     }
                 }
@@ -2215,7 +2216,7 @@ impl Session {
                     self.wifi_job = Some(WifiJob::Forget(rx));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.state.wifi.status = "Forget failed".into();
+                    self.state.wifi.status = self.wifi_texts().forget_failed.into();
                     self.state.dirty = true;
                 }
             },
@@ -2451,7 +2452,7 @@ impl Session {
                     }
                     // Muestra la pantalla inmediatamente; el scan corre en worker.
                     if self.state.wifi.networks.is_empty() && self.wifi_job.is_none() {
-                        self.state.wifi.status = "Scanning...".into();
+                        self.state.wifi.status = self.wifi_texts().scanning.into();
                     }
                     self.wifi_scan();
                 }
@@ -3057,6 +3058,13 @@ impl Session {
         self.state.dirty = true;
     }
 
+    /// Textos Wi-Fi localizados según el idioma actual (detectado una sola
+    /// vez desde el entorno). El worker de conexión captura esta copia
+    /// antes del spawn para componer sus mensajes ya localizados.
+    fn wifi_texts(&self) -> start_ui::i18n::WifiTexts {
+        start_ui::i18n::wifi_texts(start_ui::i18n::UiLang::current())
+    }
+
     fn wifi_scan(&mut self) {
         if !self.settings.wifi {
             self.apply_wifi(true);
@@ -3066,7 +3074,7 @@ impl Session {
         }
         self.state.wifi.job = start_core::WifiJobState::Scanning;
         if self.state.wifi.networks.is_empty() {
-            self.state.wifi.status = "Scanning...".into();
+            self.state.wifi.status = self.wifi_texts().scanning.into();
         }
         self.state.dirty = true;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3219,7 +3227,7 @@ impl Session {
         if ssid.is_empty() || self.wifi_job.is_some() {
             return;
         }
-        self.state.wifi.status = "Forgetting...".into();
+        self.state.wifi.status = self.wifi_texts().forgetting.into();
         let _ = self.state.pop_nav(); // back to the Wi-Fi list right away
         self.state.dirty = true;
         let (tx, rx) = mpsc::channel();
@@ -3253,30 +3261,43 @@ impl Session {
             return;
         }
         self.state.wifi.job = start_core::WifiJobState::Connecting;
-        self.state.wifi.status = "Connecting...".into();
+        // Localizar ANTES del spawn: el worker compone sus mensajes con
+        // esta misma copia (nada de literales en un solo idioma).
+        let texts = self.wifi_texts();
+        self.state.wifi.status = texts.connecting.into();
         self.state.dirty = true;
         let (tx, rx) = mpsc::channel();
         self.wifi_job = Some(WifiJob::Connect(rx));
         std::thread::spawn(move || {
             let outcome: Result<(), String> = (|| {
                 // The native controller removes only saved networks with the
-                // same SSID, quotes SSID/PSK correctly and waits for the
-                // `CTRL-EVENT-CONNECTED` datagram instead of sleeping.
+                // same SSID, quotes SSID/PSK correctly and polls STATUS
+                // until the full deadline (events wake the slices early).
+                // The association budget is 15 s: after a re-added network
+                // the RTW scan alone takes ~4.2 s before auth/assoc/EAPOL.
                 let connected =
-                    wpa_ctrl::WpaCtrl::connect(&ssid, password.as_deref(), Duration::from_secs(12))
+                    wpa_ctrl::WpaCtrl::connect(&ssid, password.as_deref(), Duration::from_secs(15))
                         .map_err(|error| error.to_string())?;
                 if !connected {
-                    return Err("no se pudo asociar a la red".into());
+                    return Err(texts.could_not_associate.into());
                 }
                 let _ = wpa_ctrl::start_dhcp();
                 if !wpa_ctrl::wait_for_ip(Duration::from_secs(5)) {
-                    return Err("la red asoció pero no obtuvo IP".into());
+                    return Err(texts.no_ip.into());
                 }
                 Ok(())
             })();
+            // Cada intento queda en el log con SSID y etapa/`wpa_state` del
+            // error; la contraseña jamás se registra.
             let (ok, message) = match outcome {
-                Ok(()) => (true, "Connected".into()),
-                Err(error) => (false, format!("Connection failed: {error}")),
+                Ok(()) => {
+                    log::info!("wifi connect ok ssid={ssid}");
+                    (true, texts.connected.into())
+                }
+                Err(error) => {
+                    log::warn!("wifi connect failed ssid={ssid}: {error}");
+                    (false, format!("{}: {error}", texts.connection_failed))
+                }
             };
             let _ = tx.send(WifiJobMsg::ConnectDone { ok, ssid, message });
         });

@@ -28,8 +28,8 @@ const SOCKET_START_TIMEOUT: Duration = Duration::from_secs(4);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EVENT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const MONITOR_RETRY: Duration = Duration::from_millis(500);
-const CONNECT_ATTEMPTS: u32 = 10;
-const CONNECT_INTERVAL: Duration = Duration::from_millis(500);
+/// Cadencia del sondeo de `STATUS` mientras se espera `COMPLETED`.
+const CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// NextUI H700's four directives, in the same order. Existing `network={}`
 /// blocks are preserved verbatim by `merge_supplicant_config`.
 pub const DEFAULT_CONFIG: &str = "ctrl_interface=/tmp/wifi/sockets\n\
@@ -282,15 +282,75 @@ impl WpaCtrl {
         }
     }
 
-    /// NextUI polls `wpa_state=COMPLETED` up to 10 × 500 ms after connecting.
-    fn wait_for_completion(&self, attempts: u32, interval: Duration) -> io::Result<bool> {
-        for _ in 0..attempts {
-            if self.status()?.wpa_state() == "COMPLETED" {
+    /// Wait for `wpa_state=COMPLETED` until the caller's real deadline.
+    ///
+    /// The old fixed cap (10 × 500 ms, with no check after the last sleep)
+    /// gave up at ≈4.5 s — before the RTW driver even finished its scan
+    /// after a re-added network (~4.2 s of scan + auth/assoc/EAPOL), so the
+    /// UI reported failure while the supplicant completed in the
+    /// background. Now `STATUS` is polled every `CONNECT_POLL_INTERVAL`
+    /// (events wake the slice early and relevant failure markers are
+    /// recorded) until `timeout`, with a final check at the deadline. On
+    /// expiry the error names the last `wpa_state` and the failure events
+    /// seen (`WRONG_KEY`, `ASSOC-REJECT`, `TEMP-DISABLED`, `DISCONNECTED`).
+    fn wait_for_completion(&self, timeout: Duration) -> io::Result<bool> {
+        const FAILURE_EVENTS: [&str; 4] =
+            ["WRONG_KEY", "ASSOC-REJECT", "TEMP-DISABLED", "DISCONNECTED"];
+        let deadline = Instant::now() + timeout;
+        let mut seen: Vec<&'static str> = Vec::new();
+        loop {
+            let status = self
+                .status()
+                .map_err(|error| io::Error::new(error.kind(), format!("status: {error}")))?;
+            if status.wpa_state() == "COMPLETED" {
                 return Ok(true);
             }
-            std::thread::sleep(interval);
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            match self.next_event(remaining.min(CONNECT_POLL_INTERVAL)) {
+                Ok(Some(event)) => {
+                    for marker in FAILURE_EVENTS {
+                        if event.contains(marker) && !seen.contains(&marker) {
+                            seen.push(marker);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => {
+                    return Err(io::Error::new(error.kind(), format!("event: {error}")));
+                }
+            }
         }
-        Ok(false)
+        // Final check exactly at the deadline: COMPLETED may have landed
+        // during the last poll slice.
+        let status = self
+            .status()
+            .map_err(|error| io::Error::new(error.kind(), format!("status: {error}")))?;
+        let last_state = status.wpa_state().to_string();
+        if last_state == "COMPLETED" {
+            return Ok(true);
+        }
+        let events = if seen.is_empty() {
+            "none".to_string()
+        } else {
+            seen.join(", ")
+        };
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "connect: timed out after {timeout:?} without COMPLETED \
+                 (wpa_state={last_state}); failure events seen: {events}"
+            ),
+        ))
     }
 
     /// Parse `STATUS` into a key/value map.
@@ -372,32 +432,36 @@ impl WpaCtrl {
     }
 
     /// Replace only the saved networks with the same SSID, leaving all other
-    /// credentials on the SD card untouched.
+    /// credentials on the SD card untouched. `timeout` is the full
+    /// association budget: expiry is an `Err` naming the last `wpa_state`
+    /// and any failure events seen (see `wait_for_completion`).
     pub fn connect(ssid: &str, psk: Option<&str>, timeout: Duration) -> io::Result<bool> {
         let mut ctrl = Self::open()?;
         ctrl.attach()?;
-        let outcome = (|| {
-            let networks = parse_networks(&ctrl.request("LIST_NETWORKS")?);
-            for network in networks.iter().filter(|n| n.ssid == ssid) {
-                ctrl.command(&format!("REMOVE_NETWORK {}", network.id))?;
-            }
-            let id = ctrl.add_network()?;
-            ctrl.set_network(id, "ssid", &quote_wpa_value(ssid))?;
-            match psk {
-                Some(password) => {
-                    ctrl.set_network(id, "psk", &quote_wpa_value(password))?;
-                }
-                None => ctrl.set_network(id, "key_mgmt", "NONE")?,
-            }
-            ctrl.command(&format!("ENABLE_NETWORK {id}"))?;
-            ctrl.command(&format!("SELECT_NETWORK {id}"))?;
-            ctrl.command("SAVE_CONFIG")?;
-            let bounded = ((timeout.as_millis() / CONNECT_INTERVAL.as_millis()).max(1) as u32)
-                .min(CONNECT_ATTEMPTS);
-            ctrl.wait_for_completion(bounded, CONNECT_INTERVAL)
-        })();
+        let outcome = ctrl.connect_inner(ssid, psk, timeout);
         ctrl.detach();
         outcome
+    }
+
+    /// The `connect` sequence on an already attached client (testable
+    /// against a fake supplicant without a real control socket).
+    fn connect_inner(&self, ssid: &str, psk: Option<&str>, timeout: Duration) -> io::Result<bool> {
+        let networks = parse_networks(&self.request("LIST_NETWORKS")?);
+        for network in networks.iter().filter(|n| n.ssid == ssid) {
+            self.command(&format!("REMOVE_NETWORK {}", network.id))?;
+        }
+        let id = self.add_network()?;
+        self.set_network(id, "ssid", &quote_wpa_value(ssid))?;
+        match psk {
+            Some(password) => {
+                self.set_network(id, "psk", &quote_wpa_value(password))?;
+            }
+            None => self.set_network(id, "key_mgmt", "NONE")?,
+        }
+        self.command(&format!("ENABLE_NETWORK {id}"))?;
+        self.command(&format!("SELECT_NETWORK {id}"))?;
+        self.command("SAVE_CONFIG")?;
+        self.wait_for_completion(timeout)
     }
 
     /// Removing a saved credential must not kick us off a *different* active
@@ -1240,6 +1304,108 @@ mod tests {
             "stage-tagged scan error: {error}"
         );
         assert!(error.to_string().contains("SCAN_RESULTS"));
+    }
+
+    /// Fake supplicant for `connect_inner`: empty `LIST_NETWORKS`, new id 0,
+    /// `OK` for every `SET`/`ENABLE`/`SELECT`/`SAVE`, and `STATUS` answering
+    /// `state_before_complete` until poll `complete_from_poll`, then
+    /// `COMPLETED`. Optionally emits one failure event after `SELECT`.
+    fn connect_fake_ctrl(
+        state_before_complete: &'static str,
+        complete_from_poll: u32,
+        fail_event: Option<&'static str>,
+    ) -> (WpaCtrl, std::thread::JoinHandle<()>) {
+        let (ctrl, server) = fake_ctrl();
+        let responder = std::thread::spawn(move || {
+            let _ = server.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut polls: u32 = 0;
+            loop {
+                let mut buf = [0_u8; 1024];
+                let len = match server.recv(&mut buf) {
+                    Ok(0) => break,
+                    Ok(len) => len,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let cmd = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+                let reply: String = if cmd == "STATUS" {
+                    polls += 1;
+                    if polls >= complete_from_poll {
+                        "wpa_state=COMPLETED\nssid=Home\n".to_string()
+                    } else {
+                        format!("wpa_state={state_before_complete}\nssid=Home\n")
+                    }
+                } else {
+                    match cmd.as_str() {
+                        "ATTACH" => "OK".to_string(),
+                        "LIST_NETWORKS" => "network id / ssid / bssid / flags\n".to_string(),
+                        "ADD_NETWORK" => "0".to_string(),
+                        _ => "OK".to_string(),
+                    }
+                };
+                if server.send(reply.as_bytes()).is_err() {
+                    break;
+                }
+                if cmd.starts_with("SELECT_NETWORK") {
+                    if let Some(event) = fail_event {
+                        let _ = server.send(event.as_bytes());
+                    }
+                }
+                if cmd == "DETACH" {
+                    break;
+                }
+            }
+        });
+        (ctrl, responder)
+    }
+
+    #[test]
+    fn connect_succeeds_when_completed_arrives_after_the_old_45s_cap() {
+        // Regression: association used to die at ~4.5 s (10 x 500 ms, no
+        // final check) while the RTW scan alone takes ~4.2 s after the
+        // network is re-added. At the 250 ms poll cadence, poll 25 lands
+        // at ~6 s — inside the caller's 15 s budget, outside the old cap.
+        let (mut ctrl, responder) = connect_fake_ctrl("SCANNING", 25, None);
+        ctrl.attach().unwrap();
+        let started = Instant::now();
+        let connected = ctrl
+            .connect_inner("Home", Some("secret"), Duration::from_secs(15))
+            .unwrap();
+        drop(ctrl);
+        responder.join().unwrap();
+        assert!(connected);
+        assert!(
+            started.elapsed() >= Duration::from_secs(5),
+            "completed only after several seconds of polling"
+        );
+    }
+
+    #[test]
+    fn connect_timeout_names_the_last_state_and_failure_events() {
+        let (mut ctrl, responder) = connect_fake_ctrl(
+            "ASSOCIATING",
+            u32::MAX,
+            Some("<3>CTRL-EVENT-SSID-TEMP-DISABLED ssid=Home reason=ASSOC-REJECT"),
+        );
+        ctrl.attach().unwrap();
+        let error = ctrl
+            .connect_inner("Home", Some("secret"), Duration::from_millis(900))
+            .unwrap_err();
+        drop(ctrl);
+        responder.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let text = error.to_string();
+        assert!(text.contains("connect: timed out"), "error: {text}");
+        assert!(text.contains("wpa_state=ASSOCIATING"), "error: {text}");
+        assert!(text.contains("TEMP-DISABLED"), "error: {text}");
+        assert!(!text.contains("secret"), "password must not leak: {text}");
     }
 
     #[test]

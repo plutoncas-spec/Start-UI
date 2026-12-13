@@ -247,6 +247,56 @@ pub const fn power_texts(lang: UiLang) -> PowerTexts {
     }
 }
 
+/// Textos de estado de la pantalla Wi-Fi y su teclado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WifiTexts {
+    pub connecting: &'static str,
+    pub connected: &'static str,
+    pub connection_failed: &'static str,
+    pub could_not_associate: &'static str,
+    pub no_ip: &'static str,
+    pub scanning: &'static str,
+    pub no_networks_found: &'static str,
+    pub scan_failed: &'static str,
+    pub forgetting: &'static str,
+    pub network_forgotten: &'static str,
+    pub forget_failed: &'static str,
+}
+
+/// Cadenas localizadas del estado Wi-Fi. Antes eran literales en inglés en
+/// `start-app` con dos detalles en español hardcodeados, visibles incluso
+/// con el sistema en inglés.
+pub const fn wifi_texts(lang: UiLang) -> WifiTexts {
+    match lang {
+        UiLang::En => WifiTexts {
+            connecting: "Connecting...",
+            connected: "Connected",
+            connection_failed: "Connection failed",
+            could_not_associate: "could not associate with the network",
+            no_ip: "associated but did not obtain an IP address",
+            scanning: "Scanning...",
+            no_networks_found: "No networks found",
+            scan_failed: "Scan failed",
+            forgetting: "Forgetting...",
+            network_forgotten: "Network forgotten",
+            forget_failed: "Forget failed",
+        },
+        UiLang::Es => WifiTexts {
+            connecting: "Conectando...",
+            connected: "Conectado",
+            connection_failed: "Conexión fallida",
+            could_not_associate: "no se pudo asociar a la red",
+            no_ip: "la red asoció pero no obtuvo IP",
+            scanning: "Escaneando...",
+            no_networks_found: "No se encontraron redes",
+            scan_failed: "Error al escanear",
+            forgetting: "Olvidando...",
+            network_forgotten: "Red olvidada",
+            forget_failed: "Error al olvidar",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +341,65 @@ mod tests {
         let es = power_texts(UiLang::Es);
         assert_eq!(es.shutting_down, "Apagando");
         assert_eq!(es.restarting, "Reiniciando");
+    }
+
+    #[test]
+    fn wifi_texts_are_localized_without_spanish_in_english() {
+        let en = wifi_texts(UiLang::En);
+        assert_eq!(en.connecting, "Connecting...");
+        assert_eq!(en.connected, "Connected");
+        assert_eq!(en.connection_failed, "Connection failed");
+        assert_eq!(
+            en.could_not_associate,
+            "could not associate with the network"
+        );
+        assert_eq!(en.no_ip, "associated but did not obtain an IP address");
+        assert_eq!(en.scanning, "Scanning...");
+        assert_eq!(en.no_networks_found, "No networks found");
+        assert_eq!(en.scan_failed, "Scan failed");
+        assert_eq!(en.forgetting, "Forgetting...");
+        assert_eq!(en.network_forgotten, "Network forgotten");
+        assert_eq!(en.forget_failed, "Forget failed");
+        let en_all = [
+            en.connecting,
+            en.connected,
+            en.connection_failed,
+            en.could_not_associate,
+            en.no_ip,
+            en.scanning,
+            en.no_networks_found,
+            en.scan_failed,
+            en.forgetting,
+            en.network_forgotten,
+            en.forget_failed,
+        ]
+        .join("\n")
+        .to_ascii_lowercase();
+        for needle in [
+            "no se pudo",
+            "asoció",
+            "escaneando",
+            "conectando",
+            "olvidando",
+        ] {
+            assert!(
+                !en_all.contains(needle),
+                "EN wifi texts must not contain Spanish {needle:?}"
+            );
+        }
+
+        let es = wifi_texts(UiLang::Es);
+        assert_eq!(es.connecting, "Conectando...");
+        assert_eq!(es.connected, "Conectado");
+        assert_eq!(es.connection_failed, "Conexión fallida");
+        assert_eq!(es.could_not_associate, "no se pudo asociar a la red");
+        assert_eq!(es.no_ip, "la red asoció pero no obtuvo IP");
+        assert_eq!(es.scanning, "Escaneando...");
+        assert_eq!(es.no_networks_found, "No se encontraron redes");
+        assert_eq!(es.scan_failed, "Error al escanear");
+        assert_eq!(es.forgetting, "Olvidando...");
+        assert_eq!(es.network_forgotten, "Red olvidada");
+        assert_eq!(es.forget_failed, "Error al olvidar");
     }
 
     #[test]
