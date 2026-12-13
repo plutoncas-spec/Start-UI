@@ -9648,19 +9648,15 @@ mod tests {
             "the title strip must uppercase before measuring and drawing"
         );
 
-        // En la fila central de la `M`, el contorno estándar deja 1 px gris
-        // medio a la izquierda del primer píxel blanco del relleno.
+        // En la fila central de la `M`, el contorno estándar deja 1 px negro
+        // a la izquierda del primer píxel blanco del relleno.
         let y = layout.header.h + 2 + GAME_TITLE_STRIP_TOP_OFFSET;
         let mid_y = y + text.line_height(TextStyle::Display) / 2;
         let px = |x: i32| upper.pixels()[(mid_y * 720 + x) as usize];
         let first_white = (0..layout.width)
             .find(|&x| px(x) == theme::HEADER.0)
             .expect("uppercase title fill");
-        assert_eq!(
-            px(first_white - 1),
-            Color::rgb(84, 84, 88).0,
-            "standard outline"
-        );
+        assert_eq!(px(first_white - 1), Color::BLACK.0, "standard outline");
         assert!(
             px(first_white - 2) < background.0,
             "drop shadow darkens beyond the 1 px outline"
@@ -10734,11 +10730,11 @@ mod tests {
         // asertos siguientes; el relleno en sí es blanco puro.)
         assert_eq!(
             fb.pixels()[(100 * 720 + 111) as usize],
-            Color::rgb(217, 108, 68).0,
-            "badge outline must use the Coral badge ink"
+            Color::rgb(84, 84, 88).0,
+            "badge outline must use the fixed neutral gray"
         );
-        // Divisor central de la píldora `L | R`: trazo badge_ink del
-        // acento (Coral), visible sobre el relleno blanco puro.
+        // Divisor central de la píldora `L | R`: trazo `badge_ink` fijo,
+        // visible sobre el relleno blanco puro en cualquier tema.
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_key_badge_pair(&mut fb, 100, 100);
@@ -10746,8 +10742,8 @@ mod tests {
         let divider_y = 100 + BADGE_DIAMETER / 2;
         assert_eq!(
             fb.pixels()[(divider_y * 720 + divider_x) as usize],
-            Color::rgb(217, 108, 68).0,
-            "LR divider must use the Coral badge ink"
+            Color::rgb(84, 84, 88).0,
+            "LR divider must use the fixed neutral gray"
         );
 
         // Reborde opaco de la tarjeta seleccionada del menú: tinte fuerte

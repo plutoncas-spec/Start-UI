@@ -56,12 +56,6 @@ pub const ACCENT_TINT_MEDIUM_PCT: u8 = 62;
 /// portada: máxima presencia sobre cualquier wallpaper. Decorativo:
 /// conserva ≥4,2:1 sobre negro incluso en el peor caso (Cobalt).
 pub const ACCENT_TINT_STRONG_PCT: u8 = 78;
-/// Proporción del color de acento en el trazo de los medallones
-/// (`badge_ink`): el resto es negro puro (un sombreado del 15 % que
-/// conserva la viveza del acento con algo más de definición sobre el
-/// relleno blanco). `Default` no usa esta mezcla (gris neutro fijo).
-pub const ACCENT_BADGE_INK_PCT: u8 = 85;
-
 /// Gris neutro luminoso (sin tinte azulado) del título de cabecera
 /// cuando el acento activo es `Default` (con cualquier otro color se
 /// usa el tinte principal).
@@ -71,12 +65,11 @@ pub const HEADER_DEFAULT: Color = Color::rgb(176, 176, 180);
 pub const BADGE_LABEL_DEFAULT: Color = Color::rgb(176, 176, 180);
 
 /// Tintes derivados del acento elegido: niveles principal y de marcos
-/// por mezcla desde blanco puro, más el trazo `badge_ink` (el color
-/// del acento oscurecido un 15 % hacia negro) de los medallones
-/// (contorno, divisor
+/// por mezcla desde blanco puro, más el trazo `badge_ink` fijo en el
+/// gris neutro `rgb(84, 84, 88)` en todos los temas (contorno, divisor
 /// `L | R` y glifo). Con
 /// `AccentColor::Default` ([`AccentTints::WHITE`]) los niveles son
-/// blanco puro y el trazo es el gris neutro `rgb(84, 84, 88)`. Se
+/// blanco puro; el trazo es el mismo gris neutro en todos los acentos. Se
 /// calcula una vez por frame/sitio, nunca píxel a píxel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccentTints {
@@ -104,7 +97,7 @@ pub fn accent_tints(accent: AccentColor) -> AccentTints {
     AccentTints {
         medium,
         strong: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_STRONG_PCT),
-        badge_ink: Color::tint_white(Color::BLACK, accent_color, ACCENT_BADGE_INK_PCT),
+        badge_ink: Color::rgb(84, 84, 88),
     }
 }
 
@@ -151,21 +144,18 @@ mod tests {
         let coral = accent_tints(AccentColor::Coral);
         assert_eq!(coral.medium, Color::rgb(255, 176, 147));
         assert_eq!(coral.strong, Color::rgb(255, 155, 119));
-        assert_eq!(coral.badge_ink, Color::rgb(217, 108, 68));
+        assert_eq!(coral.badge_ink, Color::rgb(84, 84, 88));
         let cobalt = accent_tints(AccentColor::Cobalt);
         assert_eq!(cobalt.medium, Color::rgb(97, 141, 203));
         assert_eq!(cobalt.strong, Color::rgb(56, 111, 189));
-        assert_eq!(cobalt.badge_ink, Color::rgb(0, 60, 145));
-        // `badge_ink` es el acento oscurecido un 15 % hacia negro en los
-        // 7 colores; `Default` conserva su gris neutro.
+        assert_eq!(cobalt.badge_ink, Color::rgb(84, 84, 88));
+        // `badge_ink` es el gris neutro fijo en todos los temas.
         for accent in AccentColor::ALL {
-            let [r, g, b] = accent.rgb();
-            let expected = if accent == AccentColor::Default {
-                Color::rgb(84, 84, 88)
-            } else {
-                Color::tint_white(Color::BLACK, Color::rgb(r, g, b), ACCENT_BADGE_INK_PCT)
-            };
-            assert_eq!(accent_tints(accent).badge_ink, expected, "{accent:?}");
+            assert_eq!(
+                accent_tints(accent).badge_ink,
+                Color::rgb(84, 84, 88),
+                "{accent:?}"
+            );
         }
     }
 
@@ -173,9 +163,8 @@ mod tests {
     fn accent_tints_keep_wcag_contrast_on_black() {
         // Peor caso teórico: Cobalt en ambos niveles de tinte
         // (principal ≈6,2:1, marcos ≈4,2:1 sobre negro; marcos es
-        // decorativo). `badge_ink` es el acento oscurecido un 15 %
-        // hacia negro: conserva la viveza con algo más de definición
-        // sobre blanco (sin umbral de contraste duro).
+        // decorativo). `badge_ink` es un gris neutro fijo en todos los
+        // temas, así que no entra en esta tabla de contrastes.
         for accent in AccentColor::ALL {
             let tints = accent_tints(accent);
             assert!(
