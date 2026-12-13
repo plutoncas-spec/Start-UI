@@ -160,16 +160,13 @@ pub const STATE_VIEW_BOTTOM_BORDER: i32 = 20;
 pub const STATE_VIEW_INNER_HEIGHT: i32 =
     STATE_VIEW_HEIGHT - STATE_VIEW_BORDER - STATE_VIEW_BOTTOM_BORDER;
 
-/// Relación de aspecto nativa usada por el visor de estados.
-///
-/// GBA es 3:2, GB/GBC son 10:9 y el resto de sistemas (NES/SNES/PS/SG) 4:3.
-/// Se deriva del tag para no depender del core ni de la ROM cargada.
-pub fn state_view_aspect(tag: &str) -> (i32, i32) {
-    match tag.to_ascii_uppercase().as_str() {
-        "GBA" => (3, 2),
-        "GB" | "GBC" => (10, 9),
-        _ => (4, 3),
-    }
+/// Relación de aspecto del visor de estados: la real de la pantalla
+/// (`720×480` = 3:2 en la RG34XX) para todos los sistemas por igual.
+/// La miniatura captura el frame compuesto tal como se ve en pantalla
+/// (ya encuadrado a 3:2 con su aspecto/modo), así que el visor y el PNG
+/// comparten siempre esta proporción y no hay segundo estiramiento.
+pub fn state_view_aspect(_tag: &str) -> (i32, i32) {
+    (3, 2)
 }
 
 /// Ancho del área interior para la altura fija de 220 px, sin antialiasing.
@@ -263,24 +260,17 @@ mod tests {
     }
 
     #[test]
-    fn state_view_uses_native_system_aspects() {
-        assert_eq!(state_view_aspect("GBA"), (3, 2));
-        assert_eq!(state_view_aspect("GB"), (10, 9));
-        assert_eq!(state_view_aspect("gbc"), (10, 9));
-        for tag in ["NES", "SNES", "PS", "SG"] {
-            assert_eq!(state_view_aspect(tag), (4, 3), "{tag}");
+    fn state_view_uses_the_unified_screen_aspect_for_every_system() {
+        // Marco único 3:2 (pantalla 720×480): interior 330×220 y marco
+        // exterior 350×250 para todos los sistemas por igual.
+        for tag in ["GBA", "GBC", "GB", "NES", "SNES", "PS", "SG"] {
+            assert_eq!(state_view_aspect(tag), (3, 2), "{tag}");
+            assert_eq!(state_view_inner_width(tag), 330, "{tag}");
+            assert_eq!(state_thumb_size(tag), (330, 220), "{tag}");
         }
         assert_eq!(STATE_VIEW_INNER_HEIGHT, 220);
-        assert_eq!(state_view_inner_width("GBA"), 330);
-        assert_eq!(state_view_inner_width("PS"), 293);
-        assert_eq!(state_view_inner_width("SNES"), 293);
-        assert_eq!(state_view_inner_width("NES"), 293);
-        assert_eq!(state_view_inner_width("SG"), 293);
-        assert_eq!(state_view_inner_width("GB"), 244);
-        assert_eq!(state_view_inner_width("GBC"), 244);
-        assert_eq!(state_thumb_size("GBA"), (330, 220));
-        assert_eq!(state_thumb_size("PS"), (293, 220));
-        assert_eq!(state_thumb_size("GB"), (244, 220));
+        assert_eq!(STATE_VIEW_HEIGHT, 250);
+        assert_eq!(state_view_inner_width("NES") + 2 * STATE_VIEW_BORDER, 350);
     }
 
     #[test]

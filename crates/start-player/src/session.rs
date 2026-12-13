@@ -160,7 +160,7 @@ use crate::combo::{
     SHORTCUT_ITEMS,
 };
 use crate::core::ButtonMask;
-use crate::emu::{load_slot, save_resume, save_slot};
+use crate::emu::{load_slot, save_resume};
 
 /// Guardado síncrono justo antes de suspender. Escribe `.sav` y `resume.state`
 /// una sola vez y actualiza el marcador de auto-resume; no hay worker ni
@@ -1207,6 +1207,41 @@ mod hud_tests {
         assert!(s.contains("FT"), "{s}");
         assert!(s.contains("16.68"), "{s}");
     }
+}
+
+/// Frame compuesto de gameplay para la miniatura de save state: el juego
+/// escalado con su aspecto/modo de pantalla (`blit_frontend`), el
+/// overlay/bezel del usuario si está cargado y el grado de color
+/// vigente — sin menú in-game ni píldoras OSD (no se dibujan aquí).
+/// Devuelve los píxeles 720×480 listos para `thumbnail_rgb`
+/// (`None` si el core no tiene frame: el llamante cae al buffer crudo).
+/// Los efectos solo-GPU (shader preset) no se replican en CPU.
+fn compose_thumbnail_frame(core: &impl RetroCore, ui: &Ui) -> Option<(Vec<u32>, u32, u32, f32)> {
+    let (pixels, fw, fh) = RetroCore::video(core);
+    if fw == 0 || fh == 0 || pixels.is_empty() {
+        return None;
+    }
+    let aspect = RetroCore::geometry(core).aspect_ratio;
+    let mut fb = start_gfx::Framebuffer::new(crate::video::OUT_W, crate::video::OUT_H);
+    crate::video::blit_frontend(pixels, fw, fh, aspect, ui.frontend.screen_scaling, &mut fb);
+    if let Some(bezel) = &ui.bezel {
+        // El bezel se guarda en BGRA para el shader GPU; al componer en
+        // CPU se intercambian R/B y se blitea con alfa sobre el juego.
+        let mut rgba = bezel.rgba.clone();
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        fb.blit_rgba(
+            0,
+            0,
+            crate::options::BEZEL_WIDTH,
+            crate::options::BEZEL_HEIGHT,
+            &rgba,
+        );
+    }
+    fb.apply_color_grade(ui.status.color_temperature, ui.saturation, ui.contrast);
+    let aspect = fb.width() as f32 / fb.height().max(1) as f32;
+    Some((fb.pixels().to_vec(), fb.width(), fb.height(), aspect))
 }
 
 fn restore_menu_backdrop(ui: &Ui, frame: &mut start_gfx::Framebuffer, core: &impl RetroCore) {
@@ -3307,7 +3342,8 @@ pub fn run(
     // cierre de audio solapado con los fundidos: la escritura a disco
     // (`sync_data` en FAT32, medida en 0,3–1,8 s) va al worker de abajo
     // y ya no bloquea la vuelta al launcher.
-    let captured = crate::emu::capture_resume(&mut core, Some(exit_origin));
+    let composed_thumb = compose_thumbnail_frame(&core, &ui);
+    let captured = crate::emu::capture_resume(&mut core, Some(exit_origin), composed_thumb);
     core.stop_audio();
     log_exit_mark(exit_origin, "estado capturado y audio cerrado");
     if let Some(g) = gpu.as_mut() {
@@ -3587,7 +3623,12 @@ fn apply_shortcut(
             };
             apply_menu_combo(ui, direction, now, userdata, gpu);
         }
-        ShortcutAction::SaveState => match save_slot(core, store, ui.slot.max(1)) {
+        ShortcutAction::SaveState => match crate::emu::save_slot_with_thumbnail(
+            core,
+            store,
+            ui.slot.max(1),
+            compose_thumbnail_frame(core, ui),
+        ) {
             Ok(()) => {
                 ui.invalidate_preview();
                 ui.set_message(format!("Saved slot {}", ui.slot), now);
@@ -4107,7 +4148,12 @@ fn handle_menu_action(
             ui.delete_armed = None;
             match ui.selected {
                 0 => {
-                    if let Err(e) = crate::emu::save_slot(core, store, ui.slot) {
+                    if let Err(e) = crate::emu::save_slot_with_thumbnail(
+                        core,
+                        store,
+                        ui.slot,
+                        compose_thumbnail_frame(core, ui),
+                    ) {
                         ui.set_message(format!("Error: {e}"), now);
                     } else {
                         ui.invalidate_preview();
@@ -6306,6 +6352,83 @@ mod tests {
             text.contains("fceumm_turbo_delay = \"5\""),
             "el auto-guardado persiste las opciones del core: {text}"
         );
+    }
+
+    struct ThumbFakeCore {
+        frame: Vec<u32>,
+        aspect: f32,
+    }
+
+    impl RetroCore for ThumbFakeCore {
+        fn load(&mut self, _rom: &Path) -> Result<(), crate::core::CoreError> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+        fn run_frame(&mut self, _input: ButtonMask) {}
+        fn set_input(&mut self, _port: u8, _input: ButtonMask) {}
+        fn set_option(&mut self, _key: &str, _value: &str) {}
+        fn video(&self) -> (&[u32], u32, u32) {
+            (&self.frame, 256, 240)
+        }
+        fn geometry(&self) -> crate::core::Geometry {
+            crate::core::Geometry {
+                base_width: 256,
+                base_height: 240,
+                max_width: 256,
+                max_height: 240,
+                aspect_ratio: self.aspect,
+            }
+        }
+        fn av_info(&self) -> crate::core::AvInfo {
+            crate::core::AvInfo::default()
+        }
+        fn take_audio(&mut self) -> Vec<i16> {
+            Vec::new()
+        }
+        fn serialize(&mut self) -> Result<Vec<u8>, crate::core::CoreError> {
+            Ok(vec![1])
+        }
+        fn unserialize(&mut self, _state: &[u8]) -> Result<(), crate::core::CoreError> {
+            Ok(())
+        }
+        fn save_ram(&mut self) -> Option<Vec<u8>> {
+            Some(vec![7, 8])
+        }
+        fn load_save_ram(&mut self, _data: &[u8]) -> Result<(), crate::core::CoreError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn compose_thumbnail_frame_includes_game_and_bezel_without_osd() {
+        let game = Color::rgb(0x10, 0x20, 0x30).0;
+        let core = ThumbFakeCore {
+            frame: vec![game; 256 * 240],
+            aspect: 8.0 / 7.0,
+        };
+        let mut ui = make_test_ui(50);
+        // Bezel 720×480 en BGRA con un solo píxel rojo opaco en (10,10).
+        let mut bezel_rgba = vec![0u8; 720 * 480 * 4];
+        let at = (10 * 720 + 10) * 4;
+        bezel_rgba[at + 2] = 255;
+        bezel_rgba[at + 3] = 255;
+        ui.bezel = Some(crate::options::BezelImage {
+            path: PathBuf::from("bezel.png"),
+            rgba: bezel_rgba,
+        });
+        ui.osd.show(OsdKind::Volume, 80, Instant::now());
+
+        let (pixels, w, h, aspect) = compose_thumbnail_frame(&core, &ui).unwrap();
+        assert_eq!((w, h), (720, 480));
+        assert!((aspect - 1.5).abs() < 1e-6);
+        let px = |x: usize, y: usize| pixels[y * 720 + x];
+        assert_eq!(px(360, 240), game, "gameplay en el centro, sin deformar");
+        assert_eq!(
+            px(10, 10),
+            Color::rgb(0xFF, 0x00, 0x00).0,
+            "el bezel del usuario se compone encima"
+        );
+        assert_eq!(px(0, 0), Color::BLACK.0, "pillarbox del aspecto 8:7");
     }
 
     #[test]

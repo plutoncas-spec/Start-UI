@@ -1065,14 +1065,14 @@ mod tests {
     #[test]
     fn nes_thumbnail_png_keeps_viewer_size_with_contained_frame() {
         // NES: frame crudo 256x240 con aspecto de visualización 8:7; el
-        // PNG sigue saliendo al tamaño exacto del visor (293x220) con el
-        // frame contenido y márgenes negros, nunca estirado.
+        // PNG sigue saliendo al tamaño exacto del visor único (330x220)
+        // con el frame contenido y márgenes negros, nunca estirado.
         let root = temp_root();
         let store = Store::new(&root, "NES", "Game");
         let frame = vec![0x0010_2030u32; 256 * 240];
         store.save_thumb(0, &frame, 256, 240, 8.0 / 7.0).unwrap();
         let png = store.load_thumb(0).unwrap();
-        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 293);
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 330);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 220);
         fs::remove_dir_all(root).unwrap();
     }

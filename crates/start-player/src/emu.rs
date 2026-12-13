@@ -98,12 +98,32 @@ fn capture_aspect(core: &impl RetroCore, width: u32, height: u32) -> f32 {
 
 /// Guarda un slot con miniatura del frame que tiene el core en este instante.
 pub fn save_slot(core: &mut impl RetroCore, store: &Store, slot: u8) -> PlayerResult<()> {
+    save_slot_with_thumbnail(core, store, slot, None)
+}
+
+/// Como [`save_slot`] pero con la miniatura ya compuesta por la sesión
+/// (gameplay tal como se ve en pantalla, sin menú ni píldoras OSD). Sin
+/// frame compuesto (`None`) se captura el buffer crudo del core con su
+/// aspecto declarado: el fallback para rutas sin composición disponible
+/// (p. ej. el hilo `start-emu` en tests headless).
+pub fn save_slot_with_thumbnail(
+    core: &mut impl RetroCore,
+    store: &Store,
+    slot: u8,
+    thumbnail: Option<(Vec<u32>, u32, u32, f32)>,
+) -> PlayerResult<()> {
     let state = core.serialize()?;
-    let (pixels, width, height) = {
-        let (pixels, width, height) = core.video();
-        (pixels.to_vec(), width, height)
+    let (pixels, width, height, aspect) = match thumbnail {
+        Some(frame) => frame,
+        None => {
+            let (pixels, width, height) = {
+                let (pixels, width, height) = core.video();
+                (pixels.to_vec(), width, height)
+            };
+            let aspect = capture_aspect(core, width, height);
+            (pixels, width, height, aspect)
+        }
     };
-    let aspect = capture_aspect(core, width, height);
     store.save_state_with_thumb(slot, &state, &pixels, width, height, aspect)?;
     Ok(())
 }
@@ -159,21 +179,28 @@ fn resume_log_mark(chord_at: Option<Instant>, label: &str) {
 pub(crate) fn capture_resume(
     core: &mut impl RetroCore,
     chord_at: Option<Instant>,
+    thumbnail_override: Option<(Vec<u32>, u32, u32, f32)>,
 ) -> CapturedResume {
     let sram = core.save_ram();
     let state = core.serialize().map_err(|error| error.to_string());
     if state.is_ok() {
         resume_log_mark(chord_at, "serialize completada");
     }
-    let (pixels, width, height) = {
-        let (pixels, width, height) = core.video();
-        (pixels.to_vec(), width, height)
+    let thumbnail = match thumbnail_override {
+        Some(frame) => frame,
+        None => {
+            let (pixels, width, height) = {
+                let (pixels, width, height) = core.video();
+                (pixels.to_vec(), width, height)
+            };
+            let aspect = capture_aspect(core, width, height);
+            (pixels, width, height, aspect)
+        }
     };
-    let aspect = capture_aspect(core, width, height);
     CapturedResume {
         sram,
         state,
-        thumbnail: (pixels, width, height, aspect),
+        thumbnail,
     }
 }
 
@@ -308,7 +335,7 @@ fn save_resume_inner(
     defer_dir_sync: bool,
     chord_at: Option<Instant>,
 ) -> PlayerResult<()> {
-    let captured = capture_resume(core, chord_at);
+    let captured = capture_resume(core, chord_at, None);
     write_captured_resume(captured, store, defer_dir_sync, chord_at)
 }
 

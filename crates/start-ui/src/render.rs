@@ -12691,7 +12691,7 @@ mod tests {
         let text = TextRenderer::embedded().unwrap();
         let layout = Layout::new(720, 480);
 
-        for (tag, inner_w) in [("GBA", 330), ("PS", 293), ("GB", 244)] {
+        for (tag, inner_w) in [("GBA", 330), ("PS", 330), ("GB", 330), ("NES", 330)] {
             let frame = state_view_rect(&layout, tag);
             assert_eq!(frame.h, 250);
             assert_eq!(frame.w, inner_w + 2 * STATE_VIEW_BORDER);
