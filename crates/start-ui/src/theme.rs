@@ -47,33 +47,27 @@ pub const OK: Color = Color::OK;
 pub const WARN: Color = Color::WARN;
 pub const CHARGE: Color = Color::CHARGE;
 
-/// Tinte sutil del acento: mezcla desde blanco puro hacia el acento en
-/// este porcentaje (relleno y divisor de los medallones inferiores; la
-/// letra negra sobre ese relleno queda a ≥13,8:1). El resto de textos de
-/// contenido va en blanco puro.
-pub const ACCENT_TINT_SUBTLE_PCT: u8 = 24;
-/// Tinte medio del acento (título de cabecera de sección y etiqueta de
-/// acción junto al medallón: mismo tono en ambos). Conserva ≥8,5:1
-/// sobre negro.
-pub const ACCENT_TINT_MEDIUM_PCT: u8 = 48;
-/// Tinte fuerte del acento, solo para marcos/anillos (tarjetas, portada):
-/// máxima presencia sobre cualquier wallpaper. Conserva ≥5,4:1 sobre
-/// negro incluso en el peor caso (Cobalt).
-pub const ACCENT_TINT_STRONG_PCT: u8 = 68;
+/// Tinte principal del acento: mezcla desde blanco puro hacia el acento
+/// en este porcentaje (cabecera de sección, etiqueta de acción junto al
+/// medallón e iconos dentro de las tarjetas; los textos van en blanco
+/// puro). Conserva ≥6,2:1 sobre negro.
+pub const ACCENT_TINT_MEDIUM_PCT: u8 = 62;
+/// Tinte de marcos del acento, solo para anillos/marcos de tarjetas y
+/// portada: máxima presencia sobre cualquier wallpaper. Decorativo:
+/// conserva ≥4,2:1 sobre negro incluso en el peor caso (Cobalt).
+pub const ACCENT_TINT_STRONG_PCT: u8 = 78;
 
-/// Tres niveles de tinte derivados del acento elegido (o blanco puro con
+/// Dos niveles de tinte derivados del acento elegido (o blanco puro con
 /// `AccentColor::Default`). Se calcula una vez por frame/sitio, nunca
 /// píxel a píxel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccentTints {
-    pub subtle: Color,
     pub medium: Color,
     pub strong: Color,
 }
 
 impl AccentTints {
     pub const WHITE: Self = Self {
-        subtle: Color::WHITE,
         medium: Color::WHITE,
         strong: Color::WHITE,
     };
@@ -87,7 +81,6 @@ pub fn accent_tints(accent: AccentColor) -> AccentTints {
     let [r, g, b] = accent.rgb();
     let accent_color = Color::rgb(r, g, b);
     AccentTints {
-        subtle: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_SUBTLE_PCT),
         medium: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_MEDIUM_PCT),
         strong: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_STRONG_PCT),
     }
@@ -134,32 +127,26 @@ mod tests {
     fn accent_tints_match_the_curated_table() {
         assert_eq!(accent_tints(AccentColor::Default), AccentTints::WHITE);
         let coral = accent_tints(AccentColor::Coral);
-        assert_eq!(coral.subtle, Color::rgb(255, 224, 213));
-        assert_eq!(coral.medium, Color::rgb(255, 194, 171));
-        assert_eq!(coral.strong, Color::rgb(255, 168, 136));
+        assert_eq!(coral.medium, Color::rgb(255, 176, 147));
+        assert_eq!(coral.strong, Color::rgb(255, 155, 119));
         let cobalt = accent_tints(AccentColor::Cobalt);
-        assert_eq!(cobalt.subtle, Color::rgb(194, 211, 235));
-        assert_eq!(cobalt.medium, Color::rgb(133, 167, 215));
-        assert_eq!(cobalt.strong, Color::rgb(82, 130, 198));
+        assert_eq!(cobalt.medium, Color::rgb(97, 141, 203));
+        assert_eq!(cobalt.strong, Color::rgb(56, 111, 189));
     }
 
     #[test]
     fn accent_tints_keep_wcag_contrast_on_black() {
-        // Peor caso teórico: Cobalt en los tres niveles
-        // (sutil ≈13,8:1, medio ≈8,5:1, fuerte ≈5,4:1 sobre negro).
-        // Los umbrales dejan margen de redondeo sin bajar de AA.
+        // Peor caso teórico: Cobalt en ambos niveles
+        // (principal ≈6,2:1, marcos ≈4,2:1 sobre negro). Los umbrales
+        // dejan margen de redondeo; marcos es decorativo.
         for accent in AccentColor::ALL {
             let tints = accent_tints(accent);
             assert!(
-                contrast_on_black(tints.subtle) >= 13.0,
-                "{accent:?} subtle contrast"
-            );
-            assert!(
-                contrast_on_black(tints.medium) >= 8.0,
+                contrast_on_black(tints.medium) >= 6.0,
                 "{accent:?} medium contrast"
             );
             assert!(
-                contrast_on_black(tints.strong) >= 5.0,
+                contrast_on_black(tints.strong) >= 4.0,
                 "{accent:?} strong contrast"
             );
         }

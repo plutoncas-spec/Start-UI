@@ -2807,7 +2807,7 @@ mod tests {
 
     #[test]
     fn cover_ring_tinted_uses_the_strong_accent_tint() {
-        // Coral fuerte #FFA888 (68 %) con exactamente el mismo perfil alfa
+        // Coral fuerte #FF9B77 (78 %) con exactamente el mismo perfil alfa
         // que la variante blanca histórica (solo cambia el RGB).
         let tinted = cover_ring_tinted(AccentColor::Coral);
         let plain = cover_ring();
@@ -2820,7 +2820,7 @@ mod tests {
                 visible += 1;
                 assert_eq!(
                     &t[0..3],
-                    &[255, 168, 136],
+                    &[255, 155, 119],
                     "visible ring pixels must use the strong tint"
                 );
             }

@@ -123,8 +123,11 @@ const GAME_META_ICON_GAP: i32 = 15;
 const GAME_META_LIST_LEFT_PAD: i32 = 22;
 /// Iconos de la tarjeta: nativos `24×24`, `GAME_META_ICON_SIZE_PX`, `1:1`.
 const GAME_META_ICON_SIZE_PX: i32 = 24;
-// El divisor vertical central del medallón doble `L | R` usa el tinte
-// sutil del acento elegido, como el relleno (ver `draw_key_badge_pair`).
+// El divisor vertical central del medallón doble `L | R` es blanco puro,
+// como el relleno: los medallones no llevan tinte de acento.
+/// Gris oscuro del glifo interior del medallón (suaviza el contraste
+/// frente al negro puro sobre el relleno blanco).
+const BADGE_GLYPH_COLOR: Color = Color::rgb(42, 44, 48);
 /// Estilo único de las etiquetas de acción de todos los medallones
 /// inferiores: el mismo de las etiquetas principales de `M`/`A`
 /// (`MENU`/`LAUNCH`), 16 px con contorno de 1 px. Lo usan capa 1 y
@@ -3782,7 +3785,7 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
                         BADGE_SCALE,
                         BADGE_SCALE,
                     ),
-                    current_tints().subtle,
+                    Color::WHITE,
                 );
             }
         }
@@ -3865,7 +3868,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
             if is_white(col, row) {
                 fb.fill_rect(
                     Rect::new(x + col * scale, y + row * scale, scale, scale),
-                    current_tints().subtle,
+                    Color::WHITE,
                 );
             }
         }
@@ -3875,7 +3878,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     let inset = scale; // 3 px arriba/abajo respecto al borde interior blanco.
     fb.fill_rect(
         Rect::new(x + total_w / 2 - 1, y + inset, 1, total_h - 2 * inset),
-        current_tints().subtle,
+        Color::WHITE,
     );
 }
 
@@ -3913,7 +3916,14 @@ fn draw_key_letter(fb: &mut Framebuffer, text: &TextRenderer, x: i32, y: i32, ke
     } else {
         (2 * BADGE_SCALE, 2 * BADGE_SCALE)
     };
-    text.draw_badge_plain(fb, x + offset_x, y + offset_y, key, Color::BLACK, sub_q);
+    text.draw_badge_plain(
+        fb,
+        x + offset_x,
+        y + offset_y,
+        key,
+        BADGE_GLYPH_COLOR,
+        sub_q,
+    );
 }
 
 fn draw_footer(
@@ -5568,6 +5578,7 @@ fn draw_game_meta_row(
     row_h: i32,
     max_w: i32,
     label: &str,
+    icon_color: Color,
     color: Color,
     now: Instant,
     marquee_started: Option<Instant>,
@@ -5582,7 +5593,7 @@ fn draw_game_meta_row(
     // centro vertical del icono (`centered_text_y` sobre su caja de 24 px).
     let icon_y = y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
     draw_icon_drop_shadow(fb, row_x, icon_y, icon, 0);
-    draw_rgba_icon(fb, row_x, icon_y, icon, color);
+    draw_rgba_icon(fb, row_x, icon_y, icon, icon_color);
     let text_x = row_x + icon_w + GAME_META_ICON_GAP;
     let icon_rect = Rect::new(
         row_x,
@@ -5670,9 +5681,10 @@ fn draw_game_metadata_card(
         GAME_CARD_RING_MAX_ALPHA,
     );
 
-    // Blanco puro para icono/texto de las filas, como antes del acento
-    // (solo cabecera, medallones y marcos llevan tinte).
+    // Blanco puro para el texto de las filas; los iconos llevan el tinte
+    // principal del acento (como la cabecera y las etiquetas del pie).
     let ink = theme::SELECTED;
+    let icon_ink = current_tints().medium;
 
     // Panel contextual (long-press de Start): sustituye el contenido
     // de la tarjeta manteniendo fondo/anillo exactos.
@@ -5718,6 +5730,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         fav_label,
+        icon_ink,
         ink,
         now,
         marquee_started,
@@ -5729,7 +5742,7 @@ fn draw_game_metadata_card(
         // depende de la longitud del tag (`PS`/`GBA`/`NEOGEO` da igual).
         let fy = first_row_y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
         draw_icon_drop_shadow(fb, metadata_save_x(&rect), fy, save_rgba(), 0);
-        draw_rgba_icon(fb, metadata_save_x(&rect), fy, save_rgba(), ink);
+        draw_rgba_icon(fb, metadata_save_x(&rect), fy, save_rgba(), icon_ink);
     }
     y += row_h + GAME_META_ROW_GAP;
 
@@ -5753,6 +5766,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         platform_label,
+        icon_ink,
         ink,
         now,
         marquee_started,
@@ -5769,6 +5783,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         &played,
+        icon_ink,
         ink,
         now,
         marquee_started,
@@ -5784,6 +5799,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         core_label,
+        icon_ink,
         ink,
         now,
         marquee_started,
@@ -5819,7 +5835,7 @@ fn draw_stats_panel_card(
     let draw_arrow = |fb: &mut Framebuffer, y: i32| {
         let ay = y + (row_h - arrow.height as i32) / 2;
         draw_icon_drop_shadow(fb, x0, ay, arrow, 0);
-        draw_rgba_icon(fb, x0, ay, arrow, ink);
+        draw_rgba_icon(fb, x0, ay, arrow, current_tints().medium);
     };
 
     match panel.phase {
@@ -5885,7 +5901,7 @@ fn draw_stats_panel_card(
                     let arrow_y = sel_y + (row_h - arrow.height as i32) / 2;
                     let arrow_x = tx - arrow_w - GAME_META_ICON_GAP;
                     draw_icon_drop_shadow(fb, arrow_x, arrow_y, arrow, 0);
-                    draw_rgba_icon(fb, arrow_x, arrow_y, arrow, ink);
+                    draw_rgba_icon(fb, arrow_x, arrow_y, arrow, current_tints().medium);
                 }
                 let ty = centered_text_y(
                     text,
@@ -5947,6 +5963,11 @@ fn draw_stats_panel_card(
                     row_h,
                     max_w - arrow_w - GAME_META_ICON_GAP,
                     label,
+                    if i == 1 && play_seconds == 0 {
+                        theme::DIM
+                    } else {
+                        current_tints().medium
+                    },
                     row_color,
                     now,
                     marquee_started,
@@ -10556,27 +10577,26 @@ mod tests {
 
     #[test]
     fn accent_color_tints_badge_title_header_and_selected_ring() {
-        // Coral: sutil #FFE0D5 (24 %), medio #FFC2AB (48 %), fuerte #FFA888 (68 %).
-        let subtle = Color::rgb(255, 224, 213);
-        let medium = Color::rgb(255, 194, 171);
-        let strong = Color::rgb(255, 168, 136);
+        // Coral: principal #FFB093 (62 %), marcos #FF9B77 (78 %).
+        let medium = Color::rgb(255, 176, 147);
+        let strong = Color::rgb(255, 155, 119);
         set_current_accent(AccentColor::Coral);
 
-        // Medallón: relleno en tinte sutil y nada de blanco puro (la
-        // letra negra la dibuja `draw_key_letter`, intacta).
+        // Medallón: relleno en blanco puro, sin tinte de acento (la
+        // letra la dibuja `draw_key_letter` en gris oscuro).
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_key_badge(&mut fb, 100, 100);
         assert!(
-            fb.pixels().contains(&subtle.0),
-            "badge fill must use the subtle tint"
+            fb.pixels().contains(&Color::WHITE.0),
+            "badge fill must be pure white"
         );
         assert!(
-            !fb.pixels().contains(&Color::WHITE.0),
-            "badge fill must not stay pure white"
+            !fb.pixels().contains(&medium.0),
+            "badge fill must not be tinted"
         );
 
-        // Divisor central de la píldora `L | R`: también tinte sutil.
+        // Divisor central de la píldora `L | R`: blanco puro, como el relleno.
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_key_badge_pair(&mut fb, 100, 100);
@@ -10584,8 +10604,8 @@ mod tests {
         let divider_y = 100 + BADGE_DIAMETER / 2;
         assert_eq!(
             fb.pixels()[(divider_y * 720 + divider_x) as usize],
-            subtle.0,
-            "LR divider must use the subtle tint"
+            Color::WHITE.0,
+            "LR divider must be pure white like the fill"
         );
 
         // Reborde opaco de la tarjeta seleccionada del menú: tinte fuerte
@@ -10632,7 +10652,7 @@ mod tests {
             "game title must stay pure white"
         );
         assert!(
-            !fb.pixels().contains(&subtle.0),
+            !fb.pixels().contains(&medium.0),
             "game title must not be tinted"
         );
 
@@ -10656,7 +10676,7 @@ mod tests {
             "selected Systems row must stay pure white"
         );
         assert!(
-            !fb.pixels().contains(&subtle.0),
+            !fb.pixels().contains(&medium.0),
             "selected Systems row must not be tinted"
         );
 
@@ -10681,12 +10701,12 @@ mod tests {
             "metadata card ink must stay pure white"
         );
         assert!(
-            !fb.pixels().contains(&subtle.0),
-            "metadata card ink must not be tinted"
+            fb.pixels().contains(&medium.0),
+            "metadata card icons must use the medium tint"
         );
 
         // Etiqueta de acción junto al medallón (pie): tinte medio, como
-        // la cabecera (el relleno del propio medallón va en sutil).
+        // la cabecera (el relleno del propio medallón va en blanco puro).
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_hint_in_cell(
@@ -10704,8 +10724,8 @@ mod tests {
             "hint label must use the medium tint"
         );
         assert!(
-            fb.pixels().contains(&subtle.0),
-            "badge fill inside the hint cell must use the subtle tint"
+            fb.pixels().contains(&Color::WHITE.0),
+            "badge fill inside the hint cell must be pure white"
         );
 
         // Contador de posición: números en blanco puro.
@@ -10717,7 +10737,7 @@ mod tests {
             "counter ink must stay pure white"
         );
         assert!(
-            !fb.pixels().contains(&subtle.0),
+            !fb.pixels().contains(&medium.0),
             "counter ink must not be tinted"
         );
 
@@ -10908,8 +10928,8 @@ mod tests {
                 if before.pixels()[idx] != fb.pixels()[idx] {
                     assert_eq!(
                         fb.pixels()[idx],
-                        Color::BLACK.0,
-                        "letter cutout stays black"
+                        Color::rgb(42, 44, 48).0,
+                        "letter cutout stays dark gray"
                     );
                     cutout += 1;
                 }
