@@ -348,7 +348,22 @@ impl ClockPicker {
     pub fn b(&mut self) -> bool {
         match self.choosing.take() {
             Some(i) => {
+                // Cambiar de ciudad no mueve el instante: se reexpresan los
+                // campos en la zona nueva (como `localtime()` tras setear la
+                // zona), no se reinterpretan los mismos campos pared en el
+                // offset nuevo — eso desplazaría el epoch tantas horas como
+                // el offset (p. ej. +5 h al pasar de UTC a Bogotá).
+                let instant = self.secs();
                 self.zone = &TIMEZONES[i];
+                let offset = i64::from(offset_at(self.zone, instant));
+                let local_min = instant.div_euclid(60) + offset;
+                let (year, month, day) = civil_from_days(local_min.div_euclid(DAY_MIN));
+                let rem = local_min.rem_euclid(DAY_MIN);
+                self.year = i64::from(year).clamp(YEAR_MIN, YEAR_MAX);
+                self.month = i64::from(month);
+                self.day = i64::from(day);
+                self.hour = rem / 60;
+                self.minute = rem % 60;
                 true
             }
             None => false,
@@ -624,6 +639,52 @@ mod tests {
         assert!(c.b(), "B inside the list picks the city");
         assert_eq!(c.zone().id, picked);
         assert!(!c.b(), "B outside the list means confirm-and-exit");
+    }
+
+    fn pick_zone(c: &mut ClockPicker, id: &str) {
+        on_row(c, ClockRow::Zone);
+        c.a();
+        c.choosing = Some(
+            TIMEZONES
+                .iter()
+                .position(|z| z.id == id)
+                .expect("zone in list"),
+        );
+        assert!(c.b(), "B inside the list picks the city");
+    }
+
+    #[test]
+    fn changing_city_preserves_the_instant_in_both_directions() {
+        // AT = 14:05 UTC. Solo cambiar de ciudad (sin tocar la hora) no debe
+        // desplazar el epoch: los campos se reexpresan en la zona nueva.
+        let mut bogota = ClockPicker::new(AT, zone("Etc/UTC"), true);
+        pick_zone(&mut bogota, "America/Bogota");
+        assert_eq!(bogota.secs(), AT);
+        assert_eq!(bogota.confirmed_utc_secs(AT + 600), AT + 600);
+        assert_eq!((bogota.day(), bogota.hour(), bogota.minute()), (6, 9, 5));
+
+        let mut tokyo = ClockPicker::new(AT, zone("Etc/UTC"), true);
+        pick_zone(&mut tokyo, "Asia/Tokyo");
+        assert_eq!(tokyo.secs(), AT);
+        assert_eq!(tokyo.confirmed_utc_secs(AT + 600), AT + 600);
+        assert_eq!((tokyo.day(), tokyo.hour(), tokyo.minute()), (6, 23, 5));
+    }
+
+    #[test]
+    fn changing_city_preserves_the_instant_across_midnight() {
+        // 02:05 UTC ya es el día anterior en Bogotá (UTC-5)...
+        let early_utc = AT - 12 * 3600;
+        let mut bogota = ClockPicker::new(early_utc, zone("Etc/UTC"), true);
+        pick_zone(&mut bogota, "America/Bogota");
+        assert_eq!(bogota.secs(), early_utc);
+        assert_eq!((bogota.day(), bogota.hour(), bogota.minute()), (5, 21, 5));
+
+        // ...y 23:05 UTC ya es el día siguiente en Tokio (UTC+9).
+        let late_utc = AT + 9 * 3600;
+        let mut tokyo = ClockPicker::new(late_utc, zone("Etc/UTC"), true);
+        pick_zone(&mut tokyo, "Asia/Tokyo");
+        assert_eq!(tokyo.secs(), late_utc);
+        assert_eq!((tokyo.day(), tokyo.hour(), tokyo.minute()), (7, 8, 5));
     }
 
     #[test]

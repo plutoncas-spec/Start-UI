@@ -278,6 +278,10 @@ enum WifiJob {
 enum WifiJobMsg {
     ScanDone {
         networks: Vec<start_core::WifiNetwork>,
+        /// Empty on success; on failure the stage-tagged error
+        /// (`ensure_supplicant`/`open`/`attach`/`scan`/`event`/
+        /// `scan_results: …`), shown instead of "No networks found".
+        message: String,
     },
     ConnectDone {
         ok: bool,
@@ -2068,7 +2072,10 @@ impl Session {
         };
         match job {
             WifiJob::Scan(rx) => match rx.try_recv() {
-                Ok(WifiJobMsg::ScanDone { mut networks }) => {
+                Ok(WifiJobMsg::ScanDone {
+                    mut networks,
+                    message,
+                }) => {
                     let cur_ssid = self
                         .state
                         .wifi
@@ -2085,7 +2092,11 @@ impl Session {
                     }
                     self.state.wifi.networks = networks;
                     self.state.wifi.job = start_core::WifiJobState::Idle;
-                    self.state.wifi.status = if self.state.wifi.networks.is_empty() {
+                    self.state.wifi.status = if !message.is_empty() {
+                        // Fallo de etapa (open/attach/scan/event/…): error
+                        // visible y distinto del escaneo vacío legítimo.
+                        format!("Scan failed: {message}")
+                    } else if self.state.wifi.networks.is_empty() {
                         "No networks found".into()
                     } else {
                         String::new()
@@ -2666,13 +2677,15 @@ impl Session {
     }
 
     /// ¿Hay una red Wi-Fi guardada/configurada? Decide si Date & Time
-    /// ofrece `Set Automatically` (equivalente al `has_saved` de slot):
-    /// red conectada conocida, SSID en curso o radio ya configurada.
+    /// ofrece `Set Automatically` (equivalente al `has_saved` de slot).
+    /// Solo cuenta una red real: conectada en la lista, SSID en curso o
+    /// configurada en el supplicant (`LIST_NETWORKS` no vacío). La radio
+    /// encendida a secas NO cuenta: en una instalación limpia no hay nada
+    /// guardado y el camino manual debe quedar disponible sin enmascarar.
     fn wifi_has_saved(&self) -> bool {
         self.state.wifi.networks.iter().any(|n| n.connected)
             || !self.state.wifi.ssid.is_empty()
-            || (self.settings.wifi
-                && (self.state.status.wifi_state.is_on() || self.state.status.wifi == Some(true)))
+            || self.hal.wifi_control().has_configured_network()
     }
 
     fn apply_brightness(&mut self, level: u8) {
@@ -3058,12 +3071,36 @@ impl Session {
         self.state.dirty = true;
         let (tx, rx) = std::sync::mpsc::channel();
         self.wifi_job = Some(WifiJob::Scan(rx));
+        let control = self.hal.wifi_control();
         std::thread::spawn(move || {
-            // SCAN + CTRL-EVENT-SCAN-RESULTS through the Unix datagram socket:
-            // no wpa_cli subprocess and no fixed 1.2 s sleep.
-            let results = wpa_ctrl::WpaCtrl::open()
-                .and_then(|mut ctrl| ctrl.scan(Duration::from_secs(8)))
-                .unwrap_or_default();
+            // Asegurar el demonio ANTES de abrir el socket, con un
+            // reintento: en una instalación limpia `wifi = true` es solo la
+            // intención guardada; el supplicant puede no estar corriendo
+            // todavía (arranque en frío) y `open()` fallaría para siempre
+            // sin este paso. Cada etapa lleva su propio error visible.
+            let scanned: Result<Vec<wpa_ctrl::ScanResult>, String> = (|| {
+                if let Err(first) = control.ensure_supplicant() {
+                    std::thread::sleep(Duration::from_millis(250));
+                    control
+                        .ensure_supplicant()
+                        .map_err(|second| format!("ensure_supplicant: {first}; retry: {second}"))?;
+                }
+                let mut ctrl =
+                    wpa_ctrl::WpaCtrl::open().map_err(|error| format!("open: {error}"))?;
+                ctrl.scan(Duration::from_secs(15))
+                    .map_err(|error| error.to_string())
+            })();
+            let results = match scanned {
+                Ok(results) => results,
+                Err(message) => {
+                    log::warn!("wifi scan failed: {message}");
+                    let _ = tx.send(WifiJobMsg::ScanDone {
+                        networks: Vec::new(),
+                        message,
+                    });
+                    return;
+                }
+            };
             let mut nets: Vec<start_core::WifiNetwork> = Vec::new();
             for scan in results {
                 let signal = ((scan.signal + 100).clamp(0, 70) * 100 / 70) as u8;
@@ -3098,7 +3135,10 @@ impl Session {
                     .then(b.signal.cmp(&a.signal))
                     .then(a.ssid.cmp(&b.ssid))
             });
-            let _ = tx.send(WifiJobMsg::ScanDone { networks: nets });
+            let _ = tx.send(WifiJobMsg::ScanDone {
+                networks: nets,
+                message: String::new(),
+            });
         });
     }
 

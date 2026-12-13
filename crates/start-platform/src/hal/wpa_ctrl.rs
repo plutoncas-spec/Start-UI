@@ -22,6 +22,8 @@ pub const SOCKET_DIR: &str = "/tmp/wifi/sockets";
 pub const SYSTEM_SOCKET_DIR: &str = "/var/run/wpa_supplicant";
 const PID_FILE: &str = "/tmp/wifi/sockets/wpa_supplicant.pid";
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Cadencia del sondeo de `SCAN_RESULTS` mientras llega (o no) el evento.
+const SCAN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SOCKET_START_TIMEOUT: Duration = Duration::from_secs(4);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EVENT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -296,23 +298,63 @@ impl WpaCtrl {
         Ok(parse_status(&self.request("STATUS")?))
     }
 
-    /// Trigger a scan and wait for the kernel/driver completion event.
+    /// Trigger a scan and collect results within `timeout`.
+    ///
+    /// NextUI parity: the `CTRL-EVENT-SCAN-RESULTS` event is only a wake-up
+    /// hint. The authoritative path is polling `SCAN_RESULTS` (every
+    /// `SCAN_POLL_INTERVAL` up to the deadline) and returning whatever the
+    /// supplicant has cached, even if the event never arrives — on a cold
+    /// RTW scan the event can be missed or slower than the wait, and the
+    /// populated results must not be discarded. An empty result set after
+    /// the whole window is an explicit error, never a silent empty list.
+    /// Every failure names its stage (`attach`, `scan`, `event`,
+    /// `scan_results`) so the UI log shows which step broke.
     pub fn scan(&mut self, timeout: Duration) -> io::Result<Vec<ScanResult>> {
-        self.attach()?;
-        let reply = self.request("SCAN")?;
+        self.attach()
+            .map_err(|error| io::Error::new(error.kind(), format!("attach: {error}")))?;
+        let reply = self
+            .request("SCAN")
+            .map_err(|error| io::Error::new(error.kind(), format!("scan: {error}")))?;
         let first = reply.lines().next().unwrap_or("").trim();
-        // `FAIL-BUSY` means a scan is already running; its event is still
-        // expected, so it must not abort the wait.
+        // `FAIL-BUSY` means a scan is already running; polling below still
+        // collects its results, so it must not abort the collection.
         if first.starts_with("FAIL") && !first.contains("BUSY") {
-            return Err(io::Error::other(format!("SCAN failed: {first}")));
+            return Err(io::Error::other(format!("scan: SCAN failed: {first}")));
         }
-        if !self.wait_event("CTRL-EVENT-SCAN-RESULTS", timeout)? {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "scan results event did not arrive",
-            ));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now());
+            let Some(remaining) = remaining.filter(|r| *r > Duration::ZERO) else {
+                break;
+            };
+            // Wake-up hint only: a clean slice timeout is normal polling.
+            match self.wait_event("CTRL-EVENT-SCAN-RESULTS", remaining.min(SCAN_POLL_INTERVAL)) {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => {
+                    return Err(io::Error::new(error.kind(), format!("event: {error}")));
+                }
+            }
+            let text = self
+                .request("SCAN_RESULTS")
+                .map_err(|error| io::Error::new(error.kind(), format!("scan_results: {error}")))?;
+            let results = parse_scan_results(&text);
+            if !results.is_empty() {
+                return Ok(results);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
         }
-        Ok(parse_scan_results(&self.request("SCAN_RESULTS")?))
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "scan: no results after polling SCAN_RESULTS until the deadline \
+             (CTRL-EVENT-SCAN-RESULTS not required)",
+        ))
     }
 
     fn add_network(&self) -> io::Result<u32> {
@@ -509,6 +551,20 @@ pub fn parse_networks(text: &str) -> Vec<Network> {
         });
     }
     networks
+}
+
+/// True when the running supplicant holds at least one configured network
+/// (`LIST_NETWORKS` non-empty). Cheap guard first: without any socket file
+/// there is no daemon to ask, so callers on the UI thread never block on a
+/// PING timeout just to learn there is nothing saved.
+pub fn has_configured_network() -> bool {
+    if !socket_paths().iter().any(|path| path.exists()) {
+        return false;
+    }
+    WpaCtrl::open()
+        .and_then(|ctrl| ctrl.request("LIST_NETWORKS"))
+        .map(|text| !parse_networks(&text).is_empty())
+        .unwrap_or(false)
 }
 
 /// Quote an SSID or PSK exactly as `wpa_ctrl` expects it.
@@ -1094,6 +1150,96 @@ mod tests {
     fn next_event_reports_a_clean_timeout() {
         let (ctrl, _server) = fake_ctrl();
         assert_eq!(ctrl.next_event(Duration::from_millis(1)).unwrap(), None);
+    }
+
+    const SCAN_HEADER: &str = "bssid / frequency / signal level / flags / ssid\n";
+    const SCAN_POPULATED: &str = "00:11:22:33:44:55\t2412\t-55\t[WPA2-PSK-CCMP]\tHome\n";
+
+    /// Fake supplicant: answers ATTACH/SCAN and serves `SCAN_RESULTS` from a
+    /// queue (repeating the last reply once exhausted), never sending the
+    /// `CTRL-EVENT-SCAN-RESULTS` event. Returns the client and its thread.
+    fn scan_fake_ctrl(
+        scan_reply: &'static str,
+        results: Vec<&'static str>,
+    ) -> (WpaCtrl, std::thread::JoinHandle<()>) {
+        let (ctrl, server) = fake_ctrl();
+        let responder = std::thread::spawn(move || {
+            // Bounded reads: after the client drops, a datagram pair reports
+            // EOF as Ok(0) instead of Err, which must end the loop, not spin.
+            let _ = server.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut pending: std::collections::VecDeque<&'static str> =
+                results.into_iter().collect();
+            let mut last = "";
+            loop {
+                let mut buf = [0_u8; 1024];
+                let len = match server.recv(&mut buf) {
+                    Ok(0) => break,
+                    Ok(len) => len,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let cmd = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+                let reply = match cmd.as_str() {
+                    "ATTACH" => "OK",
+                    "SCAN" => scan_reply,
+                    "SCAN_RESULTS" => {
+                        last = pending.pop_front().unwrap_or(last);
+                        last
+                    }
+                    _ => "OK",
+                };
+                if server.send(reply.as_bytes()).is_err() {
+                    break;
+                }
+                // The client's Drop sends DETACH: answer it, then exit.
+                if cmd == "DETACH" {
+                    break;
+                }
+            }
+        });
+        (ctrl, responder)
+    }
+
+    #[test]
+    fn scan_returns_polled_results_without_any_event() {
+        let (mut ctrl, responder) =
+            scan_fake_ctrl("OK", vec![SCAN_HEADER, SCAN_HEADER, SCAN_POPULATED]);
+        let results = ctrl.scan(Duration::from_secs(3)).unwrap();
+        drop(ctrl);
+        responder.join().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].ssid, "Home");
+    }
+
+    #[test]
+    fn scan_tolerates_fail_busy_and_returns_polled_results() {
+        let (mut ctrl, responder) = scan_fake_ctrl("FAIL-BUSY", vec![SCAN_HEADER, SCAN_POPULATED]);
+        let results = ctrl.scan(Duration::from_secs(3)).unwrap();
+        drop(ctrl);
+        responder.join().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].ssid, "Home");
+    }
+
+    #[test]
+    fn scan_errors_explicitly_when_results_stay_empty() {
+        let (mut ctrl, responder) = scan_fake_ctrl("OK", vec![SCAN_HEADER]);
+        let error = ctrl.scan(Duration::from_millis(700)).unwrap_err();
+        drop(ctrl);
+        responder.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            error.to_string().contains("scan:"),
+            "stage-tagged scan error: {error}"
+        );
+        assert!(error.to_string().contains("SCAN_RESULTS"));
     }
 
     #[test]

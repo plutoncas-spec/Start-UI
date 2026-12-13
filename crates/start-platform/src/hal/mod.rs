@@ -124,6 +124,31 @@ impl WifiControl {
         Self(WifiControlInner::Mock { wifi })
     }
 
+    /// Start `wpa_supplicant` if no control socket answers yet (cold boot,
+    /// fresh SD). The scan worker calls this before opening its own socket:
+    /// the saved intent alone (`wifi = true`) never implies the daemon is
+    /// already running. Mock: no-op.
+    pub fn ensure_supplicant(&self) -> Result<(), HalError> {
+        match &self.0 {
+            #[cfg(feature = "device")]
+            WifiControlInner::Device { config } => wpa_ctrl::ensure_supplicant(config)
+                .map_err(|error| HalError::Device(format!("cannot start wpa_supplicant: {error}"))),
+            WifiControlInner::Mock { .. } => Ok(()),
+        }
+    }
+
+    /// True only with a real configured network in the supplicant
+    /// (`LIST_NETWORKS` non-empty). A merely enabled radio does not count:
+    /// on a fresh install there is nothing saved yet. Mock: false (the UI
+    /// still honours a connected/in-progress SSID it already knows).
+    pub fn has_configured_network(&self) -> bool {
+        match &self.0 {
+            #[cfg(feature = "device")]
+            WifiControlInner::Device { .. } => wpa_ctrl::has_configured_network(),
+            WifiControlInner::Mock { .. } => false,
+        }
+    }
+
     /// Apply the requested state. Blocking calls live here, in the worker.
     pub fn apply(&self, on: bool) -> Result<(), HalError> {
         match &self.0 {
