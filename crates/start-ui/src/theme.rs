@@ -65,13 +65,16 @@ pub const HEADER_DEFAULT: Color = Color::rgb(176, 176, 180);
 /// cuando el acento activo es `Default`: el mismo tono que la cabecera.
 pub const BADGE_LABEL_DEFAULT: Color = Color::rgb(176, 176, 180);
 
-/// Proporción del color de acento en el trazo oscuro de los medallones
-/// (`badge_ink`), mezclado sobre `rgb(30, 30, 34)`: al 55 % el peor caso
-/// (Amber) solo llegaba a ~5,1:1 sobre blanco; al 40 % los 7 acentos
-/// conservan ≥7:1 sobre el relleno blanco puro con su matiz intacto.
-pub const ACCENT_BADGE_INK_PCT: u8 = 40;
-/// Base oscura sobre la que se mezcla el acento para `badge_ink`.
-const BADGE_INK_BASE: Color = Color::rgb(30, 30, 34);
+/// Proporción del color de acento en el trazo de los medallones
+/// (`badge_ink`), mezclado sobre el gris medio-oscuro `rgb(52, 52, 58)`
+/// para que el color luzca con viveza sobre el relleno blanco sin
+/// verse casi negro: al 82 % Amber/Cyan bajaban a 2,8-3,2:1 sobre
+/// blanco; al 72 % los 7 acentos conservan ≥3,2:1 (trazos gruesos de
+/// interfaz), con el peor caso (Amber) en ~3,3:1.
+pub const ACCENT_BADGE_INK_PCT: u8 = 72;
+/// Base gris medio-oscura sobre la que se mezcla el acento para
+/// `badge_ink`.
+const BADGE_INK_BASE: Color = Color::rgb(52, 52, 58);
 
 /// Tintes derivados del acento elegido: niveles principal y de marcos
 /// por mezcla desde blanco puro, más el trazo oscuro `badge_ink` de los
@@ -155,18 +158,19 @@ mod tests {
         let coral = accent_tints(AccentColor::Coral);
         assert_eq!(coral.medium, Color::rgb(255, 176, 147));
         assert_eq!(coral.strong, Color::rgb(255, 155, 119));
-        assert_eq!(coral.badge_ink, Color::rgb(120, 69, 52));
+        assert_eq!(coral.badge_ink, Color::rgb(198, 106, 74));
         let cobalt = accent_tints(AccentColor::Cobalt);
         assert_eq!(cobalt.medium, Color::rgb(97, 141, 203));
         assert_eq!(cobalt.strong, Color::rgb(56, 111, 189));
-        assert_eq!(cobalt.badge_ink, Color::rgb(18, 46, 89));
+        assert_eq!(cobalt.badge_ink, Color::rgb(15, 66, 139));
     }
 
     #[test]
     fn accent_tints_keep_wcag_contrast_on_black() {
-        // Peor caso teórico: Cobalt en ambos niveles
-        // (principal ≈6,2:1, marcos ≈4,2:1 sobre negro). Los umbrales
-        // dejan margen de redondeo; marcos es decorativo.
+        // Peor caso teórico: Cobalt en ambos niveles de tinte
+        // (principal ≈6,2:1, marcos ≈4,2:1 sobre negro; marcos es
+        // decorativo) y Amber en `badge_ink` (≈3,3:1 sobre blanco,
+        // trazos gruesos de interfaz). Los umbrales dejan margen.
         for accent in AccentColor::ALL {
             let tints = accent_tints(accent);
             assert!(
@@ -178,7 +182,7 @@ mod tests {
                 "{accent:?} strong contrast"
             );
             assert!(
-                contrast_on_white(tints.badge_ink) >= 7.0,
+                contrast_on_white(tints.badge_ink) >= 3.2,
                 "{accent:?} badge_ink contrast on white"
             );
         }

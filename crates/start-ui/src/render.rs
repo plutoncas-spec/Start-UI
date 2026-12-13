@@ -10617,7 +10617,7 @@ mod tests {
         );
         assert_eq!(
             fb.pixels()[(100 * 720 + 111) as usize],
-            Color::rgb(120, 69, 52).0,
+            Color::rgb(198, 106, 74).0,
             "badge outline must use the Coral badge ink"
         );
 
@@ -10630,7 +10630,7 @@ mod tests {
         let divider_y = 100 + BADGE_DIAMETER / 2;
         assert_eq!(
             fb.pixels()[(divider_y * 720 + divider_x) as usize],
-            Color::rgb(120, 69, 52).0,
+            Color::rgb(198, 106, 74).0,
             "LR divider must use the Coral badge ink"
         );
 
