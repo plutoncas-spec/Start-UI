@@ -65,7 +65,7 @@ const BADGE_STROKE_GRAY: Color = Color::rgb(84, 84, 88);
 /// Gris claro del bisel interior de 1 px del relleno blanco del medallón
 /// (borde izquierdo e inferior pegados al contorno). Solo se pinta sobre
 /// píxeles del relleno, nunca sobre el contorno exterior.
-const BADGE_BEVEL_GRAY: Color = Color::rgb(212, 214, 218);
+const BADGE_BEVEL_GRAY: Color = Color::rgb(164, 166, 172);
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Separación vertical entre `TARJETA` y `CONTADOR`; también es la
@@ -10737,7 +10737,7 @@ mod tests {
     #[test]
     fn key_badge_inner_bevel_shades_left_and_bottom_edges() {
         let bevel = BADGE_BEVEL_GRAY.0;
-        assert_eq!(bevel, Color::rgb(212, 214, 218).0);
+        assert_eq!(bevel, Color::rgb(164, 166, 172).0);
         let white = Color::WHITE.0;
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
