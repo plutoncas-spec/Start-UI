@@ -843,6 +843,9 @@ pub struct AppState {
     /// `wifi_intent`: los toggles la siguen, no el probe con retardo.
     pub bt_intent: bool,
     pub wifi: WifiUiState,
+    /// Primera línea visible de la lista de Help (se acota en el render
+    /// contra la longitud real; se reinicia al entrar en la ruta).
+    pub help_scroll: usize,
     /// Persisted user intent, mirrored from `settings.wifi`. The toggle key
     /// follows this, never the lagging hardware probe, so a failed attempt is
     /// not repeated by accident.
@@ -919,6 +922,7 @@ impl AppState {
             bluetooth: BluetoothUiState::default(),
             bt_intent: false,
             wifi: WifiUiState::default(),
+            help_scroll: 0,
             wifi_intent: false,
             status,
             osd: Osd::default(),
@@ -1940,7 +1944,8 @@ impl AppState {
             Route::Bluetooth => self.handle_bluetooth(action),
             Route::WifiPassword => self.handle_wifi_password(action),
             Route::WifiInfo => self.handle_wifi_info(action),
-            Route::About | Route::Help => match action {
+            Route::Help => self.handle_help(action),
+            Route::About => match action {
                 Action::Back => Effect::Back,
                 Action::Menu | Action::Start => Effect::None,
                 _ => Effect::None,
@@ -2004,6 +2009,9 @@ impl AppState {
                 }
                 if route == Route::Menu {
                     self.menu_sel = MENU_SETTINGS;
+                }
+                if route == Route::Help {
+                    self.help_scroll = 0;
                 }
                 self.route = route;
                 Effect::Route(route)
@@ -2517,6 +2525,24 @@ impl AppState {
             Action::Back => Effect::Back,
             Action::X => Effect::WifiForget,
             Action::Menu | Action::Start => Effect::None,
+            Action::Quit => Effect::Quit,
+            _ => Effect::None,
+        }
+    }
+
+    /// Help: la cruceta desplaza la lista (con repetición al mantener);
+    /// el render acota el desplazamiento a la última página real.
+    fn handle_help(&mut self, action: Action) -> Effect {
+        match action {
+            Action::Up => {
+                self.help_scroll = self.help_scroll.saturating_sub(1);
+                Effect::None
+            }
+            Action::Down => {
+                self.help_scroll = (self.help_scroll + 1).min(32);
+                Effect::None
+            }
+            Action::Back => Effect::Back,
             Action::Quit => Effect::Quit,
             _ => Effect::None,
         }
@@ -4945,6 +4971,21 @@ name = "Pokemon"
         state.handle(Action::Select, &catalog, now);
         assert_eq!(state.wifi.layout, WifiOskLayout::Special);
         assert_eq!(pos(&state), (3, 7));
+    }
+
+    #[test]
+    fn help_route_scrolls_with_dpad_and_backs_out() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.route = Route::Help;
+        assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
+        assert_eq!(state.help_scroll, 1);
+        assert_eq!(state.handle(Action::Up, &catalog, now), Effect::None);
+        assert_eq!(state.help_scroll, 0);
+        assert_eq!(state.handle(Action::Up, &catalog, now), Effect::None);
+        assert_eq!(state.help_scroll, 0, "el scroll no baja de cero");
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
     }
 
     #[test]

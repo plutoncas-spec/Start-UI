@@ -575,7 +575,7 @@ pub fn render_with_content_nudge(
             fb, text, state, catalog, layout, cover, now, nudge_dx, nudge_dy,
         ),
         Route::Customize => draw_customize_screen(fb, text, state, layout),
-        Route::Help => draw_help_screen(fb, text, layout),
+        Route::Help => draw_help_screen(fb, text, state, layout),
         Route::RecentGames => draw_recent_screen(
             fb, text, state, catalog, layout, cover, now, nudge_dx, nudge_dy,
         ),
@@ -7874,22 +7874,20 @@ fn draw_menu_screen(
 
 /// Pantalla de ayuda: atajos principales de la consola, en una lista limpia
 /// estilo Customize, centrada en el área de contenido.
-fn draw_help_screen(fb: &mut Framebuffer, text: &TextRenderer, layout: &Layout) {
-    let lines = [
-        "SELECT + X - Favorite game",
-        "SELECT (hold) - Alternate hints",
-        "L / R - Change system",
-        "A - Open / confirm",
-        "B - Back",
-        "M - Menu",
-    ];
-    let style = TextStyle::List;
+fn draw_help_screen(fb: &mut Framebuffer, text: &TextRenderer, state: &AppState, layout: &Layout) {
+    let lines = crate::i18n::help_lines(crate::i18n::UiLang::current());
+    // Lista a 16 px (Body): con ese tamaño caben ~10 filas en el área útil
+    // (56..424); el resto se desplaza con la cruceta (scroll acotado aquí
+    // contra la última página real, sin tocar la zona de medallones).
+    let style = TextStyle::Body;
     let metrics = ListLayout::for_font_size(text.line_height(style) as u32);
-    let pitch = metrics.row_step;
-    let top = metrics.block_base_top(lines.len());
-    for (index, line) in lines.iter().enumerate() {
+    let visible = metrics.max_rows();
+    let max_offset = lines.len().saturating_sub(visible);
+    let offset = state.help_scroll.min(max_offset);
+    let top = ListLayout::AREA_TOP_Y + 2;
+    for (index, line) in lines.iter().skip(offset).take(visible).enumerate() {
         let line_w = text.measure(style, line);
-        let strip_rect = metrics.strip_rect(top + index as i32 * pitch, 0, layout.width);
+        let strip_rect = metrics.strip_rect(top + index as i32 * metrics.row_step, 0, layout.width);
         let y = centered_text_y(text, style, line, strip_rect);
         if line_w <= layout.width - 48 {
             let x = (layout.width - line_w) / 2;
@@ -11510,6 +11508,39 @@ mod tests {
             assert!(
                 leftmost - label_x <= 2,
                 "{action} label must start right after the X badge (leftmost {leftmost}, label_x {label_x})"
+            );
+        }
+    }
+
+    #[test]
+    fn help_screen_uses_16px_type_and_stays_above_the_badges() {
+        let text = TextRenderer::embedded().unwrap();
+        assert_eq!(text.line_height(TextStyle::Body), 16);
+        // Ninguna línea EN/ES se trunca al ancho útil a 16 px.
+        for lang in [crate::i18n::UiLang::En, crate::i18n::UiLang::Es] {
+            for line in crate::i18n::help_lines(lang) {
+                assert!(
+                    text.measure(TextStyle::Body, line) <= 720 - 48,
+                    "{lang:?} line too wide: {line:?}"
+                );
+            }
+        }
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Help;
+        for scroll in [0usize, usize::MAX] {
+            state.help_scroll = scroll;
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            draw_help_screen(&mut fb, &text, &state, &layout);
+            let has_ink = (ListLayout::AREA_TOP_Y..424)
+                .any(|y| (0..720).any(|x| fb.pixels()[(y * 720 + x) as usize] == theme::HEADER.0));
+            assert!(has_ink, "scroll {scroll}: la lista debe dibujar tinta");
+            let ink_in_badge_band = (424..436)
+                .any(|y| (0..720).any(|x| fb.pixels()[(y * 720 + x) as usize] == theme::HEADER.0));
+            assert!(
+                !ink_in_badge_band,
+                "scroll {scroll}: ninguna línea debe pisar los medallones (y>=424)"
             );
         }
     }

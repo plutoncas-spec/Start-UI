@@ -162,9 +162,106 @@ pub const fn screenshot_texts(lang: UiLang) -> ScreenshotTexts {
     }
 }
 
+/// Líneas de la pantalla Help (atajos reales del launcher y del jugador),
+/// en orden de lectura. Deben caber a 16 px en 672 px de ancho útil.
+const HELP_EN: &[&str] = &[
+    "LAUNCHER",
+    "D-Pad Up/Down - Move (hold repeats)",
+    "L1/R1 - Tab / page in lists",
+    "A - Open / confirm",
+    "B - Back",
+    "M - Menu",
+    "SELECT + X - Favorite game",
+    "SELECT + Y - Pin current tab",
+    "Hold SELECT - Alternate hints",
+    "Hold START on a game - Stats panel",
+    "Stats: favorite, core, reset play time",
+    "Vol+/Vol- - Volume (hold ramps)",
+    "Tap Power - Sleep · hold 1.5s - Off",
+    "IN GAME",
+    "M - In-game menu",
+    "M + Y - Save state & exit",
+    "M + R1/L1 - Save / load state",
+    "M + R2 - Fast-forward toggle",
+    "M + Up/Down - Brightness",
+    "M + Left/Right - Color temp",
+    "Turbo rows - Triggers in Controls",
+    "WI-FI KEYBOARD",
+    "A - Type key · B - Delete",
+    "X - Connect · Y/M - Cancel",
+    "SELECT - abc / ABC / 123 mode",
+    "D-Pad - Move (wraps around)",
+];
+
+const HELP_ES: &[&str] = &[
+    "LANZADOR",
+    "Cruceta Arriba/Abajo - Mover (repite)",
+    "L1/R1 - Pestaña / página en listas",
+    "A - Abrir / confirmar",
+    "B - Atrás",
+    "M - Menú",
+    "SELECT + X - Juego favorito",
+    "SELECT + Y - Fijar pestaña actual",
+    "Mantener SELECT - Ayudas alternas",
+    "Mantener START en juego - Panel",
+    "Restablecer el tiempo de juego: panel",
+    "Vol+/Vol- - Volumen (mantener sube/baja)",
+    "Toque Power - Suspender · 1,5 s - Apagar",
+    "EN JUEGO",
+    "M - Menú del juego",
+    "M + Y - Guardar estado y salir",
+    "M + R1/L1 - Guardar / cargar estado",
+    "M + R2 - Avance rápido sí/no",
+    "M + Arriba/Abajo - Brillo",
+    "M + Izq./Der. - Temperatura de color",
+    "Turbo A/B/X/Y - En Controles",
+    "TECLADO WI-FI",
+    "A - Escribir tecla · B - Borrar",
+    "X - Conectar · Y/M - Cancelar",
+    "SELECT - Modo abc / ABC / 123",
+    "Cruceta - Moverse (con wrap)",
+];
+
+/// Líneas de atajos de la pantalla Help en el idioma visible.
+pub const fn help_lines(lang: UiLang) -> &'static [&'static str] {
+    match lang {
+        UiLang::En => HELP_EN,
+        UiLang::Es => HELP_ES,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_lines_cover_real_shortcuts_in_both_languages() {
+        let en = help_lines(UiLang::En);
+        let es = help_lines(UiLang::Es);
+        assert_eq!(en.len(), es.len(), "EN/ES deben tener las mismas filas");
+        let en_text = en.join("\n").to_ascii_lowercase();
+        let es_text = es.join("\n").to_ascii_lowercase();
+        for needle in [
+            "hold start",
+            "reset play time",
+            "m + y",
+            "select + y",
+            "vol+/vol-",
+            "select - abc / abc / 123 mode",
+        ] {
+            assert!(en_text.contains(needle), "EN missing {needle:?}");
+        }
+        for needle in [
+            "mantener start",
+            "restablecer el tiempo de juego",
+            "m + y",
+            "select + y",
+            "vol+/vol-",
+            "select - modo abc / abc / 123",
+        ] {
+            assert!(es_text.contains(needle), "ES missing {needle:?}");
+        }
+    }
 
     #[test]
     fn game_led_texts_are_localized() {
