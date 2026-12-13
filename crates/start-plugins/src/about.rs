@@ -11,7 +11,7 @@ pub const ABOUT_ITEMS: usize = 6;
 /// (`Cargo.toml` raíz, heredada por todos los crates), leída en
 /// compilación vía `CARGO_PKG_VERSION` — sin textos fijos a mano.
 pub const ABOUT_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-const LABELS: [&str; ABOUT_ITEMS] = ["Version", "Platform", "Battery", "Systems", "ROMs", ""];
+const LABELS: [&str; ABOUT_ITEMS] = ["Version", "Platform", "Battery", "", "Systems", "ROMs"];
 
 /// Pantalla About: logo START-UI + info de solo lectura.
 #[derive(Debug, Default)]
@@ -60,7 +60,7 @@ impl Module for AboutModule {
         let mut y = block_y(area, ABOUT_ITEMS).max(list_top);
 
         for (index, &label) in LABELS.iter().enumerate() {
-            let label = if index == 5 {
+            let label = if index == 3 {
                 start_ui::i18n::about_sd_label(start_ui::i18n::UiLang::current())
             } else {
                 label
@@ -82,18 +82,18 @@ impl Module for AboutModule {
                     None => "Unknown",
                 },
                 3 => {
+                    // Fila SD (etiqueta localizada va en el índice 3, sobre
+                    // Systems/ROMs): valor ya formateado al entrar en About.
+                    sd_value = ctx.state.sd_storage.clone().unwrap_or_else(|| "--".into());
+                    sd_value.as_str()
+                }
+                4 => {
                     let _ = write!(value, "{}", ctx.catalog.systems.len());
                     value.as_str()
                 }
-                4 => {
+                5 => {
                     let _ = write!(value, "{}", ctx.catalog.total_games());
                     value.as_str()
-                }
-                5 => {
-                    // Valor ya formateado al entrar en About (start-app):
-                    // `42% · 34.1 GB free` o `--` sin volumen legible.
-                    sd_value = ctx.state.sd_storage.clone().unwrap_or_else(|| "--".into());
-                    sd_value.as_str()
                 }
                 _ => "",
             };
@@ -115,7 +115,7 @@ mod tests {
         assert_eq!(ABOUT_VERSION, "v0.1.0");
         assert_eq!(
             LABELS,
-            ["Version", "Platform", "Battery", "Systems", "ROMs", ""]
+            ["Version", "Platform", "Battery", "", "Systems", "ROMs"]
         );
         let cfg = Config::default();
         let paths = cfg.resolved();
@@ -154,9 +154,12 @@ mod tests {
             rows_fg,
             "About info rows must use the normal foreground white"
         );
-        // La fila SD (sexta) también se pinta en FG, sobre los medallones.
-        let sd_fg = (388..420).any(|yy| (0..720).any(|xx| px(xx, yy) == fg));
-        assert!(sd_fg, "SD storage row must be drawn in foreground white");
+        // Orden vertical: SD (4ª fila) sobre Systems (5ª) y ROMs (6ª),
+        // todas en FG y sobre la franja de medallones.
+        let row_fg = |y0: i32, y1: i32| (y0..y1).any(|yy| (0..720).any(|xx| px(xx, yy) == fg));
+        assert!(row_fg(316, 352), "SD row must be drawn in foreground white");
+        assert!(row_fg(352, 388), "Systems row must follow the SD row");
+        assert!(row_fg(388, 424), "ROMs row must be last, above the badges");
 
         assert_eq!(AboutModule::new().handle(Action::Back, &ctx), Effect::Back);
     }

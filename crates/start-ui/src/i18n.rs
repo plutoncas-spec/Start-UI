@@ -206,7 +206,7 @@ const HELP_ES: &[&str] = &[
 pub const fn about_sd_label(lang: UiLang) -> &'static str {
     match lang {
         UiLang::En => "SD Card",
-        UiLang::Es => "MicroSD",
+        UiLang::Es => "Tarjeta SD",
     }
 }
 
