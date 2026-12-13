@@ -346,6 +346,42 @@ fn apply_package(
         }
         on_progress(index + 1, manifest.len());
     }
+    // Bezels del paquete: `Roms/<Sistema>/Overlays/**` en el staging se
+    // aplica sobre la raíz de la SD con la misma ruta relativa. Solo se
+    // añaden/sobrescriben esos ficheros: jamás se poda `Roms/` ni se toca
+    // ningún otro contenido del usuario (ROMs, partidas, estados, BIOS).
+    let roms_stage = staging.join("Roms");
+    if roms_stage.is_dir() {
+        let mut bezels = Vec::new();
+        collect_files(&roms_stage, &mut bezels);
+        for src in bezels {
+            let Ok(rel) = src.strip_prefix(staging) else {
+                continue;
+            };
+            let rel_text = rel.to_string_lossy().replace('\\', "/");
+            let mut parts = rel_text.split('/');
+            let is_bezel = matches!(parts.next(), Some("Roms"))
+                && parts.next().is_some()
+                && matches!(parts.next(), Some("Overlays"));
+            if !is_bezel {
+                continue;
+            }
+            let dst = sdcard.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            if dst.exists() {
+                let _ = fs::remove_file(&dst);
+            }
+            if fs::rename(&src, &dst).is_err() {
+                fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                let _ = fs::remove_file(&src);
+            }
+            if let Some(parent) = dst.parent() {
+                sync_dir(parent);
+            }
+        }
+    }
     // Podar lo obsoleto solo en directorios gestionados (nunca userdata).
     let manifest_set: std::collections::HashSet<&String> = manifest.iter().collect();
     for managed in MANAGED_DIRS {
@@ -865,6 +901,50 @@ mod tests {
         assert!(!sdcard.join(".system.new").exists(), "staging limpio");
         assert_eq!(seen.last().unwrap(), &("Complete".to_string(), 100));
         assert!(seen.iter().all(|(_, pct)| *pct <= 100));
+    }
+
+    #[test]
+    fn install_applies_package_bezels_without_touching_roms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sdcard = tmp.path().join("sdcard");
+        let game = sdcard.join("Roms/Nintendo (NES)/game.nes");
+        fs::create_dir_all(game.parent().unwrap()).unwrap();
+        fs::write(&game, b"USER").unwrap();
+
+        let zip_path = sdcard.join("StartUI.zip");
+        write_stored_zip(
+            &zip_path,
+            &[
+                (".system/h700/bin/start-ui", b"NEWBIN"),
+                ("Roms/Nintendo (NES)/Overlays/bezel.png", b"BEZELBYTES"),
+                ("Roms/Nintendo (NES)/notbezel.txt", b"EVIL"),
+                ("Roms/Game.rom", b"EVILROM"),
+            ],
+        );
+
+        run_install_inner(
+            &zip_path,
+            &sdcard,
+            &tmp.path().join("install.lock.dir"),
+            &mut |_, _| {},
+        )
+        .expect("install debe completar en tmp");
+
+        let bezel = sdcard.join("Roms/Nintendo (NES)/Overlays/bezel.png");
+        assert_eq!(
+            fs::read(&bezel).unwrap(),
+            b"BEZELBYTES",
+            "el bezel del paquete aterriza en Roms/<Sistema>/Overlays"
+        );
+        assert_eq!(fs::read(&game).unwrap(), b"USER", "la ROM queda intacta");
+        assert!(
+            !sdcard.join("Roms/Nintendo (NES)/notbezel.txt").exists(),
+            "fuera de Overlays/ nada se aplica"
+        );
+        assert!(
+            !sdcard.join("Roms/Game.rom").exists(),
+            "una ROM en la raíz del paquete tampoco se aplica"
+        );
     }
 
     #[test]
