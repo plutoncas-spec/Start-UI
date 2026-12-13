@@ -21,11 +21,11 @@ use crate::theme;
 pub use crate::osd::draw_osd;
 
 // Acento aplicado en el hilo de dibujo: lo fijan los puntos de entrada
-// públicos al empezar cada frame (`render` desde `AppState.accent_color`;
-// blanco puro en `render_in_game`/`render_power_screen`, menú in-game
-// intacto en v1) y lo leen los helpers de dibujo del launcher. Con
-// `Default` ambos tintes son blanco puro y el comportamiento es idéntico
-// al histórico. El OSD fuerza blanco vía `with_white_tints`.
+// públicos al empezar cada frame (`render` desde `AppState.accent_color`,
+// `render_in_game` desde `InGameMenu.accent_color`, blanco puro en
+// `render_power_screen`) y lo leen los helpers de dibujo. Con `Default`
+// los tres tintes son blanco puro y el comportamiento es idéntico al
+// histórico. El OSD fuerza blanco vía `with_white_tints`.
 thread_local! {
     static CURRENT_ACCENT: std::cell::Cell<AccentColor> =
         const { std::cell::Cell::new(AccentColor::Default) };
@@ -123,8 +123,8 @@ const GAME_META_ICON_GAP: i32 = 15;
 const GAME_META_LIST_LEFT_PAD: i32 = 22;
 /// Iconos de la tarjeta: nativos `24×24`, `GAME_META_ICON_SIZE_PX`, `1:1`.
 const GAME_META_ICON_SIZE_PX: i32 = 24;
-/// Gris del divisor vertical central del medallón doble `L | R`.
-const BADGE_DIVIDER_COLOR: Color = Color::rgb(0x8C, 0x8C, 0x8C);
+// El divisor vertical central del medallón doble `L | R` usa el tinte
+// medio del acento elegido, como el relleno (ver `draw_key_badge_pair`).
 /// Estilo único de las etiquetas de acción de todos los medallones
 /// inferiores: el mismo de las etiquetas principales de `M`/`A`
 /// (`MENU`/`LAUNCH`), 16 px con contorno de 1 px. Lo usan capa 1 y
@@ -1735,6 +1735,9 @@ pub struct InGameMenu<'a> {
     pub battery_percentage: BatteryPercentage,
     /// Preferencia persistida de `Customize` para el reloj de la barra superior.
     pub clock: ClockVisibility,
+    /// Color de acento persistido: tiñe cabecera y medallones del menú
+    /// in-game (el OSD sigue intacto).
+    pub accent_color: AccentColor,
     pub message: Option<&'a str>,
     pub settings_mode: bool,
     pub settings_selected: usize,
@@ -2219,8 +2222,9 @@ pub fn render_in_game(
     menu: &InGameMenu<'_>,
     layout: &Layout,
 ) {
-    // El menú in-game queda intacto en v1: sin tinte de acento.
-    set_current_accent(AccentColor::Default);
+    // El menú in-game adopta el acento persistido para su cabecera y
+    // medallones; el OSD (fuera de esta función) sigue intacto.
+    set_current_accent(menu.accent_color);
     let curtain_alpha = if menu.settings_mode || menu.controls_mode {
         MENU_SUBSCREEN_CURTAIN_ALPHA
     } else {
@@ -2248,7 +2252,15 @@ pub fn render_in_game(
     } else {
         menu.title
     };
-    text.draw_truncated(fb, TextStyle::Title, x, y, available, header, Color::WHITE);
+    text.draw_truncated(
+        fb,
+        TextStyle::Title,
+        x,
+        y,
+        available,
+        header,
+        current_tints().medium,
+    );
     draw_status(
         fb,
         text,
@@ -3770,7 +3782,7 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
                         BADGE_SCALE,
                         BADGE_SCALE,
                     ),
-                    current_tints().subtle,
+                    current_tints().medium,
                 );
             }
         }
@@ -3853,7 +3865,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
             if is_white(col, row) {
                 fb.fill_rect(
                     Rect::new(x + col * scale, y + row * scale, scale, scale),
-                    current_tints().subtle,
+                    current_tints().medium,
                 );
             }
         }
@@ -3863,7 +3875,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     let inset = scale; // 3 px arriba/abajo respecto al borde interior blanco.
     fb.fill_rect(
         Rect::new(x + total_w / 2 - 1, y + inset, 1, total_h - 2 * inset),
-        BADGE_DIVIDER_COLOR,
+        current_tints().medium,
     );
 }
 
@@ -4802,7 +4814,7 @@ thread_local! {
 }
 
 /// Anillo cristalino de una tarjeta, cacheado por
-/// `(w, h, radius, ring_width_px, ring_max_alpha, color)`: tinte medio
+/// `(w, h, radius, ring_width_px, ring_max_alpha, color)`: tinte fuerte
 /// del acento translúcido solo en la banda exterior al rectángulo
 /// redondeado (blanco puro con `AccentColor::Default`).
 /// La cobertura del anillo es la del rectángulo expandido
@@ -4820,14 +4832,14 @@ fn draw_card_crystalline_ring(
     let margin = ring_width_px as i32;
     CARD_RING_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let medium = current_tints().medium;
+        let strong = current_tints().strong;
         let key = (
             rect.w,
             rect.h,
             radius.to_bits(),
             ring_width_px.to_bits(),
             ring_max_alpha,
-            medium.0,
+            strong.0,
         );
         let pos = cache
             .iter()
@@ -4857,9 +4869,9 @@ fn draw_card_crystalline_ring(
                         continue;
                     }
                     let idx = (cy * width + cx) * 4;
-                    rgba[idx] = medium.r();
-                    rgba[idx + 1] = medium.g();
-                    rgba[idx + 2] = medium.b();
+                    rgba[idx] = strong.r();
+                    rgba[idx + 1] = strong.g();
+                    rgba[idx + 2] = strong.b();
                     rgba[idx + 3] = (ring * 255.0).round() as u8;
                 }
             }
@@ -4876,7 +4888,7 @@ fn draw_card_crystalline_ring(
                     radius.to_bits(),
                     ring_width_px.to_bits(),
                     ring_max_alpha,
-                    medium.0,
+                    strong.0,
                     texture,
                 ),
             );
@@ -7714,7 +7726,7 @@ fn draw_rgba_icon_with_alpha(
     }
 }
 
-/// Recolorea al tinte medio del acento, totalmente opaco, el anillo cristalino que
+/// Recolorea al tinte fuerte del acento, totalmente opaco, el anillo cristalino que
 /// `draw_blurred_card_bg_with_ring` ya dibuja alrededor de la tarjeta
 /// seleccionada: exactamente la misma banda exterior (expandida
 /// `GAME_CARD_RING_WIDTH_PX`, 3 px como en la portada y las tarjetas de
@@ -7738,14 +7750,14 @@ fn draw_selected_card_ring(fb: &mut Framebuffer, card: Rect) {
             }
             let dst = Color(fb.pixels()[(y * fb_w + x) as usize]);
             let a = (ring * 255.0).round() as u32;
-            let medium = current_tints().medium;
+            let strong = current_tints().strong;
             let blend = |dst_c: u8, src_c: u8| -> u8 {
                 ((u32::from(src_c) * a + u32::from(dst_c) * (255 - a) + 127) / 255) as u8
             };
             fb.pixels_mut()[(y * fb_w + x) as usize] = Color::rgb(
-                blend(dst.r(), medium.r()),
-                blend(dst.g(), medium.g()),
-                blend(dst.b(), medium.b()),
+                blend(dst.r(), strong.r()),
+                blend(dst.g(), strong.g()),
+                blend(dst.b(), strong.b()),
             )
             .0;
         }
@@ -10544,33 +10556,47 @@ mod tests {
 
     #[test]
     fn accent_color_tints_badge_title_header_and_selected_ring() {
-        // Coral: sutil #FFEDE7 (14 %), medio #FFCCB9 (40 %).
-        let subtle = Color::rgb(255, 237, 231);
-        let medium = Color::rgb(255, 204, 185);
+        // Coral: sutil #FFE0D5 (24 %), medio #FFC2AB (48 %), fuerte #FFA888 (68 %).
+        let subtle = Color::rgb(255, 224, 213);
+        let medium = Color::rgb(255, 194, 171);
+        let strong = Color::rgb(255, 168, 136);
         set_current_accent(AccentColor::Coral);
 
-        // Medallón: relleno sutil y nada de blanco puro en el relleno
-        // (la letra negra la dibuja `draw_key_letter`, intacta).
+        // Medallón: relleno en tinte medio (el mismo tono que la cabecera
+        // de sección) y nada de blanco puro (la letra negra la dibuja
+        // `draw_key_letter`, intacta).
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_key_badge(&mut fb, 100, 100);
         assert!(
-            fb.pixels().contains(&subtle.0),
-            "badge fill must use the subtle tint"
+            fb.pixels().contains(&medium.0),
+            "badge fill must use the medium tint"
         );
         assert!(
             !fb.pixels().contains(&Color::WHITE.0),
             "badge fill must not stay pure white"
         );
 
-        // Reborde opaco de la tarjeta seleccionada del menú: tinte medio
+        // Divisor central de la píldora `L | R`: también tinte medio.
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_key_badge_pair(&mut fb, 100, 100);
+        let divider_x = 100 + LR_PAIR_WIDTH / 2 - 1;
+        let divider_y = 100 + BADGE_DIAMETER / 2;
+        assert_eq!(
+            fb.pixels()[(divider_y * 720 + divider_x) as usize],
+            medium.0,
+            "LR divider must use the medium tint"
+        );
+
+        // Reborde opaco de la tarjeta seleccionada del menú: tinte fuerte
         // exacto donde la banda cubre al completo.
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_selected_card_ring(&mut fb, Rect::new(200, 200, 86, 86));
         assert!(
-            fb.pixels().contains(&medium.0),
-            "selected card ring must use the medium tint"
+            fb.pixels().contains(&strong.0),
+            "selected card ring must use the strong tint"
         );
 
         let text = TextRenderer::embedded().unwrap();
@@ -10774,7 +10800,7 @@ mod tests {
             for px in label_x..label_x + label_w {
                 assert_ne!(
                     fb.pixels()[(py * 720 + px) as usize],
-                    BADGE_DIVIDER_COLOR.0,
+                    Color::rgb(0x8C, 0x8C, 0x8C).0,
                     "hint label pixel {px},{py} must stay plain"
                 );
             }
@@ -10800,7 +10826,7 @@ mod tests {
                 let idx = ((100 + py) * 720 + 100 + px) as usize;
                 assert_ne!(
                     fb.pixels()[idx],
-                    BADGE_DIVIDER_COLOR.0,
+                    Color::rgb(0x8C, 0x8C, 0x8C).0,
                     "single badge must have no inner shadow at {px},{py}"
                 );
             }
@@ -11853,6 +11879,7 @@ mod tests {
             controls: &controls,
             controls_selected: 0,
             capturing: false,
+            accent_color: AccentColor::Default,
             options: None,
         };
         let mut fb = Framebuffer::new(720, 480);
@@ -11895,6 +11922,7 @@ mod tests {
             controls: NO_CONTROLS,
             controls_selected: 0,
             capturing: false,
+            accent_color: AccentColor::Default,
             options: None,
         }
     }

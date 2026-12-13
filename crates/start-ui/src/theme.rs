@@ -48,26 +48,35 @@ pub const WARN: Color = Color::WARN;
 pub const CHARGE: Color = Color::CHARGE;
 
 /// Tinte sutil del acento: mezcla desde blanco puro hacia el acento en
-/// este porcentaje (relleno de medallones, títulos/filas de juegos, texto
-/// e iconos de tarjetas). Conserva ≥16,5:1 de contraste sobre negro.
-pub const ACCENT_TINT_SUBTLE_PCT: u8 = 14;
-/// Tinte medio del acento (bordes/marcos de tarjetas, anillo de portada,
-/// título de cabecera de sección). Conserva ≥10:1 sobre negro.
-pub const ACCENT_TINT_MEDIUM_PCT: u8 = 40;
+/// este porcentaje (título del juego, fila seleccionada de `Systems`,
+/// texto/iconos de tarjetas, contador, tarjeta vacía, etiqueta junto al
+/// medallón). Conserva ≥13,8:1 de contraste sobre negro.
+pub const ACCENT_TINT_SUBTLE_PCT: u8 = 24;
+/// Tinte medio del acento (título de cabecera de sección y relleno +
+/// divisor de los medallones inferiores: mismo tono en ambos). Conserva
+/// ≥8,5:1 sobre negro (también la letra negra del medallón sobre el
+/// relleno teñido).
+pub const ACCENT_TINT_MEDIUM_PCT: u8 = 48;
+/// Tinte fuerte del acento, solo para marcos/anillos (tarjetas, portada):
+/// máxima presencia sobre cualquier wallpaper. Conserva ≥5,4:1 sobre
+/// negro incluso en el peor caso (Cobalt).
+pub const ACCENT_TINT_STRONG_PCT: u8 = 68;
 
-/// Par de tintes derivados del acento elegido (o blanco puro con
+/// Tres niveles de tinte derivados del acento elegido (o blanco puro con
 /// `AccentColor::Default`). Se calcula una vez por frame/sitio, nunca
 /// píxel a píxel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccentTints {
     pub subtle: Color,
     pub medium: Color,
+    pub strong: Color,
 }
 
 impl AccentTints {
     pub const WHITE: Self = Self {
         subtle: Color::WHITE,
         medium: Color::WHITE,
+        strong: Color::WHITE,
     };
 }
 
@@ -81,6 +90,7 @@ pub fn accent_tints(accent: AccentColor) -> AccentTints {
     AccentTints {
         subtle: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_SUBTLE_PCT),
         medium: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_MEDIUM_PCT),
+        strong: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_STRONG_PCT),
     }
 }
 
@@ -125,26 +135,33 @@ mod tests {
     fn accent_tints_match_the_curated_table() {
         assert_eq!(accent_tints(AccentColor::Default), AccentTints::WHITE);
         let coral = accent_tints(AccentColor::Coral);
-        assert_eq!(coral.subtle, Color::rgb(255, 237, 231));
-        assert_eq!(coral.medium, Color::rgb(255, 204, 185));
+        assert_eq!(coral.subtle, Color::rgb(255, 224, 213));
+        assert_eq!(coral.medium, Color::rgb(255, 194, 171));
+        assert_eq!(coral.strong, Color::rgb(255, 168, 136));
         let cobalt = accent_tints(AccentColor::Cobalt);
-        assert_eq!(cobalt.subtle, Color::rgb(219, 229, 243));
-        assert_eq!(cobalt.medium, Color::rgb(153, 181, 221));
+        assert_eq!(cobalt.subtle, Color::rgb(194, 211, 235));
+        assert_eq!(cobalt.medium, Color::rgb(133, 167, 215));
+        assert_eq!(cobalt.strong, Color::rgb(82, 130, 198));
     }
 
     #[test]
     fn accent_tints_keep_wcag_contrast_on_black() {
-        // Peor caso teórico: Cobalt (sutil ≈16,5:1, medio ≈10,0:1). Los
-        // umbrales dejan margen de redondeo sin bajar de AA con creces.
+        // Peor caso teórico: Cobalt en los tres niveles
+        // (sutil ≈13,8:1, medio ≈8,5:1, fuerte ≈5,4:1 sobre negro).
+        // Los umbrales dejan margen de redondeo sin bajar de AA.
         for accent in AccentColor::ALL {
             let tints = accent_tints(accent);
             assert!(
-                contrast_on_black(tints.subtle) >= 16.0,
+                contrast_on_black(tints.subtle) >= 13.0,
                 "{accent:?} subtle contrast"
             );
             assert!(
-                contrast_on_black(tints.medium) >= 9.9,
+                contrast_on_black(tints.medium) >= 8.0,
                 "{accent:?} medium contrast"
+            );
+            assert!(
+                contrast_on_black(tints.strong) >= 5.0,
+                "{accent:?} strong contrast"
             );
         }
     }

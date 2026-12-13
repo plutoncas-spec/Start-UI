@@ -83,7 +83,7 @@ impl ClockVisibility {
 }
 
 /// Color de acento elegido en `Customize`: tiñe por mezcla desde blanco
-/// puro dos grupos de elementos (sutil 14 % y medio 40 %; ver
+/// puro tres grupos de elementos (sutil 24 %, medio 48 % y fuerte 68 %; ver
 /// `start_ui::theme::accent_tints`). `Default` es blanco puro: identidad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

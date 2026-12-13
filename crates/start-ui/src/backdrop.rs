@@ -1441,18 +1441,18 @@ static COVER_RING_ROSE: OnceLock<CoverImage> = OnceLock::new();
 /// translúcido con alfa máximo `COVER_RING_MAX_ALPHA` multiplicado por
 /// la cobertura `(expandida − original)`, siguiendo la curva con
 /// anti-aliasing. Se genera una sola vez por acento y se cachea; dibujarlo
-/// es un `blit_rgba` directo. El RGB es el tinte medio del acento elegido
+/// es un `blit_rgba` directo. El RGB es el tinte fuerte del acento elegido
 /// (blanco puro en `Default`, idéntico al comportamiento histórico).
 #[allow(dead_code)]
 pub(crate) fn cover_ring() -> &'static CoverImage {
     cover_ring_tinted(AccentColor::Default)
 }
 
-/// Anillo de portada con el tinte medio del acento dado (caché por acento:
+/// Anillo de portada con el tinte fuerte del acento dado (caché por acento:
 /// cada variante se genera una sola vez en todo el proceso).
 pub(crate) fn cover_ring_tinted(accent: AccentColor) -> &'static CoverImage {
-    let medium = crate::theme::accent_tints(accent).medium;
-    let rgb = [medium.r(), medium.g(), medium.b()];
+    let strong = crate::theme::accent_tints(accent).strong;
+    let rgb = [strong.r(), strong.g(), strong.b()];
     let slot = match accent {
         AccentColor::Default => &COVER_RING_DEFAULT,
         AccentColor::Coral => &COVER_RING_CORAL,
@@ -2806,9 +2806,9 @@ mod tests {
     }
 
     #[test]
-    fn cover_ring_tinted_uses_the_medium_accent_tint() {
-        // Coral medio #FFCCB9 con exactamente el mismo perfil alfa que la
-        // variante blanca histórica (solo cambia el RGB).
+    fn cover_ring_tinted_uses_the_strong_accent_tint() {
+        // Coral fuerte #FFA888 (68 %) con exactamente el mismo perfil alfa
+        // que la variante blanca histórica (solo cambia el RGB).
         let tinted = cover_ring_tinted(AccentColor::Coral);
         let plain = cover_ring();
         assert_eq!(tinted.width, plain.width);
@@ -2820,8 +2820,8 @@ mod tests {
                 visible += 1;
                 assert_eq!(
                     &t[0..3],
-                    &[255, 204, 185],
-                    "visible ring pixels must use the medium tint"
+                    &[255, 168, 136],
+                    "visible ring pixels must use the strong tint"
                 );
             }
         }
