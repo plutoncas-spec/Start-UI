@@ -46,7 +46,7 @@ fn set_current_accent(accent: AccentColor) {
     CURRENT_TINTS.with(|tints| tints.set(theme::accent_tints(accent)));
 }
 
-/// Tono de las etiquetas de acción del pie: gris azulado medio-claro con
+/// Tono de las etiquetas de acción del pie: gris neutro luminoso con
 /// el acento `Default`; tinte principal (62 %) con cualquier otro color.
 fn badge_label_color() -> Color {
     if current_accent() == AccentColor::Default {
@@ -56,7 +56,7 @@ fn badge_label_color() -> Color {
     }
 }
 
-/// Tono del título de cabecera de sección: gris azulado luminoso con el
+/// Tono del título de cabecera de sección: gris neutro luminoso con el
 /// acento `Default`; tinte principal (62 %) con cualquier otro color.
 fn header_title_color() -> Color {
     if current_accent() == AccentColor::Default {
@@ -115,11 +115,9 @@ const HINT_CONFIRM: Hint = Hint {
 /// 12x12 cells at 3x3 px each: a crisp 36x36 pixel-art medallion.
 const BADGE_SCALE: i32 = 3;
 pub(crate) const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
-/// Grosor del contorno exterior de los medallones inferiores.
+/// Grosor del contorno exterior de los medallones inferiores (su color
+/// es el trazo `badge_ink` del acento; ver `AccentTints`).
 const BADGE_OUTLINE_PX: i32 = 2;
-/// Color del contorno exterior de los medallones: gris medio
-/// `rgb(82, 84, 90)`, cercano al gris del glifo y del divisor `L | R`.
-const BADGE_OUTLINE_COLOR: Color = Color::rgb(82, 84, 90);
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Separación vertical entre `TARJETA` y `CONTADOR`; también es la
@@ -146,11 +144,9 @@ const GAME_META_ICON_GAP: i32 = 15;
 const GAME_META_LIST_LEFT_PAD: i32 = 22;
 /// Iconos de la tarjeta: nativos `24×24`, `GAME_META_ICON_SIZE_PX`, `1:1`.
 const GAME_META_ICON_SIZE_PX: i32 = 24;
-// El divisor vertical central del medallón doble `L | R` usa el mismo
-// gris del glifo para seguir visible sobre el relleno blanco puro.
-/// Gris medio del glifo interior del medallón y del divisor `L | R`:
-/// legible sobre el relleno blanco sin el contraste duro del negro.
-const BADGE_GLYPH_COLOR: Color = Color::rgb(88, 92, 100);
+// Contorno, divisor `L | R` y glifo interior de los medallones usan el
+// trazo `badge_ink` del acento (gris neutro rgb(84, 84, 88) con
+// `Default`, ≥7:1 sobre el relleno, siempre blanco puro).
 /// Estilo único de las etiquetas de acción de todos los medallones
 /// inferiores: el mismo de las etiquetas principales de `M`/`A`
 /// (`MENU`/`LAUNCH`), 16 px con contorno de 1 px. Lo usan capa 1 y
@@ -2838,7 +2834,7 @@ fn draw_header(
     let title = header_title(state, catalog);
     // Título de cabecera de sección: tinte principal del acento en todas
     // las rutas (también en Customize, para previsualizarlo allí al
-    // instante); gris azulado luminoso con el acento `Default`.
+    // instante); gris neutro luminoso con el acento `Default`.
     let title_color = header_title_color();
     // La casilla izquierda mide 480 px; nunca se invade la casilla derecha de
     // 240 px aunque el cluster visible sea más estrecho de lo previsto.
@@ -3795,7 +3791,7 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
                     .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
             });
             if touches {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_OUTLINE_COLOR);
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), current_tints().badge_ink);
             }
         }
     }
@@ -3881,7 +3877,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
                     .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
             });
             if touches {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_OUTLINE_COLOR);
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), current_tints().badge_ink);
             }
         }
     }
@@ -3902,7 +3898,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     let inset = scale; // 3 px arriba/abajo respecto al borde interior blanco.
     fb.fill_rect(
         Rect::new(x + total_w / 2 - 1, y + inset, 1, total_h - 2 * inset),
-        BADGE_GLYPH_COLOR,
+        current_tints().badge_ink,
     );
 }
 
@@ -3945,7 +3941,7 @@ fn draw_key_letter(fb: &mut Framebuffer, text: &TextRenderer, x: i32, y: i32, ke
         x + offset_x,
         y + offset_y,
         key,
-        BADGE_GLYPH_COLOR,
+        current_tints().badge_ink,
         sub_q,
     );
 }
@@ -10621,12 +10617,12 @@ mod tests {
         );
         assert_eq!(
             fb.pixels()[(100 * 720 + 111) as usize],
-            Color::rgb(82, 84, 90).0,
-            "badge outline must use the medium gray"
+            Color::rgb(120, 69, 52).0,
+            "badge outline must use the Coral badge ink"
         );
 
-        // Divisor central de la píldora `L | R`: gris medio del glifo,
-        // visible sobre el relleno blanco puro.
+        // Divisor central de la píldora `L | R`: trazo badge_ink del
+        // acento (Coral), visible sobre el relleno blanco puro.
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_key_badge_pair(&mut fb, 100, 100);
@@ -10634,8 +10630,8 @@ mod tests {
         let divider_y = 100 + BADGE_DIAMETER / 2;
         assert_eq!(
             fb.pixels()[(divider_y * 720 + divider_x) as usize],
-            Color::rgb(88, 92, 100).0,
-            "LR divider must use the medium glyph gray"
+            Color::rgb(120, 69, 52).0,
+            "LR divider must use the Coral badge ink"
         );
 
         // Reborde opaco de la tarjeta seleccionada del menú: tinte fuerte
@@ -10772,9 +10768,9 @@ mod tests {
         );
 
         // Con el acento `Default`, la cabecera (ruta normal y carrusel)
-        // va en gris azulado luminoso en vez de blanco.
+        // va en gris neutro luminoso en vez de blanco.
         set_current_accent(AccentColor::Default);
-        let default_header = Color::rgb(184, 196, 212);
+        let default_header = Color::rgb(176, 176, 180);
         for route in [Route::Customize, Route::Systems] {
             let mut state = AppState::new(start_core::PlatformSnapshot::mock());
             state.route = route;
@@ -10783,12 +10779,12 @@ mod tests {
             draw_header(&mut fb, &text, &state, &catalog, &layout, Instant::now());
             assert!(
                 fb.pixels().contains(&default_header.0),
-                "header title must use the blue-gray default tone ({route:?})"
+                "header title must use the neutral gray default tone ({route:?})"
             );
         }
 
         // Con `Default`, las etiquetas de acción del pie van en el gris
-        // azulado medio-claro; el relleno del medallón sigue blanco.
+        // neutro luminoso; el relleno del medallón sigue blanco.
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_hint_in_cell(
@@ -10802,8 +10798,8 @@ mod tests {
             &layout,
         );
         assert!(
-            fb.pixels().contains(&Color::rgb(168, 182, 198).0),
-            "hint labels must use the blue-gray default tone"
+            fb.pixels().contains(&Color::rgb(176, 176, 180).0),
+            "hint labels must use the neutral gray default tone"
         );
         assert!(
             fb.pixels().contains(&Color::WHITE.0),
@@ -10834,7 +10830,7 @@ mod tests {
                         .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
                 });
                 if touches {
-                    BADGE_OUTLINE_COLOR.0
+                    Color::rgb(84, 84, 88).0
                 } else {
                     Color::BLACK.0
                 }
@@ -10867,15 +10863,19 @@ mod tests {
         assert_eq!(opx(114, 100), fill, "top cell interior stays pure white");
         assert_eq!(opx(113, 100), fill, "no inner shadow at the top edge");
         assert_eq!(opx(112, 100), fill, "left edge of the top cell stays white");
-        assert_eq!(opx(111, 100), BADGE_OUTLINE_COLOR.0, "2 px opaque outline");
+        assert_eq!(
+            opx(111, 100),
+            Color::rgb(84, 84, 88).0,
+            "2 px opaque outline"
+        );
         assert_eq!(
             opx(112, 99),
-            BADGE_OUTLINE_COLOR.0,
+            Color::rgb(84, 84, 88).0,
             "2 px opaque outline above"
         );
         assert_eq!(
             opx(110, 100),
-            BADGE_OUTLINE_COLOR.0,
+            Color::rgb(84, 84, 88).0,
             "second outline pixel at left"
         );
         assert!(
@@ -10888,12 +10888,12 @@ mod tests {
         assert_eq!(opx(100, 112), fill, "leftmost white pixel stays white");
         assert_eq!(
             opx(99, 112),
-            BADGE_OUTLINE_COLOR.0,
+            Color::rgb(84, 84, 88).0,
             "2 px opaque outline at left"
         );
         assert_eq!(
             opx(98, 112),
-            BADGE_OUTLINE_COLOR.0,
+            Color::rgb(84, 84, 88).0,
             "second outline pixel at left"
         );
         assert!(
@@ -10922,10 +10922,10 @@ mod tests {
         // 2 px llega a `+37` (dentro de la pantalla) y la sombra difuminada
         // oscurece suavemente la primera fila siguiente.
         assert!(badge_y + 37 < 480, "outline must stay on screen");
-        assert_eq!(px(112, badge_y + 36), BADGE_OUTLINE_COLOR.0);
-        assert_eq!(px(112, badge_y + 37), BADGE_OUTLINE_COLOR.0);
+        assert_eq!(px(112, badge_y + 36), Color::rgb(84, 84, 88).0);
+        assert_eq!(px(112, badge_y + 37), Color::rgb(84, 84, 88).0);
         assert!(px(112, badge_y + 38) < background.0, "drop shadow below");
-        assert_eq!(px(236, badge_y + 37), BADGE_OUTLINE_COLOR.0);
+        assert_eq!(px(236, badge_y + 37), Color::rgb(84, 84, 88).0);
         assert!(
             px(236, badge_y + 38) < background.0,
             "pair drop shadow below"
@@ -10934,18 +10934,22 @@ mod tests {
         // Derecha: el contorno opaco acaba 6 px antes de la etiqueta; en ese
         // hueco solo queda el desvanecido de la sombra, nunca el contorno.
         let mid_y = badge_y + BADGE_DIAMETER / 2;
-        assert_eq!(px(137, mid_y), BADGE_OUTLINE_COLOR.0);
-        assert_eq!(px(273, mid_y), BADGE_OUTLINE_COLOR.0);
+        assert_eq!(px(137, mid_y), Color::rgb(84, 84, 88).0);
+        assert_eq!(px(273, mid_y), Color::rgb(84, 84, 88).0);
         for gx in 138..100 + BADGE_DIAMETER + HINT_KEY_ACTION_GAP {
             assert!(px(gx, mid_y) < background.0, "shadow fade at {gx}");
-            assert_ne!(px(gx, mid_y), BADGE_OUTLINE_COLOR.0, "no outline at {gx}");
+            assert_ne!(
+                px(gx, mid_y),
+                Color::rgb(84, 84, 88).0,
+                "no outline at {gx}"
+            );
         }
         assert_eq!(px(144, mid_y), background.0, "label start is clear");
         for gx in 274..200 + LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP {
             assert!(px(gx, mid_y) < background.0, "pair shadow fade at {gx}");
             assert_ne!(
                 px(gx, mid_y),
-                BADGE_OUTLINE_COLOR.0,
+                Color::rgb(84, 84, 88).0,
                 "no pair outline at {gx}"
             );
         }
@@ -11021,8 +11025,8 @@ mod tests {
                 if before.pixels()[idx] != fb.pixels()[idx] {
                     assert_eq!(
                         fb.pixels()[idx],
-                        Color::rgb(88, 92, 100).0,
-                        "letter cutout stays medium gray"
+                        Color::rgb(84, 84, 88).0,
+                        "letter cutout stays neutral medium gray"
                     );
                     cutout += 1;
                 }
@@ -11453,7 +11457,7 @@ mod tests {
             // Centrado por ink visible + nudge fino: base +1px derecha, X/Y -1px.
             let glyph_pixels: Vec<(i32, i32)> = (x..x + BADGE_DIAMETER)
                 .flat_map(|px_x| (badge_y..badge_y + BADGE_DIAMETER).map(move |px_y| (px_x, px_y)))
-                .filter(|&(px_x, px_y)| px(px_x, px_y) == BADGE_GLYPH_COLOR.0)
+                .filter(|&(px_x, px_y)| px(px_x, px_y) == current_tints().badge_ink.0)
                 .collect();
             assert!(
                 !glyph_pixels.is_empty(),
@@ -12652,7 +12656,7 @@ mod tests {
         assert_eq!(text.line_height(TextStyle::Body), 16);
         assert!(
             (16..16 + header_w).any(|x| (8..24).any(|y| px(x, y) == theme::HEADER_DEFAULT.0)),
-            "header must use the blue-gray default tone at badge-label size"
+            "header must use the neutral gray default tone at badge-label size"
         );
 
         let text_x = layout.list.x + theme::ROW_TEXT_PAD;
@@ -13082,7 +13086,7 @@ mod tests {
         let header_w = text.measure(TextStyle::Title, "SETTINGS");
         assert!(
             (16..16 + header_w).any(|x| (8..32).any(|y| px(x, y) == theme::HEADER_DEFAULT.0)),
-            "SETTINGS header must use the blue-gray default tone at 24 px"
+            "SETTINGS header must use the neutral gray default tone at 24 px"
         );
 
         let style = TextStyle::List;
@@ -13358,7 +13362,7 @@ mod tests {
         );
         assert_eq!(theme::ACTIVE.0, Color::rgb(0x87, 0x4B, 0xFF).0);
 
-        // Header: CUSTOMIZE a 24 px (Title) en el gris azulado del
+        // Header: CUSTOMIZE a 24 px (Title) en el gris neutro del
         // acento `Default`, como SETTINGS.
         let header_w = text.measure(TextStyle::Title, "CUSTOMIZE");
         assert!(
@@ -13366,7 +13370,7 @@ mod tests {
                 (8..8 + text.line_height(style))
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == theme::HEADER_DEFAULT.0)
             }),
-            "the CUSTOMIZE header must use the blue-gray default tone"
+            "the CUSTOMIZE header must use the neutral gray default tone"
         );
 
         let line_h = text.line_height(style);

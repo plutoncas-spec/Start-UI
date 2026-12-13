@@ -57,27 +57,40 @@ pub const ACCENT_TINT_MEDIUM_PCT: u8 = 62;
 /// conserva ≥4,2:1 sobre negro incluso en el peor caso (Cobalt).
 pub const ACCENT_TINT_STRONG_PCT: u8 = 78;
 
-/// Gris azulado luminoso del título de cabecera cuando el acento activo
-/// es `Default` (con cualquier otro color se usa el tinte principal).
-pub const HEADER_DEFAULT: Color = Color::rgb(184, 196, 212);
-/// Gris azulado medio-claro de las etiquetas de acción de los medallones
-/// cuando el acento activo es `Default` (un paso más oscuro que la
-/// cabecera, para texto pequeño).
-pub const BADGE_LABEL_DEFAULT: Color = Color::rgb(168, 182, 198);
+/// Gris neutro luminoso (sin tinte azulado) del título de cabecera
+/// cuando el acento activo es `Default` (con cualquier otro color se
+/// usa el tinte principal).
+pub const HEADER_DEFAULT: Color = Color::rgb(176, 176, 180);
+/// Gris neutro luminoso de las etiquetas de acción de los medallones
+/// cuando el acento activo es `Default`: el mismo tono que la cabecera.
+pub const BADGE_LABEL_DEFAULT: Color = Color::rgb(176, 176, 180);
 
-/// Dos niveles de tinte derivados del acento elegido (o blanco puro con
-/// `AccentColor::Default`). Se calcula una vez por frame/sitio, nunca
-/// píxel a píxel.
+/// Proporción del color de acento en el trazo oscuro de los medallones
+/// (`badge_ink`), mezclado sobre `rgb(30, 30, 34)`: al 55 % el peor caso
+/// (Amber) solo llegaba a ~5,1:1 sobre blanco; al 40 % los 7 acentos
+/// conservan ≥7:1 sobre el relleno blanco puro con su matiz intacto.
+pub const ACCENT_BADGE_INK_PCT: u8 = 40;
+/// Base oscura sobre la que se mezcla el acento para `badge_ink`.
+const BADGE_INK_BASE: Color = Color::rgb(30, 30, 34);
+
+/// Tintes derivados del acento elegido: niveles principal y de marcos
+/// por mezcla desde blanco puro, más el trazo oscuro `badge_ink` de los
+/// medallones (contorno, divisor `L | R` y glifo). Con
+/// `AccentColor::Default` ([`AccentTints::WHITE`]) los niveles son
+/// blanco puro y el trazo es el gris neutro `rgb(84, 84, 88)`. Se
+/// calcula una vez por frame/sitio, nunca píxel a píxel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccentTints {
     pub medium: Color,
     pub strong: Color,
+    pub badge_ink: Color,
 }
 
 impl AccentTints {
     pub const WHITE: Self = Self {
         medium: Color::WHITE,
         strong: Color::WHITE,
+        badge_ink: Color::rgb(84, 84, 88),
     };
 }
 
@@ -91,6 +104,7 @@ pub fn accent_tints(accent: AccentColor) -> AccentTints {
     AccentTints {
         medium: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_MEDIUM_PCT),
         strong: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_STRONG_PCT),
+        badge_ink: Color::tint_white(BADGE_INK_BASE, accent_color, ACCENT_BADGE_INK_PCT),
     }
 }
 
@@ -131,15 +145,21 @@ mod tests {
         (luminance(color) + 0.05) / 0.05
     }
 
+    fn contrast_on_white(color: Color) -> f32 {
+        1.05 / (luminance(color) + 0.05)
+    }
+
     #[test]
     fn accent_tints_match_the_curated_table() {
         assert_eq!(accent_tints(AccentColor::Default), AccentTints::WHITE);
         let coral = accent_tints(AccentColor::Coral);
         assert_eq!(coral.medium, Color::rgb(255, 176, 147));
         assert_eq!(coral.strong, Color::rgb(255, 155, 119));
+        assert_eq!(coral.badge_ink, Color::rgb(120, 69, 52));
         let cobalt = accent_tints(AccentColor::Cobalt);
         assert_eq!(cobalt.medium, Color::rgb(97, 141, 203));
         assert_eq!(cobalt.strong, Color::rgb(56, 111, 189));
+        assert_eq!(cobalt.badge_ink, Color::rgb(18, 46, 89));
     }
 
     #[test]
@@ -156,6 +176,10 @@ mod tests {
             assert!(
                 contrast_on_black(tints.strong) >= 4.0,
                 "{accent:?} strong contrast"
+            );
+            assert!(
+                contrast_on_white(tints.badge_ink) >= 7.0,
+                "{accent:?} badge_ink contrast on white"
             );
         }
     }
