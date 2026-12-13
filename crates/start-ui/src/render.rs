@@ -968,9 +968,9 @@ pub fn render_splash_base(fb: &mut Framebuffer, text: &TextRenderer) {
 /// Sprite `START` de Splash: `startw.png` nativo (`366×96`) escalado con
 /// divisor entero exacto 3 a `122×32` (proporción intacta, altura igual
 /// a la de las palabras del prompt) con `FilterType::Nearest` y tintado
-/// a [`SPLASH_START_SPRITE_COLOR`] conservando el canal alfa de origen.
+/// a `color` conservando el canal alfa de origen.
 /// Decodificado una sola vez.
-fn tinted_startw_sprite(width: u32, height: u32) -> CoverImage {
+fn tinted_startw_sprite(width: u32, height: u32, color: Color) -> CoverImage {
     let Ok(decoded) =
         image::load_from_memory_with_format(SPLASH_START_SPRITE_PNG, image::ImageFormat::Png)
     else {
@@ -989,9 +989,9 @@ fn tinted_startw_sprite(width: u32, height: u32) -> CoverImage {
     .into_raw();
     for pixel in rgba.chunks_exact_mut(4) {
         if pixel[3] > 0 {
-            pixel[0] = SPLASH_START_SPRITE_COLOR.r();
-            pixel[1] = SPLASH_START_SPRITE_COLOR.g();
-            pixel[2] = SPLASH_START_SPRITE_COLOR.b();
+            pixel[0] = color.r();
+            pixel[1] = color.g();
+            pixel[2] = color.b();
         }
     }
     CoverImage {
@@ -1007,6 +1007,7 @@ fn splash_start_sprite() -> &'static CoverImage {
         tinted_startw_sprite(
             SPLASH_START_SPRITE_WIDTH_PX as u32,
             SPLASH_START_SPRITE_HEIGHT_PX as u32,
+            SPLASH_START_SPRITE_COLOR,
         )
     })
 }
@@ -1036,19 +1037,43 @@ fn composite_over(rgba: &mut [u8], idx: usize, rgb: (u8, u8, u8), alpha: u32) {
 }
 
 /// Sprite `START` de la cabecera del Menú: el mismo `startw.png` a
-/// `122x32` (divisor entero /3, proporción intacta), tintado `#864DFF`,
-/// precompuesto una vez con padding de 3 px en este orden: sombra
-/// proyectada negra semitransparente desplazada (+2,+2), contorno
-/// exterior negro sólido de 1 px por dilatación de 8 vecinos, y el
-/// sprite principal encima — mismo acabado con relieve que los títulos
-/// de cabecera de texto. La textura mide 128x38; al dibujarla se compensa
-/// el padding (`x-3, y-3`) para que el glifo quede en su sitio.
-fn header_start_sprite() -> &'static CoverImage {
-    static SPRITE: OnceLock<CoverImage> = OnceLock::new();
-    SPRITE.get_or_init(|| {
+/// `122x32` (divisor entero /3, proporción intacta), tintado por acento
+/// (morado original `#864DFF` con `Default`; tinte principal al 62 %
+/// con los demás colores), precompuesto una vez por acento con padding
+/// de 3 px: contorno exterior de 1 px por dilatación de 8 vecinos y el
+/// sprite principal encima. La sombra difuminada se dibuja aparte al
+/// presentarlo (`header_start_shadow`), no va horneada en la textura.
+/// La textura mide 128x38; al dibujarla se compensa el padding
+/// (`x-3, y-3`) para que el glifo quede en su sitio.
+fn header_start_sprite_tinted(accent: AccentColor) -> &'static CoverImage {
+    static SPRITE_DEFAULT: OnceLock<CoverImage> = OnceLock::new();
+    static SPRITE_CORAL: OnceLock<CoverImage> = OnceLock::new();
+    static SPRITE_AMBER: OnceLock<CoverImage> = OnceLock::new();
+    static SPRITE_EMERALD: OnceLock<CoverImage> = OnceLock::new();
+    static SPRITE_CYAN: OnceLock<CoverImage> = OnceLock::new();
+    static SPRITE_COBALT: OnceLock<CoverImage> = OnceLock::new();
+    static SPRITE_VIOLET: OnceLock<CoverImage> = OnceLock::new();
+    static SPRITE_ROSE: OnceLock<CoverImage> = OnceLock::new();
+    let color = if accent == AccentColor::Default {
+        SPLASH_START_SPRITE_COLOR
+    } else {
+        theme::accent_tints(accent).medium
+    };
+    let slot = match accent {
+        AccentColor::Default => &SPRITE_DEFAULT,
+        AccentColor::Coral => &SPRITE_CORAL,
+        AccentColor::Amber => &SPRITE_AMBER,
+        AccentColor::Emerald => &SPRITE_EMERALD,
+        AccentColor::Cyan => &SPRITE_CYAN,
+        AccentColor::Cobalt => &SPRITE_COBALT,
+        AccentColor::Violet => &SPRITE_VIOLET,
+        AccentColor::Rose => &SPRITE_ROSE,
+    };
+    slot.get_or_init(|| {
         let base = tinted_startw_sprite(
             HEADER_START_SPRITE_WIDTH_PX as u32,
             HEADER_START_SPRITE_HEIGHT_PX as u32,
+            color,
         );
         if base.width == 0 || base.height == 0 {
             return base;
@@ -1066,19 +1091,9 @@ fn header_start_sprite() -> &'static CoverImage {
             }
         };
         let mut rgba = vec![0u8; w * h * 4];
-        // 1) Sombra proyectada: negro alfa 170 desplazado (+2, +2).
-        for y in 0..base_h {
-            for x in 0..base_w {
-                let a = src_alpha(x as i32, y as i32);
-                if a == 0 {
-                    continue;
-                }
-                let idx = ((pad + 2 + y) * w + (pad + 2 + x)) * 4;
-                composite_over(&mut rgba, idx, (0, 0, 0), a * 170 / 255);
-            }
-        }
-        // 2) Contorno exterior de 1 px: dilatación de 8 vecinos en
-        // rgba(10, 8, 18, 235) sobre el fondo de la silueta.
+        // 1) Contorno exterior de 1 px: dilatación de 8 vecinos en
+        // rgba(10, 8, 18, 235) sobre el fondo de la silueta. (La sombra
+        // difuminada se compone aparte al dibujar: `header_start_shadow`.)
         for y in 0..base_h {
             for x in 0..base_w {
                 if src_alpha(x as i32, y as i32) > 0 {
@@ -1095,7 +1110,7 @@ fn header_start_sprite() -> &'static CoverImage {
                 }
             }
         }
-        // 3) Sprite principal tintado encima, 100 % nítido.
+        // 2) Sprite principal tintado encima, 100 % nítido.
         for y in 0..base_h {
             for x in 0..base_w {
                 let src = (y * base_w + x) * 4;
@@ -1117,6 +1132,35 @@ fn header_start_sprite() -> &'static CoverImage {
             height: h as u32,
             rgba,
         }
+    })
+}
+
+/// Sombra difuminada del sprite `START` de cabecera: la misma receta
+/// que la del pin (silueta dilatada 1 px + `shadow_texture_from_mask`),
+/// precalculada una sola vez desde el alfa del glifo (el alfa no depende
+/// del tinte de acento).
+fn header_start_shadow() -> &'static CoverImage {
+    static TEXTURE: OnceLock<CoverImage> = OnceLock::new();
+    TEXTURE.get_or_init(|| {
+        let base = tinted_startw_sprite(
+            HEADER_START_SPRITE_WIDTH_PX as u32,
+            HEADER_START_SPRITE_HEIGHT_PX as u32,
+            SPLASH_START_SPRITE_COLOR,
+        );
+        let margin = DROP_SHADOW_MARGIN_PX as usize;
+        let width = base.width as usize + 2 * margin;
+        let height = base.height as usize + 2 * margin;
+        let mut mask = vec![0u8; width * height];
+        for py in 0..base.height as usize {
+            for px in 0..base.width as usize {
+                let si = (py * base.width as usize + px) * 4;
+                if base.rgba.get(si + 3).copied().unwrap_or(0) > 0 {
+                    mask[(py + margin) * width + px + margin] = 255;
+                }
+            }
+        }
+        let mask = dilate_mask(&mask, width, height, TEXT_OUTLINE_PX);
+        shadow_texture_from_mask(&mask, width, height)
     })
 }
 
@@ -2872,9 +2916,11 @@ fn draw_header(
                 x,
             );
         } else if title == "START-UI" {
-            // Cabecera del Menú: solo el sprite `startw.png` tintado
-            // #864DFF a 122x32 en el lugar del título, sin texto duplicado.
-            let sprite = header_start_sprite();
+            // Cabecera del Menú: solo el sprite `startw.png` a 122x32 en
+            // el lugar del título, sin texto duplicado. Morado original
+            // con `Default`; tinte principal del acento en el resto. La
+            // sombra es la difuminada común, dibujada debajo del glifo.
+            let sprite = header_start_sprite_tinted(current_accent());
             if cell_w < HEADER_START_SPRITE_WIDTH_PX {
                 draw_text_with_drop_shadow_truncated(
                     fb,
@@ -2887,6 +2933,14 @@ fn draw_header(
                     cell_w,
                 );
             } else if sprite.width > 0 {
+                let shadow = header_start_shadow();
+                fb.blit_rgba(
+                    x - HEADER_START_SPRITE_PAD_PX - DROP_SHADOW_MARGIN_PX,
+                    y - HEADER_START_SPRITE_PAD_PX - DROP_SHADOW_MARGIN_PX + DROP_SHADOW_OFFSET_Y,
+                    shadow.width,
+                    shadow.height,
+                    &shadow.rgba,
+                );
                 fb.blit_rgba(
                     x - HEADER_START_SPRITE_PAD_PX,
                     y - HEADER_START_SPRITE_PAD_PX,
@@ -8130,7 +8184,7 @@ mod tests {
             })
         };
         let x = HEADER_SIDE_MARGIN;
-        let sprite = header_start_sprite();
+        let sprite = header_start_sprite_tinted(AccentColor::Default);
         assert_eq!(
             (sprite.width as i32, sprite.height as i32),
             (
@@ -8143,13 +8197,33 @@ mod tests {
             sprite.rgba.chunks_exact(4).any(|p| p == [10, 8, 18, 235]),
             "contorno exterior negro solido presente"
         );
+        // La sombra ya no va horneada en la textura: es la difuminada
+        // común, con alfa escalonado entre 0 y su máximo.
+        let shadow = header_start_shadow();
+        assert_eq!(
+            (shadow.width, shadow.height),
+            (
+                HEADER_START_SPRITE_WIDTH_PX as u32 + 2 * DROP_SHADOW_MARGIN_PX as u32,
+                HEADER_START_SPRITE_HEIGHT_PX as u32 + 2 * DROP_SHADOW_MARGIN_PX as u32
+            ),
+            "textura de sombra difuminada con margen de 9 px"
+        );
         assert!(
-            sprite.rgba.chunks_exact(4).any(|p| p[0] == 0
-                && p[1] == 0
-                && p[2] == 0
-                && p[3] > 0
-                && p[3] < 255),
-            "sombra proyectada semitransparente presente"
+            shadow.rgba.chunks_exact(4).any(|p| {
+                p[0] == 0
+                    && p[1] == 0
+                    && p[2] == 0
+                    && p[3] > 0
+                    && (p[3] as u16) < crate::backdrop::COVER_SHADOW_MAX_ALPHA
+            }),
+            "blurred shadow must have soft intermediate alphas"
+        );
+        assert!(
+            shadow
+                .rgba
+                .chunks_exact(4)
+                .any(|p| p[3] as u16 == crate::backdrop::COVER_SHADOW_MAX_ALPHA),
+            "blurred shadow reaches its max alpha under the glyph"
         );
         assert_eq!(
             HEADER_START_SPRITE_WIDTH_PX * 96,
@@ -8163,6 +8237,46 @@ mod tests {
                 SPLASH_START_SPRITE_COLOR
             ),
             "el sprite de cabecera se dibuja tintado #864DFF"
+        );
+    }
+
+    #[test]
+    fn menu_title_start_sprite_takes_the_accent_tint() {
+        // Default: morado original de Start; Coral: tinte principal.
+        let default_sprite = header_start_sprite_tinted(AccentColor::Default);
+        assert!(
+            default_sprite
+                .rgba
+                .chunks_exact(4)
+                .any(|p| p == [134, 77, 255, 255]),
+            "Default keeps the original #864DFF purple"
+        );
+        let coral_sprite = header_start_sprite_tinted(AccentColor::Coral);
+        assert!(
+            coral_sprite
+                .rgba
+                .chunks_exact(4)
+                .any(|p| p == [255, 176, 147, 255]),
+            "Coral sprite uses the 62% medium tint"
+        );
+
+        // Dibujado en la cabecera del Menú con Coral activo.
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Menu;
+        state.accent_color = AccentColor::Coral;
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &text, &state, &catalog, &layout);
+        let x = HEADER_SIDE_MARGIN;
+        assert!(
+            (x..x + HEADER_START_SPRITE_WIDTH_PX).any(|px| {
+                (HEADER_LINE_Y..HEADER_LINE_Y + HEADER_START_SPRITE_HEIGHT_PX)
+                    .any(|y| fb.pixels()[(y * 720 + px) as usize] == Color::rgb(255, 176, 147).0)
+            }),
+            "header sprite must be tinted Coral in the menu"
         );
     }
 
