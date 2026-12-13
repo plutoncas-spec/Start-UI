@@ -333,9 +333,12 @@ fn set_scaling_min_freq_in(khz: u32, dir: &Path) -> io::Result<bool> {
 /// Suelo mínimo temporal del startup boost de sesión: lee las
 /// frecuencias REALES de cada ruta cpufreq y fija
 /// `scaling_min_freq` = máxima real (1512000 en RG34XX), sin tocar
-/// gobernador, `scaling_max_freq` ni GPU. `Ok(false)` si no hay nodo
-/// cpufreq legible (no-op seguro); los errores de escritura se
-/// devuelven al llamante.
+/// gobernador ni GPU. Si el techo vigente estuviera por debajo de la
+/// máxima, se eleva primero `scaling_max_freq` a la máxima real para
+/// no provocar el EINVAL de ventana min > max (en el flujo normal de
+/// partida Auto el techo ya es la máxima y no se escribe).
+/// `Ok(false)` si no hay nodo cpufreq legible (no-op seguro); los
+/// errores de escritura se devuelven al llamante.
 pub fn apply_startup_boost_floor() -> io::Result<bool> {
     let mut applied = false;
     for dir in [POLICY0, CPU0] {
@@ -350,6 +353,15 @@ fn apply_startup_boost_floor_in(dir: &Path) -> io::Result<bool> {
     let Some(frequencies) = load_frequencies(dir)? else {
         return Ok(false);
     };
+    // El suelo del boost es la máxima real: si el techo vigente es menor
+    // (p. ej. el reposo a 1008000), escribir el suelo primero devolvería
+    // EINVAL por ventana min > max. Se eleva primero `scaling_max_freq`
+    // a la máxima real (en el flujo normal de partida Auto el techo ya
+    // está ahí y no se toca nada más). El restore solo devuelve el suelo.
+    let (_, cur_max) = read_current_window(dir)?;
+    if matches!(cur_max, Some(cur_max) if cur_max < frequencies.max) {
+        set_scaling_max_freq_in(frequencies.max, dir)?;
+    }
     set_scaling_min_freq_in(frequencies.max, dir)
 }
 
@@ -413,6 +425,50 @@ fn load_frequencies(dir: &Path) -> io::Result<Option<Frequencies>> {
     }
 }
 
+/// Orden seguro para escribir la ventana (`scaling_min_freq`,
+/// `scaling_max_freq`): el kernel rechaza con EINVAL cualquier estado
+/// intermedio con min > max, así que hay que mover primero el extremo
+/// que desbloquea al otro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowWriteOrder {
+    /// Orden habitual: suelo primero, techo después.
+    MinFirst,
+    /// Techo primero, suelo después (subir el suelo por encima del
+    /// techo vigente, p. ej. reposo 1008000 -> Performance 1512000).
+    MaxFirst,
+}
+
+/// Orden de escritura de la ventana según la vigente en sysfs
+/// (`cur_min`/`cur_max`, `None` si el nodo falta o no parsea) y la
+/// deseada (`new_min`/`new_max`):
+/// - `new_min > cur_max`: primero el techo (`MaxFirst`), o el kernel
+///   rechazará el suelo con EINVAL (`os error 22`).
+/// - `new_max < cur_min`: primero el suelo (`MinFirst`), para bajarlo
+///   antes de bajar el techo (Performance -> reposo).
+/// - En cualquier otro caso (incluida ventana desconocida): el orden
+///   habitual `MinFirst`.
+fn window_write_order(
+    cur_min: Option<u32>,
+    cur_max: Option<u32>,
+    new_min: u32,
+    new_max: u32,
+) -> WindowWriteOrder {
+    match (cur_min, cur_max) {
+        (Some(_), Some(cur_max)) if new_min > cur_max => WindowWriteOrder::MaxFirst,
+        (Some(cur_min), Some(_)) if new_max < cur_min => WindowWriteOrder::MinFirst,
+        _ => WindowWriteOrder::MinFirst,
+    }
+}
+
+/// Ventana vigente (`scaling_min_freq`, `scaling_max_freq`) legible en
+/// `dir`; cada extremo es `None` si el nodo falta o no parsea.
+fn read_current_window(dir: &Path) -> io::Result<(Option<u32>, Option<u32>)> {
+    let read = |name: &str| -> io::Result<Option<u32>> {
+        Ok(read_optional(&dir.join(name))?.and_then(|text| text.parse().ok()))
+    };
+    Ok((read("scaling_min_freq")?, read("scaling_max_freq")?))
+}
+
 fn apply_policy(mode: CpuMode, idle: bool, dir: &Path) -> io::Result<bool> {
     let Some(frequencies) = load_frequencies(dir)? else {
         return Ok(false);
@@ -422,14 +478,28 @@ fn apply_policy(mode: CpuMode, idle: bool, dir: &Path) -> io::Result<bool> {
     let min_s = min.to_string();
     let max_s = max.to_string();
     // Gobernador realmente disponible (el deseado puede no estar
-    // compilado en el kernel de BaseOS: escribirlo devuelve EINVAL, el
-    // `os error 22` que se veía al aplicar Performance). `Performance`
-    // además ya eleva `scaling_min_freq` al máximo en `min_freq`, lo que
+    // compilado en el kernel: escribirlo devuelve EINVAL; en BaseOS
+    // de la RG34XX `performance` SÍ está disponible). `Performance`
+    // además eleva `scaling_min_freq` al máximo en `min_freq`, lo que
     // compensa el fallback a schedutil/ondemand durante la sesión.
+    // OJO al orden min/max de abajo: el kernel rechaza con EINVAL una
+    // ventana con min > max vigente (el `os error 22` real al entrar
+    // en Performance desde el reposo fresco a 1008000, que dejaba la
+    // sesión PS clavada a ese techo); `window_write_order` elige el
+    // orden seguro según la ventana actual de sysfs.
     let governor = resolve_governor(mode, &available_governors(dir));
     write_optional(&dir.join("scaling_governor"), &governor)?;
-    write_optional(&dir.join("scaling_min_freq"), &min_s)?;
-    write_optional(&dir.join("scaling_max_freq"), &max_s)?;
+    let (cur_min, cur_max) = read_current_window(dir)?;
+    match window_write_order(cur_min, cur_max, min, max) {
+        WindowWriteOrder::MaxFirst => {
+            write_optional(&dir.join("scaling_max_freq"), &max_s)?;
+            write_optional(&dir.join("scaling_min_freq"), &min_s)?;
+        }
+        WindowWriteOrder::MinFirst => {
+            write_optional(&dir.join("scaling_min_freq"), &min_s)?;
+            write_optional(&dir.join("scaling_max_freq"), &max_s)?;
+        }
+    }
     verify_policy(mode, &governor, dir, min, &max_s)?;
     Ok(true)
 }
@@ -1149,6 +1219,171 @@ mod tests {
         let missing = root.path().join("missing");
         assert!(!apply_startup_boost_floor_in(&missing).unwrap());
         assert!(!restore_scaling_min_freq_in(&missing).unwrap());
+    }
+
+    #[test]
+    fn window_write_order_picks_safe_order_for_real_transitions() {
+        // Reposo (480000..1008000) -> Performance (1512000..1512000):
+        // el suelo nuevo supera al techo vigente: primero el techo o
+        // el kernel devuelve EINVAL (el bug real en device).
+        assert_eq!(
+            window_write_order(Some(480_000), Some(1_008_000), 1_512_000, 1_512_000),
+            WindowWriteOrder::MaxFirst
+        );
+        // Performance (1512000..1512000) -> Reposo (480000..1008000):
+        // el techo nuevo queda bajo el suelo vigente: primero el suelo.
+        assert_eq!(
+            window_write_order(Some(1_512_000), Some(1_512_000), 480_000, 1_008_000),
+            WindowWriteOrder::MinFirst
+        );
+        // Reposo (480000..1008000) -> Auto en juego (480000..1512000):
+        // la ventana deseada contiene a la vigente: orden habitual.
+        assert_eq!(
+            window_write_order(Some(480_000), Some(1_008_000), 480_000, 1_512_000),
+            WindowWriteOrder::MinFirst
+        );
+        // Borde exacto: new_min == cur_max sigue siendo ventana válida
+        // (min <= max), no hace falta invertir el orden.
+        assert_eq!(
+            window_write_order(Some(480_000), Some(1_512_000), 1_512_000, 1_512_000),
+            WindowWriteOrder::MinFirst
+        );
+        // Ventana desconocida (nodo ausente/basura): orden habitual.
+        assert_eq!(
+            window_write_order(None, None, 1_512_000, 1_512_000),
+            WindowWriteOrder::MinFirst
+        );
+        assert_eq!(
+            window_write_order(Some(480_000), None, 1_512_000, 1_512_000),
+            WindowWriteOrder::MinFirst
+        );
+    }
+
+    #[test]
+    fn policy_applies_real_window_transitions_from_idle_and_back() {
+        // Réplica sysfs de la RG34XX: reposo fresco del launcher
+        // (480000..1008000) con `schedutil`, como queda tras salir de
+        // una sesión por la guardia `CpuGovernor`.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("policy0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("scaling_available_frequencies"),
+            "480000 816000 1008000 1200000 1416000 1512000\n",
+        )
+        .unwrap();
+        fs::write(dir.join("scaling_governor"), "schedutil\n").unwrap();
+        fs::write(dir.join("scaling_min_freq"), "480000\n").unwrap();
+        fs::write(dir.join("scaling_max_freq"), "1008000\n").unwrap();
+
+        // Reposo -> Performance: ventana clavada a la máxima real. Con
+        // el orden antiguo (min primero) el kernel rechazaba el suelo
+        // 1512000 contra el techo vigente 1008000 con EINVAL y la
+        // sesión PS se quedaba a 1008 MHz.
+        assert!(apply_policy(CpuMode::Performance, false, &dir).unwrap());
+        assert_eq!(
+            read_optional(&dir.join("scaling_governor"))
+                .unwrap()
+                .unwrap(),
+            "performance"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_min_freq"))
+                .unwrap()
+                .unwrap(),
+            "1512000"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_max_freq"))
+                .unwrap()
+                .unwrap(),
+            "1512000"
+        );
+
+        // Performance -> Reposo (al salir de la partida): suelo a la
+        // mínima real y techo fresco de menú ≤ 1008000.
+        assert!(apply_policy(CpuMode::Auto, true, &dir).unwrap());
+        assert_eq!(
+            read_optional(&dir.join("scaling_governor"))
+                .unwrap()
+                .unwrap(),
+            "schedutil"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_min_freq"))
+                .unwrap()
+                .unwrap(),
+            "480000"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_max_freq"))
+                .unwrap()
+                .unwrap(),
+            "1008000"
+        );
+
+        // Reposo -> Auto en juego: ventana completa hasta la máxima.
+        assert!(apply_policy(CpuMode::Auto, false, &dir).unwrap());
+        assert_eq!(
+            read_optional(&dir.join("scaling_min_freq"))
+                .unwrap()
+                .unwrap(),
+            "480000"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_max_freq"))
+                .unwrap()
+                .unwrap(),
+            "1512000"
+        );
+    }
+
+    #[test]
+    fn startup_boost_floor_raises_ceiling_first_when_below_boost_floor() {
+        // Techo vigente por debajo del suelo del boost (reposo a
+        // 1008000): sin elevar antes el techo, fijar el suelo a
+        // 1512000 devolvería EINVAL en el kernel real.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("policy0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("scaling_available_frequencies"),
+            "480000 816000 1008000 1200000 1416000 1512000\n",
+        )
+        .unwrap();
+        fs::write(dir.join("scaling_governor"), "schedutil\n").unwrap();
+        fs::write(dir.join("scaling_min_freq"), "480000\n").unwrap();
+        fs::write(dir.join("scaling_max_freq"), "1008000\n").unwrap();
+
+        assert!(apply_startup_boost_floor_in(&dir).unwrap());
+        assert_eq!(
+            read_optional(&dir.join("scaling_min_freq"))
+                .unwrap()
+                .unwrap(),
+            "1512000"
+        );
+        // El techo se elevó primero a la máxima real; el gobernador
+        // queda intacto.
+        assert_eq!(
+            read_optional(&dir.join("scaling_max_freq"))
+                .unwrap()
+                .unwrap(),
+            "1512000"
+        );
+        assert_eq!(
+            read_optional(&dir.join("scaling_governor"))
+                .unwrap()
+                .unwrap(),
+            "schedutil"
+        );
+        // El restore devuelve solo el suelo a la mínima real.
+        assert!(restore_scaling_min_freq_in(&dir).unwrap());
+        assert_eq!(
+            read_optional(&dir.join("scaling_min_freq"))
+                .unwrap()
+                .unwrap(),
+            "480000"
+        );
     }
 
     #[test]
