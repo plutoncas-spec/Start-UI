@@ -237,12 +237,12 @@ pub struct PowerTexts {
 pub const fn power_texts(lang: UiLang) -> PowerTexts {
     match lang {
         UiLang::En => PowerTexts {
-            shutting_down: "Shutting down device...",
-            restarting: "Restarting device...",
+            shutting_down: "Shutting down",
+            restarting: "Restarting",
         },
         UiLang::Es => PowerTexts {
-            shutting_down: "Apagando el dispositivo...",
-            restarting: "Reiniciando el dispositivo...",
+            shutting_down: "Apagando",
+            restarting: "Reiniciando",
         },
     }
 }
@@ -286,11 +286,11 @@ mod tests {
     #[test]
     fn power_texts_are_localized() {
         let en = power_texts(UiLang::En);
-        assert_eq!(en.shutting_down, "Shutting down device...");
-        assert_eq!(en.restarting, "Restarting device...");
+        assert_eq!(en.shutting_down, "Shutting down");
+        assert_eq!(en.restarting, "Restarting");
         let es = power_texts(UiLang::Es);
-        assert_eq!(es.shutting_down, "Apagando el dispositivo...");
-        assert_eq!(es.restarting, "Reiniciando el dispositivo...");
+        assert_eq!(es.shutting_down, "Apagando");
+        assert_eq!(es.restarting, "Reiniciando");
     }
 
     #[test]
