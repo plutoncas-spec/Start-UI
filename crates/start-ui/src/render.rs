@@ -3813,8 +3813,9 @@ fn lr_capsule_cell_white(col: i32, row: i32) -> bool {
 }
 
 /// Píldora `L/R` continua: misma altura, relleno blanco con el mismo
-/// anillo interior de 1 px (perímetro completo y flancos del divisor)
-/// y contorno exterior único de 2 px en gris neutro que `draw_key_badge`.
+/// anillo interior de 1 px (perímetro completo, sin tocar el divisor
+/// central) y contorno exterior único de 2 px en gris neutro que
+/// `draw_key_badge`.
 /// Bordes superior e inferior completamente rectos, extremos redondeados,
 /// **sin recortes ni muesca en el centro**. `L`/`R` en celdas de
 /// `BADGE_DIAMETER` con aire simétrico; divisor gris de 1 px
@@ -3872,19 +3873,18 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
         }
     }
 
-    // Anillo interior de 1 px por los cuatro lados, antes del divisor;
-    // los píxeles pegados a la columna del divisor (centro) también van
-    // en gris medio, y el divisor se dibuja después encima.
-    let divider_x = total_w / 2 - 1;
+    // Anillo interior de 1 px por los cuatro lados, evaluado sobre la
+    // máscara completa del relleno ANTES de dibujar el divisor central:
+    // la barra divisoria queda fuera del anillo, así que los píxeles del
+    // relleno pegados a ella permanecen en blanco puro (salvo en los
+    // extremos superior/inferior, donde sí tocan el contorno exterior).
     for py in 0..total_h {
         for px in 0..total_w {
             if white_at(px, py)
                 && (!white_at(px - 1, py)
                     || !white_at(px + 1, py)
                     || !white_at(px, py - 1)
-                    || !white_at(px, py + 1)
-                    || px == divider_x - 1
-                    || px == divider_x + 1)
+                    || !white_at(px, py + 1))
             {
                 fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_BEVEL_GRAY);
             }
@@ -10787,20 +10787,30 @@ mod tests {
         assert_eq!(px(135, 112), bevel, "right inner edge ring");
         assert_eq!(px(118, 118), white, "center stays pure white");
 
-        // Cápsula L|R: mismo anillo (izquierda, abajo y flancos del
-        // divisor central) y el divisor se dibuja encima en su gris.
+        // Cápsula L|R: mismo anillo perimetral; el divisor central queda
+        // fuera del anillo (sus flancos en blanco, salvo extremos).
         assert_eq!(px(200, 112), bevel, "pair left inner edge ring");
         assert_eq!(px(236, 135), bevel, "pair bottom inner edge ring");
         assert_eq!(px(220, 117), white, "pair center stays pure white");
         assert_eq!(
             px(200 + LR_PAIR_WIDTH / 2 - 2, 112),
-            bevel,
-            "left flank of the divider is ring"
+            white,
+            "left flank of the divider stays white"
         );
         assert_eq!(
             px(200 + LR_PAIR_WIDTH / 2, 112),
+            white,
+            "right flank of the divider stays white"
+        );
+        assert_eq!(
+            px(200 + LR_PAIR_WIDTH / 2 - 2, 100),
             bevel,
-            "right flank of the divider is ring"
+            "top end of the left flank touches the outline"
+        );
+        assert_eq!(
+            px(200 + LR_PAIR_WIDTH / 2, 135),
+            bevel,
+            "bottom end of the right flank touches the outline"
         );
         assert_eq!(
             px(200 + LR_PAIR_WIDTH / 2 - 1, 112),
