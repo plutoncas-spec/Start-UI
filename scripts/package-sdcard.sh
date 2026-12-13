@@ -241,6 +241,7 @@ IFS='|'
 for folder in $SYSTEM_FOLDERS; do
     IFS=$old_ifs
     mkdir -p "$DIST/Roms/$folder"
+    mkdir -p "$DIST/Roms/$folder/Covers"
     IFS='|'
 done
 IFS=$old_ifs
@@ -273,6 +274,7 @@ for system in \
     "Play Station (PS)" \
     "Sega Genesis (SG)"; do
     mkdir -p "$SD/Roms/$system"
+    mkdir -p "$SD/Roms/$system/Covers"
 done
 # Vestigios legacy: carpetas cortas vacías de instalaciones anteriores.
 # rmdir solo retira directorios completamente vacíos (nunca con ROMs).

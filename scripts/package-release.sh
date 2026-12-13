@@ -127,6 +127,14 @@ for folder in \
     "Saves" "States" "Bios" "Cheats" "Wallpapers" "logs"; do
     mkdir -p "$REL/$folder"
 done
+# Carpeta visible de portadas por sistema (la visible `Covers/` tiene
+# prioridad de lectura sobre la legacy `.media/`).
+for folder in \
+    "Roms/Game Boy Advance (GBA)" "Roms/Game Boy Color (GBC)" "Roms/Game Boy (GB)" \
+    "Roms/Nintendo (NES)" "Roms/Super Nintendo (SNES)" "Roms/Play Station (PS)" \
+    "Roms/Sega Genesis (SG)"; do
+    mkdir -p "$REL/$folder/Covers"
+done
 # Fondos extra del repo (p. ej. bg2.png) en la carpeta de fondos del
 # paquete. `bg.png` NO se copia: es el Default embebido en el binario
 # (slot 0 de la lista), copiarlo duplicaría el conteo en Customize.

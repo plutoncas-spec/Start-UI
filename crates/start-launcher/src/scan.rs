@@ -40,13 +40,14 @@ pub fn scan(options: &ScanOptions) -> io::Result<Catalog> {
         if names::is_hidden(dir_name) {
             continue;
         }
-        // Bezels viven en `<sistema>/Overlays/`; nunca es un sistema
-        // (ni siquiera con forma `Overlays (TAG)`).
-        if dir_name
-            .split([' ', '('])
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("overlays"))
-        {
+        // Bezels y portadas viven en `<sistema>/Overlays/` y en
+        // `<sistema>/Covers|Imgs/`; nunca son un sistema (ni siquiera
+        // con forma `Overlays (TAG)` / `Covers (TAG)`).
+        if dir_name.split([' ', '(']).next().is_some_and(|word| {
+            word.eq_ignore_ascii_case("overlays")
+                || word.eq_ignore_ascii_case("covers")
+                || word.eq_ignore_ascii_case("imgs")
+        }) {
             continue;
         }
         let Some((display, tag)) = names::split_system(dir_name) else {
@@ -98,12 +99,12 @@ fn read_games(dir: &std::path::Path, extensions: &[&str]) -> io::Result<Vec<Game
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        // Subcarpeta de bezels del sistema: jamás un juego.
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("overlays"))
-        {
+        // Subcarpetas auxiliares del sistema (bezels/portadas): jamás un juego.
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.eq_ignore_ascii_case("overlays")
+                || n.eq_ignore_ascii_case("covers")
+                || n.eq_ignore_ascii_case("imgs")
+        }) {
             continue;
         }
         if !path.is_file() {
@@ -202,6 +203,35 @@ mod tests {
         touch(&roms.join("Nintendo (NES)/overlays/lower.png"));
         touch(&roms.join("Overlays (NES)/Fake.nes"));
         touch(&roms.join("Overlays/global.png"));
+
+        let catalog = scan(&ScanOptions {
+            roms,
+            emus: temp.path().join("Emus/h700"),
+            system: temp.path().join(".system/h700"),
+            platform: "h700".into(),
+            system_order: vec![],
+            strict: false,
+        })
+        .unwrap();
+
+        assert_eq!(catalog.systems.len(), 1);
+        assert_eq!(catalog.systems[0].tag, "NES");
+        assert_eq!(catalog.systems[0].games.len(), 1);
+        assert_eq!(catalog.systems[0].games[0].name, "Game");
+    }
+
+    #[test]
+    fn covers_folders_are_never_scanned_as_games_or_systems() {
+        let temp = tempfile::tempdir().unwrap();
+        let roms = temp.path().join("Roms");
+        // Portadas visibles dentro del sistema y trampas con forma de
+        // sistema (`Covers (NES)`, `Imgs (NES)`): ninguno cuenta jamás.
+        touch(&roms.join("Nintendo (NES)/Game.nes"));
+        touch(&roms.join("Nintendo (NES)/Covers/Game.png"));
+        touch(&roms.join("Nintendo (NES)/covers/Hidden.nes"));
+        touch(&roms.join("Nintendo (NES)/Imgs/Other.nes"));
+        touch(&roms.join("Covers (NES)/Fake.nes"));
+        touch(&roms.join("Imgs (NES)/Fake2.nes"));
 
         let catalog = scan(&ScanOptions {
             roms,

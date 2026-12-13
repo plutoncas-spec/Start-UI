@@ -871,7 +871,7 @@ impl CoverCache {
     pub fn invalidate_changed_media_dirs(&mut self, roms: &[PathBuf]) {
         let mut dirs: Vec<PathBuf> = Vec::new();
         for rom in roms {
-            if let Some(dir) = media_dir_for_rom(rom) {
+            for dir in cover_dirs_for_rom(rom) {
                 if !dirs.contains(&dir) {
                     dirs.push(dir);
                 }
@@ -1138,13 +1138,20 @@ impl CoverCache {
     }
 }
 
-fn media_dir_for_rom(rom: &Path) -> Option<PathBuf> {
-    rom.parent().map(|dir| dir.join(".media"))
+/// Carpetas de portadas de una ROM, en orden de prioridad: primero la
+/// visible `Covers/` (la que gestiona el usuario en la SD) y después la
+/// legacy oculta `.media/` (respaldo de lectura; nunca se escribe ahí).
+/// La carpeta global de fondos `<sdcard>/.media/bg.png` no se toca.
+fn cover_dirs_for_rom(rom: &Path) -> Vec<PathBuf> {
+    match rom.parent() {
+        Some(dir) => vec![dir.join("Covers"), dir.join(".media")],
+        None => Vec::new(),
+    }
 }
 
 fn entry_in_media_dir(key: &CoverKey, dir: &Path) -> bool {
     match key {
-        CoverKey::Rom(rom) => media_dir_for_rom(rom).as_deref() == Some(dir),
+        CoverKey::Rom(rom) => cover_dirs_for_rom(rom).iter().any(|d| d == dir),
         CoverKey::Cover(path) => path.parent() == Some(dir),
     }
 }
@@ -1169,21 +1176,31 @@ fn drop_media_index(dir: &Path) {
         .remove(dir);
 }
 
-/// Busca carátula en `<rom_dir>/.media/<rom_stem>.png` vía el índice por
-/// carpeta (stem case-insensitive), sin releer el directorio en cada juego.
+/// Busca carátula en `<rom_dir>/Covers/<rom_stem>.png` y, si falta, en la
+/// legacy `<rom_dir>/.media/<rom_stem>.png` (gana `Covers/` en conflicto),
+/// vía el índice por carpeta (stem case-insensitive), sin releer el
+/// directorio en cada juego.
 pub fn find_cover(rom: &Path) -> Option<PathBuf> {
-    let media = media_dir_for_rom(rom)?;
     let stem = rom.file_stem()?.to_string_lossy().to_lowercase();
+    for dir in cover_dirs_for_rom(rom) {
+        if let Some(found) = find_cover_in_dir(&dir, &stem) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_cover_in_dir(media: &Path, stem: &str) -> Option<PathBuf> {
     let mut index = media_index()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entries) = index.get(&media) {
-        return entries.get(&stem).cloned();
+    if let Some(entries) = index.get(media) {
+        return entries.get(stem).cloned();
     }
     // Primer uso de esta carpeta: un único escaneo (ordenado para que la
     // elección entre variantes de caso sea determinista). Si la carpeta
     // no existe aún no se cachea nada: podrá aparecer en la próxima visita.
-    let read_dir = fs::read_dir(&media).ok()?;
+    let read_dir = fs::read_dir(media).ok()?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
@@ -1203,8 +1220,8 @@ pub fn find_cover(rom: &Path) -> Option<PathBuf> {
             entries.entry(file_stem.to_lowercase()).or_insert(path);
         }
     }
-    let found = entries.get(&stem).cloned();
-    index.insert(media, entries);
+    let found = entries.get(stem).cloned();
+    index.insert(media.to_path_buf(), entries);
     found
 }
 
@@ -2213,6 +2230,28 @@ mod tests {
             icon_x + 24,
             GENERIC_COVER_ICON_Y_PX + 24
         );
+    }
+
+    #[test]
+    fn find_cover_prefers_visible_covers_and_falls_back_to_legacy_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom_dir = dir.path().join("Nintendo (NES)");
+        let rom = rom_dir.join("Game.nes");
+        fs::create_dir_all(rom_dir.join("Covers")).unwrap();
+        fs::create_dir_all(rom_dir.join(".media")).unwrap();
+        fs::write(rom_dir.join("Covers/Game.png"), b"new").unwrap();
+        fs::write(rom_dir.join(".media/Game.png"), b"old").unwrap();
+        assert_eq!(
+            find_cover(&rom),
+            Some(rom_dir.join("Covers/Game.png")),
+            "Covers/ gana el conflicto de stem"
+        );
+
+        // Sin entrada en Covers/: cae a la legacy .media/.
+        let rom2 = rom_dir.join("Other.nes");
+        fs::write(rom_dir.join(".media/Other.png"), b"old").unwrap();
+        drop_media_index(&rom_dir.join(".media"));
+        assert_eq!(find_cover(&rom2), Some(rom_dir.join(".media/Other.png")));
     }
 
     #[test]
