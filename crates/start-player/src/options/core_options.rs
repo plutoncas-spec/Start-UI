@@ -232,7 +232,7 @@ pub fn next_value(option: &CoreOption, delta: i32) -> Option<&str> {
 /// degradados a semillas (instalación limpia = comportamiento seguro).
 /// Cada lista se prueba contra los valores que el core declara de verdad
 /// y se toma el primer candidato válido.
-const SECURITY_SEEDS: [(&str, &[&str]); 24] = [
+const SECURITY_SEEDS: [(&str, &[&str]); 25] = [
     // gambatte
     ("gambatte_gb_hwmode", &["Auto"]),
     ("gambatte_gb_bootloader", &["enabled"]),
@@ -262,6 +262,11 @@ const SECURITY_SEEDS: [(&str, &[&str]); 24] = [
     ("picodrive_smsfm", &["enabled"]),
     // pcsx_rearmed
     ("pcsx_rearmed_drc", &["enabled", "on", "ON"]),
+    // PS: el core declara `disabled` por defecto; con el JIT trabajando
+    // cerca del periodo de 60 Hz, dejar el frameskip apagado convierte
+    // cualquier pico en cámara lenta. `auto` sigue emulando y salta solo
+    // la presentación cuando el frame se pasa de tiempo.
+    ("pcsx_rearmed_frameskip_type", &["auto"]),
 ];
 
 #[derive(Debug, Default)]
@@ -2292,6 +2297,63 @@ mod tests {
         // Sin TOML vuelve la semilla enabled.
         table.apply_saved(&BTreeMap::new());
         assert_eq!(table.get("pcsx_rearmed_drc"), Some("enabled"));
+    }
+    #[test]
+    fn pcsx_frameskip_type_seeded_auto_and_saved_can_disable_it() {
+        let opt = |key: &str, values: &[&str], default: &str| {
+            CoreOption::new(
+                key.into(),
+                key.into(),
+                String::new(),
+                "video".into(),
+                String::new(),
+                values
+                    .iter()
+                    .map(|value| (value.to_string(), value.to_string()))
+                    .collect(),
+                default.into(),
+            )
+        };
+        let mut table = CoreOptionTable::default();
+        table.declare(
+            vec![
+                opt(
+                    "pcsx_rearmed_frameskip_type",
+                    &["disabled", "auto", "fixed_interval"],
+                    "disabled",
+                ),
+                opt("pcsx_rearmed_frameskip", &["off", "auto"], "auto"),
+            ],
+            None,
+        );
+        // La semilla gana al default `disabled` declarado por el core.
+        assert_eq!(table.get("pcsx_rearmed_frameskip_type"), Some("auto"));
+        assert_eq!(table.get("pcsx_rearmed_frameskip"), Some("auto"));
+        // Sigue siendo editable y un TOML guardado manda (semilla < guardado).
+        assert!(table.set("pcsx_rearmed_frameskip_type", "disabled"));
+        assert_eq!(table.get("pcsx_rearmed_frameskip_type"), Some("disabled"));
+        let saved: BTreeMap<String, String> = [(
+            "pcsx_rearmed_frameskip_type".to_string(),
+            "fixed_interval".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        table.apply_saved(&saved);
+        assert_eq!(
+            table.get("pcsx_rearmed_frameskip_type"),
+            Some("fixed_interval")
+        );
+        // Sin TOML vuelve la semilla `auto`.
+        table.apply_saved(&BTreeMap::new());
+        assert_eq!(table.get("pcsx_rearmed_frameskip_type"), Some("auto"));
+        // La semilla es por clave exacta: un core ajeno no la recibe.
+        let mut other = CoreOptionTable::default();
+        other.declare(
+            vec![opt("mgba_frameskip", &["disabled", "auto"], "disabled")],
+            None,
+        );
+        assert_eq!(other.get("mgba_frameskip"), Some("disabled"));
+        assert_eq!(other.get("pcsx_rearmed_frameskip_type"), None);
     }
     #[test]
     fn picodrive_all_visible_and_forced_values_are_seeds() {

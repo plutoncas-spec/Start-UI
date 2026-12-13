@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::combo::ShortcutValues;
 use crate::input::ControlValues;
+use crate::pacer::is_ps_tag;
 
 use super::cht::CheatState;
 use super::navigation::{is_portable_tag, FrontendValues};
@@ -103,13 +104,13 @@ impl OptionsConfig {
     /// esta siembra (ver `load`); el usuario puede cambiar entre los
     /// cuatro modos al gusto.
     ///
-    /// `cpu_speed`/`core_sync`/`audio_resampling`: uniformes en los
-    /// siete sistemas soportados (GB/GBC/GBA/NES/SNES/SG/PS) y en
-    /// cualquier otro `tag`: `Auto` (0), `Auto` (0) y `High` (2),
-    /// los mismos valores de `FrontendValues::default()`; no hay
-    /// excepción por sistema. Un TOML guardado (juego > consola)
-    /// nunca se pisa con esta siembra porque `load` solo la usa sin
-    /// archivos.
+    /// `cpu_speed`/`core_sync`/`audio_resampling`: `cpu_speed` siembra
+    /// `Performance` (1) EXCLUSIVAMENTE en PS (pcsx_rearmed necesita el
+    /// techo completo para sostener el JIT a 60 Hz); el resto de sistemas
+    /// (GB/GBC/GBA/NES/SNES/SG) y cualquier otro `tag` siembran `Auto`
+    /// (0). `core_sync` es `Auto` (0) y `audio_resampling` `High` (2) en
+    /// todos. Un TOML guardado (juego > consola) nunca se pisa con esta
+    /// siembra porque `load` solo la usa sin archivos.
     pub fn defaults_for(tag: &str) -> Self {
         let mut config = Self::defaults();
         config.frontend.screen_effect = if is_portable_tag(tag) {
@@ -117,10 +118,9 @@ impl OptionsConfig {
         } else {
             0 // None
         };
-        // Siembra uniforme, sin filtro por tag/core: los tres valores
-        // coinciden con `FrontendValues::default()` y se fijan aquí
-        // para que el contrato quede explícito en este único punto.
-        config.frontend.cpu_speed = 0; // Auto
+        // Filtro mínimo por sistema: solo PS siembra Performance. El
+        // resto coincide con `FrontendValues::default()`.
+        config.frontend.cpu_speed = if is_ps_tag(tag) { 1 } else { 0 };
         config.frontend.core_sync = 0; // Auto
         config.frontend.audio_resampling = 2; // High
         config
@@ -306,10 +306,11 @@ mod tests {
     }
 
     #[test]
-    fn defaults_for_seeds_cpu_speed_auto_for_all_systems() {
-        // Uniforme: Auto (0) en los siete sistemas, en cualquier
-        // capitalización; PS ya no siembra Performance.
-        for tag in ["GB", "GBC", "GBA", "NES", "SNES", "SG", "PS", "ps", "Ps"] {
+    fn defaults_for_seeds_cpu_speed_auto_except_performance_for_ps() {
+        // Uniforme Auto (0) en los seis sistemas no-PS, en cualquier
+        // capitalización; PS siembra Performance (1) para el JIT de
+        // pcsx_rearmed.
+        for tag in ["GB", "GBC", "GBA", "NES", "SNES", "SG"] {
             assert_eq!(
                 OptionsConfig::defaults_for(tag).frontend.cpu_speed,
                 0,
@@ -321,18 +322,30 @@ mod tests {
                 "{tag} debe mostrar Auto"
             );
         }
-        // Tag desconocido y default global: también Auto.
+        for tag in ["PS", "ps", "Ps"] {
+            assert_eq!(
+                OptionsConfig::defaults_for(tag).frontend.cpu_speed,
+                1,
+                "{tag} debe sembrar CPU Speed en Performance"
+            );
+            assert_eq!(
+                OptionsConfig::defaults_for(tag).frontend.label(5),
+                "Performance",
+                "{tag} debe mostrar Performance"
+            );
+        }
+        // Tag desconocido y default global: Auto.
         assert_eq!(OptionsConfig::defaults_for("MD").frontend.cpu_speed, 0);
         assert_eq!(OptionsConfig::defaults_for("XYZ").frontend.cpu_speed, 0);
         assert_eq!(OptionsConfig::defaults().frontend.cpu_speed, 0);
     }
 
     #[test]
-    fn defaults_for_seeds_uniform_frontend_triple_for_all_systems() {
-        // Contrato global (0, 0, 2) para los siete tags, uno
-        // desconocido y minúsculas: sin filtro por tag/core.
+    fn defaults_for_seeds_frontend_triple_with_ps_performance_exception() {
+        // Core Sync (0) y Audio Resampling (2) son uniformes; CPU Speed
+        // solo cambia en PS.
         for tag in [
-            "GB", "GBC", "GBA", "NES", "SNES", "SG", "PS", "XYZ", "gb", "gba", "ps",
+            "GB", "GBC", "GBA", "NES", "SNES", "SG", "XYZ", "gb", "gba", "snes",
         ] {
             let frontend = OptionsConfig::defaults_for(tag).frontend;
             assert_eq!(frontend.cpu_speed, 0, "{tag}: cpu_speed debe ser Auto");
@@ -349,8 +362,26 @@ mod tests {
                 "{tag}: etiqueta Audio Resampling"
             );
         }
+        for tag in ["PS", "ps"] {
+            let frontend = OptionsConfig::defaults_for(tag).frontend;
+            assert_eq!(
+                frontend.cpu_speed, 1,
+                "{tag}: cpu_speed debe ser Performance"
+            );
+            assert_eq!(frontend.core_sync, 0, "{tag}: core_sync debe ser Auto");
+            assert_eq!(
+                frontend.audio_resampling, 2,
+                "{tag}: audio_resampling debe ser High"
+            );
+            assert_eq!(
+                frontend.label(5),
+                "Performance",
+                "{tag}: etiqueta CPU Speed"
+            );
+            assert_eq!(frontend.label(9), "Auto", "{tag}: etiqueta Core Sync");
+        }
         // El default global y el serde por defecto sin los campos
-        // comparten el mismo triple.
+        // comparten el mismo triple (sin excepción por tag).
         let global = FrontendValues::default();
         assert_eq!(
             (global.cpu_speed, global.core_sync, global.audio_resampling),
@@ -391,11 +422,11 @@ mod tests {
         assert_eq!(source, ConfigSource::Game);
         assert_eq!(loaded.frontend.cpu_speed, 1);
 
-        // Sin archivos: PS siembra Auto igual que GBA (sin excepción).
-        // (El caso GBA de abajo sigue ganando el TOML guardado de consola.)
+        // Sin archivos: PS siembra Performance (1); el TOML guardado de
+        // GBA sigue ganando (Power Save = 2).
         let (loaded, source) = OptionsConfig::load(userdata, "PS", "pcsx", "Game");
         assert_eq!(source, ConfigSource::Defaults);
-        assert_eq!(loaded.frontend.cpu_speed, 0);
+        assert_eq!(loaded.frontend.cpu_speed, 1);
         let (loaded, source) = OptionsConfig::load(userdata, "GBA", "mgba", "Zelda");
         assert_eq!(source, ConfigSource::Console);
         assert_eq!(loaded.frontend.cpu_speed, 2);

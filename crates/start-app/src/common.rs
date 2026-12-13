@@ -3731,6 +3731,101 @@ mod tests {
         assert_eq!(saved.last_known_utc, Some(expected));
     }
 
+    /// Catálogo mínimo con `count` juegos para que `AllGames` tenga índices
+    /// reales al restaurar (`restore` clampa contra el catálogo vivo).
+    fn catalog_with_games(count: usize) -> Catalog {
+        let mut catalog = Catalog::default();
+        catalog.systems.push(start_core::System {
+            name: "Nintendo (NES)".into(),
+            tag: "NES".into(),
+            dir: PathBuf::from("Nintendo (NES)"),
+            games: (0..count)
+                .map(|index| start_core::Game {
+                    name: format!("Game {index}"),
+                    path: PathBuf::from(format!("/roms/NES/Game {index}.nes")),
+                })
+                .collect(),
+        });
+        catalog
+    }
+
+    /// Abre el menú real y pulsa A en `entry` (por defecto Settings), sin
+    /// tocar `settings_return` a mano: reproduce el flujo del usuario.
+    fn open_menu_entry(session: &mut Session, entry: usize, now: Instant) -> Outcome {
+        session.dispatch(Action::Menu, now);
+        assert_eq!(session.state.route, Route::Menu);
+        session.state.menu_sel = entry;
+        session.dispatch(Action::Confirm, now)
+    }
+
+    #[test]
+    fn save_before_power_persists_navigation_from_transient_routes() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.catalog = catalog_with_games(10);
+        session.state.step_carousel(1);
+        assert_eq!(session.state.route, Route::AllGames);
+        session.state.allgame_sel = 5;
+        // Menú → Settings con el dispatch real (módulos incluidos).
+        open_menu_entry(&mut session, MENU_SETTINGS, now);
+        assert_eq!(session.state.route, Route::Settings);
+        session.save_before_power();
+        let nav = start_core::Navigation::load(&session.paths.userdata).expect("navigation.toml");
+        assert_eq!(nav.route, Route::AllGames);
+        assert_eq!(nav.allgame_sel, 5);
+
+        // Segundo arranque sobre el mismo userdata: la pestaña vuelve sola.
+        let mut config = Config::default();
+        config.paths.userdata = session.paths.userdata.clone();
+        let paths = config.resolved();
+        let mut booted = Session::new(
+            config,
+            paths,
+            catalog_with_games(10),
+            TextRenderer::embedded().unwrap(),
+            Box::new(MockHal::new()),
+            "test",
+        );
+        assert_eq!(booted.state.route, Route::AllGames);
+        assert_eq!(booted.state.allgame_sel, 5);
+        // Con boot_splash activo el arranque pasa por la bienvenida; su
+        // destino es ya la pestaña restaurada.
+        booted.apply_startup_screen();
+        assert_eq!(booted.state.splash_destination, Route::AllGames);
+        booted.state.finish_splash_now();
+        assert_eq!(booted.state.route, Route::AllGames);
+    }
+
+    #[test]
+    fn power_off_after_settings_restores_all_games_tab() {
+        let (_dir, mut session) = session();
+        let now = Instant::now();
+        session.catalog = catalog_with_games(10);
+        session.state.step_carousel(1);
+        session.state.allgame_sel = 5;
+        // Regresión del síntoma: Menu → Settings y después Power Off.
+        open_menu_entry(&mut session, MENU_SETTINGS, now);
+        assert_eq!(session.state.route, Route::Settings);
+        session.dispatch(Action::Back, now);
+        assert_eq!(session.state.route, Route::Menu);
+        session.state.menu_sel = MENU_POWER_OFF;
+        assert!(matches!(
+            session.dispatch(Action::Confirm, now),
+            Outcome::PowerOff
+        ));
+        // El harness no puede ejecutar el apagado real (`system::perform`);
+        // se simula exactamente la persistencia que hace `run_power_action`
+        // en device.rs antes de cortar.
+        session.save_before_power();
+        let nav = start_core::Navigation::load(&session.paths.userdata).expect("navigation.toml");
+        assert_eq!(
+            nav.route,
+            Route::AllGames,
+            "Menu/Settings must not clobber the user's tab"
+        );
+        assert_eq!(nav.allgame_sel, 5);
+    }
+
     #[test]
     fn game_selection_change_is_immediate() {
         let (_dir, mut session) = session();

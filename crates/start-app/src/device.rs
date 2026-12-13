@@ -524,7 +524,14 @@ pub fn run(
         }
 
         match outcome {
-            Outcome::Quit => break,
+            Outcome::Quit => {
+                // Salida limpia (Quit): misma garantía que apagar/reiniciar
+                // —última pantalla con su contexto, pin y ajustes a disco de
+                // forma atómica— para que el próximo arranque restaure la
+                // pestaña exacta del carrusel donde estaba el usuario.
+                session.save_before_power();
+                break;
+            }
             Outcome::Suspend => {
                 // Native H700 sleep blocks until KEY_POWER wakes the kernel
                 // (or the RTC wakealarm). `system::suspend` reprograma la

@@ -2420,9 +2420,12 @@ fn render_controls(
 /// Large title for the current view. The full-screen menu takes precedence.
 fn header_title<'a>(state: &AppState, catalog: &'a Catalog) -> &'a str {
     // Subdirectorios abiertos desde Settings conservan el título SETTINGS
-    // (la cabecera no cambia al navegar Wi-Fi/Bluetooth/Date & Time).
+    // (la cabecera no cambia al navegar Wi-Fi/Bluetooth/Date & Time). El
+    // origen real está en la pila: `apply_effect(Effect::Route(..))` empuja
+    // con `push_nav_unique` el frame de la ruta vigente antes de cambiar,
+    // así que al entrar en estas rutas desde Settings el tope es Settings.
     if matches!(state.route, Route::Wifi | Route::Bluetooth | Route::Clock)
-        && state.settings_return == Route::Settings
+        && state.nav_stack.last().map(|frame| frame.route) == Some(Route::Settings)
     {
         return "SETTINGS";
     }
@@ -8038,12 +8041,42 @@ mod tests {
         state.route = Route::Clock;
         assert_eq!(header_title(&state, &catalog), "DATE & TIME");
         // Desde Settings, Wi-Fi/Bluetooth/Date & Time son subdirectorios:
-        // la cabecera sigue diciendo SETTINGS.
-        state.settings_return = Route::Settings;
+        // la cabecera sigue diciendo SETTINGS. Se construye con el flujo
+        // real: al entrar en la subpantalla `apply_effect` empuja el frame
+        // de Settings (que pasa a ser el tope de `nav_stack`).
         for route in [Route::Wifi, Route::Bluetooth, Route::Clock] {
-            state.route = route;
-            assert_eq!(header_title(&state, &catalog), "SETTINGS", "{route:?}");
+            let mut from_settings = AppState::new(start_core::PlatformSnapshot::mock());
+            from_settings.apply_effect(start_core::Effect::Route(Route::Menu));
+            from_settings.apply_effect(start_core::Effect::Route(Route::Settings));
+            assert_eq!(from_settings.route, Route::Settings);
+            from_settings.apply_effect(start_core::Effect::Route(route));
+            assert_eq!(from_settings.route, route);
+            // La cabecera ya no depende de `settings_return` (origen de
+            // usuario, Systems aquí): manda el frame de Settings de la pila.
+            assert_eq!(from_settings.settings_return, Route::Systems);
+            assert_eq!(
+                from_settings.nav_stack.last().map(|frame| frame.route),
+                Some(Route::Settings)
+            );
+            assert_eq!(
+                header_title(&from_settings, &catalog),
+                "SETTINGS",
+                "{route:?}"
+            );
         }
+
+        // Caso negativo: sin Settings debajo no se fuerza SETTINGS. En la UI
+        // Wi-Fi/Bluetooth/Date & Time solo se abren desde Settings (el menú
+        // Wi-Fi es un interruptor, no una ruta), pero una entrada directa
+        // programática debe mostrar el título propio de la subpantalla.
+        let mut direct = AppState::new(start_core::PlatformSnapshot::mock());
+        direct.apply_effect(start_core::Effect::Route(Route::AllGames));
+        direct.apply_effect(start_core::Effect::Route(Route::Wifi));
+        assert_eq!(
+            direct.nav_stack.last().map(|frame| frame.route),
+            Some(Route::AllGames)
+        );
+        assert_eq!(header_title(&direct, &catalog), "WI-FI");
     }
 
     #[test]

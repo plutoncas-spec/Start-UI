@@ -681,13 +681,27 @@ fn startup_diag_delta(actual: u64, previous: u64) -> u64 {
 }
 
 /// `scaling_cur_freq` de cpu0 en kHz, o `-1` si no es legible o no
-/// parsea. Solo se llama desde el diagnóstico de arranque (dos
-/// lecturas por sesión como máximo); la guardia térmica no la usa.
+/// parsea. Solo se llama desde los diagnósticos periódicos de arranque
+/// y `perf` (una lectura por línea, cada ~300 frames): la guardia
+/// térmica no la usa.
 fn read_cur_freq_khz() -> i32 {
     std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
         .ok()
         .and_then(|text| text.trim().parse::<i32>().ok())
         .unwrap_or(-1)
+}
+
+/// Campos de contexto térmico/frecuencia para la línea `perf`: cpu0 en
+/// kHz (`-1` si no se pudo leer) y temperatura del SoC en miligrados
+/// Celsius (`-1` si no hay sensor legible). Puro y testeable; las dos
+/// lecturas sysfs las hace el llamante una vez por línea (~5 s a
+/// 60 fps), nunca por frame.
+fn freq_temp_fields(cur_freq_khz: i32, temp_millicelsius: Option<i32>) -> String {
+    format!(
+        " cur_freq={} temp_mc={}",
+        cur_freq_khz,
+        temp_millicelsius.unwrap_or(-1)
+    )
 }
 
 /// Estado del diagnóstico de arranque: guarda la línea base de
@@ -769,9 +783,14 @@ fn thermal_check_due(now: Instant, next_check: Instant) -> bool {
 }
 
 /// La guardia térmica solo actúa con el modo `Auto` activo (en
-/// `Performance`/`Powersave` manda el techo de ese modo). Puro.
-fn thermal_guard_applies_to(mode: CpuMode) -> bool {
-    mode == CpuMode::Auto
+/// `Performance`/`Powersave` manda el techo de ese modo) y nunca sobre
+/// PS: su perfil por defecto es `Performance` y un cap térmico propio
+/// (1320/1200 MHz) le robaba margen de CPU a pcsx_rearmed justo cuando
+/// más lo necesita. El throttling del kernel (thermal zone/DVFS) sigue
+/// protegiendo el SoC; PS simplemente no recibe caps de esta guardia.
+/// Puro.
+fn thermal_guard_applies_to(mode: CpuMode, tag: &str) -> bool {
+    mode == CpuMode::Auto && !crate::pacer::is_ps_tag(tag)
 }
 
 /// Guardia del gobernador: ya NO fuerza `Performance` al arrancar (manda
@@ -923,8 +942,8 @@ struct SwapIntervalGuard {
 }
 
 impl SwapIntervalGuard {
-    fn arm(gpu: &mut Option<crate::gpu::Gpu>, fps: f64) -> (Self, i32) {
-        let target = crate::gpu::swap_interval_for_fps(fps);
+    fn arm(gpu: &mut Option<crate::gpu::Gpu>, fps: f64, core_sync: u8, tag: &str) -> (Self, i32) {
+        let target = crate::gpu::swap_interval_for_fps(fps, core_sync, tag);
         if let Some(g) = gpu.as_mut() {
             g.set_swap_interval(target);
         }
@@ -1580,10 +1599,13 @@ pub fn run(
     };
     // Core Sync (PR-3): el Pacer aprende alrededor del periodo objetivo
     // (panel 59,155 Hz en Auto-NTSC/Screen, nominal del core en
-    // Auto-PAL/Native). `nominal_secs` conserva el periodo nominal DEL
-    // CORE como denominador del `dt_scale` de audio (absorbe, con su
-    // clamp ±2 % existente, la diferencia frente a 60,0988 Hz).
-    let target_us = crate::pacer::target_period_us(av.fps, ui.frontend.core_sync);
+    // Auto-PAL/Native). PS con Auto es la excepción: periodo NOMINAL del
+    // core (≈16.683 µs a 59,94 Hz) igual que NextUI, en vez del grid
+    // 59,155 Hz del panel (ver `pacer::target_period_us`).
+    // `nominal_secs` conserva el periodo nominal DEL CORE como
+    // denominador del `dt_scale` de audio (absorbe, con su clamp ±2 %
+    // existente, la diferencia frente a 60,0988 Hz).
+    let target_us = crate::pacer::target_period_us(av.fps, ui.frontend.core_sync, &launch.system);
     let mut nominal_period = Duration::from_micros(target_us.round().max(1.0) as u64);
     let mut nominal_secs = core_nominal_period.as_secs_f64().max(0.001);
     // En H700 fbdev+Mali, eglSwapInterval(1) puede ser no-op/triple-buffer.
@@ -1593,17 +1615,20 @@ pub fn run(
     // retro_run del grid de vsync del panel (ver EmuDeadline).
     let mut emu_deadline = crate::pacer::EmuDeadline::new(nominal_period);
     eprintln!(
-        "start-player: timing fps={:.4} nominal={:.3}ms target={:.3}ms sync={} pacer=adaptive",
+        "start-player: timing fps={:.4} nominal={:.3}ms target={:.3}ms sync={} rate={:.0} pacer=adaptive",
         av.fps,
         core_nominal_period.as_secs_f64() * 1000.0,
         nominal_period.as_secs_f64() * 1000.0,
-        ui.frontend.core_sync
+        ui.frontend.core_sync,
+        av.sample_rate
     );
     // Cores sub-60 Hz (PAL): swap sin bloqueo, cadencia por sleep del
-    // Pacer; el guard restaura el intervalo 1 al salir de la sesión.
+    // Pacer; PS con Core Sync Auto también (ver `swap_interval_for_fps`).
+    // El guard restaura el intervalo 1 al salir de la sesión.
     // El margen de fase del Pacer va ligado al intervalo: 1,5 ms con
     // bloqueo (aterriza antes del vsync), 0 sin bloqueo (sleep exacto).
-    let (_swap_guard, mut swap_interval) = SwapIntervalGuard::arm(gpu, av.fps);
+    let (_swap_guard, mut swap_interval) =
+        SwapIntervalGuard::arm(gpu, av.fps, ui.frontend.core_sync, &launch.system);
     pacer.set_sleep_margin(if swap_interval == 0 {
         Duration::ZERO
     } else {
@@ -2376,7 +2401,7 @@ pub fn run(
         // `CpuGovernor` reaplica el idle del launcher al caer.
         {
             let active_mode = cpu_mode_for_speed(ui.frontend.cpu_speed);
-            if !thermal_guard_applies_to(active_mode) {
+            if !thermal_guard_applies_to(active_mode, &system_tag) {
                 thermal_guard.reset();
             } else if thermal_check_due(now, next_thermal_check) {
                 next_thermal_check = now + THERMAL_GUARD_INTERVAL;
@@ -2801,7 +2826,7 @@ pub fn run(
                 // aplica en vivo por esta misma vía de re-sincronización.
                 let new_core_nominal = Duration::from_secs_f64(1.0 / av_now.fps);
                 let new_target = Duration::from_micros(
-                    crate::pacer::target_period_us(av_now.fps, ui.frontend.core_sync)
+                    crate::pacer::target_period_us(av_now.fps, ui.frontend.core_sync, &system_tag)
                         .round()
                         .max(1.0) as u64,
                 );
@@ -2811,7 +2836,11 @@ pub fn run(
                     nominal_period = new_target;
                     nominal_secs = new_core_nominal.as_secs_f64().max(0.001);
                     pacer.set_nominal_period(new_target);
-                    swap_interval = crate::gpu::swap_interval_for_fps(av_now.fps);
+                    swap_interval = crate::gpu::swap_interval_for_fps(
+                        av_now.fps,
+                        ui.frontend.core_sync,
+                        &system_tag,
+                    );
                     if let Some(g) = gpu.as_mut() {
                         g.set_swap_interval(swap_interval);
                     }
@@ -3050,7 +3079,7 @@ pub fn run(
                     let under = ring.underruns();
                     let xruns = ring.xruns();
                     eprintln!(
-                        "start-player: perf run={}us audio={}us video={}us present={}us total={}us dt={}us period={:.3}ms scale={:.5} over={}(+{}) under={}(+{}) xruns={} (+{})",
+                        "start-player: perf run={}us audio={}us video={}us present={}us total={}us dt={}us period={:.3}ms scale={:.5} over={}(+{}) under={}(+{}) xruns={} (+{}){}",
                         RUN_US / 300,
                         AUD_US / 300,
                         VID_US / 300,
@@ -3064,7 +3093,13 @@ pub fn run(
                         under,
                         under.saturating_sub(UNDER_LAST),
                         xruns,
-                        xruns.saturating_sub(XRUN_LAST)
+                        xruns.saturating_sub(XRUN_LAST),
+                        // Contexto térmico: dos lecturas sysfs por línea
+                        // (cada 300 frames, ~5 s), nunca por frame.
+                        freq_temp_fields(
+                            read_cur_freq_khz(),
+                            governor::read_soc_temp_millicelsius()
+                        )
                     );
                     OVER_LAST = over;
                     UNDER_LAST = under;
@@ -5274,13 +5309,32 @@ mod tests {
 
     #[test]
     fn thermal_guard_applies_only_in_auto_mode() {
-        assert!(thermal_guard_applies_to(CpuMode::Auto));
-        assert!(!thermal_guard_applies_to(CpuMode::Performance));
-        assert!(!thermal_guard_applies_to(CpuMode::Powersave));
+        assert!(thermal_guard_applies_to(CpuMode::Auto, "SNES"));
+        assert!(!thermal_guard_applies_to(CpuMode::Performance, "SNES"));
+        assert!(!thermal_guard_applies_to(CpuMode::Powersave, "SNES"));
         // El modo sale del mismo mapeo que siembra/aplica en vivo.
-        assert!(thermal_guard_applies_to(cpu_mode_for_speed(0)));
-        assert!(!thermal_guard_applies_to(cpu_mode_for_speed(1)));
-        assert!(!thermal_guard_applies_to(cpu_mode_for_speed(2)));
+        assert!(thermal_guard_applies_to(cpu_mode_for_speed(0), "GBA"));
+        assert!(!thermal_guard_applies_to(cpu_mode_for_speed(1), "GBA"));
+        assert!(!thermal_guard_applies_to(cpu_mode_for_speed(2), "GBA"));
+    }
+
+    #[test]
+    fn thermal_guard_never_applies_to_playstation() {
+        // PS queda excluido de los caps propios (1320/1200 MHz) en
+        // cualquier modo, incluido Auto elegido a mano: su perfil por
+        // defecto ya es Performance y el throttling del kernel protege
+        // el SoC. El resto de sistemas conserva la guardia en Auto.
+        for tag in ["PS", "ps", "Ps"] {
+            assert!(!thermal_guard_applies_to(CpuMode::Auto, tag));
+            assert!(!thermal_guard_applies_to(CpuMode::Performance, tag));
+            assert!(!thermal_guard_applies_to(CpuMode::Powersave, tag));
+        }
+        for tag in ["GB", "GBC", "GBA", "NES", "SNES", "SG", "MD", "XYZ"] {
+            assert!(
+                thermal_guard_applies_to(CpuMode::Auto, tag),
+                "{tag} debe conservar la guardia en Auto"
+            );
+        }
     }
 
     #[test]
@@ -5354,11 +5408,11 @@ mod tests {
 
     #[test]
     fn startup_boost_activates_for_every_seeded_system_in_auto() {
-        // Sin filtro por tag: la siembra (`defaults_for`) da cpu_speed
-        // 0 (Auto) en los siete sistemas, y con ese modo efectivo el
-        // boost aplica en el frame 0 y restaura al 120 igual que el
-        // test agnóstico anterior (`poll` solo recibe el modo).
-        for tag in ["GB", "GBC", "GBA", "NES", "SNES", "SG", "PS"] {
+        // La siembra (`defaults_for`) da cpu_speed 0 (Auto) en todos los
+        // sistemas salvo PS (Performance), y con Auto el boost aplica en
+        // el frame 0 y restaura al 120 igual que el test agnóstico
+        // anterior (`poll` solo recibe el modo).
+        for tag in ["GB", "GBC", "GBA", "NES", "SNES", "SG"] {
             let seeded_speed = OptionsConfig::defaults_for(tag).frontend.cpu_speed;
             assert_eq!(seeded_speed, 0, "{tag} debe sembrar Auto");
             let mode = cpu_mode_for_speed(seeded_speed);
@@ -5376,6 +5430,12 @@ mod tests {
                 "{tag}: el boost debe restaurar al frame 120"
             );
         }
+        // PS siembra Performance: sin startup boost (solo Auto) y con el
+        // gobernador ya clavado al máximo desde `apply_frontend_live`.
+        let ps_mode = cpu_mode_for_speed(OptionsConfig::defaults_for("PS").frontend.cpu_speed);
+        assert_eq!(ps_mode, CpuMode::Performance);
+        let mut boost = StartupBoost::new();
+        assert_eq!(boost.poll(0, ps_mode), None);
     }
 
     #[test]
@@ -5406,6 +5466,29 @@ mod tests {
         assert_eq!(diag.poll(32, 999, 999), None);
         assert_eq!(diag.poll(120, 999, 999), None);
         assert!(!diag.due(31) && !diag.due(33) && !diag.due(119) && !diag.due(121));
+    }
+
+    #[test]
+    fn perf_context_fields_are_parseable_and_tolerate_missing_sensors() {
+        // Formato estable: dos pares clave=valor separados por un
+        // espacio inicial, listos para `grep`/parseo de log.
+        assert_eq!(
+            freq_temp_fields(1_512_000, Some(48_000)),
+            " cur_freq=1512000 temp_mc=48000"
+        );
+        // Lectura fallida: centinela -1 en ambos, nunca pánico.
+        assert_eq!(freq_temp_fields(-1, None), " cur_freq=-1 temp_mc=-1");
+        for (field, key) in [
+            (freq_temp_fields(1_008_000, None), "cur_freq"),
+            (freq_temp_fields(1_008_000, Some(52_500)), "temp_mc"),
+        ] {
+            assert!(
+                field
+                    .split(' ')
+                    .any(|pair| pair.starts_with(&format!("{key}="))),
+                "{field} debe contener {key}="
+            );
+        }
     }
 
     #[test]

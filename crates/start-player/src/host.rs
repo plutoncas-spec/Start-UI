@@ -347,6 +347,19 @@ pub struct Host {
     audio_status: Option<AudioBufferStatusFn>,
 }
 
+/// Claves con log detallado en la declaración (NES/audio): valores y
+/// defaults completos, una línea por clave.
+fn logs_full_option_table(key: &str) -> bool {
+    key.starts_with("fceumm_snd") || key.starts_with("fceumm_apu")
+}
+
+/// Claves PS que se loguean con una sola línea por declaración (clave y
+/// valor efectivo): confirma en hardware qué semilla/TOML ganó sin
+/// ruido por frame (la declaración ocurre antes de `retro_load_game`).
+fn logs_effective_option(key: &str) -> bool {
+    key.starts_with("pcsx_rearmed_")
+}
+
 impl Host {
     fn new(
         lib: Option<Library>,
@@ -427,8 +440,10 @@ impl Host {
         // `sync_value_cache()` inmediatamente tras `table.declare(...)`: GET_VARIABLE nunca ve null.
         self.sync_value_cache();
         // Diagnóstico NES/audio: loguea `fceumm_snd*` / `fceumm_apu*` recibidas.
+        // PS (pcsx_rearmed): una línea por clave con su valor efectivo
+        // (semilla o TOML ganador), sin spam por frame.
         for o in self.table.options() {
-            if o.key.starts_with("fceumm_snd") || o.key.starts_with("fceumm_apu") {
+            if logs_full_option_table(&o.key) {
                 eprintln!(
                     "start-player: core-option key={} current={} default={} values=[{}]",
                     o.key,
@@ -439,6 +454,11 @@ impl Host {
                         .map(|(v, _)| v.as_str())
                         .collect::<Vec<_>>()
                         .join("|")
+                );
+            } else if logs_effective_option(&o.key) {
+                eprintln!(
+                    "start-player: core-option key={} current={}",
+                    o.key, o.current_value
                 );
             }
         }
@@ -1597,6 +1617,23 @@ impl Drop for LibretroCore {
 mod tests {
     use super::*;
     use crate::ffi::CoreOptionValue;
+
+    #[test]
+    fn declared_option_logging_groups_nes_and_ps_without_crossing() {
+        // NES/audio: log detallado; PS: una línea por clave efectiva.
+        assert!(logs_full_option_table("fceumm_sndvolume"));
+        assert!(logs_full_option_table("fceumm_apu_1"));
+        assert!(!logs_full_option_table("pcsx_rearmed_frameskip_type"));
+        assert!(logs_effective_option("pcsx_rearmed_frameskip_type"));
+        assert!(logs_effective_option("pcsx_rearmed_drc"));
+        assert!(!logs_effective_option("fceumm_sndvolume"));
+        assert!(!logs_effective_option("mgba_audio_low_pass_filter"));
+        // Ninguna clave ajena entra en ninguno de los dos logs.
+        for key in ["gambatte_log", "snes9x_region", "picodrive_drc"] {
+            assert!(!logs_full_option_table(key));
+            assert!(!logs_effective_option(key));
+        }
+    }
 
     #[test]
     fn xrgb8888_becomes_start_gfx_rgb() {

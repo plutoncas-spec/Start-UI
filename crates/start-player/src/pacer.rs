@@ -9,13 +9,26 @@ pub const CORE_SYNC_AUTO: u8 = 0;
 pub const CORE_SYNC_SCREEN: u8 = 1;
 pub const CORE_SYNC_NATIVE: u8 = 2;
 
-/// Periodo objetivo en microsegundos para `fps` del core y el modo
-/// `core_sync`: Screen usa siempre el periodo del panel RG34XX
-/// (`59,155 Hz`, ver `start_platform::PANEL_PERIOD_US` ≈ 16.905 µs);
-/// Native usa el periodo nominal del core; Auto usa el panel si el core
-/// es NTSC (`fps > 55`) y el nominal si es PAL (~50 fps). Un `fps`
-/// inválido cae al periodo del panel (seguro). Función pura, sin hardware.
-pub fn target_period_us(fps: f64, core_sync: u8) -> f64 {
+/// ¿`tag` corresponde a PlayStation? Único sistema con excepción de
+/// cadencia: su fps nominal (~59,94 Hz) no encaja en el grid del panel
+/// y NextUI lo corre a periodo nativo. Acepta cualquier capitalización.
+pub(crate) fn is_ps_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("PS")
+}
+
+/// Periodo objetivo en microsegundos para `fps` del core, el modo
+/// `core_sync` y el `tag` del sistema: Screen usa siempre el periodo del
+/// panel RG34XX (`59,155 Hz`, ver `start_platform::PANEL_PERIOD_US` ≈
+/// 16.905 µs); Native usa el periodo nominal del core; Auto usa el panel
+/// si el core es NTSC (`fps > 55`) y el nominal si es PAL (~50 fps).
+///
+/// Excepción PS + Auto: se usa el periodo NOMINAL del core (≈16.683 µs a
+/// 59,94 Hz) igual que NextUI. Forzar el grid del panel (59,155 Hz) le
+/// costaba un 1,43 % de cadencia y, con `dt_scale < 1`, desafinaba el
+/// audio. Es consciente del sistema (no global): el resto de cores NTSC
+/// conserva el panel. Un `fps` inválido cae al periodo del panel
+/// (seguro). Función pura, sin hardware.
+pub fn target_period_us(fps: f64, core_sync: u8, tag: &str) -> f64 {
     let nominal_us = if fps.is_finite() && fps > 1.0 {
         1_000_000.0 / fps
     } else {
@@ -24,6 +37,7 @@ pub fn target_period_us(fps: f64, core_sync: u8) -> f64 {
     match core_sync {
         CORE_SYNC_SCREEN => start_platform::PANEL_PERIOD_US,
         CORE_SYNC_NATIVE => nominal_us,
+        _ if is_ps_tag(tag) => nominal_us,
         _ if fps > 55.0 => start_platform::PANEL_PERIOD_US,
         _ => nominal_us,
     }
@@ -318,65 +332,103 @@ mod tests {
         assert!((panel - 16_905.0).abs() <= 2.0, "panel={panel}");
         // (60,0988, Auto) NTSC -> panel; (60,0988, Screen) -> panel.
         for sync in [CORE_SYNC_AUTO, CORE_SYNC_SCREEN] {
-            let us = target_period_us(60.0988, sync);
+            let us = target_period_us(60.0988, sync, "SNES");
             assert!((us - 16_905.0).abs() <= 2.0, "NTSC sync={sync}: {us}");
         }
         // (50, Screen) PAL elegido a mano -> panel también.
-        let us = target_period_us(50.0, CORE_SYNC_SCREEN);
+        let us = target_period_us(50.0, CORE_SYNC_SCREEN, "SNES");
         assert!((us - 16_905.0).abs() <= 2.0, "PAL Screen: {us}");
         // (50, Auto) PAL -> nominal del core (20.000 us).
-        let us = target_period_us(50.0, CORE_SYNC_AUTO);
+        let us = target_period_us(50.0, CORE_SYNC_AUTO, "SNES");
         assert!((us - 20_000.0).abs() <= 2.0, "PAL Auto: {us}");
         // (60, Native) -> nominal del core (16.666,7 us), no panel.
-        let us = target_period_us(60.0, CORE_SYNC_NATIVE);
+        let us = target_period_us(60.0, CORE_SYNC_NATIVE, "SNES");
         assert!((us - 16_666.67).abs() <= 2.0, "Native 60: {us}");
-        let us = target_period_us(60.0988, CORE_SYNC_NATIVE);
+        let us = target_period_us(60.0988, CORE_SYNC_NATIVE, "SNES");
         assert!(
             (us - 1_000_000.0 / 60.0988).abs() <= 2.0,
             "Native NTSC: {us}"
         );
         // Valor desconocido = Auto; fps inválido = panel (seguro).
-        assert!((target_period_us(50.0, 99) - 20_000.0).abs() <= 2.0);
-        assert!((target_period_us(f64::NAN, CORE_SYNC_AUTO) - panel).abs() < 1e-9);
-        assert!((target_period_us(0.0, CORE_SYNC_NATIVE) - panel).abs() < 1e-9);
-        // Sin filtro por tag/core: la decisión depende solo del fps
-        // del core (semántica c). NTSC representativo de cada sistema
-        // (GB ~59,7; GBA ~59,8; NES ~60,1; SNES 60,0988; SG ~60;
-        // PS ~59,94) en Auto y en Screen cae al periodo de panel;
-        // PAL 50 en Auto y Native siempre al nominal del core.
-        let ntsc_por_sistema: [(&str, f64); 7] = [
+        assert!((target_period_us(50.0, 99, "SNES") - 20_000.0).abs() <= 2.0);
+        assert!((target_period_us(f64::NAN, CORE_SYNC_AUTO, "SNES") - panel).abs() < 1e-9);
+        assert!((target_period_us(0.0, CORE_SYNC_NATIVE, "SNES") - panel).abs() < 1e-9);
+        // Sin filtro por tag/core (salvo la excepción PS): la decisión
+        // depende solo del fps del core. NTSC representativo de cada
+        // sistema (GB ~59,7; GBA ~59,8; NES ~60,1; SNES 60,0988; SG ~60)
+        // en Auto y en Screen cae al periodo de panel; PAL 50 en Auto y
+        // Native siempre al nominal del core.
+        let ntsc_por_sistema: [(&str, f64); 6] = [
             ("GB", 59.7),
             ("GBC", 59.7),
             ("GBA", 59.8),
             ("NES", 60.1),
             ("SNES", 60.0988),
             ("SG", 60.0),
-            ("PS", 59.94),
         ];
         for (sistema, fps) in ntsc_por_sistema {
             for sync in [CORE_SYNC_AUTO, CORE_SYNC_SCREEN] {
-                let us = target_period_us(fps, sync);
+                let us = target_period_us(fps, sync, sistema);
                 assert!(
                     (us - panel).abs() <= 2.0,
                     "{sistema} NTSC fps={fps} sync={sync}: periodo de panel, got {us}"
                 );
             }
-            let us_native = target_period_us(fps, CORE_SYNC_NATIVE);
+            let us_native = target_period_us(fps, CORE_SYNC_NATIVE, sistema);
             assert!(
                 (us_native - 1_000_000.0 / fps).abs() <= 2.0,
                 "{sistema} Native fps={fps}: periodo nominal, got {us_native}"
             );
         }
-        let us_pal_auto = target_period_us(50.0, CORE_SYNC_AUTO);
+        let us_pal_auto = target_period_us(50.0, CORE_SYNC_AUTO, "SNES");
         assert!(
             (us_pal_auto - 20_000.0).abs() <= 2.0,
             "PAL 50 Auto: periodo nominal del core, got {us_pal_auto}"
         );
-        let us_pal_native = target_period_us(50.0, CORE_SYNC_NATIVE);
+        let us_pal_native = target_period_us(50.0, CORE_SYNC_NATIVE, "SNES");
         assert!(
             (us_pal_native - 20_000.0).abs() <= 2.0,
             "PAL 50 Native: periodo nominal del core, got {us_pal_native}"
         );
+    }
+
+    #[test]
+    fn ps_auto_uses_nominal_period_while_screen_keeps_panel() {
+        let panel = start_platform::PANEL_PERIOD_US;
+        let nominal = 1_000_000.0 / 59.94;
+        // PS + Auto (y cualquier capitalización) ⇒ periodo nominal del
+        // core, no el grid de 59,155 Hz del panel.
+        for tag in ["PS", "ps", "Ps"] {
+            let us = target_period_us(59.94, CORE_SYNC_AUTO, tag);
+            assert!(
+                (us - nominal).abs() <= 2.0,
+                "{tag} Auto: periodo nominal del core, got {us}"
+            );
+            assert!(
+                (us - panel).abs() > 100.0,
+                "{tag} Auto no debe caer al panel (got {us}, panel {panel})"
+            );
+            // Screen sigue siendo una elección explícita del panel.
+            let screen = target_period_us(59.94, CORE_SYNC_SCREEN, tag);
+            assert!(
+                (screen - panel).abs() <= 2.0,
+                "{tag} Screen: panel, got {screen}"
+            );
+            // Native también nominal (como cualquier core).
+            let native = target_period_us(59.94, CORE_SYNC_NATIVE, tag);
+            assert!(
+                (native - nominal).abs() <= 2.0,
+                "{tag} Native: nominal, got {native}"
+            );
+        }
+        // La excepción es exclusiva de PS: otro tag con el mismo fps
+        // conserva el panel.
+        let other = target_period_us(59.94, CORE_SYNC_AUTO, "SNES");
+        assert!(
+            (other - panel).abs() <= 2.0,
+            "SNES Auto conserva el panel, got {other}"
+        );
+        assert!(is_ps_tag("PS") && is_ps_tag("ps") && !is_ps_tag("SNES"));
     }
 
     #[test]

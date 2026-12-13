@@ -81,12 +81,26 @@ pub fn clamp_screen_effect(effect: u8) -> u8 {
     effect.min(MAX_SCREEN_EFFECT)
 }
 
-/// Intervalo de swap EGL para un fps nominal dado: cores sub-60 Hz
-/// (PAL 50 Hz) van con intervalo 0 para que la cadencia exacta la
-/// gobierne el `sleep` del Pacer sin cuantizarse al grid de 60 Hz del
-/// panel; el resto queda vsync-locked (1) como hasta ahora.
-pub(crate) fn swap_interval_for_fps(fps: f64) -> i32 {
-    if fps.is_finite() && fps > 1.0 && fps < 55.0 {
+/// Intervalo de swap EGL para un fps nominal dado, el modo `core_sync` y
+/// el `tag` del sistema: cores sub-60 Hz (PAL 50 Hz) van con intervalo 0
+/// para que la cadencia exacta la gobierne el `sleep` del Pacer sin
+/// cuantizarse al grid de 60 Hz del panel; PS con Core Sync `Auto`
+/// también, porque su periodo nominal (59,94 Hz) no encaja en el grid de
+/// 59,155 Hz y bloquear en el panel reintroduciría la cadencia de panel
+/// que el Pacer ya evita. El resto queda vsync-locked (1) como hasta
+/// ahora.
+///
+/// Con intervalo 0 no hay doble espera: la sesión pone el margen de fase
+/// del Pacer a cero y su `sleep` cubre `periodo - trabajo`, así que el
+/// swap retorna al instante sin sumar otra espera. Tampoco añade tearing
+/// evitable: en el H700 `eglSwapInterval(1)` ya se comporta como
+/// no-op/triple-buffer (el `present` medido con interval 1 cae a
+/// ~825 µs en PS), de modo que el intervalo 0 solo hace explícito el
+/// ritmo que el Pacer gobernaba de facto.
+pub(crate) fn swap_interval_for_fps(fps: f64, core_sync: u8, tag: &str) -> i32 {
+    let sub60 = fps.is_finite() && fps > 1.0 && fps < 55.0;
+    let ps_auto = core_sync == crate::pacer::CORE_SYNC_AUTO && crate::pacer::is_ps_tag(tag);
+    if sub60 || ps_auto {
         0
     } else {
         1
@@ -2444,16 +2458,33 @@ fn is_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pacer::{CORE_SYNC_AUTO, CORE_SYNC_NATIVE, CORE_SYNC_SCREEN};
 
     #[test]
     fn swap_interval_is_zero_only_below_55hz() {
-        assert_eq!(swap_interval_for_fps(50.0), 0);
-        assert_eq!(swap_interval_for_fps(54.99), 0);
-        assert_eq!(swap_interval_for_fps(55.0), 1);
-        assert_eq!(swap_interval_for_fps(59.73), 1);
-        assert_eq!(swap_interval_for_fps(60.09), 1);
-        assert_eq!(swap_interval_for_fps(f64::NAN), 1);
-        assert_eq!(swap_interval_for_fps(0.0), 1);
+        assert_eq!(swap_interval_for_fps(50.0, CORE_SYNC_AUTO, "SNES"), 0);
+        assert_eq!(swap_interval_for_fps(54.99, CORE_SYNC_AUTO, "SNES"), 0);
+        assert_eq!(swap_interval_for_fps(55.0, CORE_SYNC_AUTO, "SNES"), 1);
+        assert_eq!(swap_interval_for_fps(59.73, CORE_SYNC_AUTO, "SNES"), 1);
+        assert_eq!(swap_interval_for_fps(60.09, CORE_SYNC_AUTO, "SNES"), 1);
+        assert_eq!(swap_interval_for_fps(f64::NAN, CORE_SYNC_AUTO, "SNES"), 1);
+        assert_eq!(swap_interval_for_fps(0.0, CORE_SYNC_AUTO, "SNES"), 1);
+    }
+
+    #[test]
+    fn swap_interval_is_zero_for_ps_auto_and_one_for_other_ps_sync_modes() {
+        // PS + Auto: cadencia nominal del core (sin bloqueo de panel).
+        for tag in ["PS", "ps", "Ps"] {
+            assert_eq!(swap_interval_for_fps(59.94, CORE_SYNC_AUTO, tag), 0);
+            // Screen/Native son elecciones explícitas: siguen bloqueando
+            // en el panel como antes (Screen) o al menos mantienen el
+            // vsync del pipeline (Native).
+            assert_eq!(swap_interval_for_fps(59.94, CORE_SYNC_SCREEN, tag), 1);
+            assert_eq!(swap_interval_for_fps(59.94, CORE_SYNC_NATIVE, tag), 1);
+        }
+        // La excepción no se filtra a otros sistemas con el mismo fps.
+        assert_eq!(swap_interval_for_fps(59.94, CORE_SYNC_AUTO, "SNES"), 1);
+        assert_eq!(swap_interval_for_fps(60.0988, CORE_SYNC_AUTO, "GBA"), 1);
     }
 
     #[test]

@@ -770,6 +770,9 @@ impl StatsPanel {
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub route: Route,
+    /// Última pantalla principal (`is_main_route`) desde la que se abrió una
+    /// transitoria; es el origen que `navigation()` persiste y al que
+    /// vuelven las subpantallas del menú/ajustes.
     pub settings_return: Route,
     pub nav_stack: Vec<NavFrame>,
     /// Ruta fijada con `Select + Y`; `None` = carrusel libre.
@@ -1165,7 +1168,12 @@ impl AppState {
             route => route,
         };
         self.route = destination;
-        self.settings_return = destination;
+        // Solo una pantalla principal es un origen válido de retorno (el
+        // reloj forzado puede usar `Clock` como destino del splash; ahí se
+        // conserva el origen previo para no fijar una ruta transitoria).
+        if Self::is_main_route(destination) {
+            self.settings_return = destination;
+        }
         self.nav_stack.clear();
         self.splash_started_at = None;
         self.splash_fade_started_at = None;
@@ -1332,6 +1340,16 @@ impl AppState {
         )
     }
 
+    /// ¿Pantalla principal (persistible) frente a una transitoria?
+    ///
+    /// Es el carrusel (`is_carousel_route`) más `Games`, la lista de juegos
+    /// de un sistema, que se abre desde `Systems` y también es un destino
+    /// real del usuario. Este es el único conjunto válido para
+    /// `settings_return` y para el `route` de `navigation()`.
+    pub fn is_main_route(route: Route) -> bool {
+        Self::is_carousel_route(route) || route == Route::Games
+    }
+
     /// `Select + Y`: fija la ruta actual o la libera si ya estaba fijada.
     ///
     /// Devuelve `true` cuando la ruta queda fijada. Al fijar (o volver a fijar
@@ -1376,6 +1394,11 @@ impl AppState {
         let next = (current + direction).rem_euclid(len) as usize;
         if let Some(route) = routes.get(next).copied() {
             self.route = route;
+            // La pestaña activa es siempre el origen al que vuelven las
+            // pantallas transitorias: se refresca aquí para que un guardado
+            // posterior (p. ej. en el menú o antes de apagar) conserve la
+            // pestaña recién elegida.
+            self.settings_return = route;
             self.dirty = true;
         }
     }
@@ -1805,27 +1828,24 @@ impl AppState {
     }
 
     /// Última pantalla a persistir, con su contexto básico. Las rutas
-    /// principales del carrusel se guardan tal cual; las transitorias
-    /// (`Splash`, `Menu`, `Settings` y demás subpantallas/modales) guardan
-    /// la pantalla principal de origen (`settings_return` normalizado a
-    /// una ruta del carrusel, o `Systems`), para que al reiniciar siempre
-    /// se restaure la última pantalla real del usuario.
+    /// principales (`is_main_route`: el carrusel y `Games`) se guardan tal
+    /// cual; desde una transitoria (`Splash`, `Menu`, `Settings` y demás
+    /// subpantallas/modales) se guarda `settings_return`, que por invariante
+    /// es siempre la última pantalla principal del usuario. Como red de
+    /// seguridad, si `settings_return` no fuera principal se rescata el
+    /// primer frame principal de `nav_stack` antes de caer a `Systems`.
     pub fn navigation(&self) -> Navigation {
-        let origin = match self.route {
-            Route::Systems
-            | Route::Games
-            | Route::AllGames
-            | Route::Favorites
-            | Route::RecentGames => self.route,
-            _ => self.settings_return,
-        };
-        let route = match origin {
-            Route::Systems
-            | Route::Games
-            | Route::AllGames
-            | Route::Favorites
-            | Route::RecentGames => origin,
-            _ => Route::Systems,
+        let route = if Self::is_main_route(self.route) {
+            self.route
+        } else if Self::is_main_route(self.settings_return) {
+            self.settings_return
+        } else {
+            self.nav_stack
+                .iter()
+                .rev()
+                .map(|frame| frame.route)
+                .find(|route| Self::is_main_route(*route))
+                .unwrap_or(Route::Systems)
         };
         Navigation {
             route,
@@ -1973,22 +1993,16 @@ impl AppState {
             Effect::Route(route) => {
                 self.push_nav_unique();
                 self.overlay = Overlay::None;
-                self.settings_return = if matches!(
-                    route,
-                    Route::Settings
-                        | Route::About
-                        | Route::Clock
-                        | Route::Customize
-                        | Route::Bluetooth
-                ) {
-                    match self.nav_stack.last().map(|f| f.route) {
-                        Some(Route::Settings) => self.settings_return,
-                        Some(r) => r,
-                        None => self.route,
-                    }
-                } else {
-                    self.route
-                };
+                // Invariante de `settings_return`: la última pantalla
+                // principal (`is_main_route`) desde la que se abrió una
+                // transitoria. Solo se refresca cuando el ORIGEN lo es;
+                // desde otra transitoria —Menu → Settings/About/Clock/
+                // Customize/Bluetooth/Help, Settings → Wifi/Bluetooth/
+                // Clock— se conserva intacto el origen real del usuario.
+                let origin = self.route;
+                if Self::is_main_route(origin) {
+                    self.settings_return = origin;
+                }
                 if route == Route::Menu {
                     self.menu_sel = MENU_SETTINGS;
                 }
@@ -4275,6 +4289,113 @@ mod tests {
                 "{route:?} must persist its origin screen"
             );
         }
+    }
+
+    /// Estado real del bug: la pestaña activa es AllGames y el usuario abre
+    /// el menú y entra en una subpantalla. El origen debe ser AllGames (no
+    /// `Menu`, que es transitorio) y la selección debe conservarse.
+    fn state_on_all_games() -> AppState {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        state.step_carousel(1);
+        assert_eq!(state.route, Route::AllGames);
+        state.allgame_sel = 5;
+        state
+    }
+
+    fn open_menu_entry(state: &mut AppState, catalog: &Catalog, entry: usize) -> Effect {
+        let now = Instant::now();
+        assert_eq!(
+            state.handle(Action::Menu, catalog, now),
+            Effect::Route(Route::Menu)
+        );
+        assert_eq!(state.route, Route::Menu);
+        state.menu_sel = entry;
+        state.handle(Action::Confirm, catalog, now)
+    }
+
+    #[test]
+    fn menu_to_settings_keeps_carousel_origin() {
+        let catalog = catalog();
+        let now = Instant::now();
+        let mut state = state_on_all_games();
+        assert_eq!(
+            open_menu_entry(&mut state, &catalog, MENU_SETTINGS),
+            Effect::Route(Route::Settings)
+        );
+        assert_eq!(state.route, Route::Settings);
+        // El origen real es el carrusel, no el menú transitorio.
+        assert_eq!(state.settings_return, Route::AllGames);
+        let saved = state.navigation();
+        assert_eq!(saved.route, Route::AllGames);
+        assert_eq!(saved.allgame_sel, 5);
+        // B vuelve al menú y otro B a AllGames, sin pasar por Systems.
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
+        assert_eq!(state.route, Route::Menu);
+        assert_eq!(state.handle(Action::Back, &catalog, now), Effect::Back);
+        assert_eq!(state.route, Route::AllGames);
+        assert_eq!(state.navigation().route, Route::AllGames);
+    }
+
+    #[test]
+    fn menu_to_customize_keeps_carousel_origin() {
+        let catalog = catalog();
+        let mut state = state_on_all_games();
+        assert_eq!(
+            open_menu_entry(&mut state, &catalog, MENU_CUSTOMIZE),
+            Effect::Route(Route::Customize)
+        );
+        assert_eq!(state.settings_return, Route::AllGames);
+        let saved = state.navigation();
+        assert_eq!(saved.route, Route::AllGames);
+        assert_eq!(saved.allgame_sel, 5);
+    }
+
+    #[test]
+    fn menu_to_help_keeps_carousel_origin() {
+        let catalog = catalog();
+        let mut state = state_on_all_games();
+        assert_eq!(
+            open_menu_entry(&mut state, &catalog, MENU_HELP),
+            Effect::Route(Route::Help)
+        );
+        assert_eq!(state.settings_return, Route::AllGames);
+        let saved = state.navigation();
+        assert_eq!(saved.route, Route::AllGames);
+        assert_eq!(saved.allgame_sel, 5);
+    }
+
+    #[test]
+    fn settings_subpages_keep_the_users_tab() {
+        let catalog = catalog();
+        let mut state = state_on_all_games();
+        open_menu_entry(&mut state, &catalog, MENU_SETTINGS);
+        assert_eq!(state.route, Route::Settings);
+        // Settings → Wi-Fi/Bluetooth/Date & Time son transitorias: el
+        // origen de usuario sigue siendo la pestaña del carrusel.
+        for route in [Route::Wifi, Route::Bluetooth, Route::Clock] {
+            state.apply_effect(Effect::Route(route));
+            assert_eq!(state.route, route);
+            assert_eq!(
+                state.settings_return,
+                Route::AllGames,
+                "{route:?} must keep the carousel origin"
+            );
+            assert_eq!(state.navigation().route, Route::AllGames, "{route:?}");
+        }
+    }
+
+    #[test]
+    fn step_carousel_updates_settings_return() {
+        let mut state = AppState::new(PlatformSnapshot::mock());
+        assert_eq!(state.settings_return, Route::Systems);
+        state.step_carousel(1);
+        assert_eq!(state.route, Route::AllGames);
+        assert_eq!(state.settings_return, Route::AllGames);
+        assert_eq!(state.navigation().route, Route::AllGames);
+        state.step_carousel(-1);
+        assert_eq!(state.route, Route::Systems);
+        assert_eq!(state.settings_return, Route::Systems);
+        assert_eq!(state.navigation().route, Route::Systems);
     }
 
     #[test]
