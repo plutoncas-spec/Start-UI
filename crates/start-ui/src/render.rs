@@ -63,8 +63,9 @@ const BADGE_OUTLINE_PX: i32 = 2;
 /// divisor `L | R` y glifo interior, en todos los temas.
 const BADGE_STROKE_GRAY: Color = Color::rgb(84, 84, 88);
 /// Gris claro del bisel interior de 1 px del relleno blanco del medallón
-/// (borde izquierdo e inferior pegados al contorno).
-const BADGE_BEVEL_GRAY: Color = Color::rgb(206, 210, 218);
+/// (borde izquierdo e inferior pegados al contorno). Solo se pinta sobre
+/// píxeles del relleno, nunca sobre el contorno exterior.
+const BADGE_BEVEL_GRAY: Color = Color::rgb(212, 214, 218);
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Separación vertical entre `TARJETA` y `CONTADOR`; también es la
@@ -10736,7 +10737,7 @@ mod tests {
     #[test]
     fn key_badge_inner_bevel_shades_left_and_bottom_edges() {
         let bevel = BADGE_BEVEL_GRAY.0;
-        assert_eq!(bevel, Color::rgb(206, 210, 218).0);
+        assert_eq!(bevel, Color::rgb(212, 214, 218).0);
         let white = Color::WHITE.0;
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
@@ -10771,6 +10772,72 @@ mod tests {
             BADGE_STROKE_GRAY.0,
             "divider drawn over the bevel"
         );
+
+        // Integridad del contorno: ningún píxel del anillo exterior de 2 px
+        // lleva el gris claro del bisel; y todo píxel biselado pertenece
+        // al relleno blanco (el bisel nunca pisa el contorno).
+        let stroke = BADGE_STROKE_GRAY.0;
+        let single_fill = |lx: i32, ly: i32| -> bool {
+            (0..BADGE_DIAMETER).contains(&lx)
+                && (0..BADGE_DIAMETER).contains(&ly)
+                && KEY_BADGE[(ly / BADGE_SCALE) as usize].as_bytes()[(lx / BADGE_SCALE) as usize]
+                    == b'#'
+        };
+        for ly in -BADGE_OUTLINE_PX..=(BADGE_DIAMETER - 1 + BADGE_OUTLINE_PX) {
+            for lx in -BADGE_OUTLINE_PX..=(BADGE_DIAMETER - 1 + BADGE_OUTLINE_PX) {
+                if single_fill(lx, ly) {
+                    continue;
+                }
+                let touches = (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX).any(|dy| {
+                    (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX)
+                        .any(|dx| (dx != 0 || dy != 0) && single_fill(lx + dx, ly + dy))
+                });
+                if touches {
+                    assert_eq!(
+                        px(100 + lx, 100 + ly),
+                        stroke,
+                        "single outline pixel {lx},{ly} must stay stroke gray"
+                    );
+                }
+            }
+        }
+        for ly in 0..BADGE_DIAMETER {
+            for lx in 0..BADGE_DIAMETER {
+                if px(100 + lx, 100 + ly) == bevel {
+                    assert!(single_fill(lx, ly), "bevel only on fill pixel {lx},{ly}");
+                }
+            }
+        }
+        let pair_fill = |lx: i32, ly: i32| -> bool {
+            (0..LR_PAIR_WIDTH).contains(&lx)
+                && (0..BADGE_DIAMETER).contains(&ly)
+                && lr_capsule_cell_white(lx / BADGE_SCALE, ly / BADGE_SCALE)
+        };
+        for ly in -BADGE_OUTLINE_PX..=(BADGE_DIAMETER - 1 + BADGE_OUTLINE_PX) {
+            for lx in -BADGE_OUTLINE_PX..=(LR_PAIR_WIDTH - 1 + BADGE_OUTLINE_PX) {
+                if pair_fill(lx, ly) {
+                    continue;
+                }
+                let touches = (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX).any(|dy| {
+                    (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX)
+                        .any(|dx| (dx != 0 || dy != 0) && pair_fill(lx + dx, ly + dy))
+                });
+                if touches {
+                    assert_eq!(
+                        px(200 + lx, 100 + ly),
+                        stroke,
+                        "pair outline pixel {lx},{ly} must stay stroke gray"
+                    );
+                }
+            }
+        }
+        for ly in 0..BADGE_DIAMETER {
+            for lx in 0..LR_PAIR_WIDTH {
+                if px(200 + lx, 100 + ly) == bevel {
+                    assert!(pair_fill(lx, ly), "pair bevel only on fill pixel {lx},{ly}");
+                }
+            }
+        }
     }
 
     #[test]
