@@ -124,7 +124,7 @@ const GAME_META_LIST_LEFT_PAD: i32 = 22;
 /// Iconos de la tarjeta: nativos `24×24`, `GAME_META_ICON_SIZE_PX`, `1:1`.
 const GAME_META_ICON_SIZE_PX: i32 = 24;
 // El divisor vertical central del medallón doble `L | R` usa el tinte
-// medio del acento elegido, como el relleno (ver `draw_key_badge_pair`).
+// sutil del acento elegido, como el relleno (ver `draw_key_badge_pair`).
 /// Estilo único de las etiquetas de acción de todos los medallones
 /// inferiores: el mismo de las etiquetas principales de `M`/`A`
 /// (`MENU`/`LAUNCH`), 16 px con contorno de 1 px. Lo usan capa 1 y
@@ -2543,7 +2543,7 @@ fn draw_game_title_strip(
         y,
         max_w,
         &title,
-        current_tints().subtle,
+        theme::HEADER,
         true,
         now,
         state.marquee_started,
@@ -3782,7 +3782,7 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
                         BADGE_SCALE,
                         BADGE_SCALE,
                     ),
-                    current_tints().medium,
+                    current_tints().subtle,
                 );
             }
         }
@@ -3865,7 +3865,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
             if is_white(col, row) {
                 fb.fill_rect(
                     Rect::new(x + col * scale, y + row * scale, scale, scale),
-                    current_tints().medium,
+                    current_tints().subtle,
                 );
             }
         }
@@ -3875,7 +3875,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     let inset = scale; // 3 px arriba/abajo respecto al borde interior blanco.
     fb.fill_rect(
         Rect::new(x + total_w / 2 - 1, y + inset, 1, total_h - 2 * inset),
-        current_tints().medium,
+        current_tints().subtle,
     );
 }
 
@@ -4087,7 +4087,7 @@ fn draw_hint_in_cell(
         label_y,
         label_style,
         action,
-        current_tints().subtle,
+        current_tints().medium,
         max_label_w,
     );
 }
@@ -4218,7 +4218,7 @@ fn draw_empty_games_card(
     let icon_x = center_x - icon.width as i32 / 2;
     let mut y = card.y + 18;
     draw_icon_drop_shadow(fb, icon_x, y, icon, 0);
-    draw_rgba_icon(fb, icon_x, y, icon, current_tints().subtle);
+    draw_rgba_icon(fb, icon_x, y, icon, theme::SELECTED);
     y += icon_h + 14;
     text.draw_centered(
         fb,
@@ -4226,7 +4226,7 @@ fn draw_empty_games_card(
         center_x,
         y,
         texts.title,
-        current_tints().subtle,
+        theme::SELECTED,
     );
     y += text.line_height(TextStyle::Title) + 12;
     for line in &lines {
@@ -4303,7 +4303,7 @@ fn draw_systems_screen(
             max_w,
             &system.name,
             if selected {
-                current_tints().subtle
+                theme::SELECTED
             } else {
                 theme::MUTED
             },
@@ -4354,6 +4354,10 @@ fn draw_customize_screen(
     let rows = [
         ("Background", wallpaper_label.as_str()),
         (
+            accent_texts.label,
+            accent_texts.values[state.accent_color.index()],
+        ),
+        (
             led_texts.label,
             if state.game_led {
                 led_texts.on
@@ -4375,10 +4379,6 @@ fn draw_customize_screen(
             } else {
                 VALUE_OFF
             },
-        ),
-        (
-            accent_texts.label,
-            accent_texts.values[state.accent_color.index()],
         ),
     ];
     let selected = state.customize_sel.min(rows.len() - 1);
@@ -5304,7 +5304,7 @@ fn draw_game_counter_card(
         if dimmed {
             theme::MUTED
         } else {
-            current_tints().subtle
+            theme::BADGE_LABEL
         },
     );
     if dimmed {
@@ -5312,12 +5312,12 @@ fn draw_game_counter_card(
     }
 
     let arrow_color_up = if selected > 0 {
-        current_tints().subtle
+        theme::BADGE_LABEL
     } else {
         theme::MUTED
     };
     let arrow_color_down = if selected + 1 < total {
-        current_tints().subtle
+        theme::BADGE_LABEL
     } else {
         theme::MUTED
     };
@@ -5338,7 +5338,7 @@ fn draw_game_counter_card(
         arrow_y,
         up_icon,
         arrow_color_up,
-        arrow_color_up != current_tints().subtle,
+        arrow_color_up != theme::BADGE_LABEL,
     );
     draw_icon_drop_shadow(fb, right_x, arrow_y, down_icon, 0);
     draw_counter_arrow(
@@ -5347,7 +5347,7 @@ fn draw_game_counter_card(
         arrow_y,
         down_icon,
         arrow_color_down,
-        arrow_color_down != current_tints().subtle,
+        arrow_color_down != theme::BADGE_LABEL,
     );
 }
 
@@ -5670,9 +5670,9 @@ fn draw_game_metadata_card(
         GAME_CARD_RING_MAX_ALPHA,
     );
 
-    // Tinta sutil del acento para icono/texto de las filas (la letra
-    // negra de los medallones y los grises no seleccionados no cambian).
-    let ink = current_tints().subtle;
+    // Blanco puro para icono/texto de las filas, como antes del acento
+    // (solo cabecera, medallones y marcos llevan tinte).
+    let ink = theme::SELECTED;
 
     // Panel contextual (long-press de Start): sustituye el contenido
     // de la tarjeta manteniendo fondo/anillo exactos.
@@ -5806,9 +5806,9 @@ fn draw_stats_panel_card(
     marquee_started: Option<Instant>,
 ) {
     let fav_texts = crate::i18n::favorite_action_texts(crate::i18n::UiLang::current());
-    // Tinta sutil del acento para lo seleccionado/elegido (gris intacto
-    // en el resto de filas, igual que `SELECTED` histórico).
-    let ink = current_tints().subtle;
+    // Blanco puro para lo seleccionado/elegido (gris intacto en el resto
+    // de filas), como antes del acento.
+    let ink = theme::SELECTED;
     let row_h = GAME_META_ROW_H_PX;
     let gap = GAME_META_ROW_GAP;
     let arrow = arrow_right_rgba();
@@ -10562,22 +10562,21 @@ mod tests {
         let strong = Color::rgb(255, 168, 136);
         set_current_accent(AccentColor::Coral);
 
-        // Medallón: relleno en tinte medio (el mismo tono que la cabecera
-        // de sección) y nada de blanco puro (la letra negra la dibuja
-        // `draw_key_letter`, intacta).
+        // Medallón: relleno en tinte sutil y nada de blanco puro (la
+        // letra negra la dibuja `draw_key_letter`, intacta).
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_key_badge(&mut fb, 100, 100);
         assert!(
-            fb.pixels().contains(&medium.0),
-            "badge fill must use the medium tint"
+            fb.pixels().contains(&subtle.0),
+            "badge fill must use the subtle tint"
         );
         assert!(
             !fb.pixels().contains(&Color::WHITE.0),
             "badge fill must not stay pure white"
         );
 
-        // Divisor central de la píldora `L | R`: también tinte medio.
+        // Divisor central de la píldora `L | R`: también tinte sutil.
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw_key_badge_pair(&mut fb, 100, 100);
@@ -10585,8 +10584,8 @@ mod tests {
         let divider_y = 100 + BADGE_DIAMETER / 2;
         assert_eq!(
             fb.pixels()[(divider_y * 720 + divider_x) as usize],
-            medium.0,
-            "LR divider must use the medium tint"
+            subtle.0,
+            "LR divider must use the subtle tint"
         );
 
         // Reborde opaco de la tarjeta seleccionada del menú: tinte fuerte
@@ -10629,8 +10628,36 @@ mod tests {
         fb.clear(Color::rgb(40, 40, 40));
         draw_game_title_strip(&mut fb, &text, &state, &catalog, &layout, Instant::now());
         assert!(
-            fb.pixels().contains(&subtle.0),
-            "game title must use the subtle tint"
+            fb.pixels().contains(&Color::WHITE.0),
+            "game title must stay pure white"
+        );
+        assert!(
+            !fb.pixels().contains(&subtle.0),
+            "game title must not be tinted"
+        );
+
+        // Fila seleccionada de Systems: blanco puro, sin tinte.
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::rgb(40, 40, 40));
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Systems;
+        draw_systems_screen(
+            &mut fb,
+            &text,
+            &state,
+            &catalog,
+            &layout,
+            Instant::now(),
+            0,
+            0,
+        );
+        assert!(
+            fb.pixels().contains(&Color::WHITE.0),
+            "selected Systems row must stay pure white"
+        );
+        assert!(
+            !fb.pixels().contains(&subtle.0),
+            "selected Systems row must not be tinted"
         );
 
         let mut fb = Framebuffer::new(720, 480);
@@ -10650,8 +10677,48 @@ mod tests {
             None,
         );
         assert!(
+            fb.pixels().contains(&Color::WHITE.0),
+            "metadata card ink must stay pure white"
+        );
+        assert!(
+            !fb.pixels().contains(&subtle.0),
+            "metadata card ink must not be tinted"
+        );
+
+        // Etiqueta de acción junto al medallón (pie): tinte medio, como
+        // la cabecera (el relleno del propio medallón va en sutil).
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_hint_in_cell(
+            &mut fb,
+            &text,
+            Hint {
+                key: "A",
+                action: "LAUNCH",
+            },
+            0,
+            &layout,
+        );
+        assert!(
+            fb.pixels().contains(&medium.0),
+            "hint label must use the medium tint"
+        );
+        assert!(
             fb.pixels().contains(&subtle.0),
-            "metadata card ink must use the subtle tint"
+            "badge fill inside the hint cell must use the subtle tint"
+        );
+
+        // Contador de posición: números en blanco puro.
+        let mut fb = Framebuffer::new(720, 720);
+        fb.clear(Color::rgb(40, 40, 40));
+        draw_game_counter_card(&mut fb, &text, Rect::new(400, 100, 280, 60), 1, 3, false);
+        assert!(
+            fb.pixels().contains(&Color::WHITE.0),
+            "counter ink must stay pure white"
+        );
+        assert!(
+            !fb.pixels().contains(&subtle.0),
+            "counter ink must not be tinted"
         );
 
         set_current_accent(AccentColor::Default);
@@ -13297,52 +13364,54 @@ mod tests {
         };
 
         let bg_value = wallpaper_counter(&state);
+        let accent_texts = crate::i18n::accent_color_texts(crate::i18n::UiLang::current());
+        let accent_value = accent_texts.values[state.accent_color.index()];
         state.customize_sel = 0;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         check_row(&fb, 0, &bg_value, true);
-        check_row(&fb, 1, led_value, false);
-        check_row(&fb, 2, state.battery_percentage.label(), false);
-        check_row(&fb, 3, state.clock.label(), false);
+        check_row(&fb, 1, accent_value, false);
+        check_row(&fb, 2, led_value, false);
+        check_row(&fb, 3, state.battery_percentage.label(), false);
 
         state.customize_sel = 1;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         check_row(&fb, 0, &bg_value, false);
-        check_row(&fb, 1, led_value, true);
-        check_row(&fb, 2, state.battery_percentage.label(), false);
-        check_row(&fb, 3, state.clock.label(), false);
+        check_row(&fb, 1, accent_value, true);
+        check_row(&fb, 2, led_value, false);
+        check_row(&fb, 3, state.battery_percentage.label(), false);
 
         state.customize_sel = 2;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         check_row(&fb, 0, &bg_value, false);
-        check_row(&fb, 1, led_value, false);
-        check_row(&fb, 2, state.battery_percentage.label(), true);
-        check_row(&fb, 3, state.clock.label(), false);
+        check_row(&fb, 1, accent_value, false);
+        check_row(&fb, 2, led_value, true);
+        check_row(&fb, 3, state.battery_percentage.label(), false);
 
         state.customize_sel = 3;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         check_row(&fb, 0, &bg_value, false);
-        check_row(&fb, 1, led_value, false);
-        check_row(&fb, 2, state.battery_percentage.label(), false);
-        check_row(&fb, 3, state.clock.label(), true);
+        check_row(&fb, 1, accent_value, false);
+        check_row(&fb, 2, led_value, false);
+        check_row(&fb, 3, state.battery_percentage.label(), true);
 
-        state.customize_sel = 3;
+        state.customize_sel = 4;
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
         // Franja con padding simétrico: se extiende 14 px a la izquierda
         // del texto (fuera de la columna de 528 px) en la fila enfocada.
         assert_eq!(
-            fb.pixels()[((row_y(3) + 8) * 720 + layout.menu_list.x - 7) as usize],
+            fb.pixels()[((row_y(4) + 8) * 720 + layout.menu_list.x - 7) as usize],
             Color::rgb(69, 71, 74).0,
             "selection strip extends 14px past the text on the left"
         );
         let clock_label_x = layout.menu_list.x;
         assert!(
             (clock_label_x..clock_label_x + text.measure(style, "Clock")).any(|x| {
-                (row_y(3)..row_y(3) + line_h)
+                (row_y(4)..row_y(4) + line_h)
                     .any(|y| fb.pixels()[(y * 720 + x) as usize] == Color::WHITE.0)
             }),
             "the focused Clock label must be pure white"
@@ -14189,11 +14258,11 @@ mod tests {
         let layout = Layout::new(720, 480);
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 4;
+        state.customize_sel = 5;
         let style = TextStyle::Body;
         let line_h = text.line_height(style);
         let strip_rect = ListLayout::strip_rect(
-            ListLayout::block_base_top(CUSTOMIZE_ROWS) + 4 * ListLayout::ROW_STEP,
+            ListLayout::block_base_top(CUSTOMIZE_ROWS) + 5 * ListLayout::ROW_STEP,
             0,
             0,
         );
@@ -14228,7 +14297,7 @@ mod tests {
         let layout = Layout::new(720, 480);
         let mut state = AppState::new(start_core::PlatformSnapshot::mock());
         state.route = Route::Customize;
-        state.customize_sel = 4;
+        state.customize_sel = 5;
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
         draw(&mut fb, &text, &state, &catalog, &layout);
@@ -14240,7 +14309,7 @@ mod tests {
             style,
             "Sleep Timeout",
             ListLayout::strip_rect(
-                ListLayout::block_base_top(CUSTOMIZE_ROWS) + 4 * ListLayout::ROW_STEP,
+                ListLayout::block_base_top(CUSTOMIZE_ROWS) + 5 * ListLayout::ROW_STEP,
                 0,
                 0,
             ),

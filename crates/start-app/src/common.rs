@@ -4071,7 +4071,8 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.battery_percentage, BatteryPercentage::Hidden);
 
-        // Fila 0 Background, fila 1 Game LED; bajar a Battery Percentage (fila 2).
+        // Fila 0 Background, fila 1 Accent Color, fila 2 Game LED; bajar a Battery Percentage (fila 3).
+        session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
@@ -4104,7 +4105,8 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.clock, ClockVisibility::Shown);
 
-        // Fila 0 Background, fila 1 Game LED, fila 2 Battery; Clock ahora es fila 3.
+        // Background/Accent/Game LED/Battery ocupan las filas 0-3; Clock es fila 4.
+        session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
@@ -4241,17 +4243,17 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert!(session.state.boot_splash);
 
-        // Fila 5: Auto Power Off (Off -> 1 min) persiste en settings.toml.
-        for _ in 0..5 {
+        // Fila 6: Auto Power Off (Off -> 1 min) persiste en settings.toml.
+        for _ in 0..6 {
             session.dispatch(Action::Down, now);
         }
-        assert_eq!(session.state.customize_sel, 5);
+        assert_eq!(session.state.customize_sel, 6);
         session.dispatch(Action::Right, now);
         assert_eq!(session.state.auto_power_off_mins, 1);
         let saved_apo = UserSettings::load(&session.paths.userdata).unwrap();
         assert_eq!(saved_apo.auto_power_off_mins, 1);
 
-        // Fila 6: Boot Splash.
+        // Fila 7: Boot Splash.
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Right, now);
         assert!(!session.state.boot_splash);
@@ -4271,11 +4273,9 @@ mod tests {
         session.dispatch(Action::Confirm, now);
         assert_eq!(session.state.route, Route::Customize);
 
-        // Fila 7 (última): Accent Color; Default -> Coral persiste en disco.
-        for _ in 0..7 {
-            session.dispatch(Action::Down, now);
-        }
-        assert_eq!(session.state.customize_sel, 7);
+        // Fila 1 (bajo Background): Accent Color; Default -> Coral persiste en disco.
+        session.dispatch(Action::Down, now);
+        assert_eq!(session.state.customize_sel, 1);
         session.dispatch(Action::Right, now);
         assert_eq!(session.state.accent_color, AccentColor::Coral);
         assert_eq!(session.settings.accent_color, AccentColor::Coral);
@@ -5086,12 +5086,13 @@ mod tests {
         assert_eq!(session.state.route, Route::Customize);
         assert_eq!(session.state.customize_sel, 0);
 
-        // Screen Timeout ahora es fila 4 (tras Background/Game LED/Battery/Clock).
+        // Screen Timeout es fila 5 (tras Background/Accent/Game LED/Battery/Clock).
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
         session.dispatch(Action::Down, now);
-        assert_eq!(session.state.customize_sel, 4);
+        session.dispatch(Action::Down, now);
+        assert_eq!(session.state.customize_sel, 5);
         session.dispatch(Action::Right, now);
         assert_eq!(session.settings.screen_timeout, ScreenTimeout::TwoMin);
         assert_eq!(session.state.screen_timeout, ScreenTimeout::TwoMin);

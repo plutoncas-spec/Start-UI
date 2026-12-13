@@ -48,14 +48,13 @@ pub const WARN: Color = Color::WARN;
 pub const CHARGE: Color = Color::CHARGE;
 
 /// Tinte sutil del acento: mezcla desde blanco puro hacia el acento en
-/// este porcentaje (título del juego, fila seleccionada de `Systems`,
-/// texto/iconos de tarjetas, contador, tarjeta vacía, etiqueta junto al
-/// medallón). Conserva ≥13,8:1 de contraste sobre negro.
+/// este porcentaje (relleno y divisor de los medallones inferiores; la
+/// letra negra sobre ese relleno queda a ≥13,8:1). El resto de textos de
+/// contenido va en blanco puro.
 pub const ACCENT_TINT_SUBTLE_PCT: u8 = 24;
-/// Tinte medio del acento (título de cabecera de sección y relleno +
-/// divisor de los medallones inferiores: mismo tono en ambos). Conserva
-/// ≥8,5:1 sobre negro (también la letra negra del medallón sobre el
-/// relleno teñido).
+/// Tinte medio del acento (título de cabecera de sección y etiqueta de
+/// acción junto al medallón: mismo tono en ambos). Conserva ≥8,5:1
+/// sobre negro.
 pub const ACCENT_TINT_MEDIUM_PCT: u8 = 48;
 /// Tinte fuerte del acento, solo para marcos/anillos (tarjetas, portada):
 /// máxima presencia sobre cualquier wallpaper. Conserva ≥5,4:1 sobre
