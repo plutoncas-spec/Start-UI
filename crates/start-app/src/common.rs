@@ -102,6 +102,11 @@ impl PendingLaunchReturnPersist {
 /// Micro-rebote elástico de portada/tarjetas al cambiar de pestaña
 /// (`L1`/`R1`) o de juego en la lista (`Up`/`Down`).
 ///
+/// Avance de fase de un frame (60 FPS) al disparar el micro-rebote: el
+/// primer fotograma presentado tras la pulsación ya muestra movimiento
+/// (≈3 px) en vez de salir en 0 y perder un frame sin desplazamiento.
+const TAB_FRAME_STEP: Duration = Duration::from_micros(16_667);
+
 /// Estado mínimo, sin búferes de captura: portada y tarjetas se dibujan
 /// desplazadas `(dx, dy)` px respecto a su sitio y vuelven a él en 120 ms
 /// (`0 → ±4 px → 0`). Fondo, textos/título, cabecera y medallones se
@@ -925,16 +930,18 @@ impl Session {
     /// Dispara el micro-rebote de portada/tarjetas con las amplitudes
     /// indicadas (una sola eje activo por disparo: pestaña → horizontal,
     /// lista → vertical). Sin capturas: el siguiente `draw` pinta la
-    /// entrante viva con su contenido aún en su sitio (offset 0) y el
-    /// rebote se desarrolla en los frames siguientes. Si había otro
-    /// rebote en curso, reinicia el temporizador desde el pico del nuevo.
+    /// entrante viva con el avance de fase de un frame ya aplicado
+    /// (≈3 px), para que el movimiento se vea desde el primer fotograma.
+    /// Si había otro rebote en curso, reinicia el temporizador desde el
+    /// pico del nuevo.
     fn begin_tab_entrance(&mut self, now: Instant, amp_dx: i32, amp_dy: i32) {
+        let started_at = now.checked_sub(TAB_FRAME_STEP).unwrap_or(now);
         self.tab_entrance = Some(TabEntrance {
-            started_at: now,
+            started_at,
             amp_dx,
             amp_dy,
-            last_dx: start_ui::nudge_offset(Duration::ZERO, amp_dx),
-            last_dy: start_ui::nudge_offset(Duration::ZERO, amp_dy),
+            last_dx: start_ui::nudge_offset(TAB_FRAME_STEP, amp_dx),
+            last_dy: start_ui::nudge_offset(TAB_FRAME_STEP, amp_dy),
         });
         self.state.dirty = true;
     }
@@ -973,6 +980,21 @@ impl Session {
     /// `(dx, dy)` cambia en píxeles enteros y cierra el estado a los
     /// 120 ms, dejando un último repintado a `(0, 0)`.
     fn advance_tab_entrance(&mut self, now: Instant) {
+        // Espera limpia de portada: mientras la carátula destino sigue
+        // decodificándose desde la SD, el reloj del rebote no consume su
+        // duración (queda clavado en el avance de fase de un frame); al
+        // llegar la portada, el recorrido completo arranca desde ahí.
+        // Sin selección de juego (Systems) no hay portada que esperar.
+        self.cover_cache.poll();
+        let frozen = self.tab_entrance.is_some()
+            && self.current_selection_key().is_some()
+            && self.cover_cache.has_pending();
+        if frozen {
+            if let Some(entrance) = self.tab_entrance.as_mut() {
+                entrance.started_at = now.checked_sub(TAB_FRAME_STEP).unwrap_or(now);
+            }
+            return;
+        }
         let Some(entrance) = self.tab_entrance.as_ref() else {
             return;
         };
@@ -5645,7 +5667,7 @@ mod tests {
             .expect("R1 debe disparar el rebote horizontal (+6 px)");
         assert_eq!(entrance.amp_dx, start_ui::TAB_NUDGE_AMPLITUDE_PX);
         assert_eq!(entrance.amp_dy, 0);
-        assert_eq!(entrance.started_at, t0);
+        assert_eq!(entrance.started_at, t0 - TAB_FRAME_STEP);
 
         // Pico a los 60 ms: dx = +4 exacto; cabecera y medallones intactos.
         let mid = t0 + Duration::from_millis(50);
@@ -5668,6 +5690,59 @@ mod tests {
         assert!(session.state.dirty);
         session.draw(t0 + start_ui::TAB_NUDGE_DURATION);
         assert_eq!(session.fb.pixels(), dest_frame.as_slice());
+    }
+
+    #[test]
+    fn tab_nudge_first_frame_already_moves_one_frame_in() {
+        // Con el avance de fase, el fotograma de la pulsación ya va
+        // desplazado (≈3 px), no en 0: respuesta inmediata percibida.
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::Systems;
+        session.dispatch_press(Button::R1, t0);
+        let entrance = session.tab_entrance.as_ref().unwrap();
+        assert_eq!(entrance.started_at, t0 - TAB_FRAME_STEP);
+        assert_eq!(entrance.dx_at(t0), 3);
+    }
+
+    #[test]
+    fn tab_nudge_clock_freezes_while_cover_is_pending() {
+        let (_dir, mut session) = session_with_two_games();
+        let t0 = Instant::now();
+        session.state.route = Route::AllGames;
+        session.tick(t0);
+        let t1 = t0 + Duration::from_millis(30);
+        session.input.push((Button::Down, true));
+        session.handle_input(t1);
+        session.tick(t1);
+        assert!(session.tab_entrance.is_some());
+        session.update_cover_cache();
+        assert!(
+            session.cover_cache.has_pending(),
+            "la portada destino queda en vuelo"
+        );
+
+        // A mitad de la duración nominal, congelado: sigue en fase inicial.
+        session.tick(t1 + Duration::from_millis(60));
+        let entrance = session.tab_entrance.as_ref().unwrap();
+        assert_eq!(entrance.dy_at(t1 + Duration::from_millis(60)), 3);
+
+        // Al completarse la portada, el recorrido corre desde el inicio en fase.
+        for _ in 0..100 {
+            session.cover_cache.poll();
+            if !session.cover_cache.has_pending() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!session.cover_cache.has_pending());
+        let entrance = session.tab_entrance.as_ref().unwrap();
+        let peak = entrance.started_at + Duration::from_millis(60);
+        assert_eq!(entrance.dy_at(peak), 6);
+        session.tick(peak);
+        assert!(session.tab_entrance.is_some());
+        session.tick(peak + start_ui::TAB_NUDGE_DURATION);
+        assert!(session.tab_entrance.is_none());
     }
 
     #[test]
@@ -5878,7 +5953,7 @@ mod tests {
             .tab_entrance
             .as_ref()
             .expect("entrar en Systems dispara el rebote horizontal");
-        assert_eq!(entrance.started_at, mid);
+        assert_eq!(entrance.started_at, mid - TAB_FRAME_STEP);
         assert_eq!(entrance.amp_dx, -start_ui::TAB_NUDGE_AMPLITUDE_PX);
         assert_eq!(entrance.amp_dy, 0);
     }
@@ -5965,9 +6040,9 @@ mod tests {
             .tab_entrance
             .as_ref()
             .expect("la segunda pulsación debe reiniciar el rebote");
-        assert_eq!(entrance.started_at, mid);
+        assert_eq!(entrance.started_at, mid - TAB_FRAME_STEP);
         assert_eq!(entrance.amp_dx, start_ui::TAB_NUDGE_AMPLITUDE_PX);
-        assert_eq!(entrance.last_dx, 0);
+        assert_eq!(entrance.last_dx, 3);
 
         session.tick(mid + start_ui::TAB_NUDGE_DURATION);
         assert!(session.tab_entrance.is_none());
@@ -6046,7 +6121,7 @@ mod tests {
             session.tick(now);
             session.draw(now);
             let entrance = session.tab_entrance.as_ref().expect("el rebote sigue vivo");
-            assert_eq!(entrance.started_at, t0);
+            assert_eq!(entrance.started_at, t0 - TAB_FRAME_STEP);
         }
     }
 
