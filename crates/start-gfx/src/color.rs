@@ -56,6 +56,26 @@ impl Color {
         (self.0 & 0xFF) as u8
     }
 
+    /// Mezcla `base` hacia `accent` en porcentaje entero `pct` (0..=100,
+    /// recortado): por canal `(base*(100-pct) + accent*pct + 50) / 100`
+    /// con división entera y redondeo mitad hacia arriba. `pct = 0`
+    /// devuelve `base` exacta y `pct = 100` el acento exacto. Pensado para
+    /// teñir blanco puro (`#FFFFFF`) hacia un color de acento sin perder
+    /// legibilidad; no reutilizar `blend` (su escala alfa 0..255 daría
+    /// 13,7 % para un 14 % nominal).
+    pub fn tint_white(base: Color, accent: Color, pct: u8) -> Color {
+        let pct = pct.min(100) as u32;
+        let inv = 100 - pct;
+        let mix = |from: u8, to: u8| -> u8 {
+            ((from as u32 * inv + to as u32 * pct + 50) / 100).min(255) as u8
+        };
+        Color::rgb(
+            mix(base.r(), accent.r()),
+            mix(base.g(), accent.g()),
+            mix(base.b(), accent.b()),
+        )
+    }
+
     /// Linear blend towards `dst` with `alpha` in `0..=255`.
     pub fn blend(self, dst: Color, alpha: u8) -> Color {
         if alpha == 0 {
@@ -91,6 +111,36 @@ mod tests {
         assert_eq!(a.blend(b, 0), b);
         assert_eq!(a.blend(b, 255), a);
         assert_eq!(a.blend(b, 128).r(), 128);
+    }
+
+    #[test]
+    fn tint_white_endpoints_and_percentages_are_exact() {
+        let white = Color::WHITE;
+        let amber = Color::rgb(245, 158, 11);
+        // Extremos exactos y recorte de pct > 100.
+        assert_eq!(Color::tint_white(white, amber, 0), white);
+        assert_eq!(Color::tint_white(white, amber, 100), amber);
+        assert_eq!(Color::tint_white(white, amber, 250), amber);
+        // Tabla de la paleta (14 % sutil / 40 % medio desde blanco puro).
+        assert_eq!(
+            Color::tint_white(white, amber, 14),
+            Color::rgb(254, 241, 221)
+        );
+        assert_eq!(
+            Color::tint_white(white, amber, 40),
+            Color::rgb(251, 216, 157)
+        );
+        assert_eq!(
+            Color::tint_white(white, Color::rgb(0, 71, 171), 14),
+            Color::rgb(219, 229, 243)
+        );
+        assert_eq!(
+            Color::tint_white(white, Color::rgb(0, 71, 171), 40),
+            Color::rgb(153, 181, 221)
+        );
+        // Acento blanco (Default): identidad en ambos niveles.
+        assert_eq!(Color::tint_white(white, white, 14), white);
+        assert_eq!(Color::tint_white(white, white, 40), white);
     }
 
     #[test]

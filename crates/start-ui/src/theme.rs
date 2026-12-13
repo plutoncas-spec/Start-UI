@@ -1,3 +1,4 @@
+use start_core::AccentColor;
 use start_gfx::Color;
 
 pub const BG: Color = Color::BLACK;
@@ -46,6 +47,43 @@ pub const OK: Color = Color::OK;
 pub const WARN: Color = Color::WARN;
 pub const CHARGE: Color = Color::CHARGE;
 
+/// Tinte sutil del acento: mezcla desde blanco puro hacia el acento en
+/// este porcentaje (relleno de medallones, títulos/filas de juegos, texto
+/// e iconos de tarjetas). Conserva ≥16,5:1 de contraste sobre negro.
+pub const ACCENT_TINT_SUBTLE_PCT: u8 = 14;
+/// Tinte medio del acento (bordes/marcos de tarjetas, anillo de portada,
+/// título de cabecera de sección). Conserva ≥10:1 sobre negro.
+pub const ACCENT_TINT_MEDIUM_PCT: u8 = 40;
+
+/// Par de tintes derivados del acento elegido (o blanco puro con
+/// `AccentColor::Default`). Se calcula una vez por frame/sitio, nunca
+/// píxel a píxel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccentTints {
+    pub subtle: Color,
+    pub medium: Color,
+}
+
+impl AccentTints {
+    pub const WHITE: Self = Self {
+        subtle: Color::WHITE,
+        medium: Color::WHITE,
+    };
+}
+
+/// Tintes del acento elegido por mezcla desde blanco puro.
+pub fn accent_tints(accent: AccentColor) -> AccentTints {
+    if accent == AccentColor::Default {
+        return AccentTints::WHITE;
+    }
+    let [r, g, b] = accent.rgb();
+    let accent_color = Color::rgb(r, g, b);
+    AccentTints {
+        subtle: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_SUBTLE_PCT),
+        medium: Color::tint_white(Color::WHITE, accent_color, ACCENT_TINT_MEDIUM_PCT),
+    }
+}
+
 /// Full-width system rows, sized for the 32 px Press Start 2P glyphs.
 pub const ROW_HEIGHT: i32 = 64;
 /// System-menu rows, proportionally sized for its 24 px Press Start 2P glyphs.
@@ -62,3 +100,52 @@ pub const HEADER_HEIGHT: i32 = 44;
 pub const FOOTER_HEIGHT: i32 = 28;
 pub const PANEL_TITLE_HEIGHT: i32 = 30;
 pub const LEFT_WIDTH_PERCENT: i32 = 40;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(color: Color) -> f32 {
+        let linear = |channel: u8| -> f32 {
+            let c = f32::from(channel) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+    }
+
+    fn contrast_on_black(color: Color) -> f32 {
+        (luminance(color) + 0.05) / 0.05
+    }
+
+    #[test]
+    fn accent_tints_match_the_curated_table() {
+        assert_eq!(accent_tints(AccentColor::Default), AccentTints::WHITE);
+        let coral = accent_tints(AccentColor::Coral);
+        assert_eq!(coral.subtle, Color::rgb(255, 237, 231));
+        assert_eq!(coral.medium, Color::rgb(255, 204, 185));
+        let cobalt = accent_tints(AccentColor::Cobalt);
+        assert_eq!(cobalt.subtle, Color::rgb(219, 229, 243));
+        assert_eq!(cobalt.medium, Color::rgb(153, 181, 221));
+    }
+
+    #[test]
+    fn accent_tints_keep_wcag_contrast_on_black() {
+        // Peor caso teórico: Cobalt (sutil ≈16,5:1, medio ≈10,0:1). Los
+        // umbrales dejan margen de redondeo sin bajar de AA con creces.
+        for accent in AccentColor::ALL {
+            let tints = accent_tints(accent);
+            assert!(
+                contrast_on_black(tints.subtle) >= 16.0,
+                "{accent:?} subtle contrast"
+            );
+            assert!(
+                contrast_on_black(tints.medium) >= 9.9,
+                "{accent:?} medium contrast"
+            );
+        }
+    }
+}

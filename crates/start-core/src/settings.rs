@@ -82,6 +82,83 @@ impl ClockVisibility {
     }
 }
 
+/// Color de acento elegido en `Customize`: tiñe por mezcla desde blanco
+/// puro dos grupos de elementos (sutil 14 % y medio 40 %; ver
+/// `start_ui::theme::accent_tints`). `Default` es blanco puro: identidad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentColor {
+    #[default]
+    Default,
+    Coral,
+    Amber,
+    Emerald,
+    Cyan,
+    Cobalt,
+    Violet,
+    Rose,
+}
+
+impl AccentColor {
+    pub const ALL: [Self; 8] = [
+        Self::Default,
+        Self::Coral,
+        Self::Amber,
+        Self::Emerald,
+        Self::Cyan,
+        Self::Cobalt,
+        Self::Violet,
+        Self::Rose,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Coral => "Coral",
+            Self::Amber => "Amber",
+            Self::Emerald => "Emerald",
+            Self::Cyan => "Cyan",
+            Self::Cobalt => "Cobalt",
+            Self::Violet => "Violet",
+            Self::Rose => "Rose",
+        }
+    }
+
+    /// RGB base del acento (la paleta curada; `Default` = blanco puro).
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Default => [255, 255, 255],
+            Self::Coral => [255, 127, 80],
+            Self::Amber => [245, 158, 11],
+            Self::Emerald => [16, 185, 129],
+            Self::Cyan => [6, 182, 212],
+            Self::Cobalt => [0, 71, 171],
+            Self::Violet => [139, 92, 246],
+            Self::Rose => [244, 63, 94],
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Default => 0,
+            Self::Coral => 1,
+            Self::Amber => 2,
+            Self::Emerald => 3,
+            Self::Cyan => 4,
+            Self::Cobalt => 5,
+            Self::Violet => 6,
+            Self::Rose => 7,
+        }
+    }
+
+    /// Cicla la paleta con wrap (`direction` −1/otro sentido, como
+    /// `ScreenTimeout::step`).
+    pub fn step(self, direction: i32) -> Self {
+        let len = Self::ALL.len() as i32;
+        Self::ALL[(self.index() as i32 + direction).rem_euclid(len) as usize]
+    }
+}
+
 /// Inactividad tras la que se suspende la consola, elegida en `Customize`.
 /// Se guarda como número de minutos (`1`, `2`, `5` o `10`) en `settings.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -239,6 +316,10 @@ pub struct UserSettings {
     /// amanecer en 1970 en un H700 sin batería de RTC.
     #[serde(default)]
     pub last_known_utc: Option<i64>,
+    /// Color de acento de la UI; ausente en archivos antiguos = `Default`
+    /// (blanco puro histórico).
+    #[serde(default)]
+    pub accent_color: AccentColor,
 }
 
 /// Defecto de `clock_24h`: 24 horas, el formato histórico de la cabecera.
@@ -280,6 +361,7 @@ impl Default for UserSettings {
             network_time: false,
             clock_set: false,
             last_known_utc: None,
+            accent_color: AccentColor::Default,
         }
     }
 }
@@ -359,6 +441,7 @@ impl UserSettings {
                 network_time: false,
                 clock_set: false,
                 last_known_utc: None,
+                accent_color: AccentColor::Default,
             }
             .clamped(),
         )
@@ -647,6 +730,7 @@ mod tests {
             network_time: true,
             clock_set: true,
             last_known_utc: Some(1_700_000_000),
+            accent_color: AccentColor::Rose,
         }
         .clamped();
         settings.save(dir.path()).unwrap();
@@ -661,6 +745,7 @@ mod tests {
         assert!(raw.contains("saturation = 4"), "{raw}");
         assert!(raw.contains("contrast = 7"), "{raw}");
         assert!(raw.contains("auto_power_off_mins = 5"), "{raw}");
+        assert!(raw.contains("accent_color = \"rose\""), "{raw}");
         assert_eq!(
             UserSettings::load(dir.path()).unwrap().auto_power_off_mins,
             5,
@@ -805,6 +890,49 @@ mod tests {
                 UserSettings::load(dir.path()).unwrap().screen_timeout,
                 value
             );
+        }
+    }
+
+    #[test]
+    fn accent_color_persists_every_option_and_defaults_for_older_files() {
+        assert_eq!(AccentColor::default(), AccentColor::Default);
+        assert_eq!(AccentColor::Default.rgb(), [255, 255, 255]);
+        assert_eq!(AccentColor::Coral.label(), "Coral");
+
+        // Ciclo con wrap en ambos sentidos.
+        assert_eq!(AccentColor::Default.step(1), AccentColor::Coral);
+        assert_eq!(AccentColor::Default.step(-1), AccentColor::Rose);
+        assert_eq!(AccentColor::Rose.step(1), AccentColor::Default);
+        assert_eq!(AccentColor::Cyan.index(), 4);
+
+        let dir = tempfile::tempdir().unwrap();
+        // Archivo anterior sin el campo: cae a Default (blanco puro).
+        std::fs::write(
+            dir.path().join(UserSettings::FILE),
+            "brightness = 7\nvolume = 12\n",
+        )
+        .unwrap();
+        assert_eq!(
+            UserSettings::load(dir.path()).unwrap().accent_color,
+            AccentColor::Default,
+            "older settings files must default to the white accent"
+        );
+
+        for value in AccentColor::ALL {
+            let settings = UserSettings {
+                accent_color: value,
+                ..UserSettings::default()
+            };
+            settings.save(dir.path()).unwrap();
+            let raw = std::fs::read_to_string(dir.path().join(UserSettings::FILE)).unwrap();
+            assert!(
+                raw.contains(&format!(
+                    "accent_color = \"{}\"",
+                    value.label().to_lowercase()
+                )),
+                "{raw}"
+            );
+            assert_eq!(UserSettings::load(dir.path()).unwrap().accent_color, value);
         }
     }
 

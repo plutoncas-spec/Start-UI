@@ -162,9 +162,56 @@ pub const fn screenshot_texts(lang: UiLang) -> ScreenshotTexts {
     }
 }
 
+/// Textos de la fila `Accent Color` de `Customize` (etiqueta + paleta).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccentColorTexts {
+    pub label: &'static str,
+    /// Nombres de la paleta en el orden de `AccentColor::ALL`.
+    pub values: [&'static str; 8],
+}
+
+/// Cadenas localizadas de la fila de color de acento.
+pub const fn accent_color_texts(lang: UiLang) -> AccentColorTexts {
+    match lang {
+        UiLang::En => AccentColorTexts {
+            label: "Accent Color",
+            values: [
+                "Default", "Coral", "Amber", "Emerald", "Cyan", "Cobalt", "Violet", "Rose",
+            ],
+        },
+        UiLang::Es => AccentColorTexts {
+            label: "Color de acento",
+            values: [
+                "Predeterminado",
+                "Coral",
+                "Ámbar",
+                "Esmeralda",
+                "Cian",
+                "Cobalto",
+                "Violeta",
+                "Rosa",
+            ],
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accent_color_texts_are_localized() {
+        let en = accent_color_texts(UiLang::En);
+        assert_eq!(en.label, "Accent Color");
+        assert_eq!(en.values.len(), 8);
+        assert_eq!(en.values[0], "Default");
+        assert_eq!(en.values[7], "Rose");
+        let es = accent_color_texts(UiLang::Es);
+        assert_eq!(es.label, "Color de acento");
+        assert_eq!(es.values[0], "Predeterminado");
+        assert_eq!(es.values[2], "Ámbar");
+        assert_eq!(es.values[7], "Rosa");
+    }
 
     #[test]
     fn game_led_texts_are_localized() {

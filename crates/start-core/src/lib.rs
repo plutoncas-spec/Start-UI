@@ -32,10 +32,10 @@ pub use resume::{clear_resume, has_resume, resume_state_path};
 pub use saves::game_has_saves;
 pub use settings::{
     auto_power_off_label, auto_power_off_step, clock_with_timezone, days_in_month, leap_year,
-    local_parts, posix_tz, utc_minutes, BatteryPercentage, ClockAdjustment, ClockSettings,
-    ClockVisibility, ScreenTimeout, UserSettings, AUTO_POWER_OFF_STEPS, BRIGHTNESS_MAX,
-    COLOR_TEMPERATURE_MAX, COLOR_TEMPERATURE_NEUTRAL, CONTRAST_MAX, DEFAULT_BRIGHTNESS,
-    SATURATION_MAX, TZ_MAX, TZ_MIN, VOLUME_MAX,
+    local_parts, posix_tz, utc_minutes, AccentColor, BatteryPercentage, ClockAdjustment,
+    ClockSettings, ClockVisibility, ScreenTimeout, UserSettings, AUTO_POWER_OFF_STEPS,
+    BRIGHTNESS_MAX, COLOR_TEMPERATURE_MAX, COLOR_TEMPERATURE_NEUTRAL, CONTRAST_MAX,
+    DEFAULT_BRIGHTNESS, SATURATION_MAX, TZ_MAX, TZ_MIN, VOLUME_MAX,
 };
 pub use state::{
     bt_device_kind, clean_core_name, format_play_seconds, menu_cell_active, sort_bt_devices,

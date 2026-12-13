@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Instant, SystemTime};
 
 use image::ImageFormat;
+use start_core::AccentColor;
 use start_gfx::{Color, Framebuffer};
 
 /// Fondo predeterminado integrado (`assets/images/bg/bg.png`): se usa
@@ -1424,17 +1425,49 @@ const COVER_RING_MARGIN_PX: usize = 3;
 const COVER_RING_RADIUS_PX: i32 = 3;
 pub(crate) const COVER_RING_MAX_ALPHA: u16 = 62;
 
-static COVER_RING: OnceLock<CoverImage> = OnceLock::new();
+static COVER_RING_DEFAULT: OnceLock<CoverImage> = OnceLock::new();
+static COVER_RING_CORAL: OnceLock<CoverImage> = OnceLock::new();
+static COVER_RING_AMBER: OnceLock<CoverImage> = OnceLock::new();
+static COVER_RING_EMERALD: OnceLock<CoverImage> = OnceLock::new();
+static COVER_RING_CYAN: OnceLock<CoverImage> = OnceLock::new();
+static COVER_RING_COBALT: OnceLock<CoverImage> = OnceLock::new();
+static COVER_RING_VIOLET: OnceLock<CoverImage> = OnceLock::new();
+static COVER_RING_ROSE: OnceLock<CoverImage> = OnceLock::new();
 
 /// Anillo exterior translúcido precalculado desde el alfa de `cover_mask.png`.
 ///
 /// Expansión radial (disco) de 3 px sobre la silueta suavizada menos la
 /// máscara original: el anillo queda por fuera del borde de la portada,
-/// blanco translúcido con alfa máximo `COVER_RING_MAX_ALPHA` multiplicado por
+/// translúcido con alfa máximo `COVER_RING_MAX_ALPHA` multiplicado por
 /// la cobertura `(expandida − original)`, siguiendo la curva con
-/// anti-aliasing. Se genera una sola vez; dibujarlo es un `blit_rgba` directo.
+/// anti-aliasing. Se genera una sola vez por acento y se cachea; dibujarlo
+/// es un `blit_rgba` directo. El RGB es el tinte medio del acento elegido
+/// (blanco puro en `Default`, idéntico al comportamiento histórico).
+#[allow(dead_code)]
 pub(crate) fn cover_ring() -> &'static CoverImage {
-    COVER_RING.get_or_init(|| {
+    cover_ring_tinted(AccentColor::Default)
+}
+
+/// Anillo de portada con el tinte medio del acento dado (caché por acento:
+/// cada variante se genera una sola vez en todo el proceso).
+pub(crate) fn cover_ring_tinted(accent: AccentColor) -> &'static CoverImage {
+    let medium = crate::theme::accent_tints(accent).medium;
+    let rgb = [medium.r(), medium.g(), medium.b()];
+    let slot = match accent {
+        AccentColor::Default => &COVER_RING_DEFAULT,
+        AccentColor::Coral => &COVER_RING_CORAL,
+        AccentColor::Amber => &COVER_RING_AMBER,
+        AccentColor::Emerald => &COVER_RING_EMERALD,
+        AccentColor::Cyan => &COVER_RING_CYAN,
+        AccentColor::Cobalt => &COVER_RING_COBALT,
+        AccentColor::Violet => &COVER_RING_VIOLET,
+        AccentColor::Rose => &COVER_RING_ROSE,
+    };
+    slot.get_or_init(|| generate_cover_ring(rgb))
+}
+
+fn generate_cover_ring(rgb: [u8; 3]) -> CoverImage {
+    {
         let size = COVER_RING_SIZE_PX as usize;
         let mut original = vec![0u8; size * size];
         let mask = cover_mask_alpha();
@@ -1481,9 +1514,9 @@ pub(crate) fn cover_ring() -> &'static CoverImage {
             .chunks_exact_mut(4)
             .zip(expanded.iter().zip(original.iter()))
         {
-            dst[0] = 255;
-            dst[1] = 255;
-            dst[2] = 255;
+            dst[0] = rgb[0];
+            dst[1] = rgb[1];
+            dst[2] = rgb[2];
             let ring_coverage = expanded_alpha.saturating_sub(original_alpha);
             dst[3] = ((ring_coverage as u16 * COVER_RING_MAX_ALPHA) / 255) as u8;
         }
@@ -1492,7 +1525,7 @@ pub(crate) fn cover_ring() -> &'static CoverImage {
             height: COVER_RING_SIZE_PX,
             rgba,
         }
-    })
+    }
 }
 
 /// Desenfoque de caja separable (horizontal + vertical) sobre un canal alfa.
@@ -2769,6 +2802,36 @@ mod tests {
                     && p[3] > 0
             }),
             "blur must spill into the margin ring"
+        );
+    }
+
+    #[test]
+    fn cover_ring_tinted_uses_the_medium_accent_tint() {
+        // Coral medio #FFCCB9 con exactamente el mismo perfil alfa que la
+        // variante blanca histórica (solo cambia el RGB).
+        let tinted = cover_ring_tinted(AccentColor::Coral);
+        let plain = cover_ring();
+        assert_eq!(tinted.width, plain.width);
+        assert_eq!(tinted.height, plain.height);
+        let mut visible = 0;
+        for (t, p) in tinted.rgba.chunks_exact(4).zip(plain.rgba.chunks_exact(4)) {
+            assert_eq!(t[3], p[3], "tint must not change the alpha profile");
+            if t[3] > 0 {
+                visible += 1;
+                assert_eq!(
+                    &t[0..3],
+                    &[255, 204, 185],
+                    "visible ring pixels must use the medium tint"
+                );
+            }
+        }
+        assert!(visible > 0, "ring must be visible somewhere");
+        assert!(
+            plain
+                .rgba
+                .chunks_exact(4)
+                .any(|p| p[3] > 0 && p[0] == 255 && p[1] == 255 && p[2] == 255),
+            "the default ring stays pure white"
         );
     }
 

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use start_core::{
-    state_view_inner_width, AppState, BatteryPercentage, Catalog, ClockVisibility,
+    state_view_inner_width, AccentColor, AppState, BatteryPercentage, Catalog, ClockVisibility,
     PlatformSnapshot, Route, CUSTOMIZE_ROWS, MENU_ABOUT, MENU_BLUETOOTH, MENU_CUSTOMIZE, MENU_HELP,
     MENU_ITEMS, MENU_POWER_OFF, MENU_RESET, MENU_SETTINGS, MENU_WIFI, STATE_VIEW_BORDER,
     STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
@@ -19,6 +19,44 @@ use crate::osd::{icon_box, icon_outline, icon_scale};
 use crate::theme;
 
 pub use crate::osd::draw_osd;
+
+// Acento aplicado en el hilo de dibujo: lo fijan los puntos de entrada
+// públicos al empezar cada frame (`render` desde `AppState.accent_color`;
+// blanco puro en `render_in_game`/`render_power_screen`, menú in-game
+// intacto en v1) y lo leen los helpers de dibujo del launcher. Con
+// `Default` ambos tintes son blanco puro y el comportamiento es idéntico
+// al histórico. El OSD fuerza blanco vía `with_white_tints`.
+thread_local! {
+    static CURRENT_ACCENT: std::cell::Cell<AccentColor> =
+        const { std::cell::Cell::new(AccentColor::Default) };
+    static CURRENT_TINTS: std::cell::Cell<theme::AccentTints> =
+        const { std::cell::Cell::new(theme::AccentTints::WHITE) };
+}
+
+fn current_accent() -> AccentColor {
+    CURRENT_ACCENT.with(|accent| accent.get())
+}
+
+fn current_tints() -> theme::AccentTints {
+    CURRENT_TINTS.with(|tints| tints.get())
+}
+
+fn set_current_accent(accent: AccentColor) {
+    CURRENT_ACCENT.with(|current| current.set(accent));
+    CURRENT_TINTS.with(|tints| tints.set(theme::accent_tints(accent)));
+}
+
+/// Ejecuta `f` con los tintes en blanco puro (anillos del OSD intactos,
+/// como en v1) y restaura el acento previo al salir.
+fn with_white_tints<R>(f: impl FnOnce() -> R) -> R {
+    let previous_accent = current_accent();
+    let previous_tints = current_tints();
+    set_current_accent(AccentColor::Default);
+    let result = f();
+    CURRENT_ACCENT.with(|current| current.set(previous_accent));
+    CURRENT_TINTS.with(|tints| tints.set(previous_tints));
+    result
+}
 
 /// One bottom-bar shortcut: a white pixel-art badge with a cut-out key letter
 /// and its small muted label.
@@ -539,6 +577,7 @@ pub fn render_with_content_nudge(
     nudge_dx: i32,
     nudge_dy: i32,
 ) {
+    set_current_accent(state.accent_color);
     // Splash sustituye por completo al shell: ni fondo general, ni cabecera,
     // ni pie. Así el primer frame empalma 1:1 con el bootlogo del hardware.
     if state.route == Route::Splash {
@@ -1530,6 +1569,7 @@ pub fn render_shell(
     select_held: bool,
     now: Instant,
 ) {
+    set_current_accent(state.accent_color);
     backdrops.draw(fb);
     if is_menu_subscreen_route(state.route) {
         draw_menu_curtain(fb);
@@ -1588,6 +1628,8 @@ pub fn render_power_screen(
     seconds: Option<u8>,
     layout: &Layout,
 ) {
+    // La pantalla de apagado queda intacta (sin tinte de acento).
+    set_current_accent(AccentColor::Default);
     for pixel in fb.pixels_mut() {
         *pixel = Color::BLACK.blend(Color(*pixel), MENU_CURTAIN_ALPHA).0;
     }
@@ -2177,6 +2219,8 @@ pub fn render_in_game(
     menu: &InGameMenu<'_>,
     layout: &Layout,
 ) {
+    // El menú in-game queda intacto en v1: sin tinte de acento.
+    set_current_accent(AccentColor::Default);
     let curtain_alpha = if menu.settings_mode || menu.controls_mode {
         MENU_SUBSCREEN_CURTAIN_ALPHA
     } else {
@@ -2487,7 +2531,7 @@ fn draw_game_title_strip(
         y,
         max_w,
         &title,
-        theme::HEADER,
+        current_tints().subtle,
         true,
         now,
         state.marquee_started,
@@ -2754,11 +2798,9 @@ fn draw_header(
     let y = HEADER_LINE_Y;
     let title_style = header_styles(state).0;
     let title = header_title(state, catalog);
-    let title_color = if state.route == Route::Customize {
-        Color::WHITE
-    } else {
-        theme::HEADER
-    };
+    // Título de cabecera de sección: tinte medio del acento en todas las
+    // rutas (también en Customize, para previsualizarlo allí al instante).
+    let title_color = current_tints().medium;
     // La casilla izquierda mide 480 px; nunca se invade la casilla derecha de
     // 240 px aunque el cluster visible sea más estrecho de lo previsto.
     let cell_w = (HEADER_TITLE_CELL - x)
@@ -2806,7 +2848,7 @@ fn draw_header(
                     y,
                     title_style,
                     title,
-                    theme::HEADER,
+                    title_color,
                     cell_w,
                 );
             } else if sprite.width > 0 {
@@ -2914,7 +2956,7 @@ fn draw_carousel_indicator(
         y,
         TextStyle::Title,
         label,
-        theme::HEADER,
+        current_tints().medium,
         max_w.max(0),
     );
 }
@@ -3728,7 +3770,7 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
                         BADGE_SCALE,
                         BADGE_SCALE,
                     ),
-                    Color::rgb(255, 255, 255),
+                    current_tints().subtle,
                 );
             }
         }
@@ -3811,7 +3853,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
             if is_white(col, row) {
                 fb.fill_rect(
                     Rect::new(x + col * scale, y + row * scale, scale, scale),
-                    Color::rgb(255, 255, 255),
+                    current_tints().subtle,
                 );
             }
         }
@@ -4033,7 +4075,7 @@ fn draw_hint_in_cell(
         label_y,
         label_style,
         action,
-        theme::BADGE_LABEL,
+        current_tints().subtle,
         max_label_w,
     );
 }
@@ -4164,7 +4206,7 @@ fn draw_empty_games_card(
     let icon_x = center_x - icon.width as i32 / 2;
     let mut y = card.y + 18;
     draw_icon_drop_shadow(fb, icon_x, y, icon, 0);
-    draw_rgba_icon(fb, icon_x, y, icon, theme::SELECTED);
+    draw_rgba_icon(fb, icon_x, y, icon, current_tints().subtle);
     y += icon_h + 14;
     text.draw_centered(
         fb,
@@ -4172,7 +4214,7 @@ fn draw_empty_games_card(
         center_x,
         y,
         texts.title,
-        theme::SELECTED,
+        current_tints().subtle,
     );
     y += text.line_height(TextStyle::Title) + 12;
     for line in &lines {
@@ -4249,7 +4291,7 @@ fn draw_systems_screen(
             max_w,
             &system.name,
             if selected {
-                theme::SELECTED
+                current_tints().subtle
             } else {
                 theme::MUTED
             },
@@ -4296,6 +4338,7 @@ fn draw_customize_screen(
     let top = ListLayout::block_base_top(rows_count as usize);
     let wallpaper_label = wallpaper_counter(state);
     let led_texts = crate::i18n::game_led_texts(crate::i18n::UiLang::current());
+    let accent_texts = crate::i18n::accent_color_texts(crate::i18n::UiLang::current());
     let rows = [
         ("Background", wallpaper_label.as_str()),
         (
@@ -4320,6 +4363,10 @@ fn draw_customize_screen(
             } else {
                 VALUE_OFF
             },
+        ),
+        (
+            accent_texts.label,
+            accent_texts.values[state.accent_color.index()],
         ),
     ];
     let selected = state.customize_sel.min(rows.len() - 1);
@@ -4498,14 +4545,17 @@ fn draw_blurred_card_bg_inner(
 /// OSD: mismo tinte, mismo radio SDF, misma sombra difuminada y mismo
 /// anillo cristalino exterior translúcido de la portada (3 px, alfa 62).
 pub(crate) fn draw_frosted_card_bg(fb: &mut Framebuffer, rect: Rect) {
-    draw_blurred_card_bg_with_ring(
-        fb,
-        rect,
-        FROSTED_BLUR_RADIUS_REDUCED,
-        FROSTED_TINT_RGBA,
-        GAME_CARD_RING_WIDTH_PX,
-        GAME_CARD_RING_MAX_ALPHA,
-    );
+    // Respaldo del OSD del launcher: anillo intacto (blanco puro) en v1.
+    with_white_tints(|| {
+        draw_blurred_card_bg_with_ring(
+            fb,
+            rect,
+            FROSTED_BLUR_RADIUS_REDUCED,
+            FROSTED_TINT_RGBA,
+            GAME_CARD_RING_WIDTH_PX,
+            GAME_CARD_RING_MAX_ALPHA,
+        )
+    });
 }
 
 /// Fondo de la píldora del OSD in-game: mismo blur/anillo que las
@@ -4515,16 +4565,19 @@ pub(crate) fn draw_frosted_card_bg(fb: &mut Framebuffer, rect: Rect) {
 /// Solo lo usa la extracción cacheada de `start-player`; el launcher
 /// y el fallback CPU conservan `draw_frosted_card_bg` intacto.
 pub(crate) fn draw_frosted_card_bg_in_game(fb: &mut Framebuffer, rect: Rect) {
-    draw_blurred_card_bg_inner(
-        fb,
-        rect,
-        FROSTED_BLUR_RADIUS_REDUCED,
-        [0, 0, 0, 170],
-        GAME_CARD_RING_WIDTH_PX,
-        GAME_CARD_RING_MAX_ALPHA,
-        20,
-        false,
-    );
+    // Extracción del OSD in-game: anillo intacto (blanco puro) en v1.
+    with_white_tints(|| {
+        draw_blurred_card_bg_inner(
+            fb,
+            rect,
+            FROSTED_BLUR_RADIUS_REDUCED,
+            [0, 0, 0, 170],
+            GAME_CARD_RING_WIDTH_PX,
+            GAME_CARD_RING_MAX_ALPHA,
+            20,
+            false,
+        )
+    });
 }
 
 /// Marco con un bloque de chaflán por esquina: contorno negro al 50 % y relleno
@@ -4741,7 +4794,7 @@ const GAME_CARD_RING_WIDTH_PX: f32 = 3.0;
 const GAME_CARD_RING_MAX_ALPHA: u16 = crate::backdrop::COVER_RING_MAX_ALPHA;
 const CARD_RING_CACHE_CAPACITY: usize = 8;
 
-type CardRingCacheEntry = (i32, i32, u32, u32, u16, crate::backdrop::CoverImage);
+type CardRingCacheEntry = (i32, i32, u32, u32, u16, u32, crate::backdrop::CoverImage);
 type CardRingCache = std::cell::RefCell<Vec<CardRingCacheEntry>>;
 
 thread_local! {
@@ -4749,8 +4802,9 @@ thread_local! {
 }
 
 /// Anillo cristalino de una tarjeta, cacheado por
-/// `(w, h, radius, ring_width_px, ring_max_alpha)`: blanco puro
-/// translúcido solo en la banda exterior al rectángulo redondeado.
+/// `(w, h, radius, ring_width_px, ring_max_alpha, color)`: tinte medio
+/// del acento translúcido solo en la banda exterior al rectángulo
+/// redondeado (blanco puro con `AccentColor::Default`).
 /// La cobertura del anillo es la del rectángulo expandido
 /// `ring_width_px` menos la del rectángulo original (mismo criterio
 /// que `cover_ring` en las portadas), así que el perfil cae
@@ -4766,16 +4820,18 @@ fn draw_card_crystalline_ring(
     let margin = ring_width_px as i32;
     CARD_RING_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        let medium = current_tints().medium;
         let key = (
             rect.w,
             rect.h,
             radius.to_bits(),
             ring_width_px.to_bits(),
             ring_max_alpha,
+            medium.0,
         );
         let pos = cache
             .iter()
-            .position(|(w, h, r, rw, ra, _)| (*w, *h, *r, *rw, *ra) == key);
+            .position(|(w, h, r, rw, ra, color, _)| (*w, *h, *r, *rw, *ra, *color) == key);
         let idx = if let Some(pos) = pos {
             let entry = cache.remove(pos);
             cache.insert(0, entry);
@@ -4801,9 +4857,9 @@ fn draw_card_crystalline_ring(
                         continue;
                     }
                     let idx = (cy * width + cx) * 4;
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
+                    rgba[idx] = medium.r();
+                    rgba[idx + 1] = medium.g();
+                    rgba[idx + 2] = medium.b();
                     rgba[idx + 3] = (ring * 255.0).round() as u8;
                 }
             }
@@ -4820,13 +4876,14 @@ fn draw_card_crystalline_ring(
                     radius.to_bits(),
                     ring_width_px.to_bits(),
                     ring_max_alpha,
+                    medium.0,
                     texture,
                 ),
             );
             cache.truncate(CARD_RING_CACHE_CAPACITY);
             0
         };
-        let texture = &cache[idx].5;
+        let texture = &cache[idx].6;
         canvas.blit_rgba(
             rect.x - margin,
             rect.y - margin,
@@ -5235,7 +5292,7 @@ fn draw_game_counter_card(
         if dimmed {
             theme::MUTED
         } else {
-            theme::BADGE_LABEL
+            current_tints().subtle
         },
     );
     if dimmed {
@@ -5243,12 +5300,12 @@ fn draw_game_counter_card(
     }
 
     let arrow_color_up = if selected > 0 {
-        theme::BADGE_LABEL
+        current_tints().subtle
     } else {
         theme::MUTED
     };
     let arrow_color_down = if selected + 1 < total {
-        theme::BADGE_LABEL
+        current_tints().subtle
     } else {
         theme::MUTED
     };
@@ -5269,7 +5326,7 @@ fn draw_game_counter_card(
         arrow_y,
         up_icon,
         arrow_color_up,
-        arrow_color_up != theme::BADGE_LABEL,
+        arrow_color_up != current_tints().subtle,
     );
     draw_icon_drop_shadow(fb, right_x, arrow_y, down_icon, 0);
     draw_counter_arrow(
@@ -5278,7 +5335,7 @@ fn draw_game_counter_card(
         arrow_y,
         down_icon,
         arrow_color_down,
-        arrow_color_down != theme::BADGE_LABEL,
+        arrow_color_down != current_tints().subtle,
     );
 }
 
@@ -5601,6 +5658,10 @@ fn draw_game_metadata_card(
         GAME_CARD_RING_MAX_ALPHA,
     );
 
+    // Tinta sutil del acento para icono/texto de las filas (la letra
+    // negra de los medallones y los grises no seleccionados no cambian).
+    let ink = current_tints().subtle;
+
     // Panel contextual (long-press de Start): sustituye el contenido
     // de la tarjeta manteniendo fondo/anillo exactos.
     if let Some(panel) = panel {
@@ -5645,7 +5706,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         fav_label,
-        theme::SELECTED,
+        ink,
         now,
         marquee_started,
     );
@@ -5656,7 +5717,7 @@ fn draw_game_metadata_card(
         // depende de la longitud del tag (`PS`/`GBA`/`NEOGEO` da igual).
         let fy = first_row_y + (row_h - GAME_META_ICON_SIZE_PX) / 2;
         draw_icon_drop_shadow(fb, metadata_save_x(&rect), fy, save_rgba(), 0);
-        draw_rgba_icon(fb, metadata_save_x(&rect), fy, save_rgba(), theme::SELECTED);
+        draw_rgba_icon(fb, metadata_save_x(&rect), fy, save_rgba(), ink);
     }
     y += row_h + GAME_META_ROW_GAP;
 
@@ -5680,7 +5741,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         platform_label,
-        theme::SELECTED,
+        ink,
         now,
         marquee_started,
     );
@@ -5696,7 +5757,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         &played,
-        theme::SELECTED,
+        ink,
         now,
         marquee_started,
     );
@@ -5711,7 +5772,7 @@ fn draw_game_metadata_card(
         row_h,
         max_w,
         core_label,
-        theme::SELECTED,
+        ink,
         now,
         marquee_started,
     );
@@ -5733,6 +5794,9 @@ fn draw_stats_panel_card(
     marquee_started: Option<Instant>,
 ) {
     let fav_texts = crate::i18n::favorite_action_texts(crate::i18n::UiLang::current());
+    // Tinta sutil del acento para lo seleccionado/elegido (gris intacto
+    // en el resto de filas, igual que `SELECTED` histórico).
+    let ink = current_tints().subtle;
     let row_h = GAME_META_ROW_H_PX;
     let gap = GAME_META_ROW_GAP;
     let arrow = arrow_right_rgba();
@@ -5743,7 +5807,7 @@ fn draw_stats_panel_card(
     let draw_arrow = |fb: &mut Framebuffer, y: i32| {
         let ay = y + (row_h - arrow.height as i32) / 2;
         draw_icon_drop_shadow(fb, x0, ay, arrow, 0);
-        draw_rgba_icon(fb, x0, ay, arrow, theme::SELECTED);
+        draw_rgba_icon(fb, x0, ay, arrow, ink);
     };
 
     match panel.phase {
@@ -5780,7 +5844,7 @@ fn draw_stats_panel_card(
                     rect.x + (rect.w - tw) / 2,
                     ly,
                     line,
-                    theme::SELECTED,
+                    ink,
                 );
                 ly += line_h + gap;
             }
@@ -5809,7 +5873,7 @@ fn draw_stats_panel_card(
                     let arrow_y = sel_y + (row_h - arrow.height as i32) / 2;
                     let arrow_x = tx - arrow_w - GAME_META_ICON_GAP;
                     draw_icon_drop_shadow(fb, arrow_x, arrow_y, arrow, 0);
-                    draw_rgba_icon(fb, arrow_x, arrow_y, arrow, theme::SELECTED);
+                    draw_rgba_icon(fb, arrow_x, arrow_y, arrow, ink);
                 }
                 let ty = centered_text_y(
                     text,
@@ -5823,11 +5887,7 @@ fn draw_stats_panel_card(
                     tx,
                     ty,
                     label,
-                    if chosen {
-                        theme::SELECTED
-                    } else {
-                        theme::MUTED
-                    },
+                    if chosen { ink } else { theme::MUTED },
                 );
             }
         }
@@ -5859,7 +5919,7 @@ fn draw_stats_panel_card(
                 let row_color = if i == 1 && play_seconds == 0 {
                     theme::DIM
                 } else if selected {
-                    theme::SELECTED
+                    ink
                 } else {
                     theme::MUTED
                 };
@@ -5904,11 +5964,7 @@ fn draw_stats_panel_card(
                     content_x,
                     ty,
                     &label,
-                    if selected {
-                        theme::SELECTED
-                    } else {
-                        theme::MUTED
-                    },
+                    if selected { ink } else { theme::MUTED },
                 );
                 y += row_h + gap;
             }
@@ -6007,7 +6063,7 @@ fn draw_cover_with_shadow(fb: &mut Framebuffer, cover: &CoverImage, rect: Rect) 
         &shadow.rgba,
     );
     fb.blit_rgba(rect.x, rect.y, cover.width, cover.height, &cover.rgba);
-    let ring = crate::backdrop::cover_ring();
+    let ring = crate::backdrop::cover_ring_tinted(current_accent());
     let ring_x = rect.x + (rect.w - ring.width as i32) / 2;
     let ring_y = rect.y + (rect.h - ring.height as i32) / 2;
     fb.blit_rgba(ring_x, ring_y, ring.width, ring.height, &ring.rgba);
@@ -7658,7 +7714,7 @@ fn draw_rgba_icon_with_alpha(
     }
 }
 
-/// Recolorea a blanco puro totalmente opaco el anillo cristalino que
+/// Recolorea al tinte medio del acento, totalmente opaco, el anillo cristalino que
 /// `draw_blurred_card_bg_with_ring` ya dibuja alrededor de la tarjeta
 /// seleccionada: exactamente la misma banda exterior (expandida
 /// `GAME_CARD_RING_WIDTH_PX`, 3 px como en la portada y las tarjetas de
@@ -7682,10 +7738,16 @@ fn draw_selected_card_ring(fb: &mut Framebuffer, card: Rect) {
             }
             let dst = Color(fb.pixels()[(y * fb_w + x) as usize]);
             let a = (ring * 255.0).round() as u32;
-            let blend =
-                |dst_c: u8| -> u8 { ((255 * a + u32::from(dst_c) * (255 - a) + 127) / 255) as u8 };
-            fb.pixels_mut()[(y * fb_w + x) as usize] =
-                Color::rgb(blend(dst.r()), blend(dst.g()), blend(dst.b())).0;
+            let medium = current_tints().medium;
+            let blend = |dst_c: u8, src_c: u8| -> u8 {
+                ((u32::from(src_c) * a + u32::from(dst_c) * (255 - a) + 127) / 255) as u8
+            };
+            fb.pixels_mut()[(y * fb_w + x) as usize] = Color::rgb(
+                blend(dst.r(), medium.r()),
+                blend(dst.g(), medium.g()),
+                blend(dst.b(), medium.b()),
+            )
+            .0;
         }
     }
 }
@@ -10478,6 +10540,95 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn accent_color_tints_badge_title_header_and_selected_ring() {
+        // Coral: sutil #FFEDE7 (14 %), medio #FFCCB9 (40 %).
+        let subtle = Color::rgb(255, 237, 231);
+        let medium = Color::rgb(255, 204, 185);
+        set_current_accent(AccentColor::Coral);
+
+        // Medallón: relleno sutil y nada de blanco puro en el relleno
+        // (la letra negra la dibuja `draw_key_letter`, intacta).
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_key_badge(&mut fb, 100, 100);
+        assert!(
+            fb.pixels().contains(&subtle.0),
+            "badge fill must use the subtle tint"
+        );
+        assert!(
+            !fb.pixels().contains(&Color::WHITE.0),
+            "badge fill must not stay pure white"
+        );
+
+        // Reborde opaco de la tarjeta seleccionada del menú: tinte medio
+        // exacto donde la banda cubre al completo.
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_selected_card_ring(&mut fb, Rect::new(200, 200, 86, 86));
+        assert!(
+            fb.pixels().contains(&medium.0),
+            "selected card ring must use the medium tint"
+        );
+
+        let text = TextRenderer::embedded().unwrap();
+        let catalog = catalog_with_system("Game Boy Advance");
+        let layout = Layout::new(720, 480);
+
+        // Cabecera de sección: título en tinte medio; el cluster de
+        // estado (reloj/Wi-Fi/batería) sigue en blanco puro.
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Customize;
+        state.status.battery_percent = Some(87);
+        state.status.wifi = Some(true);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::rgb(0x11, 0x22, 0x33));
+        draw_header(&mut fb, &text, &state, &catalog, &layout, Instant::now());
+        assert!(
+            fb.pixels().contains(&medium.0),
+            "header title must use the medium tint"
+        );
+        assert!(
+            fb.pixels().contains(&Color::WHITE.0),
+            "status cluster must stay pure white"
+        );
+
+        // Tira de título del juego y texto/iconos de la tarjeta de
+        // metadatos: tinte sutil.
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        state.route = Route::Games;
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::rgb(40, 40, 40));
+        draw_game_title_strip(&mut fb, &text, &state, &catalog, &layout, Instant::now());
+        assert!(
+            fb.pixels().contains(&subtle.0),
+            "game title must use the subtle tint"
+        );
+
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::rgb(40, 40, 40));
+        draw_game_metadata_card(
+            &mut fb,
+            &text,
+            Rect::new(400, 120, 280, 180),
+            false,
+            "GBA",
+            0,
+            "mGBA",
+            false,
+            false,
+            Instant::now(),
+            None,
+            None,
+        );
+        assert!(
+            fb.pixels().contains(&subtle.0),
+            "metadata card ink must use the subtle tint"
+        );
+
+        set_current_accent(AccentColor::Default);
     }
 
     #[test]
