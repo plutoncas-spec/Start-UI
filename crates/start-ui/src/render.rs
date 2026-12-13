@@ -62,6 +62,9 @@ const BADGE_OUTLINE_PX: i32 = 2;
 /// Gris neutro fijo del trazo del medallón: contorno exterior de 2 px,
 /// divisor `L | R` y glifo interior, en todos los temas.
 const BADGE_STROKE_GRAY: Color = Color::rgb(84, 84, 88);
+/// Gris claro del bisel interior de 1 px del relleno blanco del medallón
+/// (borde izquierdo e inferior pegados al contorno).
+const BADGE_BEVEL_GRAY: Color = Color::rgb(206, 210, 218);
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Separación vertical entre `TARJETA` y `CONTADOR`; también es la
@@ -3719,10 +3722,11 @@ fn lr_pair_shadow_texture() -> &'static crate::backdrop::CoverImage {
     })
 }
 
-/// Exact 12x12 reference matrix at 3x3 px per cell: a crisp 36x36 pure-white
+/// Exact 12x12 reference matrix at 3x3 px per cell: a crisp 36x36 white
 /// medallion with the same stepped 8-bit edges as Press Start 2P at 24 px.
 /// Contorno único: anillo de 2 px (vecindario Chebyshev) en el trazo
-/// gris neutro fijo, sin sombra interior ni halos.
+/// gris neutro fijo, más un bisel interior de 1 px en gris claro pegado
+/// al contorno por la izquierda y por debajo (volumen simulado).
 fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
     let shadow = badge_shadow_texture();
     fb.blit_rgba(
@@ -3767,6 +3771,15 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
             }
         }
     }
+    // Bisel interior de 1 px: todo píxel blanco con el contorno (no-blanco)
+    // a su izquierda o debajo pasa a gris claro; el resto queda blanco puro.
+    for py in 0..BADGE_DIAMETER {
+        for px in 0..BADGE_DIAMETER {
+            if white_at(px, py) && (!white_at(px - 1, py) || !white_at(px, py + 1)) {
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_BEVEL_GRAY);
+            }
+        }
+    }
 }
 
 /// Celda blanca de la píldora `L/R`: tramos superior/inferior rectos y
@@ -3792,9 +3805,9 @@ fn lr_capsule_cell_white(col: i32, row: i32) -> bool {
     dx * dx + dy * dy <= (rb as f64) * (rb as f64)
 }
 
-/// Píldora `L/R` continua: misma altura, relleno blanco y contorno
-/// exterior único de 2 px en gris neutro que `draw_key_badge`, sin
-/// sombra interior.
+/// Píldora `L/R` continua: misma altura, relleno blanco con el mismo
+/// bisel interior de 1 px (izquierda/abajo) y contorno exterior único
+/// de 2 px en gris neutro que `draw_key_badge`.
 /// Bordes superior e inferior completamente rectos, extremos redondeados,
 /// **sin recortes ni muesca en el centro**. `L`/`R` en celdas de
 /// `BADGE_DIAMETER` con aire simétrico; divisor gris de 1 px
@@ -3848,6 +3861,16 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
                     Rect::new(x + col * scale, y + row * scale, scale, scale),
                     Color::WHITE,
                 );
+            }
+        }
+    }
+
+    // Bisel interior de 1 px (izquierda/abajo), antes del divisor: todo
+    // píxel blanco con el contorno a su izquierda o debajo va en gris claro.
+    for py in 0..total_h {
+        for px in 0..total_w {
+            if white_at(px, py) && (!white_at(px - 1, py) || !white_at(px, py + 1)) {
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_BEVEL_GRAY);
             }
         }
     }
@@ -10604,7 +10627,9 @@ mod tests {
             KEY_BADGE[(py / BADGE_SCALE) as usize].as_bytes()[(px / BADGE_SCALE) as usize] == b'#'
         };
         let expected_at = |px: i32, py: i32| -> u32 {
-            if white_at(px, py) {
+            if white_at(px, py) && (!white_at(px - 1, py) || !white_at(px, py + 1)) {
+                BADGE_BEVEL_GRAY.0
+            } else if white_at(px, py) {
                 Color::rgb(255, 255, 255).0
             } else {
                 let touches = (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX).any(|dy| {
@@ -10643,8 +10668,16 @@ mod tests {
         let opx = |x: i32, y: i32| outlined.pixels()[(y * 720 + x) as usize];
         let fill = Color::rgb(255, 255, 255).0;
         assert_eq!(opx(114, 100), fill, "top cell interior stays pure white");
-        assert_eq!(opx(113, 100), fill, "no inner shadow at the top edge");
-        assert_eq!(opx(112, 100), fill, "left edge of the top cell stays white");
+        assert_eq!(
+            opx(113, 100),
+            fill,
+            "no bevel one pixel in from the top edge"
+        );
+        assert_eq!(
+            opx(112, 100),
+            BADGE_BEVEL_GRAY.0,
+            "left edge of the top cell carries the 1 px bevel"
+        );
         assert_eq!(
             opx(111, 100),
             Color::rgb(84, 84, 88).0,
@@ -10666,8 +10699,16 @@ mod tests {
         );
         assert_eq!(opx(95, 95), background.0, "drop shadow fades by here");
         assert_eq!(opx(102, 112), fill, "middle cell interior stays pure white");
-        assert_eq!(opx(101, 112), fill, "no inner shadow inside the badge");
-        assert_eq!(opx(100, 112), fill, "leftmost white pixel stays white");
+        assert_eq!(
+            opx(101, 112),
+            fill,
+            "one pixel in from the left edge stays white"
+        );
+        assert_eq!(
+            opx(100, 112),
+            BADGE_BEVEL_GRAY.0,
+            "leftmost white pixel carries the 1 px bevel"
+        );
         assert_eq!(
             opx(99, 112),
             Color::rgb(84, 84, 88).0,
@@ -10689,6 +10730,46 @@ mod tests {
         assert!(
             opx(91, 112) <= background.0,
             "drop shadow support ends (at most a faint fade remains)"
+        );
+    }
+
+    #[test]
+    fn key_badge_inner_bevel_shades_left_and_bottom_edges() {
+        let bevel = BADGE_BEVEL_GRAY.0;
+        assert_eq!(bevel, Color::rgb(206, 210, 218).0);
+        let white = Color::WHITE.0;
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        draw_key_badge(&mut fb, 100, 100);
+        draw_key_badge_pair(&mut fb, 200, 100);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+
+        // Medallón simple: izquierda y abajo en gris claro; el píxel
+        // interior siguiente y los bordes superior/derecho, blancos puros.
+        assert_eq!(px(100, 112), bevel, "left inner edge bevel");
+        assert_eq!(
+            px(101, 112),
+            white,
+            "one pixel in from the left stays white"
+        );
+        assert_eq!(px(118, 135), bevel, "bottom inner edge bevel");
+        assert_eq!(
+            px(118, 134),
+            white,
+            "one pixel above the bottom stays white"
+        );
+        assert_eq!(px(114, 100), white, "top interior stays pure white");
+        assert_eq!(px(135, 112), white, "right inner edge stays pure white");
+
+        // Cápsula L|R: mismo bisel (borde izquierdo e inferior centrales)
+        // y el divisor central se dibuja encima en su gris de trazo.
+        assert_eq!(px(200, 112), bevel, "pair left inner edge bevel");
+        assert_eq!(px(236, 135), bevel, "pair bottom inner edge bevel");
+        assert_eq!(px(236, 134), white, "pair above the bottom stays white");
+        assert_eq!(
+            px(200 + LR_PAIR_WIDTH / 2 - 1, 112),
+            BADGE_STROKE_GRAY.0,
+            "divider drawn over the bevel"
         );
     }
 
