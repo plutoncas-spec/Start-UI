@@ -3802,7 +3802,8 @@ fn lr_pair_shadow_texture() -> &'static crate::backdrop::CoverImage {
 
 /// Exact 12x12 reference matrix at 3x3 px per cell: a crisp 36x36 white
 /// medallion with the same stepped 8-bit edges as Press Start 2P at 24 px.
-/// Contorno único: anillo de 2 px (vecindario Chebyshev) en el trazo
+/// Contorno de 2 px repartido en dos capas sin cambiar la máscara: la
+/// externa en negro puro y la interna (pegada al relleno) en el trazo
 /// gris neutro fijo, más un anillo interior continuo de 1 px en gris
 /// medio pegado al contorno por los cuatro lados (volumen simulado).
 fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
@@ -3830,7 +3831,17 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
                     .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
             });
             if touches {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_STROKE_GRAY);
+                // Capa externa (sin relleno adyacente) en negro puro;
+                // capa interna (pegada al relleno) en gris de trazo.
+                let touches_fill = (-1..=1).any(|dy| {
+                    (-1..=1).any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+                });
+                let color = if touches_fill {
+                    BADGE_STROKE_GRAY
+                } else {
+                    Color::BLACK
+                };
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), color);
             }
         }
     }
@@ -3891,8 +3902,8 @@ fn lr_capsule_cell_white(col: i32, row: i32) -> bool {
 
 /// Píldora `L/R` continua: misma altura, relleno blanco con el mismo
 /// anillo interior de 1 px (perímetro completo, sin tocar el divisor
-/// central) y contorno exterior único de 2 px en gris neutro que
-/// `draw_key_badge`.
+/// central) y contorno exterior de 2 px en dos capas (negro puro fuera,
+/// gris de trazo dentro) que `draw_key_badge`.
 /// Bordes superior e inferior completamente rectos, extremos redondeados,
 /// **sin recortes ni muesca en el centro**. `L`/`R` en celdas de
 /// `BADGE_DIAMETER` con aire simétrico; divisor gris de 1 px
@@ -3916,7 +3927,8 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
         &shadow.rgba,
     );
 
-    // Anillo principal: dilatación de 2 px (vecindario Chebyshev) en gris neutro.
+    // Anillo principal: dilatación de 2 px (vecindario Chebyshev) en dos
+    // capas — externa en negro puro e interna en gris de trazo.
     let white_at = |px: i32, py: i32| -> bool {
         if !(0..total_w).contains(&px) || !(0..total_h).contains(&py) {
             return false;
@@ -3933,7 +3945,15 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
                     .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
             });
             if touches {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_STROKE_GRAY);
+                let touches_fill = (-1..=1).any(|dy| {
+                    (-1..=1).any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+                });
+                let color = if touches_fill {
+                    BADGE_STROKE_GRAY
+                } else {
+                    Color::BLACK
+                };
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), color);
             }
         }
     }
@@ -10733,7 +10753,14 @@ mod tests {
                         .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
                 });
                 if touches {
-                    Color::rgb(84, 84, 88).0
+                    let touches_fill = (-1..=1).any(|dy| {
+                        (-1..=1).any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
+                    });
+                    if touches_fill {
+                        Color::rgb(84, 84, 88).0
+                    } else {
+                        Color::BLACK.0
+                    }
                 } else {
                     Color::BLACK.0
                 }
@@ -10790,8 +10817,8 @@ mod tests {
         );
         assert_eq!(
             opx(110, 100),
-            Color::rgb(84, 84, 88).0,
-            "second outline pixel at left"
+            Color::BLACK.0,
+            "outer outline pixel at left is pure black"
         );
         assert!(
             opx(109, 100) < background.0,
@@ -10821,8 +10848,8 @@ mod tests {
         );
         assert_eq!(
             opx(98, 112),
-            Color::rgb(84, 84, 88).0,
-            "second outline pixel at left"
+            Color::BLACK.0,
+            "outer outline pixel at left is pure black"
         );
         assert!(
             opx(97, 112) < background.0,
@@ -10913,10 +10940,14 @@ mod tests {
                         .any(|dx| (dx != 0 || dy != 0) && single_fill(lx + dx, ly + dy))
                 });
                 if touches {
+                    let touches_fill = (-1..=1).any(|dy| {
+                        (-1..=1).any(|dx| (dx != 0 || dy != 0) && single_fill(lx + dx, ly + dy))
+                    });
+                    let expected = if touches_fill { stroke } else { Color::BLACK.0 };
                     assert_eq!(
                         px(100 + lx, 100 + ly),
-                        stroke,
-                        "single outline pixel {lx},{ly} must stay stroke gray"
+                        expected,
+                        "single outline pixel {lx},{ly} layer color"
                     );
                 }
             }
@@ -10943,10 +10974,14 @@ mod tests {
                         .any(|dx| (dx != 0 || dy != 0) && pair_fill(lx + dx, ly + dy))
                 });
                 if touches {
+                    let touches_fill = (-1..=1).any(|dy| {
+                        (-1..=1).any(|dx| (dx != 0 || dy != 0) && pair_fill(lx + dx, ly + dy))
+                    });
+                    let expected = if touches_fill { stroke } else { Color::BLACK.0 };
                     assert_eq!(
                         px(200 + lx, 100 + ly),
-                        stroke,
-                        "pair outline pixel {lx},{ly} must stay stroke gray"
+                        expected,
+                        "pair outline pixel {lx},{ly} layer color"
                     );
                 }
             }
@@ -10976,9 +11011,9 @@ mod tests {
         // difuminada oscurece suavemente la primera fila siguiente.
         assert!(badge_y + 37 < 480, "outline must stay on screen");
         assert_eq!(px(112, badge_y + 36), Color::rgb(84, 84, 88).0);
-        assert_eq!(px(112, badge_y + 37), Color::rgb(84, 84, 88).0);
+        assert_eq!(px(112, badge_y + 37), Color::BLACK.0);
         assert!(px(112, badge_y + 38) < background.0, "drop shadow below");
-        assert_eq!(px(236, badge_y + 37), Color::rgb(84, 84, 88).0);
+        assert_eq!(px(236, badge_y + 37), Color::BLACK.0);
         assert!(
             px(236, badge_y + 38) < background.0,
             "pair drop shadow below"
@@ -10987,8 +11022,8 @@ mod tests {
         // Derecha: el contorno opaco acaba 6 px antes de la etiqueta; en ese
         // hueco solo queda el desvanecido de la sombra, nunca el contorno.
         let mid_y = badge_y + BADGE_DIAMETER / 2;
-        assert_eq!(px(137, mid_y), Color::rgb(84, 84, 88).0);
-        assert_eq!(px(273, mid_y), Color::rgb(84, 84, 88).0);
+        assert_eq!(px(137, mid_y), Color::BLACK.0);
+        assert_eq!(px(273, mid_y), Color::BLACK.0);
         for gx in 138..100 + BADGE_DIAMETER + HINT_KEY_ACTION_GAP {
             assert!(px(gx, mid_y) < background.0, "shadow fade at {gx}");
             assert_ne!(
