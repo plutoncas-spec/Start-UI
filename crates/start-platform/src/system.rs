@@ -98,6 +98,60 @@ pub fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+/// Uso de un volumen a partir de bytes totales y disponibles para el
+/// usuario: `(porcentaje usado 0..=100, etiqueta de espacio libre)` con
+/// formato `34.1 GB`/`850.0 MB`/`512 KB` (un decimal en GB/MB). Total 0
+/// (volumen no legible) → `(0, "--")`.
+pub fn storage_usage(total_bytes: u64, available_bytes: u64) -> (u8, String) {
+    if total_bytes == 0 {
+        return (0, "--".to_string());
+    }
+    let available = available_bytes.min(total_bytes);
+    let used = total_bytes - available;
+    // Entero con redondeo mitad-hacia-arriba (u128: sin desbordar).
+    let percent = ((used as u128 * 100 + total_bytes as u128 / 2) / total_bytes as u128) as u8;
+    (percent.min(100), format_free_bytes(available))
+}
+
+fn format_free_bytes(bytes: u64) -> String {
+    const GB: u64 = 1_000_000_000;
+    const MB: u64 = 1_000_000;
+    const KB: u64 = 1_000;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{} KB", bytes / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Espacio total/disponible de `path` vía `statvfs` (solo Linux):
+/// `f_bavail × f_frsize` disponible para el usuario sobre
+/// `f_blocks × f_frsize` total. `None` en escritorio o si la ruta no
+/// está montada. Pensado para consultas puntuales (entrar en About),
+/// nunca en bucle.
+#[cfg(target_os = "linux")]
+pub fn path_storage_usage(path: &std::path::Path) -> Option<(u8, String)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs rellena la estructura en caso de éxito (rc == 0).
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let total = (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64);
+    let available = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    Some(storage_usage(total, available))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn path_storage_usage(_path: &std::path::Path) -> Option<(u8, String)> {
+    None
+}
+
 /// Segundos desde epoch según el RTC del kernel, si está expuesto.
 pub fn rtc_since_epoch() -> Option<i64> {
     std::fs::read_to_string(RTC_SINCE_EPOCH_PATH)
@@ -911,6 +965,31 @@ mod tests {
             suspend_outcome_after_wake(Some(alarm), alarm + 600),
             SuspendOutcome::DeadlineReached
         );
+    }
+
+    #[test]
+    fn storage_usage_formats_percent_and_free_space() {
+        // Total ilegible.
+        assert_eq!(storage_usage(0, 0), (0, "--".to_string()));
+        // Disco lleno al 100 %.
+        assert_eq!(storage_usage(64_000_000_000, 0), (100, "0 B".to_string()));
+        // Uso parcial en GB: 26,6 de 64 GB usados = 42 %.
+        assert_eq!(
+            storage_usage(64_000_000_000, 37_400_000_000),
+            (42, "37.4 GB".to_string())
+        );
+        // Espacio libre en MB con un decimal.
+        assert_eq!(
+            storage_usage(2_000_000_000, 850_000_000),
+            (58, "850.0 MB".to_string())
+        );
+        // Disponible por encima del total se acota (0 % usado).
+        assert_eq!(
+            storage_usage(1_000_000_000, 5_000_000_000),
+            (0, "1.0 GB".to_string())
+        );
+        // KB enteros sin decimales (el disponible se acota al total).
+        assert_eq!(storage_usage(10_000, 512_000), (0, "10 KB".to_string()));
     }
 
     #[test]

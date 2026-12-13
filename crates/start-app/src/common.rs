@@ -2444,6 +2444,11 @@ impl Session {
                     }
                     self.wifi_scan();
                 }
+                if matches!(effect, Effect::Route(Route::About)) {
+                    // Único momento de lectura del espacio SD (`statvfs`
+                    // en start-platform): al entrar en About, nunca en bucle.
+                    self.state.sd_storage = Some(self.compute_sd_storage());
+                }
                 self.save_navigation_now();
                 self.state.dirty = true;
                 Outcome::None
@@ -2686,6 +2691,20 @@ impl Session {
             Err(error) => log::error!("cannot set brightness: {error}"),
         }
         self.state.dirty = true;
+    }
+
+    /// Valor formateado de la fila SD de About (`42% · 34.1 GB free`),
+    /// desde `path_storage_usage` de la plataforma; `--` sin volumen.
+    fn compute_sd_storage(&self) -> String {
+        let lang = start_ui::i18n::UiLang::current();
+        match start_platform::system::path_storage_usage(&self.paths.sdcard) {
+            Some((percent, free)) if free != "--" => format!(
+                "{percent}% · {} {}",
+                free,
+                start_ui::i18n::about_free_word(lang)
+            ),
+            _ => "--".to_string(),
+        }
     }
 
     fn apply_volume(&mut self, delta: i8) {

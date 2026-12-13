@@ -202,6 +202,22 @@ const HELP_ES: &[&str] = &[
     "Turbo A/B/X/Y - En Controles",
 ];
 
+/// Etiqueta de la fila de almacenamiento de About.
+pub const fn about_sd_label(lang: UiLang) -> &'static str {
+    match lang {
+        UiLang::En => "SD Card",
+        UiLang::Es => "MicroSD",
+    }
+}
+
+/// Palabra de espacio libre de la fila de almacenamiento de About.
+pub const fn about_free_word(lang: UiLang) -> &'static str {
+    match lang {
+        UiLang::En => "free",
+        UiLang::Es => "libres",
+    }
+}
+
 /// Líneas de atajos de la pantalla Help en el idioma visible.
 pub const fn help_lines(lang: UiLang) -> &'static [&'static str] {
     match lang {

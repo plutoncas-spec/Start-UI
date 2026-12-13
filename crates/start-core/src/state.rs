@@ -843,6 +843,10 @@ pub struct AppState {
     /// `wifi_intent`: los toggles la siguen, no el probe con retardo.
     pub bt_intent: bool,
     pub wifi: WifiUiState,
+    /// Valor formateado de la fila SD de About (`42% · 34.1 GB free`),
+    /// calculado por la app al entrar en la ruta; `None` hasta la
+    /// primera entrada (la fila degrada a `--`).
+    pub sd_storage: Option<String>,
     /// Primera línea visible de la lista de Help (se acota en el render
     /// contra la longitud real; se reinicia al entrar en la ruta).
     pub help_scroll: usize,
@@ -922,6 +926,7 @@ impl AppState {
             bluetooth: BluetoothUiState::default(),
             bt_intent: false,
             wifi: WifiUiState::default(),
+            sd_storage: None,
             help_scroll: 0,
             wifi_intent: false,
             status,

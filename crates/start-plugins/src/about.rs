@@ -6,12 +6,12 @@ use start_gfx::{Framebuffer, Rect, TextRenderer};
 use crate::registry::{Module, ModuleCtx};
 use crate::rows::{block_y, draw_key_value, StackBuf, ROW_HEIGHT};
 
-pub const ABOUT_ITEMS: usize = 5;
+pub const ABOUT_ITEMS: usize = 6;
 /// Versión visible en About: única fuente `version` del workspace
 /// (`Cargo.toml` raíz, heredada por todos los crates), leída en
 /// compilación vía `CARGO_PKG_VERSION` — sin textos fijos a mano.
 pub const ABOUT_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-const LABELS: [&str; ABOUT_ITEMS] = ["Version", "Platform", "Battery", "Systems", "ROMs"];
+const LABELS: [&str; ABOUT_ITEMS] = ["Version", "Platform", "Battery", "Systems", "ROMs", ""];
 
 /// Pantalla About: logo START-UI + info de solo lectura.
 #[derive(Debug, Default)]
@@ -53,14 +53,20 @@ impl Module for AboutModule {
             fb.blit_rgba(logo_x, logo_y, logo.width, logo.height, &logo.rgba);
         }
 
-        // Lista solo lectura, 5 filas, fuente de lista de juegos (Body via draw_key_value), sin cursor.
+        // Lista solo lectura, 6 filas, fuente de lista de juegos (Body via draw_key_value), sin cursor.
         // Bloque centrado en el área útil igual que el resto de vistas,
-        // sin tapar el logo superior.
-        let list_top = logo_y + logo_h + 24;
+        // sin tapar el logo superior ni invadir los medallones inferiores.
+        let list_top = logo_y + logo_h + 16;
         let mut y = block_y(area, ABOUT_ITEMS).max(list_top);
 
-        for (index, label) in LABELS.iter().enumerate() {
+        for (index, &label) in LABELS.iter().enumerate() {
+            let label = if index == 5 {
+                start_ui::i18n::about_sd_label(start_ui::i18n::UiLang::current())
+            } else {
+                label
+            };
             let mut value = StackBuf::<128>::new();
+            let sd_value;
             let value: &str = match index {
                 0 => ABOUT_VERSION,
                 1 => "H700 / RG34XX",
@@ -83,6 +89,12 @@ impl Module for AboutModule {
                     let _ = write!(value, "{}", ctx.catalog.total_games());
                     value.as_str()
                 }
+                5 => {
+                    // Valor ya formateado al entrar en About (start-app):
+                    // `42% · 34.1 GB free` o `--` sin volumen legible.
+                    sd_value = ctx.state.sd_storage.clone().unwrap_or_else(|| "--".into());
+                    sd_value.as_str()
+                }
                 _ => "",
             };
             draw_key_value(fb, text, area, y, label, value, false);
@@ -103,7 +115,7 @@ mod tests {
         assert_eq!(ABOUT_VERSION, "v0.1.0");
         assert_eq!(
             LABELS,
-            ["Version", "Platform", "Battery", "Systems", "ROMs"]
+            ["Version", "Platform", "Battery", "Systems", "ROMs", ""]
         );
         let cfg = Config::default();
         let paths = cfg.resolved();
@@ -137,11 +149,14 @@ mod tests {
         // Filas de información en blanco normal (FG), sin línea de
         // plataforma: la mención a BaseOS vive solo en el README.
         let fg = start_ui::theme::FG.0;
-        let rows_fg = (220..400).any(|yy| (0..720).any(|xx| px(xx, yy) == fg));
+        let rows_fg = (200..400).any(|yy| (0..720).any(|xx| px(xx, yy) == fg));
         assert!(
             rows_fg,
             "About info rows must use the normal foreground white"
         );
+        // La fila SD (sexta) también se pinta en FG, sobre los medallones.
+        let sd_fg = (388..420).any(|yy| (0..720).any(|xx| px(xx, yy) == fg));
+        assert!(sd_fg, "SD storage row must be drawn in foreground white");
 
         assert_eq!(AboutModule::new().handle(Action::Back, &ctx), Effect::Back);
     }
