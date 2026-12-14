@@ -13,10 +13,6 @@ handheld consoles based on the **Allwinner H700** running BaseOS on
 > **Currently supported device: the Anbernic RG34XX only** — 720×480 panel,
 > 3:2 aspect ratio. Support for 4:3 consoles (640×480) is planned for a
 > future update.
->
-> **Required firmware: BaseOS 1.4.0.** Flash BaseOS 1.4.0 to the microSD
-> card first and power the console on once so the partitions expand,
-> *before* copying Start-UI onto the card.
 
 **v0.1.0 is the first public release** (built in Rust). As an initial
 release it may still contain minor bugs; these will be fixed with community
@@ -33,11 +29,12 @@ no shell handoff, and no NextUI runtime on the card: BaseOS executes
 
 ### First installation
 
-1. Unzip `StartUI-v0.1.0-base.zip` at the root of a microSD card that
-   already contains **BaseOS 1.4.0**, leaving the inner `StartUI.zip`
-   intact at the root. Your existing `Roms/`, `Bios/`, `Saves/` and
-   `States/` folders are preserved.
-2. Power the console on. The in-device installer runs with a progress bar,
+1. Flash **BaseOS 1.4.0** to the microSD card first, and power the console
+   on once so the partitions expand, before copying Start-UI.
+2. Unzip `StartUI-v0.1.0-base.zip` at the root of the card, leaving the
+   inner `StartUI.zip` intact at the root. Your existing `Roms/`, `Bios/`,
+   `Saves/` and `States/` folders are preserved.
+3. Power the console on. The in-device installer runs with a progress bar,
    deletes the zip when done, and Start-UI boots directly.
 
 ### Updating
@@ -60,7 +57,7 @@ settings, and boots the new version.
 ## Features
 
 - **Native Rust launcher (`start-launcher` / `start-ui`)** — a fluid 60 FPS
-  interface with frosted-glass blur effects, wallpaper/theme support, and
+  interface, wallpaper/theme support, and
   favorites, recents and collections management.
 - **Integrated Libretro player (`start-player`)** — native OpenGL ES 2.0 /
   fbdev player with handheld LCD screen effects (`Grid`, `LCD3x`, `Dot`),
@@ -155,10 +152,8 @@ and the generated SD layout).
 ### Prerequisites
 
 - Runtime target: the **Anbernic RG34XX** (Allwinner H700, 720×480 3:2
-  panel) running **BaseOS 1.4.0** over fbdev + EGL/GLES2; the installed
-  system needs no NextUI runtime on the card. Flash BaseOS 1.4.0 first and
-  boot once to expand the partitions before copying Start-UI (see
-  Installation above).
+  panel) running BaseOS over fbdev + EGL/GLES2; the installed system needs
+  no NextUI runtime on the card (see Installation above).
 - Rust stable (the workspace declares `rust-version = "1.85"`, edition 2021).
 - For the device build: a cross toolchain for
   `aarch64-unknown-linux-gnu` (the documented command below uses
@@ -202,7 +197,7 @@ link against) and writes the installable packages to `dist/`:
   `bootlogo.bmp` and `version.txt`. When present at the SD root,
   `launch.sh` runs `start-ui --install "$SD/StartUI.zip"` automatically.
 - `dist/StartUI-v<version>-base.zip` — first-install package for a
-  BaseOS 1.4.0 card: minimal bootstrap plus `StartUI.zip`, empty user
+  prepared BaseOS card: minimal bootstrap plus `StartUI.zip`, empty user
   folders and a `README.txt`.
 
 ### Deploy via ADB
