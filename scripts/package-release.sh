@@ -164,8 +164,8 @@ for pair in \
     done
 done
 cat > "$REL/README.txt" <<'EOF_README'
-Start-UI para Anbernic RG34XX (BaseOS 1.4.0)
-=============================================
+Start-UI para Anbernic RG34XX (BaseOS 1.4.0) — pantalla 720×480 (3:2)
+======================================================================
 
 Instalación inicial:
 1. Descomprime este paquete en la raíz de la microSD que ya contiene
@@ -183,6 +183,12 @@ El bootlogo de arranque se instala automáticamente en la partición
 boot-resource (el original se respalda como bootlogo.baseos.bmp).
 Para usar tu propio logo, déjalo en Config/bootlogo.bmp en la raíz
 de la microSD.
+
+Si algo falla:
+Reporta el fallo en GitHub (Issues) adjuntando el registro
+/mnt/sdcard/logs/start-ui.log (cópialo desde la microSD en un PC o
+extráelo con `adb pull /mnt/sdcard/logs/start-ui.log`). No adjuntes
+wpa_supplicant.conf ni contraseñas Wi-Fi.
 EOF_README
 zip_entries "$DIST/StartUI-$VERSION-baseos-h700.zip" "$REL" .
 

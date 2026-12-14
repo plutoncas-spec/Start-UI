@@ -1,0 +1,73 @@
+name: Bug report
+description: Report a bug in Start-UI
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: describe-bug
+    attributes:
+      label: Describe the bug
+      description: A clear, short description of what went wrong.
+      placeholder: Tell us what went wrong...
+    validations:
+      required: true
+  - type: input
+    id: start-ui-version
+    attributes:
+      label: Start-UI version
+      description: e.g. the version in `version.txt`, or the git commit if you built it yourself.
+      placeholder: e.g. v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: device-model
+    attributes:
+      label: Device model
+      description: Which device are you using? Please include the BaseOS version if you know it.
+      placeholder: e.g. RG34XX / RG34XXSP
+    validations:
+      required: true
+  - type: input
+    id: system-game-affected
+    attributes:
+      label: System / game affected
+      description: Core and game affected, if applicable.
+      placeholder: e.g. GBA - Metroid Fusion
+    validations:
+      required: true
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Steps to reproduce the behavior, as a numbered list.
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: false
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: Actual behavior
+      description: What actually happened?
+    validations:
+      required: false
+  - type: textarea
+    id: log-file
+    attributes:
+      label: Log file
+      description: |
+        Please attach `start-ui.log` from the microSD card (`/mnt/sdcard/logs/start-ui.log`) to your comment, or copy it from the microSD card on a PC, or pull it over ADB with `adb pull /mnt/sdcard/logs/start-ui.log`.
+        Do NOT attach `wpa_supplicant.conf` or Wi-Fi passwords.
+        If you cannot attach the file, paste the relevant log lines here.
+      placeholder: Attach start-ui.log to your comment, or paste the relevant log lines here...
+    validations:
+      required: true
