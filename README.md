@@ -31,17 +31,22 @@ no shell handoff, and no NextUI runtime on the card: BaseOS executes
 
 1. Flash **BaseOS 1.4.0** to the microSD card first, and power the console
    on once so the partitions expand, before copying Start-UI.
-2. Unzip `StartUI-v0.1.0-base.zip` at the root of the card, leaving the
-   inner `StartUI.zip` intact at the root. Your existing `Roms/`, `Bios/`,
-   `Saves/` and `States/` folders are preserved.
+2. Unzip **`StartUI-v0.1.0-base.zip`** at the root of the card, leaving the
+   inner `StartUI.zip` intact at the root. **This base package is required
+   for the first installation** — including if you are coming from
+   NextUI/MinUI. (`StartUI.zip` alone is only for future updates once
+   Start-UI is already installed.) Your existing `Roms/`, `Bios/`, `Saves/`
+   and `States/` folders are preserved.
 3. Power the console on. The in-device installer runs with a progress bar,
    deletes the zip when done, and Start-UI boots directly.
 
 ### Updating
 
 Copy the new `StartUI.zip` (still zipped) to the microSD root and reboot.
-The launcher detects it, installs it preserving your games, saves and
-settings, and boots the new version.
+**`StartUI.zip` is for updates only** — if Start-UI is not installed yet,
+use `StartUI-v0.1.0-base.zip` from the first-installation steps above
+instead. The launcher detects it, installs it preserving your games,
+saves and settings, and boots the new version.
 
 ### Where to put your files
 
