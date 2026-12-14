@@ -103,9 +103,9 @@ settings, and boots the new version.
   the current frame asynchronously (it never stalls the audio/video
   loop) to `Screenshots/<game>_<YYYYMMDD_HHMMSS>.png` in the SD root,
   creating the folder if needed. A bottom-centred OSD pill — mirroring
-  the top pill's geometry and margin — confirms `Screenshot saved` /
-  `Captura guardada` (or the matching failure message) for about
-  1.8 seconds with a fade-out.
+  the top pill's geometry and margin — confirms `Screenshot saved`
+  (or the matching failure message) for about 1.8 seconds with a
+  fade-out.
 - **Flexible controls & Shortcuts (NextUI style)** — in
   `Settings → Controls`, remap buttons and toggle `Turbo A/B/X/Y`
   directly. In `Settings → Shortcuts`, press `A` for live capture
