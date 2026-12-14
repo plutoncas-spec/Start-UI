@@ -33,7 +33,7 @@ no shell handoff, and no NextUI runtime on the card: BaseOS executes
 
 ### First installation
 
-1. Unzip `StartUI-0.1.0-baseos-h700.zip` at the root of a microSD card that
+1. Unzip `StartUI-v0.1.0-base.zip` at the root of a microSD card that
    already contains **BaseOS 1.4.0**, leaving the inner `StartUI.zip`
    intact at the root. Your existing `Roms/`, `Bios/`, `Saves/` and
    `States/` folders are preserved.
@@ -201,7 +201,7 @@ link against) and writes the installable packages to `dist/`:
 - `dist/StartUI.zip` — install/update package: `.system/h700/` payload,
   `bootlogo.bmp` and `version.txt`. When present at the SD root,
   `launch.sh` runs `start-ui --install "$SD/StartUI.zip"` automatically.
-- `dist/StartUI-<version>-baseos-h700.zip` — first-install package for a
+- `dist/StartUI-v<version>-base.zip` — first-install package for a
   BaseOS 1.4.0 card: minimal bootstrap plus `StartUI.zip`, empty user
   folders and a `README.txt`.
 

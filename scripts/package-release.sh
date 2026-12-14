@@ -10,7 +10,7 @@
 #                                   launcher: si existe StartUI.zip en la
 #                                   raíz de la SD, executa
 #                                   `start-ui --install StartUI.zip`.
-#   StartUI-<version>-baseos-h700.zip
+#   StartUI-v<version>-base.zip
 #                                   instalación inicial para BaseOS 1.4.0:
 #                                   bootstrap mínimo (.system/h700/
 #                                   paks/MinUI.pak/launch.sh +
@@ -112,7 +112,7 @@ printf '%s\n%s\n' "$VERSION" "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/nul
 zip_entries "$DIST/StartUI.zip" "$STAGE" "$@" bootlogo.bmp version.txt
 
 # --- 3. Release de instalación inicial para BaseOS 1.4.0 --------------------
-echo "==> generando dist/StartUI-$VERSION-baseos-h700.zip"
+echo "==> generando dist/StartUI-v$VERSION-base.zip"
 REL="$WORK/release"
 mkdir -p "$REL/.system/h700/bin" "$REL/.system/h700/paks/MinUI.pak"
 # Bootstrap mínimo: el launcher de BaseOS ejecuta launch.sh, que detecta
@@ -211,8 +211,8 @@ Reporta el fallo en GitHub (Issues) adjuntando el registro
 extráelo con `adb pull /mnt/sdcard/logs/start-ui.log`). No adjuntes
 wpa_supplicant.conf ni contraseñas Wi-Fi.
 EOF_README
-zip_entries "$DIST/StartUI-$VERSION-baseos-h700.zip" "$REL" .
+zip_entries "$DIST/StartUI-v$VERSION-base.zip" "$REL" .
 
 echo "==> hecho:"
-ls -lh "$DIST/StartUI.zip" "$DIST/StartUI-$VERSION-baseos-h700.zip"
-echo "    descomprime StartUI-$VERSION-baseos-h700.zip en la raíz de la microSD con BaseOS 1.4.0 y enciende la consola"
+ls -lh "$DIST/StartUI.zip" "$DIST/StartUI-v$VERSION-base.zip"
+echo "    descomprime StartUI-v$VERSION-base.zip en la raíz de la microSD con BaseOS 1.4.0 y enciende la consola"
