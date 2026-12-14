@@ -263,3 +263,8 @@ The most important section is `[cores]`, which maps each ROM folder tag to
 its core `.so`. Resolution order is: `[cores]` entry → global
 `launcher.core` → `<tag>_libretro.so`. User settings (brightness, volume,
 favorites, per-core options…) persist under `.system/h700/userdata/`.
+
+## Support
+
+If Start-UI is useful to you, you can support its development on
+[Ko-fi](https://ko-fi.com/TU_USUARIO_KOFI).
