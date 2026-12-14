@@ -7,14 +7,55 @@
 ![Platform](https://img.shields.io/badge/platform-Allwinner%20H700-lightgrey)
 
 A minimalist Rust launcher and native Libretro frontend designed for retro
-handheld consoles based on the **Allwinner H700** (such as the **Anbernic
-RG34XX / RG35XX**) running BaseOS on **fbdev + EGL/GLES2**.
+handheld consoles based on the **Allwinner H700** running BaseOS on
+**fbdev + EGL/GLES2**.
+
+> **Currently supported device: the Anbernic RG34XX only** — 720×480 panel,
+> 3:2 aspect ratio. Support for 4:3 consoles (640×480) is planned for a
+> future update.
+>
+> **Required firmware: BaseOS 1.4.0.** Flash BaseOS 1.4.0 to the microSD
+> card first and power the console on once so the partitions expand,
+> *before* copying Start-UI onto the card.
+
+**v0.1.0 is the first public release** (built in Rust). As an initial
+release it may still contain minor bugs; these will be fixed with community
+feedback — please report them on GitHub Issues and attach
+`/mnt/sdcard/logs/start-ui.log`.
 
 Start-UI boots straight into a fast, game-focused interface and runs games
 in-process through a native Rust Libretro player. There is no `minarch.elf`,
 no shell handoff, and no NextUI runtime on the card: BaseOS executes
 `.system/h700/paks/MinUI.pak/launch.sh`, which `exec`s the single
 `start-ui --device` binary.
+
+## Installation
+
+### First installation
+
+1. Unzip `StartUI-0.1.0-baseos-h700.zip` at the root of a microSD card that
+   already contains **BaseOS 1.4.0**, leaving the inner `StartUI.zip`
+   intact at the root. Your existing `Roms/`, `Bios/`, `Saves/` and
+   `States/` folders are preserved.
+2. Power the console on. The in-device installer runs with a progress bar,
+   deletes the zip when done, and Start-UI boots directly.
+
+### Updating
+
+Copy the new `StartUI.zip` (still zipped) to the microSD root and reboot.
+The launcher detects it, installs it preserving your games, saves and
+settings, and boots the new version.
+
+### Where to put your files
+
+- **ROMs:** `Roms/<System (TAG)>/` — e.g. `Roms/Nintendo (NES)/`,
+  `Roms/Game Boy Advance (GBA)/` (see the table under Features).
+- **Cover art:** `Roms/<System (TAG)>/Covers/` — one image per game,
+  named after the ROM file stem. The legacy `.media/` folder is still
+  read as a fallback.
+- **BIOS files:** `Bios/`.
+- **Save files (SRAM):** `Saves/`.
+- **Save states:** `States/`.
 
 ## Features
 
@@ -113,9 +154,11 @@ and the generated SD layout).
 
 ### Prerequisites
 
-- Runtime target: a handheld running **BaseOS** — Start-UI runs on BaseOS
-  (RG34XX / Allwinner H700, 720×480 3:2 panel) over fbdev + EGL/GLES2; the
-  installed system needs no NextUI runtime on the card.
+- Runtime target: the **Anbernic RG34XX** (Allwinner H700, 720×480 3:2
+  panel) running **BaseOS 1.4.0** over fbdev + EGL/GLES2; the installed
+  system needs no NextUI runtime on the card. Flash BaseOS 1.4.0 first and
+  boot once to expand the partitions before copying Start-UI (see
+  Installation above).
 - Rust stable (the workspace declares `rust-version = "1.85"`, edition 2021).
 - For the device build: a cross toolchain for
   `aarch64-unknown-linux-gnu` (the documented command below uses
@@ -194,6 +237,7 @@ adb shell 'tail -80 /mnt/sdcard/logs/start-ui.log'
 ├── Roms/
 │   └── <System (TAG)>/            # e.g. Nintendo (NES), Play Station (PS)
 │       ├── <roms…>
+│       ├── Covers/                # optional cover art, one image per ROM stem
 │       └── Overlays/              # optional 720×480 PNG bezels for this system
 ├── Saves/
 ├── Screenshots/                   # <game>_<YYYYMMDD_HHMMSS>.png (created on first capture)

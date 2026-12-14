@@ -167,17 +167,38 @@ cat > "$REL/README.txt" <<'EOF_README'
 Start-UI para Anbernic RG34XX (BaseOS 1.4.0) — pantalla 720×480 (3:2)
 ======================================================================
 
+Dispositivo compatible actualmente: únicamente la Anbernic RG34XX
+(pantalla 720×480, aspecto 3:2). El soporte para consolas 4:3
+(640×480) llegará en una actualización futura.
+
+Firmware base requerido: BaseOS 1.4.0. Es necesario flashear primero
+BaseOS 1.4.0 en la microSD y encender la consola una vez para expandir
+las particiones antes de copiar Start-UI.
+
+Esta es la v0.1.0, la primera versión pública (hecha en Rust): puede
+contener fallos menores que se irán corrigiendo con el feedback de la
+comunidad en GitHub Issues (adjunta /mnt/sdcard/logs/start-ui.log).
+
 Instalación inicial:
 1. Descomprime este paquete en la raíz de la microSD que ya contiene
-   BaseOS 1.4.0 (conserva las carpetas Roms/, Saves/… que ya tengas).
+   BaseOS 1.4.0, dejando el `StartUI.zip` interior intacto en la raíz
+   (conserva las carpetas Roms/, Saves/… que ya tengas).
 2. Enciende la consola. Verás la pantalla de instalación con el logo
    START-UI y la barra de progreso real; al terminar, el zip se borra
    solo y Start-UI arranca directamente.
 
 Actualización:
-1. Copia el nuevo `StartUI.zip` a la raíz de la microSD y reinicia.
-   El launcher detecta el paquete, lo instala conservando intactos
-   tus juegos, partidas y ajustes, y arranca la versión nueva.
+1. Copia el nuevo `StartUI.zip` sin descomprimir en la raíz de la
+   microSD y reinicia. El launcher detecta el paquete, lo instala
+   conservando intactos tus juegos, partidas y ajustes, y arranca la
+   versión nueva.
+
+Dónde va cada cosa:
+- ROMs: Roms/<Sistema (TAG)>/ (p. ej. Roms/Nintendo (NES)/)
+- Portadas: Roms/<Sistema (TAG)>/Covers/ (una imagen por ROM)
+- BIOS: Bios/
+- Partidas (SRAM): Saves/
+- Estados (save states): States/
 
 El bootlogo de arranque se instala automáticamente en la partición
 boot-resource (el original se respalda como bootlogo.baseos.bmp).

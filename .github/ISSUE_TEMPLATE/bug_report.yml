@@ -23,8 +23,8 @@ body:
     id: device-model
     attributes:
       label: Device model
-      description: Which device are you using? Please include the BaseOS version if you know it.
-      placeholder: e.g. RG34XX / RG34XXSP
+      description: Start-UI v0.1.0 currently supports only the Anbernic RG34XX (720×480, 3:2) running BaseOS 1.4.0. Please confirm your device and BaseOS version.
+      placeholder: e.g. Anbernic RG34XX, BaseOS 1.4.0
     validations:
       required: true
   - type: input
