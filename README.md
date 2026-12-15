@@ -272,4 +272,4 @@ favorites, per-core options…) persist under `.system/h700/userdata/`.
 ## Support
 
 If Start-UI is useful to you, you can support its development on
-[Ko-fi](https://ko-fi.com/TU_USUARIO_KOFI).
+[Ko-fi](https://ko-fi.com/danielcastro22359).
