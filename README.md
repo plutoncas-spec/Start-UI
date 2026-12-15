@@ -59,6 +59,30 @@ saves and settings, and boots the new version.
 - **Save files (SRAM):** `Saves/`.
 - **Save states:** `States/`.
 
+### Cover Art & Wallpapers
+
+**Game covers**
+
+- **Location:** `Roms/<System (TAG)>/Covers/<ROM stem>.png` — the image
+  file must share the exact stem of its ROM (e.g. ROM `Mega Man 5.nes` →
+  cover `Mega Man 5.png`). The legacy `<System (TAG)>/.media/` folder is
+  still read as a fallback if no `Covers/` image exists.
+- **Format:** PNG only (`.png`); JPG covers are not decoded.
+- **Recommended size:** **300×300 px** (square). That is the cover frame
+  size on the 720×480 screen. Any other size is automatically resized to
+  300×300 — non-square artwork is stretched to fill the square, so use
+  square images to avoid distortion.
+
+**Wallpapers**
+
+- **Location:** `Wallpapers/` at the SD root; pick one in
+  `Settings → Customize → Background`. PNG and JPG/JPEG images are
+  accepted.
+- **Recommended size:** exactly **720×480** (the panel's native 3:2).
+  Other sizes are stretched to fill the full screen.
+- The name `bg.png` is reserved for the built-in default background
+  (slot 0); a legacy `<sdcard>/.media/bg.png` is honored as that default.
+
 ## Features
 
 - **Native Rust launcher (`start-launcher` / `start-ui`)** — a fluid 60 FPS
