@@ -273,6 +273,12 @@ pub struct Session {
     sntp_retry_at: Option<Instant>,
     /// Escalón actual del backoff SNTP (0=30 s … 3=5 min).
     sntp_backoff_step: u32,
+    /// La hora actual viene de una restauración `wiped()` al arrancar:
+    /// es aproximada hasta la primera corrección de red válida.
+    clock_uncertain: bool,
+    /// Último guardado periódico de `last_known_utc` (memoria estilo
+    /// Slot: cada 10 min si el instante es creíble).
+    last_known_saved_at: Option<Instant>,
 }
 
 enum WifiJob {
@@ -356,41 +362,39 @@ fn plugin_id(route: Route) -> Option<&'static str> {
     }
 }
 
-/// Instante UTC a restaurar al arrancar, si procede.
+/// 2020-01-01T00:00:00Z: anything before this is a clock that never got set.
+pub(crate) const CLOCK_FLOOR: i64 = 1_577_836_800;
+/// How far behind the last known time a clock may be and still be believed.
+const BEHIND_SLACK: i64 = 120;
+
+/// Slot's `wiped()`: the kernel clock came up without a believable time —
+/// never set at all, or behind the last time we were sure of.
+pub(crate) fn clock_wiped(secs: i64, known: i64) -> bool {
+    secs < CLOCK_FLOOR || secs.saturating_add(BEHIND_SLACK) < known
+}
+
+/// Slot's `believable()`: worth writing down as the last known time.
+pub(crate) fn clock_believable(secs: i64, last: Option<i64>) -> bool {
+    secs >= CLOCK_FLOOR && last.is_none_or(|m| secs.saturating_add(BEHIND_SLACK) >= m)
+}
+
+/// Instante UTC a restaurar al arrancar, si procede (estilo Slot).
 ///
-/// El PCF8563 (rtc0) se congela al apagar, así que al encender suele
-/// mostrar la hora del apagado. El testigo `sunxi-rtc` (rtc1) sigue
-/// contando apagado: si su instante va por delante del reloj cargado
-/// y es consistente con el último instante conocido (no más de un
-/// año por delante), se recupera el tiempo exacto transcurrido.
-/// Sin testigo útil, respaldo offline: el último instante guardado
-/// si el reloj cargado quedó por detrás de él.
-///
-/// Cota anti-deriva: cuando `now` (rtc0) ya es un reloj sano —ha seguido
-/// contando desde `last`, o al menos marca una época moderna (≥2024)—
-/// un rtc1 adelantado horas sobre `now` no es tiempo apagado creíble,
-/// es deriva del oscilador interno: se rechaza si supera
-/// `max(600, 2·(now−last)+600)` segundos sobre `now`. Con rtc0 congelado
-/// en el apagado (`now ≤ last+2`) o en época de fábrica (`now < 2024`)
-/// se conserva la recuperación completa (el delta es el apagado real).
+/// Solo se toca el reloj cuando viene *borrado* (`clock_wiped`): si el
+/// kernel/RTC trajo una hora sana, manda esa aunque el testigo rtc1 (que
+/// deriva rápido en esta placa) vaya por delante. El parámetro rtc1 se
+/// conserva solo como telemetría del log de arranque. El valor devuelto
+/// es el epoch exacto de memoria, sin truncar al minuto.
 pub(crate) fn compute_restored_utc(
     now_utc: i64,
     last_known_utc: Option<i64>,
-    rtc1_utc: Option<u64>,
+    _rtc1_utc: Option<u64>,
 ) -> Option<u64> {
-    if let (Some(last), Some(rtc1)) = (last_known_utc, rtc1_utc) {
-        let rtc1 = rtc1 as i64;
-        if rtc1 > now_utc + 2 && rtc1 >= last && rtc1 - last <= 365 * 86_400 {
-            let rtc0_frozen_or_factory = now_utc <= last + 2 || now_utc < 1_704_067_200;
-            let bound = 2 * now_utc.saturating_sub(last) + 600;
-            if rtc0_frozen_or_factory || rtc1 - now_utc <= bound.max(600) {
-                return Some(rtc1 as u64);
-            }
-        }
-    }
-    match last_known_utc {
-        Some(last) if last > 0 && now_utc < last => Some(last as u64),
-        _ => None,
+    let last = last_known_utc?;
+    if clock_wiped(now_utc, last) {
+        Some(last as u64)
+    } else {
+        None
     }
 }
 
@@ -424,6 +428,7 @@ impl Session {
         let mut state = AppState::new(hal.snapshot());
         let restored = UserSettings::load(&paths.userdata)
             .or_else(|| UserSettings::from_nextui(&paths.userdata));
+        let mut clock_restored_uncertain = false;
         let settings = if let Some(settings) = restored {
             if let Err(error) = hal.set_timezone(*settings.timezone()) {
                 log::warn!("cannot restore timezone: {error}");
@@ -472,12 +477,14 @@ impl Session {
                 if let Some(target) =
                     compute_restored_utc(now_utc, settings.last_known_utc, rtc1_utc)
                 {
-                    let clock = ClockSettings::from_utc_secs(target as i64, settings.timezone());
-                    match hal.set_clock(clock) {
-                        Ok(()) => log::info!(
-                            "boot clock restored to {target} (now={now_utc}, rtc1={rtc1_utc:?}, last_known={:?})",
-                            settings.last_known_utc
-                        ),
+                    match start_platform::apply_epoch_exact(target as i64) {
+                        Ok(()) => {
+                            clock_restored_uncertain = true;
+                            log::info!(
+                                "boot clock restored (wiped) to exact {target} (now={now_utc}, rtc1={rtc1_utc:?}, last_known={:?}), marked uncertain",
+                                settings.last_known_utc
+                            );
+                        }
                         Err(error) => {
                             log::warn!("cannot restore boot time: {error}");
                         }
@@ -710,6 +717,8 @@ impl Session {
             network_synced_at: None,
             sntp_retry_at: None,
             sntp_backoff_step: 0,
+            clock_uncertain: clock_restored_uncertain,
+            last_known_saved_at: Some(Instant::now()),
         }
     }
 
@@ -1647,6 +1656,8 @@ impl Session {
             // que un reloj adelantado no quede sellado entre reinicios.
             self.settings.last_known_utc = Some(synced);
             self.network_synced_at = Some(now);
+            self.clock_uncertain = false;
+            self.last_known_saved_at = Some(now);
             self.sntp_backoff_step = 0;
             self.sntp_retry_at = None;
             self.save_settings();
@@ -1662,6 +1673,35 @@ impl Session {
                 self.state.dirty = true;
             }
             self.next_status = now + Duration::from_secs(1);
+
+            // Memoria periódica estilo Slot (`Keep`): cada 10 min, guarda
+            // el instante actual como último conocido si es creíble, para
+            // que un cuelgue sin apagado limpio no deje la cota rancia.
+            // Con el reloj aún incierto (restaurado `wiped()`), nunca se
+            // degrada el epoch exacto guardado hacia atrás.
+            let keep_due = self
+                .last_known_saved_at
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(600));
+            if keep_due {
+                self.last_known_saved_at = Some(now);
+                let candidate = utc_minutes(
+                    snap.year,
+                    snap.month,
+                    snap.day,
+                    snap.hour,
+                    snap.minute,
+                    snap.tz_offset,
+                ) * 60;
+                let would_lower_uncertain =
+                    self.clock_uncertain && candidate < self.settings.last_known_utc.unwrap_or(0);
+                if clock_believable(candidate, self.settings.last_known_utc)
+                    && !would_lower_uncertain
+                    && self.settings.last_known_utc != Some(candidate)
+                {
+                    self.settings.last_known_utc = Some(candidate);
+                    self.save_settings();
+                }
+            }
 
             // Reconciliación simétrica: la intención guardada manda, y el
             // estado real publicado por el worker dice si hace falta actuar.
@@ -3818,84 +3858,58 @@ mod tests {
     }
 
     #[test]
-    fn compute_restored_utc_prefers_rtc1_witness_then_last_known() {
-        let last = 1_700_000_100i64;
-        // rtc1 avanzó 2 h con la consola apagada (rtc0 congelado en
-        // `last`): se recupera el instante exacto transcurrido.
+    fn clock_wiped_and_believable_match_slot_bounds() {
+        let known = 1_700_000_123i64;
+        // wiped(): nunca fijado (<2020) o >120 s por detrás de lo conocido.
+        assert!(clock_wiped(CLOCK_FLOOR - 1, known));
+        assert!(clock_wiped(known - 121, known));
+        assert!(!clock_wiped(known - 120, known));
+        assert!(!clock_wiped(known, known));
+        assert!(!clock_wiped(known + 3600, known));
+        // believable(): >=2020 y nunca >120 s hacia atrás.
+        assert!(!clock_believable(CLOCK_FLOOR - 1, None));
+        assert!(clock_believable(CLOCK_FLOOR, None));
+        assert!(clock_believable(known - 120, Some(known)));
+        assert!(!clock_believable(known - 121, Some(known)));
+        assert!(clock_believable(known + 5, Some(known)));
+        assert!(!clock_believable(0, None));
+    }
+
+    #[test]
+    fn compute_restored_utc_only_when_wiped_and_exact_seconds() {
+        // Instante de memoria con segundos no alineados a minuto: la
+        // restauración debe devolverlo exacto, sin truncar.
+        let last = 1_700_000_123i64;
+        // Reloj sano del kernel: manda aunque rtc1 vaya muy por delante
+        // (deriva rápida del oscilador interno, medida hasta +962 s).
         assert_eq!(
-            compute_restored_utc(last, Some(last), Some((last + 7200) as u64)),
-            Some((last + 7200) as u64)
-        );
-        // Sin testigo: respaldo al último instante conocido.
-        assert_eq!(
-            compute_restored_utc(last - 3600, Some(last), None),
-            Some(last as u64)
-        );
-        // Reloj ya al día y sin testigo útil: nada que restaurar.
-        assert_eq!(compute_restored_utc(last + 10, Some(last), None), None);
-        // Testigo corrupto (futuro lejano > 365 días): se ignora y
-        // manda el respaldo `last_known`.
-        assert_eq!(
-            compute_restored_utc(last - 3600, Some(last), Some((last + 400 * 86_400) as u64)),
-            Some(last as u64)
-        );
-        // Testigo por detrás de `last_known`: no retrocede el reloj.
-        assert_eq!(
-            compute_restored_utc(last - 3600, Some(last), Some((last - 100) as u64)),
-            Some(last as u64)
-        );
-        // Apenas 1 s por delante: dentro de la tolerancia, sin testigo.
-        assert_eq!(
-            compute_restored_utc(last, Some(last), Some((last + 1) as u64)),
-            None
-        );
-        // Sin último instante guardado no hay restauración posible.
-        assert_eq!(compute_restored_utc(last, None, Some(1_800_000_000)), None);
-        // rtc0 sano en época moderna (siguió contando desde `last` solo
-        // 60 s): un rtc1 adelantado +3600/+4080 s es deriva del oscilador,
-        // no tiempo apagado — se rechaza y no hay nada que restaurar.
-        let sane_last = 1_797_000_000i64;
-        assert_eq!(
-            compute_restored_utc(
-                sane_last + 60,
-                Some(sane_last),
-                Some((sane_last + 60 + 3600) as u64)
-            ),
+            compute_restored_utc(last + 10, Some(last), Some((last + 7200) as u64)),
             None
         );
         assert_eq!(
-            compute_restored_utc(
-                sane_last + 60,
-                Some(sane_last),
-                Some((sane_last + 60 + 4080) as u64)
-            ),
+            compute_restored_utc(last + 3600, Some(last), Some((last + 3600 + 962) as u64)),
             None
         );
-        // Dentro de la cota (2·60+600 = 720 s sobre `now`): sí se acepta.
+        // Dentro de la tolerancia de 120 s por detrás: tampoco se toca.
+        assert_eq!(compute_restored_utc(last - 60, Some(last), None), None);
+        assert_eq!(compute_restored_utc(last - 120, Some(last), None), None);
+        // Wiped (>120 s por detrás o época de fábrica): epoch exacto.
         assert_eq!(
-            compute_restored_utc(
-                sane_last + 60,
-                Some(sane_last),
-                Some((sane_last + 60 + 600) as u64)
-            ),
-            Some((sane_last + 660) as u64)
+            compute_restored_utc(last - 121, Some(last), None),
+            Some(last as u64)
         );
-        // Apagado largo con rtc0 sano: la cota crece con el tiempo
-        // transcurrido (2·3600+600) y el salto legítimo se acepta.
         assert_eq!(
-            compute_restored_utc(
-                sane_last + 3600,
-                Some(sane_last),
-                Some((sane_last + 3600 + 7200) as u64)
-            ),
-            Some((sane_last + 10_800) as u64)
+            compute_restored_utc(last - 3600, Some(last), Some((last + 7200) as u64)),
+            Some(last as u64)
         );
-        // Época de fábrica (<2024): recuperación completa aunque el salto
-        // sea grande (rtc0 aún no es un reloj sano).
         assert_eq!(
             compute_restored_utc(1_000_000, Some(last), Some((last + 7200) as u64)),
-            Some((last + 7200) as u64)
+            Some(last as u64)
         );
+        assert_eq!(last % 60, 23, "el caso usa segundos no triviales");
+        // Sin memoria no hay restauración posible, haya o no testigo.
+        assert_eq!(compute_restored_utc(last, None, Some(1_800_000_000)), None);
+        assert_eq!(compute_restored_utc(0, None, None), None);
     }
 
     #[test]

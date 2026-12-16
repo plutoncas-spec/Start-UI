@@ -30,13 +30,21 @@ pub const PANEL_REFRESH_HZ: f64 = 59.155;
 pub const PANEL_PERIOD_US: f64 = 1_000_000.0 / PANEL_REFRESH_HZ;
 
 #[cfg(feature = "device")]
-pub use hal::linux::read_rtc1_utc;
+pub use hal::linux::{apply_epoch_exact, read_rtc1_utc};
 #[cfg(feature = "device")]
 pub use hal::{apply_brightness_now, LinuxHal};
 /// Sin feature `device` no hay `/dev/rtc1` accesible: sin testigo.
 #[cfg(not(feature = "device"))]
 pub fn read_rtc1_utc() -> Option<u64> {
     None
+}
+
+/// Sin feature `device` no hay reloj de sistema que aplicar en serio.
+#[cfg(not(feature = "device"))]
+pub fn apply_epoch_exact(_epoch_secs: i64) -> Result<(), HalError> {
+    Err(HalError::Device(
+        "apply_epoch_exact needs the device feature".into(),
+    ))
 }
 
 /// Errors from a window, framebuffer or input backend.

@@ -128,7 +128,7 @@ impl LinuxHal {
     fn system_timezone() -> Timezone {
         read_zone_name(Path::new("/etc"))
             .and_then(|name| timezone_by_name(&name).copied())
-            .unwrap_or_else(|| *timezone_by_offset(clock::local_now().tz_offset))
+            .unwrap_or_else(|| *timezone_by_offset(clock::system_tz_offset_minutes()))
     }
 
     fn battery_percent(&self) -> Option<u8> {
@@ -902,7 +902,7 @@ pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
 
 impl Hal for LinuxHal {
     fn snapshot(&mut self) -> PlatformSnapshot {
-        let time = clock::local_now();
+        let time = clock::local_now_in(&self.timezone);
         // Atomic read: no rfkill/netlink/supplicant I/O on the UI thread.
         let wifi_state = wifi_radio_state();
         PlatformSnapshot {
@@ -1058,11 +1058,14 @@ impl Hal for LinuxHal {
             .unwrap_or(self.timezone);
         self.set_timezone(zone)?;
         if let Err(error) = set_system_time_utc(clock.utc_secs()) {
-            log::warn!("clock_settime falló ({error}); fallback a `date -s`");
+            log::warn!("clock_settime failed ({error}); falling back to `date -u -s`");
             let stamp = date_stamp(&clock);
-            run("date", &["-s", &stamp])?;
+            // `-u`: la cadena es UTC; sin ella `date -s` la interpreta
+            // como hora local y desplaza el ajuste por el offset de zona.
+            run_bounded("date", &["-u", "-s", &stamp], Duration::from_secs(2))
+                .map_err(|source| HalError::Device(format!("date -u -s: {source}")))?;
         }
-        if let Err(error) = run("hwclock", &["-u", "-w"]) {
+        if let Err(error) = run_bounded("hwclock", &["-u", "-w"], Duration::from_secs(2)) {
             log::warn!("RTC write failed: {error}");
             ntp_trace(&format!("hwclock -u -w after manual set failed: {error}"));
         } else {
@@ -1119,9 +1122,29 @@ const TIMEDATECTL: &str = "/usr/bin/timedatectl";
 /// Escribe el reloj actual en el RTC testigo sunxi (rtc1, sigue contando
 /// apagado). Lo comparten `set_clock` y el SNTP exitoso: ambos dejan el
 /// testigo alineado con la hora aplicada, nunca con un epoch viejo.
+/// Aplica un epoch UTC exacto (sin truncar al minuto): syscall +
+/// persistencia acotada en rtc0 y testigo rtc1. La usan la restauración
+/// de arranque (`wiped()`) y la corrección HTTP; la confirmación manual
+/// sigue la vía de `set_clock` (campos del picker, truncados por diseño).
+pub fn apply_epoch_exact(epoch_secs: i64) -> Result<(), HalError> {
+    set_system_time_utc(epoch_secs)?;
+    if let Err(error) = run_bounded("hwclock", &["-u", "-w"], Duration::from_secs(2)) {
+        log::warn!("RTC write failed after exact epoch: {error}");
+        ntp_trace(&format!("hwclock -u -w after exact epoch failed: {error}"));
+    } else {
+        ntp_trace("hwclock -u -w after exact epoch ok");
+    }
+    write_rtc1_witness();
+    Ok(())
+}
+
 fn write_rtc1_witness() {
     if Path::new(RTC1_PATH).exists() {
-        if let Err(error) = run("hwclock", &["-f", RTC1_PATH, "-u", "-w"]) {
+        if let Err(error) = run_bounded(
+            "hwclock",
+            &["-f", RTC1_PATH, "-u", "-w"],
+            Duration::from_secs(2),
+        ) {
             log::warn!("RTC1 witness write failed: {error}");
             ntp_trace(&format!("hwclock -f {RTC1_PATH} -u -w failed: {error}"));
         } else {
@@ -1141,7 +1164,9 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
                     Ok(()) => {
                         ntp_log(before, Some(epoch), delta, "ok");
                         publish_network_synced_utc(epoch);
-                        if let Err(error) = run("hwclock", &["-u", "-w"]) {
+                        if let Err(error) =
+                            run_bounded("hwclock", &["-u", "-w"], Duration::from_secs(2))
+                        {
                             log::warn!("RTC write failed after SNTP: {error}");
                             ntp_trace(&format!("hwclock -u -w after SNTP failed: {error}"));
                         } else {

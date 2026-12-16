@@ -5,7 +5,6 @@
 //! alongside each ID so the CLOCK screen can print `UTC-5 Bogota` even when
 //! libc cannot resolve a zone at runtime.
 
-use std::ffi::CString;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -2227,30 +2226,150 @@ pub fn with_timezone_lock<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Offset in MINUTES actually in force at a UTC instant, including DST
-/// (e.g. Kathmandu +345, St. John's -210 in standard time).
-pub fn timezone_offset_at(name: &str, utc_minutes: i64) -> Option<i16> {
-    with_timezone_lock(|| {
-        let previous = std::env::var_os("TZ");
-        let value = CString::new(name).ok()?;
-        std::env::set_var("TZ", value.to_str().ok()?);
-        unsafe { tzset() };
-        let result = unsafe {
-            let stamp: i64 = utc_minutes * 60;
-            let mut tm: libc::tm = std::mem::zeroed();
-            if libc::localtime_r(&stamp, &mut tm).is_null() {
-                None
-            } else {
-                Some((tm.tm_gmtoff / 60).clamp(TZ_MIN as i64, TZ_MAX as i64) as i16)
-            }
-        };
-        match previous {
-            Some(value) => std::env::set_var("TZ", value),
-            None => std::env::remove_var("TZ"),
+/// Datos TZif parseados de una zona: offset inicial (antes de la primera
+/// transición) y lista ordenada `(instante, gmtoff tras el cambio)`.
+struct TzData {
+    initial_gmtoff: i32,
+    transitions: Vec<(i64, i32)>,
+}
+
+fn tzif_block(
+    bytes: &[u8],
+    off: usize,
+    time_size: usize,
+    counts: (usize, usize, usize, usize, usize, usize),
+) -> Option<(TzData, usize)> {
+    let (_isut, _isstd, leapcnt, timecnt, typecnt, charcnt) = counts;
+    let (isutcnt, isstdcnt) = (counts.0, counts.1);
+    let trans_at = off;
+    let idx_at = trans_at + timecnt * time_size;
+    let ttinfo_at = idx_at + timecnt;
+    let total = ttinfo_at + typecnt * 6 + charcnt + leapcnt * (time_size + 4) + isstdcnt + isutcnt;
+    if bytes.len() < total {
+        return None;
+    }
+    let read_time = |i: usize| -> Option<i64> {
+        if time_size == 8 {
+            Some(i64::from_be_bytes(
+                bytes[trans_at + i * 8..trans_at + i * 8 + 8]
+                    .try_into()
+                    .ok()?,
+            ))
+        } else {
+            Some(i32::from_be_bytes(
+                bytes[trans_at + i * 4..trans_at + i * 4 + 4]
+                    .try_into()
+                    .ok()?,
+            ) as i64)
         }
-        unsafe { tzset() };
-        result
-    })
+    };
+    let mut ttinfo: Vec<(i32, u8)> = Vec::with_capacity(typecnt);
+    for i in 0..typecnt {
+        let o = ttinfo_at + i * 6;
+        ttinfo.push((
+            i32::from_be_bytes(bytes[o..o + 4].try_into().ok()?),
+            bytes[o + 4],
+        ));
+    }
+    let mut transitions: Vec<(i64, i32)> = Vec::with_capacity(timecnt);
+    for i in 0..timecnt {
+        let gmtoff = ttinfo.get(bytes[idx_at + i] as usize)?.0;
+        transitions.push((read_time(i)?, gmtoff));
+    }
+    let initial = ttinfo
+        .iter()
+        .find(|(_, isdst)| *isdst == 0)
+        .map(|t| t.0)
+        .or_else(|| ttinfo.first().map(|t| t.0))?;
+    Some((
+        TzData {
+            initial_gmtoff: initial,
+            transitions,
+        },
+        total - off,
+    ))
+}
+
+fn parse_tzif(bytes: &[u8]) -> Option<TzData> {
+    if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
+        return None;
+    }
+    let counts = |base: usize| -> Option<(usize, usize, usize, usize, usize, usize)> {
+        let be32 = |o: usize| -> Option<usize> {
+            usize::try_from(u32::from_be_bytes(
+                bytes[base + o..base + o + 4].try_into().ok()?,
+            ))
+            .ok()
+        };
+        Some((
+            be32(20)?,
+            be32(24)?,
+            be32(28)?,
+            be32(32)?,
+            be32(36)?,
+            be32(40)?,
+        ))
+    };
+    let (v1, v1_len) = tzif_block(bytes, 44, 4, counts(0)?)?;
+    if bytes[4] == 0 {
+        return Some(v1);
+    }
+    let off2 = 44 + v1_len;
+    if bytes.len() < off2 + 44 {
+        return Some(v1);
+    }
+    let (v2, _len2) = tzif_block(bytes, off2 + 44, 8, counts(off2)?)?;
+    Some(v2)
+}
+
+fn load_tzif(name: &str) -> Option<TzData> {
+    for root in ["/usr/share/zoneinfo", "/etc/zoneinfo"] {
+        if let Ok(bytes) = std::fs::read(Path::new(root).join(name)) {
+            if let Some(tz) = parse_tzif(&bytes) {
+                return Some(tz);
+            }
+        }
+    }
+    None
+}
+
+/// TZif cacheado por zona (incluye fallos). Sin esto, cada offset en las
+/// rutas calientes (cabecera 1 Hz, picker) pagaba dos `tzset()` con
+/// relectura del fichero de zona bajo el lock global de TZ.
+fn tzdata_for(name: &str) -> Option<std::sync::Arc<TzData>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<TzData>>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(name)
+    {
+        return hit.clone();
+    }
+    let loaded = load_tzif(name).map(std::sync::Arc::new);
+    cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(name.to_string(), loaded.clone());
+    loaded
+}
+
+/// Offset in MINUTES actually in force at a UTC instant, including DST
+/// (e.g. Kathmandu +345, St. John's -210 in standard time). Pure
+/// arithmetic over the cached TZif transitions: no `tzset()`, no lock,
+/// no env mutation — safe to call per frame.
+pub fn timezone_offset_at(name: &str, utc_minutes: i64) -> Option<i16> {
+    let tz = tzdata_for(name)?;
+    let at = utc_minutes * 60;
+    let idx = tz.transitions.partition_point(|(when, _)| *when <= at);
+    let gmtoff = if idx == 0 {
+        tz.initial_gmtoff
+    } else {
+        tz.transitions[idx - 1].1
+    };
+    Some((gmtoff / 60).clamp(i32::from(TZ_MIN), i32::from(TZ_MAX)) as i16)
 }
 
 /// Apply a zone to this process and to tzset-driven libc calls.
@@ -2323,5 +2442,41 @@ mod tests {
         // 2026-01-15 12:00 UTC. Bogota has no DST, so this is stable.
         let utc = 29_474_640;
         assert_eq!(timezone_offset_at("America/Bogota", utc), Some(-300));
+    }
+
+    fn utc_minutes(year: u16, month: u8, day: u8) -> i64 {
+        crate::settings::days_from_civil(year, month, day) * 1440 + 720
+    }
+
+    #[test]
+    fn arithmetic_offsets_apply_dst_rules_without_tzset() {
+        let winter = utc_minutes(2026, 1, 15);
+        let summer = utc_minutes(2026, 7, 15);
+        // Norte: el verano adelanta una hora.
+        assert_eq!(timezone_offset_at("America/New_York", winter), Some(-300));
+        assert_eq!(timezone_offset_at("America/New_York", summer), Some(-240));
+        assert_eq!(timezone_offset_at("Europe/Madrid", winter), Some(60));
+        assert_eq!(timezone_offset_at("Europe/Madrid", summer), Some(120));
+        assert_eq!(timezone_offset_at("Europe/London", winter), Some(0));
+        assert_eq!(timezone_offset_at("Europe/London", summer), Some(60));
+        // Hemisferio sur: el DST cae en enero, no en julio.
+        assert_eq!(timezone_offset_at("Australia/Sydney", winter), Some(660));
+        assert_eq!(timezone_offset_at("Australia/Sydney", summer), Some(600));
+        // Sin DST y offsets no horarios, estables todo el año.
+        assert_eq!(timezone_offset_at("America/Bogota", summer), Some(-300));
+        assert_eq!(timezone_offset_at("Asia/Kathmandu", winter), Some(345));
+        assert_eq!(timezone_offset_at("Asia/Kathmandu", summer), Some(345));
+        assert_eq!(timezone_offset_at("America/St_Johns", winter), Some(-210));
+        assert_eq!(timezone_offset_at("Etc/UTC", summer), Some(0));
+    }
+
+    #[test]
+    fn arithmetic_offset_is_repeatable_and_unknown_zone_is_none() {
+        let at = utc_minutes(2026, 7, 15);
+        let first = timezone_offset_at("Europe/Madrid", at);
+        let second = timezone_offset_at("Europe/Madrid", at);
+        assert_eq!(first, second);
+        assert_eq!(first, Some(120));
+        assert_eq!(timezone_offset_at("No/Such_Zone", at), None);
     }
 }

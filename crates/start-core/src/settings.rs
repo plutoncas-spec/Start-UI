@@ -548,7 +548,7 @@ pub fn clock_with_timezone(clock: ClockSettings, zone: &'static Timezone) -> Clo
 }
 
 /// Days since the Unix epoch (Howard Hinnant's civil-date algorithm).
-pub(crate) fn days_from_civil(year: u16, month: u8, day: u8) -> i64 {
+pub fn days_from_civil(year: u16, month: u8, day: u8) -> i64 {
     let year = year as i64 - i64::from(month <= 2);
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
@@ -558,7 +558,7 @@ pub(crate) fn days_from_civil(year: u16, month: u8, day: u8) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-pub(crate) fn civil_from_days(days: i64) -> (u16, u8, u8) {
+pub fn civil_from_days(days: i64) -> (u16, u8, u8) {
     let shifted = days + 719_468;
     let era = if shifted >= 0 {
         shifted

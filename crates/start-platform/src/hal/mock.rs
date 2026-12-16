@@ -55,7 +55,10 @@ impl MockHal {
 
 impl Hal for MockHal {
     fn snapshot(&mut self) -> PlatformSnapshot {
-        let now = clock::local_now();
+        let zone = self
+            .timezone
+            .unwrap_or_else(|| *start_core::timezone_by_name("Etc/UTC").unwrap());
+        let now = clock::local_now_in(&zone);
         let (year, month, day, hour, minute, tz_offset, time_valid) = match self.clock {
             Some(clock) => (
                 clock.year,
