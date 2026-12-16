@@ -1291,7 +1291,9 @@ impl AppState {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, text)
+        // Atómica (temporal + sync + rename): un corte a mitad nunca deja
+        // un `favorites.json` truncado que la carga degrade a lista vacía.
+        crate::persist::atomic_write(&path, text.as_bytes())
     }
 
     /// Carga favoritos desde `favorites.json`. Archivo ausente, vacío o inválido

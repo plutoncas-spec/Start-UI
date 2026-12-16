@@ -5,8 +5,8 @@
 //! `settings.toml` ni `minarch.cfg`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs::{self};
+use std::io::{self};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -22,17 +22,8 @@ use super::shader_preset::ShaderState;
 pub const OPTIONS_DIR: &str = "options";
 pub const CONSOLE_FILE: &str = "console.toml";
 
-fn sync_dir(dir: &Path) {
-    if let Ok(handle) = File::open(dir) {
-        let _ = handle.sync_all();
-    }
-}
-
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
+// La escritura atómica y el `sync_dir` viven una sola vez en
+// `start_core::persist`; `save_atomic` delega allí (abajo).
 
 /// Origien de los valores actualmente activos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -186,30 +177,15 @@ impl OptionsConfig {
         }
         let text = toml::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-        write_synced(&tmp, text.as_bytes())?;
         if path.is_file() {
-            // El `.bak` también se escribe de forma sincronizada antes del
-            // rename: nunca queda una copia a medias tras un corte de energía.
+            // El `.bak` también se escribe atómicamente antes de sustituir
+            // el actual: nunca queda una copia a medias tras un corte.
             let backup = path.with_extension("toml.bak");
-            let backup_tmp = path.with_extension(format!("toml.{}.bak.tmp", std::process::id()));
-            if fs::copy(path, &backup_tmp).is_ok() {
-                if let Ok(handle) = File::open(&backup_tmp) {
-                    let _ = handle.sync_all();
-                }
-                if fs::rename(&backup_tmp, &backup).is_err() {
-                    let _ = fs::remove_file(&backup_tmp);
-                }
+            if let Ok(current) = fs::read(path) {
+                let _ = start_core::persist::atomic_write(&backup, &current);
             }
         }
-        if let Err(error) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(error);
-        }
-        if let Some(parent) = path.parent() {
-            sync_dir(parent);
-        }
-        Ok(())
+        start_core::persist::atomic_write(path, text.as_bytes())
     }
 
     /// Guarda la configuración de consola y retira la de juego: la consola

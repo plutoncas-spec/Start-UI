@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -1691,38 +1691,18 @@ fn write_cover_disk_cache(
     header[0..8].copy_from_slice(COVER_DISK_CACHE_MAGIC);
     header[8..16].copy_from_slice(&original_len.to_le_bytes());
 
-    let tmp_path = cover_disk_cache_tmp_path(&cache_path);
-    remove_file_best_effort(&tmp_path, "stale temporary cover cache");
-
-    let write_result = (|| {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(&header)?;
-        file.write_all(&image.rgba)?;
-        // El temporal debe estar en disco antes del rename: si la consola
-        // se apaga justo después, el `.rgba` renombrado no puede quedar
-        // con datos perdidos en la caché de páginas.
-        file.sync_all()
-    })();
-    if let Err(error) = write_result {
-        remove_file_best_effort(&tmp_path, "failed temporary cover cache");
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&tmp_path, &cache_path) {
-        remove_file_best_effort(&tmp_path, "failed temporary cover cache");
-        return Err(error);
-    }
-    // Best effort: forzar también el directorio para que el rename sobreviva
-    // al apagón en sistemas de archivos que lo soporten. Si falla, la
-    // entrada sigue siendo válida aquí y el SO la volcará a su ritmo.
-    if let Some(dir) = cache_path.parent() {
-        if let Err(error) = fs::File::open(dir).and_then(|dir| dir.sync_all()) {
-            log::debug!(
-                "cannot sync cover cache directory {}: {error}",
-                dir.display()
-            );
-        }
-    }
-    Ok(())
+    // Un apagón a mitad de una escritura anterior pudo dejar el temporal
+    // heredado: se limpia antes de escribir el nuevo.
+    let stale_tmp = cover_disk_cache_tmp_path(&cache_path);
+    remove_file_best_effort(&stale_tmp, "stale temporary cover cache");
+    // Escritura atómica compartida (`start-core`): temporal único +
+    // sync del archivo antes del rename + sync del directorio. Así el
+    // `.rgba` renombrado nunca puede quedar con datos perdidos en la
+    // caché de páginas si la consola se apaga justo después.
+    let mut data = Vec::with_capacity(header.len() + image.rgba.len());
+    data.extend_from_slice(&header);
+    data.extend_from_slice(&image.rgba);
+    start_core::persist::atomic_write(&cache_path, &data)
 }
 
 /// Resultado cronometrado de cargar una portada desde disco, sin escribir

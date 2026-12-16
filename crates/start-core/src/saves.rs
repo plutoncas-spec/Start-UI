@@ -39,8 +39,11 @@ fn save_name(name: &str) -> String {
     }
 }
 
-/// Componente seguro histórico para `States/` (espejo de `safe_name`).
-fn safe_name(name: &str) -> String {
+/// Componente de ruta seguro único (alfanumérico, `-` y `_`; el resto es
+/// `_`, y el vacío es `"game"`). Lo comparten la detección de partidas,
+/// el auto-resume y la persistencia del player, que deben coincidir
+/// exactamente en los nombres de fichero que generan.
+pub fn safe_name(name: &str) -> String {
     let clean: String = name
         .chars()
         .map(|c| {

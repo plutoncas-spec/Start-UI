@@ -4,8 +4,8 @@
 //! `Saves/<Sistema>/<NombreSinExtension>.sav` y
 //! `States/<Sistema>/<juego>.state[1..9]`.
 
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs::{self};
+use std::io::{self};
 use std::path::{Path, PathBuf};
 
 use start_core::{state_thumb_size, SRAM_EXT};
@@ -72,12 +72,13 @@ pub(crate) fn sync_dir(dir: &Path) {
             }
         }
     }
-    match File::open(dir).and_then(|d| d.sync_all()) {
-        Ok(()) => {}
-        Err(error) => eprintln!(
+    // El sync en sí vive en `start_core::persist::sync_dir` (único); aquí
+    // solo se conserva la creación previa del directorio y el aviso.
+    if let Err(error) = start_core::persist::sync_dir(dir) {
+        eprintln!(
             "start-player: persist sync_all failed dir={}: {error}",
             dir.display()
-        ),
+        );
     }
 }
 
@@ -182,78 +183,32 @@ pub(crate) fn atomic_write_data_deferred(path: &Path, data: &[u8]) -> io::Result
     }
 }
 
+/// Temporal único compartido (`start-core`): dos guardados solapados
+/// (p. ej. el worker de salida y otro inmediato) nunca comparten `.tmp`.
 fn tmp_path_for(path: &Path) -> PathBuf {
-    // Sufijo de secuencia monotónico: dos guardados solapados (p. ej. el
-    // worker de salida y otro inmediato) nunca comparten el mismo `.tmp`.
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "save".to_owned());
-    path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
+    start_core::persist::tmp_path_for(path)
 }
 
+// La escritura atómica en sí vive una sola vez en
+// `start_core::persist`; aquí solo quedan los envoltorios con reintento
+// tras remount de `atomic_write`/`atomic_write_data` más abajo.
 fn atomic_write_once(path: &Path, data: &[u8]) -> io::Result<()> {
-    atomic_write_inner(path, data, false, true)
+    start_core::persist::atomic_write(path, data)
 }
 
 fn atomic_write_data_once(path: &Path, data: &[u8]) -> io::Result<()> {
-    atomic_write_inner(path, data, true, true)
+    start_core::persist::atomic_write_data(path, data)
 }
 
 fn atomic_write_data_deferred_once(path: &Path, data: &[u8]) -> io::Result<()> {
-    atomic_write_inner(path, data, true, false)
-}
-
-fn atomic_write_inner(
-    path: &Path,
-    data: &[u8],
-    data_only: bool,
-    sync_parent: bool,
-) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = tmp_path_for(path);
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(data)?;
-        if data_only {
-            file.sync_data()?;
-        } else {
-            file.sync_all()?;
-        }
-    }
-    if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(error);
-    }
-    if sync_parent {
-        if let Some(parent) = path.parent() {
-            sync_dir(parent);
-        }
-    }
-    Ok(())
+    start_core::persist::atomic_write_deferred(path, data)
 }
 
 /// Convierte un nombre de sistema/juego en un componente de ruta seguro.
+/// La única definición vive en `start-core` (`saves::safe_name`); esto es
+/// solo el reenvío que conserva la ruta histórica de esta API.
 pub fn safe_name(name: &str) -> String {
-    let clean: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.is_empty() {
-        "game".to_owned()
-    } else {
-        clean
-    }
+    start_core::saves::safe_name(name)
 }
 
 /// Componente de ruta para `Saves/`: conserva espacios y puntos del nombre sin

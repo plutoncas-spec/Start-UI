@@ -1,22 +1,6 @@
 use std::path::{Path, PathBuf};
 
-fn safe_name(name: &str) -> String {
-    let clean: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.is_empty() {
-        "game".to_owned()
-    } else {
-        clean
-    }
-}
+use crate::saves::safe_name;
 
 /// Ruta canónica de `resume.state` (slot 0), misma convención que
 /// `start_player::persist::Store::new(root, system, stem).state_path(0)`.

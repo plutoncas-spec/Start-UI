@@ -278,26 +278,15 @@ fn extract_zip(
 
 // ------------------------------------------------------------- atomic apply
 
-fn sync_dir(dir: &Path) {
-    if let Ok(file) = File::open(dir) {
-        let _ = file.sync_all();
-    }
+/// Escritura atómica compartida (`start-core`): temporal único + sync +
+/// rename + sync de directorio. El instalador solo adapta el error a su
+/// tipo `String` en este envoltorio.
+fn atomic_write(path: &Path, bytes: &[u8]) -> InstallResult<()> {
+    start_core::persist::atomic_write(path, bytes).map_err(|e| e.to_string())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> InstallResult<()> {
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
-    {
-        let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    if let Some(parent) = path.parent() {
-        sync_dir(parent);
-    }
-    Ok(())
+fn sync_dir(dir: &Path) {
+    let _ = start_core::persist::sync_dir(dir);
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {

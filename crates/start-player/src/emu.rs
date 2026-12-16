@@ -458,7 +458,7 @@ impl Emu {
         shared: Shared,
         mask: Arc<AtomicU16>,
         volume: Arc<AtomicU8>,
-    ) -> Self {
+    ) -> PlayerResult<Self> {
         let (tx, rx) = mpsc::channel();
         let thread_shared = shared.clone();
         let thread_mask = mask.clone();
@@ -495,15 +495,17 @@ impl Emu {
 
                 save_resume(&mut core, &store)
             })
-            .expect("no se pudo crear el hilo start-emu");
+            .map_err(|error| {
+                PlayerError::Thread(format!("no se pudo crear el hilo start-emu: {error}"))
+            })?;
 
-        Self {
+        Ok(Self {
             tx,
             thread: Some(thread),
             shared,
             mask,
             volume,
-        }
+        })
     }
 
     pub fn shared(&self) -> &Shared {
