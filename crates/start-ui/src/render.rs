@@ -215,6 +215,30 @@ fn selected_all_game_has_resume(state: &AppState, catalog: &Catalog) -> bool {
     start_core::has_resume(&system.tag, &game.path)
 }
 
+fn selected_game_is_favorite(state: &AppState, catalog: &Catalog) -> bool {
+    let Some(system) = state.selected_system(catalog) else {
+        return false;
+    };
+    let Some(game) = state.selected_game(catalog) else {
+        return false;
+    };
+    state.is_favorite(&system.tag, &game.path)
+}
+
+fn selected_recent_is_favorite(state: &AppState) -> bool {
+    let Some(g) = state.selected_recent() else {
+        return false;
+    };
+    state.is_favorite(&g.system_tag, &g.rom_path)
+}
+
+fn selected_all_game_is_favorite(state: &AppState, catalog: &Catalog) -> bool {
+    let Some((system, game)) = state.selected_all_game(catalog) else {
+        return false;
+    };
+    state.is_favorite(&system.tag, &game.path)
+}
+
 fn pin_hint(state: &AppState) -> &'static str {
     if state.pinned_route == Some(state.route) {
         "UNPIN"
@@ -339,7 +363,9 @@ fn footer_hints<'a>(
         Route::Games => {
             if select_held {
                 push("M", "MENU");
-                push("X", "FAV");
+                if !selected_game_is_favorite(state, catalog) {
+                    push("X", "FAV");
+                }
                 push("B", back);
                 if selected_game_has_resume(state, catalog) {
                     push("A", "RESET");
@@ -354,7 +380,9 @@ fn footer_hints<'a>(
         Route::AllGames => {
             if select_held {
                 push("Y", pin_hint(state));
-                push("X", "FAV");
+                if !selected_all_game_is_favorite(state, catalog) {
+                    push("X", "FAV");
+                }
                 if selected_all_game_has_resume(state, catalog) {
                     push("A", "RESET");
                 }
@@ -389,7 +417,9 @@ fn footer_hints<'a>(
                 push("B", back);
             } else if select_held {
                 push("Y", pin_hint(state));
-                push("X", "FAV");
+                if !selected_recent_is_favorite(state) {
+                    push("X", "FAV");
+                }
                 if selected_recent_has_resume(state) {
                     push("A", "RESET");
                 }
@@ -11989,6 +12019,101 @@ mod tests {
                     action: "BACK"
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn footer_hints_hide_fav_medallion_when_selected_game_is_already_favorite() {
+        // `recent_game("game0")` coincide con el juego 0 del catálogo
+        // (`GBA` / `game0.gba`), así que sirve de favorito para las tres
+        // rutas (Games, AllGames y RecentGames) con la selección por defecto.
+        let catalog = catalog_with_system("Game Boy Advance");
+        let mut state = AppState::new(start_core::PlatformSnapshot::mock());
+        let mut buf = [Hint {
+            key: "",
+            action: "",
+        }; 5];
+        let fav_hint = Hint {
+            key: "X",
+            action: "FAV",
+        };
+        let has_fav = |hints: &[Hint]| hints.contains(&fav_hint);
+
+        // AllGames: `X FAV` aparece sin favorito y desaparece al marcarlo.
+        state.route = Route::AllGames;
+        let hints = footer_hints(&state, &catalog, true, &mut buf);
+        assert!(has_fav(hints), "AllGames sin favorito muestra X FAV");
+        assert_eq!(
+            hints,
+            &[
+                Hint {
+                    key: "Y",
+                    action: "PIN"
+                },
+                Hint {
+                    key: "X",
+                    action: "FAV"
+                },
+            ]
+        );
+        state.favorite_games.push(recent_game("game0"));
+        let hints = footer_hints(&state, &catalog, true, &mut buf);
+        assert!(!has_fav(hints), "AllGames favorito oculta X FAV");
+        assert_eq!(
+            hints,
+            &[Hint {
+                key: "Y",
+                action: "PIN"
+            },]
+        );
+
+        // RecentGames: mismo comportamiento sobre el reciente seleccionado.
+        state.route = Route::RecentGames;
+        state.recent_games.push(recent_game("game0"));
+        state.favorite_games.clear();
+        let hints = footer_hints(&state, &catalog, true, &mut buf);
+        assert!(has_fav(hints), "RecentGames sin favorito muestra X FAV");
+        state.favorite_games.push(recent_game("game0"));
+        let hints = footer_hints(&state, &catalog, true, &mut buf);
+        assert!(!has_fav(hints), "RecentGames favorito oculta X FAV");
+        assert_eq!(
+            hints,
+            &[Hint {
+                key: "Y",
+                action: "PIN"
+            },]
+        );
+
+        // Games: misma regla en la lista de juegos del sistema.
+        state.route = Route::Games;
+        state.favorite_games.clear();
+        let hints = footer_hints(&state, &catalog, true, &mut buf);
+        assert!(has_fav(hints), "Games sin favorito muestra X FAV");
+        state.favorite_games.push(recent_game("game0"));
+        let hints = footer_hints(&state, &catalog, true, &mut buf);
+        assert!(!has_fav(hints), "Games favorito oculta X FAV");
+        assert_eq!(
+            hints,
+            &[
+                Hint {
+                    key: "M",
+                    action: "MENU"
+                },
+                Hint {
+                    key: "B",
+                    action: "BACK"
+                },
+            ]
+        );
+
+        // Favorites queda intacto: en capa 2 nunca hay `X FAV`.
+        state.route = Route::Favorites;
+        assert_eq!(
+            footer_hints(&state, &catalog, true, &mut buf),
+            &[Hint {
+                key: "Y",
+                action: "PIN"
+            },]
         );
     }
 
