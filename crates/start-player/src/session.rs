@@ -3278,12 +3278,14 @@ pub fn run(
             // siguiente ciclo. Con la presentación saltada,
             // `swap_took` es el tiempo sin present (no bloqueante) y
             // el Pacer sigue registrando el ciclo igual que siempre.
-            frame_skip_prev_missed = pacer.swapped(work, swap_took > Duration::from_millis(1));
+            frame_skip_prev_missed =
+                pacer.swapped(work, swap_took > Duration::from_millis(1) && !sub60);
             static mut N: u32 = 0;
             static mut RUN_US: u64 = 0;
             static mut AUD_US: u64 = 0;
             static mut VID_US: u64 = 0;
             static mut PRE_US: u64 = 0;
+            static mut FRAME_DT_US: u64 = 0;
             static mut OVER_LAST: u64 = 0;
             static mut UNDER_LAST: u64 = 0;
             static mut XRUN_LAST: u64 = 0;
@@ -3293,6 +3295,7 @@ pub fn run(
                 AUD_US += (t2 - t1).as_micros() as u64;
                 VID_US += (t3 - t2).as_micros() as u64;
                 PRE_US += swap_took.as_micros() as u64;
+                FRAME_DT_US += frame_dt.as_micros() as u64;
                 if N == 300 {
                     let ring = core.audio_sink().ring();
                     let over = ring.overruns();
@@ -3305,7 +3308,7 @@ pub fn run(
                         VID_US / 300,
                         PRE_US / 300,
                         (RUN_US + AUD_US + VID_US + PRE_US) / 300,
-                        frame_dt.as_micros(),
+                        FRAME_DT_US / 300,
                         pacer.period().as_secs_f64() * 1000.0,
                         dt_scale,
                         over,
@@ -3329,6 +3332,7 @@ pub fn run(
                     AUD_US = 0;
                     VID_US = 0;
                     PRE_US = 0;
+                    FRAME_DT_US = 0;
                 }
             }
         }

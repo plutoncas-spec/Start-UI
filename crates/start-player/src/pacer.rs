@@ -294,7 +294,7 @@ impl EmuDeadline {
             None => self.next = Some(now + self.period),
             Some(next) => {
                 let advanced = next + step;
-                self.next = Some(if advanced + Duration::from_millis(100) <= now {
+                self.next = Some(if advanced + self.period <= now {
                     now + self.period
                 } else {
                     advanced
