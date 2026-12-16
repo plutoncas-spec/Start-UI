@@ -57,15 +57,11 @@ const HINT_CONFIRM: Hint = Hint {
 /// 12x12 cells at 3x3 px each: a crisp 36x36 pixel-art medallion.
 const BADGE_SCALE: i32 = 3;
 pub(crate) const BADGE_DIAMETER: i32 = 12 * BADGE_SCALE;
-/// Grosor del contorno exterior de los medallones inferiores.
+/// Grosor del contorno exterior de los medallones inferiores. El estilo
+/// es plano (sin bisel): relleno blanco puro, contorno exterior completo
+/// de 2 px, divisor `L | R` de 1 px y glifo interior, todo en negro puro
+/// sobre blanco en todos los temas.
 const BADGE_OUTLINE_PX: i32 = 2;
-/// Gris neutro fijo del trazo del medallón: contorno exterior de 2 px,
-/// divisor `L | R` y glifo interior, en todos los temas.
-const BADGE_STROKE_GRAY: Color = Color::rgb(84, 84, 88);
-/// Gris medio del anillo interior de 1 px del relleno blanco del medallón
-/// (perímetro completo pegado al contorno, y flancos del divisor `L | R`).
-/// Solo se pinta sobre píxeles del relleno, nunca sobre el contorno exterior.
-const BADGE_BEVEL_GRAY: Color = Color::rgb(156, 160, 168);
 /// Gap portada↔medallones inferiores: 10 px.
 pub const COVER_MEDALLONES_GAP_PX: i32 = 10;
 /// Separación vertical entre `TARJETA` y `CONTADOR`; también es la
@@ -93,8 +89,7 @@ const GAME_META_LIST_LEFT_PAD: i32 = 22;
 /// Iconos de la tarjeta: nativos `24×24`, `GAME_META_ICON_SIZE_PX`, `1:1`.
 const GAME_META_ICON_SIZE_PX: i32 = 24;
 // Contorno, divisor `L | R` y glifo interior de los medallones usan el
-// gris neutro fijo `rgb(84, 84, 88)` sobre el relleno blanco puro, en
-// todos los temas.
+// negro puro fijo sobre el relleno blanco puro, en todos los temas.
 /// Estilo único de las etiquetas de acción de todos los medallones
 /// inferiores: el mismo de las etiquetas principales de `M`/`A`
 /// (`MENU`/`LAUNCH`), 16 px con contorno de 1 px. Lo usan capa 1 y
@@ -3768,10 +3763,8 @@ fn lr_pair_shadow_texture() -> &'static crate::backdrop::CoverImage {
 
 /// Exact 12x12 reference matrix at 3x3 px per cell: a crisp 36x36 white
 /// medallion with the same stepped 8-bit edges as Press Start 2P at 24 px.
-/// Contorno completo de 2 px en gris oscuro `rgb(84, 84, 88)` (sin
-/// cambiar la máscara),
-/// más un anillo interior continuo de 1 px en gris medio pegado al
-/// contorno por los cuatro lados (volumen simulado).
+/// Contorno completo de 2 px en negro puro (sin cambiar la máscara),
+/// con el relleno blanco puro hasta el contorno (estilo plano).
 fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
     let shadow = badge_shadow_texture();
     fb.blit_rgba(
@@ -3797,7 +3790,7 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
                     .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
             });
             if touches {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_STROKE_GRAY);
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), Color::BLACK);
             }
         }
     }
@@ -3813,21 +3806,6 @@ fn draw_key_badge(fb: &mut Framebuffer, x: i32, y: i32) {
                     ),
                     Color::WHITE,
                 );
-            }
-        }
-    }
-    // Anillo interior de 1 px: todo píxel blanco con el exterior del
-    // relleno pegado a cualquiera de sus cuatro lados cardinales pasa a
-    // gris medio; el centro queda en blanco puro.
-    for py in 0..BADGE_DIAMETER {
-        for px in 0..BADGE_DIAMETER {
-            if white_at(px, py)
-                && (!white_at(px - 1, py)
-                    || !white_at(px + 1, py)
-                    || !white_at(px, py - 1)
-                    || !white_at(px, py + 1))
-            {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_BEVEL_GRAY);
             }
         }
     }
@@ -3856,13 +3834,11 @@ fn lr_capsule_cell_white(col: i32, row: i32) -> bool {
     dx * dx + dy * dy <= (rb as f64) * (rb as f64)
 }
 
-/// Píldora `L/R` continua: misma altura, relleno blanco con el mismo
-/// anillo interior de 1 px (perímetro completo, sin tocar el divisor
-/// central) y contorno exterior completo de 2 px en gris oscuro que
-/// `draw_key_badge`.
+/// Píldora `L/R` continua: misma altura, relleno blanco puro y contorno
+/// exterior completo de 2 px en negro puro que `draw_key_badge`.
 /// Bordes superior e inferior completamente rectos, extremos redondeados,
 /// **sin recortes ni muesca en el centro**. `L`/`R` en celdas de
-/// `BADGE_DIAMETER` con aire simétrico; divisor gris de 1 px
+/// `BADGE_DIAMETER` con aire simétrico; divisor negro de 1 px
 /// exactamente en el centro entre L y R, con margen arriba/abajo.
 fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     let total_w = LR_PAIR_WIDTH;
@@ -3884,7 +3860,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
     );
 
     // Anillo principal: dilatación de 2 px (vecindario Chebyshev) en
-    // gris oscuro completo.
+    // negro puro completo.
     let white_at = |px: i32, py: i32| -> bool {
         if !(0..total_w).contains(&px) || !(0..total_h).contains(&py) {
             return false;
@@ -3901,7 +3877,7 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
                     .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
             });
             if touches {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_STROKE_GRAY);
+                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), Color::BLACK);
             }
         }
     }
@@ -3918,29 +3894,11 @@ fn draw_key_badge_pair(fb: &mut Framebuffer, x: i32, y: i32) {
         }
     }
 
-    // Anillo interior de 1 px por los cuatro lados, evaluado sobre la
-    // máscara completa del relleno ANTES de dibujar el divisor central:
-    // la barra divisoria queda fuera del anillo, así que los píxeles del
-    // relleno pegados a ella permanecen en blanco puro (salvo en los
-    // extremos superior/inferior, donde sí tocan el contorno exterior).
-    for py in 0..total_h {
-        for px in 0..total_w {
-            if white_at(px, py)
-                && (!white_at(px - 1, py)
-                    || !white_at(px + 1, py)
-                    || !white_at(px, py - 1)
-                    || !white_at(px, py + 1))
-            {
-                fb.fill_rect(Rect::new(x + px, y + py, 1, 1), BADGE_BEVEL_GRAY);
-            }
-        }
-    }
-
-    // Divisor vertical gris de 1 px exactamente en el centro entre L y R.
+    // Divisor vertical negro de 1 px exactamente en el centro entre L y R.
     let inset = scale; // 3 px arriba/abajo respecto al borde interior blanco.
     fb.fill_rect(
         Rect::new(x + total_w / 2 - 1, y + inset, 1, total_h - 2 * inset),
-        BADGE_STROKE_GRAY,
+        Color::BLACK,
     );
 }
 
@@ -3978,14 +3936,7 @@ fn draw_key_letter(fb: &mut Framebuffer, text: &TextRenderer, x: i32, y: i32, ke
     } else {
         (2 * BADGE_SCALE, 2 * BADGE_SCALE)
     };
-    text.draw_badge_plain(
-        fb,
-        x + offset_x,
-        y + offset_y,
-        key,
-        BADGE_STROKE_GRAY,
-        sub_q,
-    );
+    text.draw_badge_plain(fb, x + offset_x, y + offset_y, key, Color::BLACK, sub_q);
 }
 
 fn draw_footer(
@@ -10632,25 +10583,12 @@ mod tests {
             KEY_BADGE[(py / BADGE_SCALE) as usize].as_bytes()[(px / BADGE_SCALE) as usize] == b'#'
         };
         let expected_at = |px: i32, py: i32| -> u32 {
-            if white_at(px, py)
-                && (!white_at(px - 1, py)
-                    || !white_at(px + 1, py)
-                    || !white_at(px, py - 1)
-                    || !white_at(px, py + 1))
-            {
-                BADGE_BEVEL_GRAY.0
-            } else if white_at(px, py) {
-                Color::rgb(255, 255, 255).0
+            // Modelo plano: la matriz es blanco puro; contorno, sombra y
+            // fondo de limpieza son todos negro puro.
+            if white_at(px, py) {
+                Color::WHITE.0
             } else {
-                let touches = (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX).any(|dy| {
-                    (-BADGE_OUTLINE_PX..=BADGE_OUTLINE_PX)
-                        .any(|dx| (dx != 0 || dy != 0) && white_at(px + dx, py + dy))
-                });
-                if touches {
-                    BADGE_STROKE_GRAY.0
-                } else {
-                    Color::BLACK.0
-                }
+                Color::BLACK.0
             }
         };
         for (row, line) in KEY_BADGE.iter().enumerate() {
@@ -10677,66 +10615,38 @@ mod tests {
         draw_key_badge(&mut outlined, 100, 100);
         let opx = |x: i32, y: i32| outlined.pixels()[(y * 720 + x) as usize];
         let fill = Color::rgb(255, 255, 255).0;
-        assert_eq!(
-            opx(114, 100),
-            BADGE_BEVEL_GRAY.0,
-            "top edge carries the ring"
-        );
-        assert_eq!(
-            opx(113, 100),
-            BADGE_BEVEL_GRAY.0,
-            "top edge carries the ring"
-        );
+        assert_eq!(opx(114, 100), Color::WHITE.0, "top edge is flat white fill");
+        assert_eq!(opx(113, 100), Color::WHITE.0, "top edge is flat white fill");
         assert_eq!(
             opx(112, 100),
-            BADGE_BEVEL_GRAY.0,
-            "left edge of the top cell carries the 1 px bevel"
+            Color::WHITE.0,
+            "left edge of the top cell carries the 1 px white"
         );
-        assert_eq!(
-            opx(111, 100),
-            Color::rgb(84, 84, 88).0,
-            "2 px dark-gray outline"
-        );
-        assert_eq!(
-            opx(112, 99),
-            Color::rgb(84, 84, 88).0,
-            "2 px dark-gray outline above"
-        );
+        assert_eq!(opx(111, 100), Color::BLACK.0, "2 px black outline");
+        assert_eq!(opx(112, 99), Color::BLACK.0, "2 px black outline above");
         assert_eq!(
             opx(110, 100),
-            Color::rgb(84, 84, 88).0,
-            "outer outline pixel at left is dark gray"
+            Color::BLACK.0,
+            "outer outline pixel at left is black"
         );
         assert!(
             opx(109, 100) < background.0,
             "outline is only 2 px thick; the drop shadow darkens beyond it"
         );
         assert_eq!(opx(95, 95), background.0, "drop shadow fades by here");
-        assert_eq!(
-            opx(102, 112),
-            BADGE_BEVEL_GRAY.0,
-            "staircase above is ring too"
-        );
-        assert_eq!(
-            opx(101, 112),
-            BADGE_BEVEL_GRAY.0,
-            "staircase above is ring too"
-        );
+        assert_eq!(opx(102, 112), Color::WHITE.0, "staircase above is ring too");
+        assert_eq!(opx(101, 112), Color::WHITE.0, "staircase above is ring too");
         assert_eq!(opx(118, 118), fill, "center stays pure white");
         assert_eq!(
             opx(100, 112),
-            BADGE_BEVEL_GRAY.0,
-            "leftmost white pixel carries the 1 px bevel"
+            Color::WHITE.0,
+            "leftmost white pixel carries the 1 px white"
         );
-        assert_eq!(
-            opx(99, 112),
-            Color::rgb(84, 84, 88).0,
-            "2 px dark-gray outline at left"
-        );
+        assert_eq!(opx(99, 112), Color::BLACK.0, "2 px black outline at left");
         assert_eq!(
             opx(98, 112),
-            Color::rgb(84, 84, 88).0,
-            "outer outline pixel at left is dark gray"
+            Color::BLACK.0,
+            "outer outline pixel at left is black"
         );
         assert!(
             opx(97, 112) < background.0,
@@ -10753,9 +10663,7 @@ mod tests {
     }
 
     #[test]
-    fn key_badge_inner_ring_covers_all_four_edges() {
-        let bevel = BADGE_BEVEL_GRAY.0;
-        assert_eq!(bevel, Color::rgb(156, 160, 168).0);
+    fn key_badge_flat_white_fill_black_outline() {
         let white = Color::WHITE.0;
         let mut fb = Framebuffer::new(720, 480);
         fb.clear(Color::BLACK);
@@ -10765,21 +10673,21 @@ mod tests {
 
         // Medallón simple: los cuatro bordes interiores en gris medio y
         // el centro en blanco puro.
-        assert_eq!(px(100, 112), bevel, "left inner edge ring");
-        assert_eq!(px(118, 135), bevel, "bottom inner edge ring");
+        assert_eq!(px(100, 112), white, "left inner edge ring");
+        assert_eq!(px(118, 135), white, "bottom inner edge ring");
         assert_eq!(
             px(118, 134),
             white,
             "one pixel above the bottom stays white"
         );
-        assert_eq!(px(114, 100), bevel, "top inner edge ring");
-        assert_eq!(px(135, 112), bevel, "right inner edge ring");
+        assert_eq!(px(114, 100), white, "top inner edge ring");
+        assert_eq!(px(135, 112), white, "right inner edge ring");
         assert_eq!(px(118, 118), white, "center stays pure white");
 
         // Cápsula L|R: mismo anillo perimetral; el divisor central queda
         // fuera del anillo (sus flancos en blanco, salvo extremos).
-        assert_eq!(px(200, 112), bevel, "pair left inner edge ring");
-        assert_eq!(px(236, 135), bevel, "pair bottom inner edge ring");
+        assert_eq!(px(200, 112), white, "pair left inner edge ring");
+        assert_eq!(px(236, 135), white, "pair bottom inner edge ring");
         assert_eq!(px(220, 117), white, "pair center stays pure white");
         assert_eq!(
             px(200 + LR_PAIR_WIDTH / 2 - 2, 112),
@@ -10793,24 +10701,23 @@ mod tests {
         );
         assert_eq!(
             px(200 + LR_PAIR_WIDTH / 2 - 2, 100),
-            bevel,
+            white,
             "top end of the left flank touches the outline"
         );
         assert_eq!(
             px(200 + LR_PAIR_WIDTH / 2, 135),
-            bevel,
+            white,
             "bottom end of the right flank touches the outline"
         );
         assert_eq!(
             px(200 + LR_PAIR_WIDTH / 2 - 1, 112),
-            BADGE_STROKE_GRAY.0,
-            "divider drawn over the bevel"
+            Color::BLACK.0,
+            "divider drawn over the white"
         );
 
-        // Integridad del contorno: los 2 px exteriores son siempre gris
-        // oscuro `rgb(84, 84, 88)` (nunca el gris claro del bisel); y todo
-        // píxel biselado
-        // pertenece al relleno blanco (el bisel nunca pisa el contorno).
+        // Integridad del contorno: los 2 px exteriores son siempre negro
+        // puro; el relleno interior es blanco puro en toda su superficie
+        // (estilo plano, sin bisel).
         let single_fill = |lx: i32, ly: i32| -> bool {
             (0..BADGE_DIAMETER).contains(&lx)
                 && (0..BADGE_DIAMETER).contains(&ly)
@@ -10829,16 +10736,9 @@ mod tests {
                 if touches {
                     assert_eq!(
                         px(100 + lx, 100 + ly),
-                        Color::rgb(84, 84, 88).0,
-                        "single outline pixel {lx},{ly} must be stroke gray"
+                        Color::BLACK.0,
+                        "single outline pixel {lx},{ly} must be black outline"
                     );
-                }
-            }
-        }
-        for ly in 0..BADGE_DIAMETER {
-            for lx in 0..BADGE_DIAMETER {
-                if px(100 + lx, 100 + ly) == bevel {
-                    assert!(single_fill(lx, ly), "bevel only on fill pixel {lx},{ly}");
                 }
             }
         }
@@ -10859,16 +10759,9 @@ mod tests {
                 if touches {
                     assert_eq!(
                         px(200 + lx, 100 + ly),
-                        Color::rgb(84, 84, 88).0,
-                        "pair outline pixel {lx},{ly} must be stroke gray"
+                        Color::BLACK.0,
+                        "pair outline pixel {lx},{ly} must be black outline"
                     );
-                }
-            }
-        }
-        for ly in 0..BADGE_DIAMETER {
-            for lx in 0..LR_PAIR_WIDTH {
-                if px(200 + lx, 100 + ly) == bevel {
-                    assert!(pair_fill(lx, ly), "pair bevel only on fill pixel {lx},{ly}");
                 }
             }
         }
@@ -10889,11 +10782,11 @@ mod tests {
         // de 2 px llega a `+37` (dentro de la pantalla) y la sombra
         // difuminada oscurece suavemente la primera fila siguiente.
         assert!(badge_y + 37 < 480, "outline must stay on screen");
-        assert_eq!(px(112, badge_y + 36), Color::rgb(84, 84, 88).0);
-        assert_eq!(px(112, badge_y + 37), Color::rgb(84, 84, 88).0);
+        assert_eq!(px(112, badge_y + 36), Color::BLACK.0);
+        assert_eq!(px(112, badge_y + 37), Color::BLACK.0);
         assert!(px(112, badge_y + 38) < background.0, "drop shadow below");
-        assert_eq!(px(236, badge_y + 36), Color::rgb(84, 84, 88).0);
-        assert_eq!(px(236, badge_y + 37), Color::rgb(84, 84, 88).0);
+        assert_eq!(px(236, badge_y + 36), Color::BLACK.0);
+        assert_eq!(px(236, badge_y + 37), Color::BLACK.0);
         assert!(
             px(236, badge_y + 38) < background.0,
             "pair drop shadow below"
@@ -10902,26 +10795,18 @@ mod tests {
         // Derecha: el contorno opaco acaba 6 px antes de la etiqueta; en ese
         // hueco solo queda el desvanecido de la sombra, nunca el contorno.
         let mid_y = badge_y + BADGE_DIAMETER / 2;
-        assert_eq!(px(136, mid_y), Color::rgb(84, 84, 88).0);
-        assert_eq!(px(137, mid_y), Color::rgb(84, 84, 88).0);
-        assert_eq!(px(272, mid_y), Color::rgb(84, 84, 88).0);
-        assert_eq!(px(273, mid_y), Color::rgb(84, 84, 88).0);
+        assert_eq!(px(136, mid_y), Color::BLACK.0);
+        assert_eq!(px(137, mid_y), Color::BLACK.0);
+        assert_eq!(px(272, mid_y), Color::BLACK.0);
+        assert_eq!(px(273, mid_y), Color::BLACK.0);
         for gx in 138..100 + BADGE_DIAMETER + HINT_KEY_ACTION_GAP {
             assert!(px(gx, mid_y) < background.0, "shadow fade at {gx}");
-            assert_ne!(
-                px(gx, mid_y),
-                Color::rgb(84, 84, 88).0,
-                "no outline at {gx}"
-            );
+            assert_ne!(px(gx, mid_y), Color::BLACK.0, "no outline at {gx}");
         }
         assert_eq!(px(144, mid_y), background.0, "label start is clear");
         for gx in 274..200 + LR_PAIR_WIDTH + HINT_KEY_ACTION_GAP {
             assert!(px(gx, mid_y) < background.0, "pair shadow fade at {gx}");
-            assert_ne!(
-                px(gx, mid_y),
-                Color::rgb(84, 84, 88).0,
-                "no pair outline at {gx}"
-            );
+            assert_ne!(px(gx, mid_y), Color::BLACK.0, "no pair outline at {gx}");
         }
         assert_eq!(px(280, mid_y), background.0, "pair label start is clear");
     }
@@ -10995,7 +10880,7 @@ mod tests {
                 if before.pixels()[idx] != fb.pixels()[idx] {
                     assert_eq!(
                         fb.pixels()[idx],
-                        Color::rgb(84, 84, 88).0,
+                        Color::BLACK.0,
                         "letter cutout stays neutral medium gray"
                     );
                     cutout += 1;
@@ -11427,7 +11312,7 @@ mod tests {
             // Centrado por ink visible + nudge fino: base +1px derecha, X/Y -1px.
             let glyph_pixels: Vec<(i32, i32)> = (x..x + BADGE_DIAMETER)
                 .flat_map(|px_x| (badge_y..badge_y + BADGE_DIAMETER).map(move |px_y| (px_x, px_y)))
-                .filter(|&(px_x, px_y)| px(px_x, px_y) == BADGE_STROKE_GRAY.0)
+                .filter(|&(px_x, px_y)| px(px_x, px_y) == Color::BLACK.0)
                 .collect();
             assert!(
                 !glyph_pixels.is_empty(),
