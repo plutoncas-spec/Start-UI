@@ -834,6 +834,16 @@ impl Session {
         if key == self.cover_lookup_key {
             return;
         }
+        let entered_games_view = !matches!(
+            self.cover_lookup_key.map(|(route, _, _, _)| route),
+            Some(Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames)
+        ) && matches!(
+            key.map(|(route, _, _, _)| route),
+            Some(Route::Games | Route::AllGames | Route::Favorites | Route::RecentGames)
+        );
+        if entered_games_view {
+            self.cover_cache.clear();
+        }
         self.cover_lookup_key = key;
 
         let neighbor_indices = |sel: usize| {
@@ -894,12 +904,11 @@ impl Session {
         self.cover_cache.invalidate_changed_media_dirs(&roms);
 
         if let Some((first, neighbors)) = roms.split_first() {
-            // La selección tiene prioridad máxima en la cola del trabajador
-            // (generación vigente, descartando lo obsoleto); sus vecinas
-            // (`+1`, `-1`, `+2`, `-2`) se precargan de inmediato con
-            // prioridad baja FIFO. `held_cover` muestra la última portada
-            // mientras la nueva decodifica, evitando hueco sin bloquear.
-            self.cover_cache.ensure_rom(Some(first));
+            if entered_games_view {
+                self.cover_cache.prime_sync(Some(first));
+            } else {
+                self.cover_cache.ensure_rom(Some(first));
+            }
             self.cover_cache.prefetch_roms(neighbors);
         } else if key.is_some() {
             self.cover_cache.ensure_rom(None);
@@ -4426,11 +4435,10 @@ mod tests {
         session.state.system_sel = 0;
         session.state.game_sel = 0;
         session.draw(Instant::now());
-
-        // La portada puede no estar lista en el primer frame (carga asíncrona).
-        // Si ya está en caché de disco, `held_cover` la servirá; si no,
-        // será `None` hasta el siguiente `poll()`. Ambas son válidas.
-        let _ = session.cover_cache.image();
+        assert!(
+            session.cover_cache.image().is_some(),
+            "Systems -> Games: primer frame con portada real (síncrona)"
+        );
 
         // Menu -> AllGames (segundo juego, frío en RAM): igual.
         session.state.route = Route::Menu;
@@ -4438,7 +4446,10 @@ mod tests {
         session.state.route = Route::AllGames;
         session.state.allgame_sel = 1;
         session.draw(Instant::now());
-        let _ = session.cover_cache.image();
+        assert!(
+            session.cover_cache.image().is_some(),
+            "Menu -> AllGames: primer frame con portada real (síncrona)"
+        );
     }
 
     #[test]

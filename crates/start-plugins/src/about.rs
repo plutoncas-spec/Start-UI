@@ -112,7 +112,6 @@ mod tests {
     #[test]
     fn about_shows_readonly_info() {
         assert_eq!(ABOUT_VERSION, concat!("v", env!("CARGO_PKG_VERSION")));
-        assert_eq!(ABOUT_VERSION, "v0.1.0");
         assert_eq!(
             LABELS,
             ["Version", "Platform", "Battery", "", "Systems", "ROMs"]
