@@ -341,6 +341,9 @@ fn footer_hints<'a>(
                 push("M", "MENU");
                 push("X", "FAV");
                 push("B", back);
+                if selected_game_has_resume(state, catalog) {
+                    push("A", "RESET");
+                }
             } else {
                 let has_resume = selected_game_has_resume(state, catalog);
                 push("M", "MENU");
@@ -352,6 +355,9 @@ fn footer_hints<'a>(
             if select_held {
                 push("Y", pin_hint(state));
                 push("X", "FAV");
+                if selected_all_game_has_resume(state, catalog) {
+                    push("A", "RESET");
+                }
             } else {
                 let has_resume = selected_all_game_has_resume(state, catalog);
                 push("M", "MENU");
@@ -365,6 +371,9 @@ fn footer_hints<'a>(
                 // Capa 2 sin `X FAV`: en Favorites solo se quita desde
                 // el panel de la tarjeta (Start) con confirmación.
                 push("Y", pin_hint(state));
+                if selected_favorite_has_resume(state) {
+                    push("A", "RESET");
+                }
             } else {
                 let has_resume = selected_favorite_has_resume(state);
                 push("M", "MENU");
@@ -381,6 +390,9 @@ fn footer_hints<'a>(
             } else if select_held {
                 push("Y", pin_hint(state));
                 push("X", "FAV");
+                if selected_recent_has_resume(state) {
+                    push("A", "RESET");
+                }
             } else {
                 let has_resume = selected_recent_has_resume(state);
                 push("M", "MENU");
