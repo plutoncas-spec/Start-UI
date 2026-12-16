@@ -15,6 +15,11 @@ pub struct MockHal {
     pub charging: bool,
     /// Shared with the UI worker so an async toggle is visible to `snapshot`.
     pub wifi: Arc<Mutex<Option<bool>>>,
+    /// Detailed state override for tests, mirroring Linux: when set, it is
+    /// authoritative for both `wifi_state` and the derived `wifi` on/off
+    /// bit (so `Enabled`/`Associated` are reachable in desktop tests).
+    /// `None` keeps the legacy bool derivation (`Configured`/`Disabled`).
+    pub wifi_state: Option<WifiRadioState>,
     pub bluetooth: Option<bool>,
     /// Override para tests; `None` deriva de `bt_devices` (any connected).
     pub bluetooth_connected: Option<bool>,
@@ -41,6 +46,7 @@ impl Default for MockHal {
             battery: Some(85),
             charging: false,
             wifi: Arc::new(Mutex::new(Some(true))),
+            wifi_state: None,
             bluetooth: Some(false),
             bluetooth_connected: None,
             headphones_wired: None,
@@ -98,10 +104,21 @@ impl Hal for MockHal {
             })
             .unwrap_or_else(|| *timezone_by_offset(tz_offset));
         let wifi = self.wifi.lock().map(|guard| *guard).unwrap_or(None);
-        let wifi_state = if wifi == Some(true) {
-            WifiRadioState::Configured
+        // Like Linux: the detailed state is authoritative when present
+        // and the on/off bit derives from it (`is_on` for every state
+        // except `Disabled`). Without an override, the legacy bool
+        // derivation below keeps desktop behavior unchanged.
+        let wifi_state = self.wifi_state.unwrap_or_else(|| {
+            if wifi == Some(true) {
+                WifiRadioState::Configured
+            } else {
+                WifiRadioState::Disabled
+            }
+        });
+        let wifi = if self.wifi_state.is_some() {
+            Some(wifi_state.is_on())
         } else {
-            WifiRadioState::Disabled
+            wifi
         };
         let (any_connected, any_audio_connected) = self
             .bt_devices
@@ -281,5 +298,30 @@ mod tests {
         );
         assert_eq!((snapshot.hour, snapshot.minute), (6, 30));
         assert_eq!(snapshot.tz_offset, -300);
+    }
+
+    #[test]
+    fn snapshot_derives_wifi_like_linux_from_detailed_state_override() {
+        // Sin override: derivación legada bool -> Configured/Disabled.
+        let mut hal = MockHal::new();
+        assert_eq!(hal.snapshot().wifi_state, WifiRadioState::Configured);
+        hal.set_wifi(false).unwrap();
+        assert_eq!(hal.snapshot().wifi_state, WifiRadioState::Disabled);
+        assert_eq!(hal.snapshot().wifi, Some(false));
+
+        // Con override manda el estado detallado, como en Linux: el bit
+        // on/off se deriva con `is_on()` aunque el bool comparta diga otra cosa.
+        hal.wifi_state = Some(WifiRadioState::Enabled);
+        let snapshot = hal.snapshot();
+        assert_eq!(snapshot.wifi_state, WifiRadioState::Enabled);
+        assert_eq!(snapshot.wifi, Some(true), "Enabled cuenta como encendido");
+        hal.wifi_state = Some(WifiRadioState::Associated);
+        let snapshot = hal.snapshot();
+        assert_eq!(snapshot.wifi_state, WifiRadioState::Associated);
+        assert_eq!(snapshot.wifi, Some(true));
+        hal.wifi_state = Some(WifiRadioState::Disabled);
+        let snapshot = hal.snapshot();
+        assert_eq!(snapshot.wifi_state, WifiRadioState::Disabled);
+        assert_eq!(snapshot.wifi, Some(false));
     }
 }

@@ -48,6 +48,27 @@ impl Rect {
     pub fn offset(&self, dx: i32, dy: i32) -> Self {
         Self::new(self.x + dx, self.y + dy, self.w, self.h)
     }
+
+    /// Largest centred rectangle with aspect `aspect` that fits inside
+    /// `out_w × out_h` (the single fit algorithm for the software blit,
+    /// the fbdev presenter and the GPU frontend scaler). An invalid
+    /// aspect (non-finite or ≤ 0) falls back to 4:3.
+    pub fn fit_aspect(aspect: f32, out_w: u32, out_h: u32) -> Rect {
+        let aspect = if aspect.is_finite() && aspect > 0.0 {
+            aspect
+        } else {
+            4.0 / 3.0
+        };
+        let mut w = (f64::from(out_h) * f64::from(aspect)).round().max(1.0);
+        let mut h = f64::from(out_h);
+        if w > f64::from(out_w) {
+            w = f64::from(out_w);
+            h = (w / f64::from(aspect)).round().max(1.0);
+        }
+        let x = ((f64::from(out_w) - w) * 0.5).round() as i32;
+        let y = ((f64::from(out_h) - h) * 0.5).round() as i32;
+        Rect::new(x, y, w as i32, h as i32)
+    }
 }
 
 #[cfg(test)]
@@ -59,6 +80,22 @@ mod tests {
         let a = Rect::new(0, 0, 100, 100);
         let b = Rect::new(80, -20, 50, 50);
         assert_eq!(a.intersect(b), Rect::new(80, 0, 20, 30));
+    }
+
+    #[test]
+    fn fit_aspect_centres_and_falls_back_to_four_by_three() {
+        assert_eq!(
+            Rect::fit_aspect(4.0 / 3.0, 720, 480),
+            Rect::new(40, 0, 640, 480)
+        );
+        assert_eq!(Rect::fit_aspect(1.5, 720, 480), Rect::new(0, 0, 720, 480));
+        assert_eq!(Rect::fit_aspect(0.5, 720, 480), Rect::new(240, 0, 240, 480));
+        assert_eq!(Rect::fit_aspect(0.0, 720, 480), Rect::new(40, 0, 640, 480));
+        assert_eq!(Rect::fit_aspect(-1.0, 720, 480), Rect::new(40, 0, 640, 480));
+        assert_eq!(
+            Rect::fit_aspect(f32::NAN, 720, 480),
+            Rect::new(40, 0, 640, 480)
+        );
     }
 
     #[test]

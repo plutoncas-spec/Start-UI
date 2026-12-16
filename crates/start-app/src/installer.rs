@@ -741,7 +741,7 @@ fn run_install_locked(
 }
 
 /// Ruta del `launch.sh` recién instalado (para el `exec` final).
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
 pub fn installed_launch_script(sdcard: &Path) -> PathBuf {
     sdcard
         .join(".system")

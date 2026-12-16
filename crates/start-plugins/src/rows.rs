@@ -1,7 +1,5 @@
 //! Shared allocation-free key/value row helpers for plugin screens.
 
-use std::fmt::{self, Write};
-
 use start_gfx::{Color, Framebuffer, Rect, TextRenderer, TextStyle};
 use start_ui::layout::ListLayout;
 use start_ui::render::centered_text_y;
@@ -9,43 +7,12 @@ use start_ui::render::draw_adjustable_value as render_adjustable_value;
 use start_ui::theme;
 
 /// Paso vertical de fila compartido por todo el sistema
-/// (`ListLayout::ROW_STEP`, 34 px); la franja real mide 28 px.
+/// (`ListLayout::ROW_STEP`, 36 px); la franja real mide 28 px.
 pub const ROW_HEIGHT: i32 = ListLayout::for_font_size(16).row_step;
 
-pub struct StackBuf<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackBuf<N> {
-    pub fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl<const N: usize> Default for StackBuf<N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const N: usize> Write for StackBuf<N> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self.len + s.len() > N {
-            return Err(fmt::Error);
-        }
-        self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
-        self.len += s.len();
-        Ok(())
-    }
-}
+/// `StackBuf` vive en `start-gfx` (único); se reexporta aquí porque las
+/// pantallas de plugins lo importan desde este módulo.
+pub use start_gfx::StackBuf;
 
 /// Vertical origin (top del rectángulo base de la franja de la primera
 /// fila) de un bloque de `count` filas centrado en `area`, con la

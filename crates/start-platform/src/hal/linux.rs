@@ -677,7 +677,7 @@ fn kill_named_process(name: &str, sig: i32) {
         unsafe {
             libc::kill(pid, sig);
         }
-        log::warn!("bt: señal {sig} enviada a {name} (pid {pid})");
+        log::warn!("bt: signal {sig} sent to {name} (pid {pid})");
     }
 }
 
@@ -783,13 +783,13 @@ fn ensure_bt_daemons(just_attached: bool) {
                     log::info!("bt: bluetoothd arrancado desde {program}");
                     spawned = true;
                 }
-                Err(error) => log::warn!("bt: no se pudo lanzar {program}: {error}"),
+                Err(error) => log::warn!("bt: could not launch {program}: {error}"),
             }
             break;
         }
     }
     if !spawned {
-        log::warn!("bt: bluetoothd no encontrado en las rutas estándar");
+        log::warn!("bt: bluetoothd not found in the standard paths");
         return;
     }
     // El binario (5,7 MB) tarda en cargarse desde flash y el registro de
@@ -818,7 +818,7 @@ fn ensure_bluealsa() {
                 &["-p", "a2dp-source", "--initial-volume=100"],
             ) {
                 Ok(child) => *slot = Some(child),
-                Err(error) => log::warn!("bt: no se pudo lanzar bluealsa: {error}"),
+                Err(error) => log::warn!("bt: could not launch bluealsa: {error}"),
             }
         }
     }
@@ -1460,7 +1460,7 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
                     }
                     Err(error) => {
                         ntp_log(before, Some(epoch), delta, &format!("error: {error}"));
-                        log::warn!("clock_settime falló ({error}); fallback a timedatectl");
+                        log::warn!("clock_settime failed ({error}); falling back to timedatectl");
                     }
                 }
             }

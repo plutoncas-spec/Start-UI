@@ -115,16 +115,6 @@ impl Pacer {
         self.period = self.period.clamp(lo, hi);
     }
 
-    #[allow(dead_code)]
-    pub fn from_fps(fps: f64) -> Self {
-        let period = if fps.is_finite() && fps > 1.0 && fps < 240.0 {
-            Duration::from_secs_f64(1.0 / fps)
-        } else {
-            Duration::from_micros(16_667)
-        };
-        Self::new(period)
-    }
-
     pub fn period(&self) -> Duration {
         self.period
     }
@@ -145,18 +135,12 @@ impl Pacer {
     /// en la ventana no ocurre hasta grabarse ese mismo frame; solo
     /// entonces `cycles` pasa a 33 y manda el máximo de la ventana,
     /// sin que la siembra vuelva a mandar ni un frame.
-    #[allow(dead_code)]
     pub fn work(&self) -> Duration {
         if self.cycles <= WORK_WINDOW {
             self.last_work.unwrap_or(self.work)
         } else {
             self.work
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn lock_to(&mut self, vblank: Instant) {
-        self.vblank = Some(vblank);
     }
 
     pub fn wait(&mut self) {

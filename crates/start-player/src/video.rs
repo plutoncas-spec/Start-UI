@@ -10,22 +10,10 @@ pub const OUT_H: u32 = 480;
 
 const DEFAULT_ASPECT: f32 = 4.0 / 3.0;
 
-/// Rectángulo de destino dentro del panel 720×480.
+/// Rectángulo de destino dentro del panel 720×480. Delega en el
+/// algoritmo único `start_gfx::Rect::fit_aspect` (fallback 4:3 incluido).
 pub fn fit_rect(aspect: f32) -> Rect {
-    let aspect = if aspect.is_finite() && aspect > 0.0 {
-        aspect
-    } else {
-        DEFAULT_ASPECT
-    };
-    let mut w = (f64::from(OUT_H) * f64::from(aspect)).round().max(1.0);
-    let mut h = f64::from(OUT_H);
-    if w > f64::from(OUT_W) {
-        w = f64::from(OUT_W);
-        h = (w / f64::from(aspect)).round().max(1.0);
-    }
-    let x = ((f64::from(OUT_W) - w) * 0.5).round() as i32;
-    let y = ((f64::from(OUT_H) - h) * 0.5).round() as i32;
-    Rect::new(x, y, w as i32, h as i32)
+    Rect::fit_aspect(aspect, OUT_W, OUT_H)
 }
 
 /// Dibuja un frame `width × height` en `0x00RRGGBB` centrado y sin filtrar.

@@ -1938,22 +1938,6 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
         }
     }
 
-    /// Limpia el viewport con negro puro (0.0,0.0,0.0,1.0) y hace dos
-    /// `eglSwapBuffers` para dejar el swapchain negro limpio (sin restos de
-    /// la UI anterior en el back-buffer). No cierra EGL.
-    #[allow(dead_code)]
-    pub fn clear_all_black(&mut self) {
-        unsafe {
-            (self.gl_viewport)(0, 0, self.w as GLsizei, self.h as GLsizei);
-            (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
-            (self.gl_clear)(GL_COLOR_BUFFER_BIT);
-            (self.egl_swap_buffers)(self.display, self.surface);
-            // Segundo swap: asegurar que ambos buffers del swapchain queden negros.
-            (self.gl_clear)(GL_COLOR_BUFFER_BIT);
-            (self.egl_swap_buffers)(self.display, self.surface);
-        }
-    }
-
     /// Presenta `pixels` (`0x00RRGGBB`, `sw`×`sh`) a pantalla completa
     /// (0.0, 0.0, `self.w`, `self.h`) con `brightness` real (`uBright`,
     /// clamp 0.0..=1.5; 1.0 = sin cambio). Sube con `glTexSubImage2D`
@@ -2028,21 +2012,12 @@ impl Drop for Gpu {
     }
 }
 
+/// Adapter fino a tupla `f32` sobre el algoritmo único
+/// `start_gfx::Rect::fit_aspect` (el `frontend_rect` y sus tests siguen
+/// en coordenadas de coma flotante de la cadena GPU).
 fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
-    let aspect = if aspect.is_finite() && aspect > 0.0 {
-        aspect
-    } else {
-        4.0 / 3.0
-    };
-    let mut w = (out_h as f32 * aspect).round().max(1.0);
-    let mut h = out_h as f32;
-    if w > out_w as f32 {
-        w = out_w as f32;
-        h = (w / aspect).round().max(1.0);
-    }
-    let x = ((out_w as f32 - w) * 0.5).round();
-    let y = ((out_h as f32 - h) * 0.5).round();
-    (x, y, w, h)
+    let rect = start_gfx::Rect::fit_aspect(aspect, out_w, out_h);
+    (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32)
 }
 
 /// Rectángulo según `Screen Scaling`. Los cuatro modos se aplican sobre el

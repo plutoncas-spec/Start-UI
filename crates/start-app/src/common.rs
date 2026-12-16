@@ -737,7 +737,7 @@ impl Session {
         self.repeat.clear();
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub fn resize(&mut self, width: u32, height: u32) {
         if self.fb.width() == width && self.fb.height() == height {
             return;

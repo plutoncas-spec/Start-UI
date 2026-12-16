@@ -1,4 +1,4 @@
-use std::fmt::{self, Write};
+use std::fmt::Write;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -9,8 +9,8 @@ use start_core::{
     STATE_VIEW_BOTTOM_BORDER, STATE_VIEW_HEIGHT, STATE_VIEW_INNER_HEIGHT,
 };
 use start_gfx::{
-    draw_icon_24, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk, Rect, TextRenderer,
-    TextStyle, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
+    draw_icon_24, draw_rgba_icon, rgba_icon, Color, Framebuffer, IconInk, Rect, StackBuf,
+    TextRenderer, TextStyle, ICON_LOCK_24, TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_PX,
 };
 
 use crate::backdrop::{Backdrops, CoverImage};
@@ -460,35 +460,8 @@ fn hint_priority(key: &str) -> Option<i32> {
     }
 }
 
-/// Tiny stack formatter used for counters and the clock.
-struct StackBuf<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackBuf<N> {
-    fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl<const N: usize> fmt::Write for StackBuf<N> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self.len + s.len() > N {
-            return Err(fmt::Error);
-        }
-        self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
-        self.len += s.len();
-        Ok(())
-    }
-}
+// `StackBuf` (contador de pila sin asignar) vive en `start-gfx`, único
+// para UI y plugins; ver `start_gfx::StackBuf`.
 
 /// Full screen: shared shell plus the single-column body for the current view.
 /// The menu replaces the route body entirely instead of floating over it.

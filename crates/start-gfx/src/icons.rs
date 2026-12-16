@@ -4,8 +4,6 @@
 //! source artwork. No SVG, PNG or runtime asset loader is involved: bit 23 of
 //! each row is the leftmost pixel and bit 0 is the rightmost one.
 
-use std::sync::OnceLock;
-
 use crate::{
     text::{TEXT_OUTLINE_ALPHA, TEXT_OUTLINE_COLOR, TEXT_OUTLINE_PX, TEXT_SELECTED_SHADOW},
     Color, Framebuffer,
@@ -385,26 +383,6 @@ fn load_rgba_icon(png_bytes: &[u8]) -> RgbaIcon {
     }
 }
 
-/// Decodifica un PNG y, si no mide ya `size`x`size`, lo amplía con vecino más
-/// cercano. Los iconos de la cuadrícula son pixel-art 24x24; interpolar los
-/// volvería borrosos.
-fn load_rgba_icon_scaled(png_bytes: &[u8], size: u32) -> RgbaIcon {
-    let img = image::load_from_memory(png_bytes)
-        .expect("embedded icon png")
-        .to_rgba8();
-    let img = if img.width() == size && img.height() == size {
-        img
-    } else {
-        image::imageops::resize(&img, size, size, image::imageops::FilterType::Nearest)
-    };
-    let leaked: &'static mut [u8] = Box::leak(img.into_raw().into_boxed_slice());
-    RgbaIcon {
-        rgba: leaked,
-        width: size,
-        height: size,
-    }
-}
-
 /// PNG RGBA 1:1: pinta píxel por píxel con alpha blending puro + `tint`.
 /// Sin `OUTLINE`, sin doble escalado. `scale` siempre 1 aquí.
 pub fn draw_rgba_icon(fb: &mut Framebuffer, x: i32, y: i32, icon: &RgbaIcon, tint_color: Color) {
@@ -439,95 +417,15 @@ pub fn draw_rgba_icon(fb: &mut Framebuffer, x: i32, y: i32, icon: &RgbaIcon, tin
     }
 }
 
-pub const ICON_VOLUME_PNG: &[u8] = include_bytes!("../assets/icons/volume.png");
-pub const ICON_BRIGHTNESS_PNG: &[u8] = include_bytes!("../assets/icons/brightness.png");
-pub const ICON_TEMP_PNG: &[u8] = include_bytes!("../assets/icons/temp.png");
-pub const ICON_WIFI_PNG: &[u8] = include_bytes!("../assets/icons/wifi.png");
-pub const ICON_BT_PNG: &[u8] = include_bytes!("../assets/icons/bt.png");
-
-/// Lado de los iconos de la cuadrícula principal, en píxeles. Los PNG de
-/// origen son 24x24 con alpha binario; se amplían x3 con vecino más cercano
-/// para conservar el aspecto pixel-art y llenar la celda.
-pub const ICON_TILE_SIZE: u32 = 72;
-
-// PNG RGBA 24x24 de `assets/pixel icons/`, copiados a este directorio para
-// `include_bytes!`. `draw_rgba_icon` usa sólo el canal alfa, así que el trazo
-// negro del PNG se repinta con el color de tinte.
-pub const ICON_TILE_GAMES_PNG: &[u8] = include_bytes!("../assets/icons/tiles/tile-games.png");
-pub const ICON_TILE_RECENT_GAMES_PNG: &[u8] =
-    include_bytes!("../assets/icons/tiles/tile-recent-games.png");
-pub const ICON_TILE_SETTINGS_PNG: &[u8] = include_bytes!("../assets/icons/tiles/tile-settings.png");
-pub const ICON_TILE_CUSTOMIZE_PNG: &[u8] =
-    include_bytes!("../assets/icons/tiles/tile-customize.png");
-pub const ICON_TILE_WIFI_PNG: &[u8] = include_bytes!("../assets/icons/tiles/tile-wifi.png");
-pub const ICON_TILE_WIFI_OFF_PNG: &[u8] = include_bytes!("../assets/icons/tiles/tile-wifi-off.png");
-pub const ICON_TILE_BLUETOOTH_PNG: &[u8] =
-    include_bytes!("../assets/icons/tiles/tile-bluetooth.png");
-pub const ICON_TILE_BLUETOOTH_OFF_PNG: &[u8] =
-    include_bytes!("../assets/icons/tiles/tile-bluetooth-off.png");
-pub const ICON_TILE_REBOOT_PNG: &[u8] = include_bytes!("../assets/icons/tiles/tile-reboot.png");
-pub const ICON_TILE_POWER_OFF_PNG: &[u8] =
-    include_bytes!("../assets/icons/tiles/tile-power-off.png");
+// Los PNG sueltos de iconos (volumen, brillo, tiles) no tienen ningún
+// consumidor: la UI incrusta los de `assets/pixel icons/` directamente
+// en `render.rs`. Se retiraron consts y ficheros (respaldados fuera del
+// repo); aquí quedan solo las matrices `*_24` y los decodificadores.
 
 /// Construye `RgbaIcon` desde PNG embutido (se construye una vez por llamada;
 /// `draw_rgba_icon` lo consume). No hay cache global aquí.
 pub fn rgba_icon(png_bytes: &[u8]) -> RgbaIcon {
     load_rgba_icon(png_bytes)
-}
-
-/// Icono de una celda del menú principal. `rgba()` cachea el PNG decodificado
-/// con `OnceLock`, de modo que el `Box::leak` de `load_rgba_icon` ocurre una
-/// sola vez por variante y nunca dentro del bucle de dibujo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TileIcon {
-    Games,
-    RecentGames,
-    Settings,
-    Customize,
-    Wifi,
-    WifiOff,
-    Bluetooth,
-    BluetoothOff,
-    Reboot,
-    PowerOff,
-}
-
-impl TileIcon {
-    pub const ALL: [TileIcon; 10] = [
-        TileIcon::Games,
-        TileIcon::RecentGames,
-        TileIcon::Settings,
-        TileIcon::Customize,
-        TileIcon::Wifi,
-        TileIcon::WifiOff,
-        TileIcon::Bluetooth,
-        TileIcon::BluetoothOff,
-        TileIcon::Reboot,
-        TileIcon::PowerOff,
-    ];
-
-    /// PNG RGBA 24x24 embutido para esta variante (se escala al dibujar).
-    pub fn png(self) -> &'static [u8] {
-        match self {
-            TileIcon::Games => ICON_TILE_GAMES_PNG,
-            TileIcon::RecentGames => ICON_TILE_RECENT_GAMES_PNG,
-            TileIcon::Settings => ICON_TILE_SETTINGS_PNG,
-            TileIcon::Customize => ICON_TILE_CUSTOMIZE_PNG,
-            TileIcon::Wifi => ICON_TILE_WIFI_PNG,
-            TileIcon::WifiOff => ICON_TILE_WIFI_OFF_PNG,
-            TileIcon::Bluetooth => ICON_TILE_BLUETOOTH_PNG,
-            TileIcon::BluetoothOff => ICON_TILE_BLUETOOTH_OFF_PNG,
-            TileIcon::Reboot => ICON_TILE_REBOOT_PNG,
-            TileIcon::PowerOff => ICON_TILE_POWER_OFF_PNG,
-        }
-    }
-
-    /// Icono decodificado, cargado una sola vez y reutilizado en cada frame.
-    pub fn rgba(self) -> &'static RgbaIcon {
-        static CACHE: [OnceLock<RgbaIcon>; TileIcon::ALL.len()] =
-            [const { OnceLock::new() }; TileIcon::ALL.len()];
-        CACHE[self as usize].get_or_init(|| load_rgba_icon_scaled(self.png(), ICON_TILE_SIZE))
-    }
 }
 
 pub fn draw_icon_24_alpha(
@@ -919,61 +817,6 @@ mod tests {
                 *px == bg.0 || *px == fill.0 || *px == outline || *px == TEXT_SELECTED_SHADOW.0
             }),
             "only background, fill, selected-text shadow and blended outline are valid"
-        );
-    }
-
-    #[test]
-    fn tile_icons_are_embedded_square_rgba_with_ink() {
-        for icon in TileIcon::ALL {
-            let rgba = icon.rgba();
-            assert_eq!(rgba.width, ICON_TILE_SIZE, "{icon:?} width");
-            assert_eq!(rgba.height, ICON_TILE_SIZE, "{icon:?} height");
-            assert_eq!(
-                rgba.rgba.len(),
-                (ICON_TILE_SIZE * ICON_TILE_SIZE * 4) as usize,
-                "{icon:?} byte length"
-            );
-            assert!(
-                rgba.rgba.chunks_exact(4).any(|p| p[3] > 0),
-                "{icon:?} must not be fully transparent"
-            );
-        }
-
-        // Each variant must embed its own asset, not alias another one.
-        for (i, a) in TileIcon::ALL.iter().enumerate() {
-            for b in &TileIcon::ALL[i + 1..] {
-                assert_ne!(a.png().as_ptr(), b.png().as_ptr(), "{a:?} aliases {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn tile_icons_use_alpha_tint_and_clip_at_the_framebuffer_edges() {
-        let mut fb = Framebuffer::new(80, 80);
-        fb.clear(Color::BLACK);
-        draw_rgba_icon(&mut fb, 8, 8, TileIcon::Settings.rgba(), Color::WHITE);
-        assert!(
-            fb.pixels().contains(&Color::WHITE.0),
-            "the alpha channel must be painted with the requested tint"
-        );
-
-        // Drawing partly outside must clip instead of panicking or wrapping.
-        let mut clipped = Framebuffer::new(10, 10);
-        clipped.clear(Color::BLACK);
-        draw_rgba_icon(
-            &mut clipped,
-            -48,
-            -48,
-            TileIcon::Settings.rgba(),
-            Color::WHITE,
-        );
-        assert!(
-            clipped.pixels().iter().all(|px| px >> 24 == 0),
-            "the alpha byte must be blended, never stored in the framebuffer"
-        );
-        assert!(
-            clipped.pixels().iter().any(|px| *px != Color::BLACK.0),
-            "the visible part of the icon must still be painted"
         );
     }
 }

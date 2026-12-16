@@ -244,7 +244,7 @@ impl FbdevPresenter {
                 // la visible y el frame viejo quedaría congelado);
                 // resincronizar desde el kernel y dibujar en la página
                 // visible real derivada de su `yoffset`.
-                log::warn!("fbdev present: pan a página {back} falló; resync desde kernel");
+                log::warn!("fbdev present: pan to page {back} failed; resync from kernel");
                 self.resync();
                 let visible = self.page;
                 self.write_page(framebuffer, width, height, visible);
@@ -298,7 +298,13 @@ impl FbdevPresenter {
         if sw == 0 || sh == 0 || src.len() < sw as usize * sh as usize {
             return Ok(());
         }
-        let rect = fit_rect(aspect, self.width, self.height);
+        let fit = start_gfx::Rect::fit_aspect(aspect, self.width, self.height);
+        let rect = (
+            fit.x as usize,
+            fit.y as usize,
+            fit.w as usize,
+            fit.h as usize,
+        );
         if self.double {
             self.wait_vsync();
             let back = if self.page == 0 { 1 } else { 0 };
@@ -306,7 +312,7 @@ impl FbdevPresenter {
             if self.pan(back) {
                 self.page = back;
             } else {
-                log::warn!("fbdev present_nearest: pan a página {back} falló; resync desde kernel");
+                log::warn!("fbdev present_nearest: pan to page {back} failed; resync from kernel");
                 self.resync();
                 let visible = self.page;
                 self.write_nearest_page(src, sw as usize, sh as usize, rect, visible);
@@ -384,7 +390,7 @@ impl FbdevPresenter {
         if self.pan(0) {
             self.page = 0;
         } else {
-            log::warn!("fbdev clear_all_black: pan a 0 falló; resync desde kernel");
+            log::warn!("fbdev clear_all_black: pan to 0 failed; resync from kernel");
             self.resync();
         }
     }
@@ -440,10 +446,10 @@ impl FbdevPresenter {
         if self.var.yres > 0 && self.var.yoffset % self.var.yres != 0 {
             if self.pan(0) {
                 self.page = 0;
-                log::info!("fbdev resync: yoffset desalineado; paneado a página 0");
+                log::info!("fbdev resync: misaligned yoffset; panned to page 0");
             } else {
                 log::warn!(
-                    "fbdev resync: yoffset={} desalineado y el pan a 0 falló; página real derivada={}",
+                    "fbdev resync: yoffset={} misaligned and pan to 0 failed; derived real page={}",
                     self.var.yoffset,
                     self.page
                 );
@@ -562,23 +568,6 @@ fn page_for_yoffset(yres: u32, yoffset: u32, yres_virtual: u32) -> usize {
 
 /// Which page the bootlogo is currently displayed on. `present` writes the
 /// other page and flips to it, so `open` must leave this untouched.
-fn fit_rect(aspect: f32, out_w: u32, out_h: u32) -> (usize, usize, usize, usize) {
-    let aspect = if aspect.is_finite() && aspect > 0.0 {
-        aspect
-    } else {
-        4.0 / 3.0
-    };
-    let mut w = (f64::from(out_h) * f64::from(aspect)).round().max(1.0);
-    let mut h = f64::from(out_h);
-    if w > f64::from(out_w) {
-        w = f64::from(out_w);
-        h = (w / f64::from(aspect)).round().max(1.0);
-    }
-    let x = ((f64::from(out_w) - w) * 0.5).round() as usize;
-    let y = ((f64::from(out_h) - h) * 0.5).round() as usize;
-    (x, y, w as usize, h as usize)
-}
-
 fn ioctl_ptr<T>(fd: RawFd, request: IoctlRequest, arg: &mut T) -> io::Result<()> {
     // SAFETY: the caller guarantees `arg` points to a structure of the size
     // expected by `request`.
