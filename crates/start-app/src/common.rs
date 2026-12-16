@@ -320,9 +320,12 @@ enum WifiJobMsg {
     },
 }
 
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
 enum BtJob {
     Scan(mpsc::Receiver<BtJobMsg>),
     Work(mpsc::Receiver<BtJobMsg>),
+    /// Refresco ligero de contadores de cabecera: no toca la lista mostrada.
+    Refresh(mpsc::Receiver<BtJobMsg>),
 }
 
 enum BtJobMsg {
@@ -2969,6 +2972,39 @@ impl Session {
         self.state.dirty = true;
     }
 
+    /// Refresco ligero de los contadores BT de cabecera (sin escaneo ni
+    /// tocar la lista mostrada): `bt_list` en worker publica conectados/
+    /// audio al instante vía `managed_to_core`, y `poll_bt_job` fuerza el
+    /// snapshot al llegar. Se dispara cuando el reescaneo evdev detecta
+    /// que apareció/desapareció un mando (reconectar/apagar el pad fuera
+    /// del menú ya no deja el icono rancio hasta entrar en Bluetooth).
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub fn refresh_bt_counters(&mut self) {
+        if self.bt_job.is_some() || !self.state.bt_intent {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.bt_job = Some(BtJob::Refresh(rx));
+        let control = self.hal.bluetooth_control();
+        let spawned = std::thread::Builder::new()
+            .name("startui-bt-refresh".to_string())
+            .spawn(move || {
+                let (devices, ok, message) = match control.list() {
+                    Ok(devices) => (devices, true, String::new()),
+                    Err(error) => (Vec::new(), false, error.to_string()),
+                };
+                let _ = tx.send(BtJobMsg::Done {
+                    devices,
+                    ok,
+                    message,
+                });
+            });
+        if let Err(error) = spawned {
+            self.bt_job = None;
+            log::warn!("cannot start BT refresh worker: {error}");
+        }
+    }
+
     /// Escaneo BT (~10 s en worker, patrón `WifiJob::Scan`): la lista se
     /// deduplica por dirección y se ordena conectados→emparejados→RSSI.
     fn bt_scan(&mut self) {
@@ -3101,8 +3137,9 @@ impl Session {
         let Some(job) = self.bt_job.take() else {
             return;
         };
+        let silent = matches!(job, BtJob::Refresh(_));
         let rx = match &job {
-            BtJob::Scan(rx) | BtJob::Work(rx) => rx,
+            BtJob::Scan(rx) | BtJob::Work(rx) | BtJob::Refresh(rx) => rx,
         };
         match rx.try_recv() {
             Ok(BtJobMsg::Done {
@@ -3111,7 +3148,10 @@ impl Session {
                 message,
             }) => {
                 self.state.bluetooth.job = start_core::BtJobState::Idle;
-                if ok {
+                // Refresh (`silent`): los contadores ya los publicó
+                // `bt_list` en el worker; aquí solo se fuerza el snapshot
+                // de abajo para que la cabecera pinte el icono nuevo.
+                if ok && !silent {
                     let mut devices = devices;
                     start_core::sort_bt_devices(&mut devices);
                     let len = devices.len();

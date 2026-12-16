@@ -2529,7 +2529,7 @@ impl AppState {
                 } else if self
                     .bluetooth
                     .device_at(self.bluetooth.sel)
-                    .is_some_and(|d| d.paired)
+                    .is_some_and(|d| d.paired || d.trusted)
                 {
                     Effect::BluetoothForget
                 } else {
@@ -4867,6 +4867,17 @@ name = "Pokemon"
                 trusted: false,
                 rssi: -70,
             },
+            BtDevice {
+                // Mando HID por UHID sin bonding SMP: confiado y
+                // conectado, pero nunca emparejado (caso 8BitDo 2C).
+                address: "E4:17:D8:37:34:4E".into(),
+                name: "8BitDo Ultimate 2C Wireless".into(),
+                kind: BtDeviceKind::Gamepad,
+                paired: false,
+                connected: true,
+                trusted: true,
+                rssi: -52,
+            },
         ];
         assert_eq!(
             state.bluetooth.sel, 0,
@@ -4911,6 +4922,15 @@ name = "Pokemon"
             state.handle(Action::Confirm, &catalog, now),
             Effect::BluetoothActivate,
             "A en descubierto = emparejar+conectar"
+        );
+        // HID confiado sin emparejar (8BitDo 2C): X también olvida, con
+        // la misma semántica que un emparejado.
+        assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
+        assert_eq!(state.bluetooth.sel, 4);
+        assert_eq!(
+            state.handle(Action::X, &catalog, now),
+            Effect::BluetoothForget,
+            "X en confiado sin emparejar también olvida"
         );
         assert_eq!(state.handle(Action::Down, &catalog, now), Effect::None);
         assert_eq!(state.bluetooth.sel, 0);

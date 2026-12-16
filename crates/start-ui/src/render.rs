@@ -310,8 +310,8 @@ fn footer_hints<'a>(
                 push("B", back);
                 push("A", "TOGGLE");
             } else {
-                let paired = bt.device_at(bt.sel).is_some_and(|d| d.paired);
-                if paired {
+                let show_forget = bt.device_at(bt.sel).is_some_and(|d| d.paired || d.trusted);
+                if show_forget {
                     push("X", "FORGET");
                 }
                 push("B", back);
@@ -2653,6 +2653,7 @@ struct StatusSlots {
     clock: bool,
     wifi: bool,
     bluetooth: bool,
+    headphones: bool,
 }
 
 impl StatusSlots {
@@ -2661,6 +2662,7 @@ impl StatusSlots {
             clock: clock == ClockVisibility::Shown,
             wifi: status.wifi == Some(true) || status.wifi_state.is_on(),
             bluetooth: status.bluetooth == Some(true),
+            headphones: status.headphones_wired || status.bluetooth_audio_connected,
         }
     }
 }
@@ -2680,12 +2682,26 @@ fn bluetooth_ink() -> IconInk {
     *INK.get_or_init(|| rgba_alpha_ink(bt_rgba()))
 }
 
+fn bluetooth_conect_ink() -> IconInk {
+    static INK: OnceLock<IconInk> = OnceLock::new();
+    *INK.get_or_init(|| rgba_alpha_ink(bluetooth_conectado_rgba()))
+}
+
+fn headphones_ink() -> IconInk {
+    static INK: OnceLock<IconInk> = OnceLock::new();
+    *INK.get_or_init(|| rgba_alpha_ink(audifonos_rgba()))
+}
+
 fn wifi_fill_ink() -> IconInk {
     wifi_ink()
 }
 
-fn bluetooth_fill_ink() -> IconInk {
-    bluetooth_ink()
+fn bluetooth_fill_ink(status: &PlatformSnapshot) -> IconInk {
+    if status.bluetooth_connected {
+        bluetooth_conect_ink()
+    } else {
+        bluetooth_ink()
+    }
 }
 
 /// Texto del reloj que se va a pintar; la geometría y el dibujo deben usar el
@@ -2728,6 +2744,7 @@ struct StatusGeometry {
     clock_x: Option<i32>,
     wifi_x: Option<i32>,
     bluetooth_x: Option<i32>,
+    headphones_x: Option<i32>,
     left: i32,
 }
 
@@ -2778,17 +2795,27 @@ fn status_geometry(
         let fill = wifi_fill_ink();
         let x = cursor - STATUS_GAP - fill.right - 2 * TEXT_OUTLINE_PX;
         cursor = x + fill.left - TEXT_OUTLINE_PX;
-        clip_inset = fill.left - wifi_ink().left + TEXT_OUTLINE_PX;
+        clip_inset = TEXT_OUTLINE_PX;
         Some(x)
     } else {
         None
     };
 
     let bluetooth_x = if slots.bluetooth {
-        let fill = bluetooth_fill_ink();
+        let fill = bluetooth_fill_ink(status);
         let x = cursor - STATUS_GAP - fill.right - 2 * TEXT_OUTLINE_PX;
         cursor = x + fill.left - TEXT_OUTLINE_PX;
-        clip_inset = fill.left - bluetooth_ink().left + TEXT_OUTLINE_PX;
+        clip_inset = TEXT_OUTLINE_PX;
+        Some(x)
+    } else {
+        None
+    };
+
+    let headphones_x = if slots.headphones {
+        let fill = headphones_ink();
+        let x = cursor - STATUS_GAP - fill.right - 2 * TEXT_OUTLINE_PX;
+        cursor = x + fill.left - TEXT_OUTLINE_PX;
+        clip_inset = TEXT_OUTLINE_PX;
         Some(x)
     } else {
         None
@@ -2800,6 +2827,7 @@ fn status_geometry(
         clock_x,
         wifi_x,
         bluetooth_x,
+        headphones_x,
         // El título se recorta antes del contorno/sombra del primer elemento.
         left: cursor - clip_inset,
     }
@@ -3042,6 +3070,18 @@ fn wifi_rgba() -> &'static start_gfx::RgbaIcon {
 fn bt_rgba() -> &'static start_gfx::RgbaIcon {
     BT_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/bluetooth.png")))
 }
+fn bluetooth_conectado_rgba() -> &'static start_gfx::RgbaIcon {
+    static ICON: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+    ICON.get_or_init(|| {
+        rgba_icon(include_bytes!(
+            "../../../assets/pixel icons/bluetooth_conectado.png"
+        ))
+    })
+}
+fn audifonos_rgba() -> &'static start_gfx::RgbaIcon {
+    static ICON: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
+    ICON.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/audifonos.png")))
+}
 fn pin_rgba() -> &'static start_gfx::RgbaIcon {
     PIN_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/pin.png")))
 }
@@ -3058,27 +3098,17 @@ fn save_rgba() -> &'static start_gfx::RgbaIcon {
     SAVE_RGBA.get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/save.png")))
 }
 
-/// Icono nativo 16×16 de Bluetooth genérico (resto de dispositivos).
-fn bt_icon_rgba() -> &'static start_gfx::RgbaIcon {
-    static BT_ICON_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
-    BT_ICON_RGBA
-        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/bt_16px.png")))
-}
-
-/// Icono nativo 16×16 de mando para las filas de gamepad.
+/// Icono nativo 24×24 de mando para las filas de gamepad.
 fn gamepad_icon_rgba() -> &'static start_gfx::RgbaIcon {
     static GAMEPAD_ICON_RGBA: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
-    GAMEPAD_ICON_RGBA.get_or_init(|| {
-        rgba_icon(include_bytes!(
-            "../../../assets/pixel icons/gamepad_16px.png"
-        ))
-    })
+    GAMEPAD_ICON_RGBA
+        .get_or_init(|| rgba_icon(include_bytes!("../../../assets/pixel icons/gamepad.png")))
 }
 
-/// Ancho/alto nativo de los iconos de fila Bluetooth.
-const BT_ROW_ICON_PX: i32 = 16;
+/// Ancho/alto nativo (1×) de los iconos de fila Bluetooth.
+const BT_ROW_ICON_PX: i32 = 24;
 
-/// Dibuja un icono PNG de 16×16 a escala nativa (1:1) **limpio, sin
+/// Dibuja un icono PNG de 24×24 a escala nativa (1:1) **limpio, sin
 /// contorno negro**: solo el relleno tintado por alfa (blanco o gris
 /// según la fila) y, en fila seleccionada, la sombra interior suave del
 /// texto seleccionado. El texto de la fila mantiene su contorno habitual.
@@ -3429,7 +3459,15 @@ fn draw_status(
         draw_header_icon_with_shadow(fb, wifi_x, icon_y, wifi_rgba(), theme::SELECTED);
     }
     if let Some(bt_x) = geom.bluetooth_x {
-        draw_header_icon_with_shadow(fb, bt_x, icon_y, bt_rgba(), theme::SELECTED);
+        let bt_icon = if status.bluetooth_connected {
+            bluetooth_conectado_rgba()
+        } else {
+            bt_rgba()
+        };
+        draw_header_icon_with_shadow(fb, bt_x, icon_y, bt_icon, theme::SELECTED);
+    }
+    if let Some(headphones_x) = geom.headphones_x {
+        draw_header_icon_with_shadow(fb, headphones_x, icon_y, audifonos_rgba(), theme::SELECTED);
     }
 
     // Batería PNG nativa 24x24, misma línea y contorno 1 px que Wi-Fi/BT.
@@ -4127,17 +4165,17 @@ fn draw_hint_in_cell(
     );
 }
 
-/// Icono de mando del estado vacío: `gamepad_16px.png` ampliado 3x con
+/// Icono de mando del estado vacío: `gamepad.png` (24×24) ampliado 2x con
 /// nearest-neighbor (48x48), decodificado una sola vez.
 fn empty_state_gamepad_icon() -> &'static start_gfx::RgbaIcon {
     static ICON: OnceLock<start_gfx::RgbaIcon> = OnceLock::new();
     ICON.get_or_init(|| {
-        let png = include_bytes!("../../../assets/pixel icons/gamepad_16px.png");
+        let png = include_bytes!("../../../assets/pixel icons/gamepad.png");
         match image::load_from_memory(png) {
             Ok(img) => {
                 let rgba = img.to_rgba8();
-                let width = rgba.width().saturating_mul(3);
-                let height = rgba.height().saturating_mul(3);
+                let width = rgba.width().saturating_mul(2);
+                let height = rgba.height().saturating_mul(2);
                 let scaled = image::imageops::resize(
                     &rgba,
                     width,
@@ -6746,7 +6784,7 @@ fn draw_bluetooth_screen(
     let on = state.bt_intent;
     let row_h = ListLayout::ROW_STEP;
     // Columna centrada de 528 px, ensanchada solo si algún nombre+estado
-    // no cabe (icono 25 + nombre + 20 + estado, medido en 16 px).
+    // no cabe (icono 33 + nombre + 20 + estado, medido en 16 px).
     let mut needed = 0;
     for dev in &bt.devices {
         let mut status = StackBuf::<32>::new();
@@ -6765,7 +6803,7 @@ fn draw_bluetooth_screen(
         } else {
             dev.name.as_str()
         };
-        needed = needed.max(25 + text.measure(TextStyle::Body, name) + 20 + status_w);
+        needed = needed.max(33 + text.measure(TextStyle::Body, name) + 20 + status_w);
     }
     let col = radio_column(layout, needed);
     let left_x = col.x;
@@ -6882,12 +6920,14 @@ fn draw_bluetooth_screen(
             fg,
         );
 
-        // Icono nativo de 16×16 a la izquierda del nombre: mando para
-        // gamepads y Bluetooth genérico para el resto, tintado con el
-        // color de la fila y centrado por su tinta en la franja.
+        // Icono nativo 24×24 (1×) a la izquierda del nombre: mando para
+        // gamepads, auriculares para audio y el Bluetooth genérico para
+        // el resto (conectado o no); tintado con el color de la fila y
+        // centrado por su tinta en la franja.
         let icon = match dev.kind {
             start_core::BtDeviceKind::Gamepad => gamepad_icon_rgba(),
-            _ => bt_icon_rgba(),
+            start_core::BtDeviceKind::Audio => audifonos_rgba(),
+            _ => bt_rgba(),
         };
         let icon_ink = rgba_alpha_ink(icon);
         let icon_x = left_x;
@@ -9212,7 +9252,14 @@ mod tests {
             }
         );
         assert_eq!(wifi_fill_ink(), wifi_ink());
-        assert_eq!(bluetooth_fill_ink(), bluetooth_ink());
+        let mut radio_only = PlatformSnapshot::mock();
+        assert_eq!(bluetooth_fill_ink(&radio_only), bluetooth_ink());
+        radio_only.bluetooth_connected = true;
+        assert_eq!(
+            bluetooth_fill_ink(&radio_only),
+            bluetooth_conect_ink(),
+            "con dispositivos conectados la tinta BT es la de bluetooth_conectado"
+        );
 
         let mut status = PlatformSnapshot::mock();
         status.wifi = Some(true);
@@ -13946,31 +13993,44 @@ mod tests {
             has_color(&fb, 0, "DualSense", Color::WHITE),
             "connected device name is pure white"
         );
-        // Iconos nativos de 16 px: el gamepad conectado se pinta en blanco
-        // (tinta en (2,7) de su caja, centrada por tinta en la franja) y
-        // el resto usa el genérico BT en gris (píxel (7,2) del WH-1000XM5).
-        let gp_x = layout.menu_list.x + 2;
-        let gp_y = radio_list_top(&layout) - 2 + ListLayout::STRIP_HEIGHT / 2
-            - (gamepad_icon_rgba().width as i32) / 2
-            + 7;
-        assert_eq!(
-            fb.pixels()[(gp_y * 720 + gp_x) as usize],
-            Color::WHITE.0,
-            "connected gamepad icon is tinted pure white"
+        // Iconos nativos 1x de 24x24 centrados por tinta en la franja (28 px):
+        // gamepad conectado en blanco; audio y resto en gris de fila.
+        // Se verifica por censo de la caja de 24 px y por forma de tinta
+        // (gamepad != audifonos != generico), sin depender de un pixel.
+        let pixels = fb.pixels();
+        let icon_shape = |device_index: i32, fg: Color| -> Vec<bool> {
+            let strip =
+                ListLayout::strip_rect(radio_list_top(&layout) + device_index * row_h, 0, 0);
+            let cy = strip.y + strip.h / 2;
+            (cy - 12..cy + 12)
+                .flat_map(|yy| {
+                    (layout.menu_list.x..layout.menu_list.x + BT_ROW_ICON_PX)
+                        .map(move |xx| pixels[(yy * 720 + xx) as usize] == fg.0)
+                })
+                .collect()
+        };
+        let gamepad_shape = icon_shape(0, Color::WHITE);
+        let audio_shape = icon_shape(1, grey);
+        let generic_shape = icon_shape(2, grey);
+        assert!(
+            gamepad_shape.iter().any(|ink| *ink),
+            "connected gamepad icon is tinted pure white at 24px"
         );
-        assert_eq!(
-            fb.pixels()[((gp_y - 3) * 720 + layout.menu_list.x + 5) as usize],
-            Color::rgb(69, 71, 74).0,
-            "16px row icons are clean: no 1px black outline above the gamepad"
+        assert!(
+            audio_shape.iter().any(|ink| *ink),
+            "audio device uses the audifonos icon in grey"
         );
-        let bt_x = layout.menu_list.x + 7;
-        let bt_y =
-            radio_list_top(&layout) + ListLayout::ROW_STEP - 2 + ListLayout::STRIP_HEIGHT / 2 - 7
-                + 2;
-        assert_eq!(
-            fb.pixels()[(bt_y * 720 + bt_x) as usize],
-            Color::rgb(0x9C, 0xA3, 0xAF).0,
-            "unconnected device uses the generic BT icon in grey"
+        assert!(
+            generic_shape.iter().any(|ink| *ink),
+            "discovered device uses the generic BT icon in grey"
+        );
+        assert_ne!(
+            gamepad_shape, audio_shape,
+            "gamepad and audifonos icons differ"
+        );
+        assert_ne!(
+            audio_shape, generic_shape,
+            "audifonos and generic BT icons differ"
         );
         assert!(
             has_color(&fb, 1, "WH-1000XM5", grey),
@@ -14614,7 +14674,8 @@ mod tests {
             StatusSlots {
                 clock: true,
                 wifi: true,
-                bluetooth: true
+                bluetooth: true,
+                headphones: false
             }
         );
 
@@ -14627,7 +14688,8 @@ mod tests {
             StatusSlots {
                 clock: false,
                 wifi: false,
-                bluetooth: false
+                bluetooth: false,
+                headphones: false
             }
         );
 
@@ -14639,6 +14701,114 @@ mod tests {
         status.wifi_state = WifiRadioState::Enabled;
         let slots = StatusSlots::new(&status, ClockVisibility::Shown);
         assert!(slots.wifi, "a powered-on radio is visible even before IP");
+
+        assert!(!slots.headphones, "sin auriculares no hay slot");
+        status.headphones_wired = true;
+        let slots = StatusSlots::new(&status, ClockVisibility::Shown);
+        assert!(
+            slots.headphones,
+            "jack insertado abre el slot de auriculares"
+        );
+        status.headphones_wired = false;
+        status.bluetooth_audio_connected = true;
+        let slots = StatusSlots::new(&status, ClockVisibility::Shown);
+        assert!(
+            slots.headphones,
+            "audio Bluetooth conectado abre el slot sin cable"
+        );
+    }
+
+    #[test]
+    fn header_shows_conect_icon_and_headphones_slot() {
+        let text = TextRenderer::embedded().unwrap();
+        let mut status = PlatformSnapshot::mock();
+        status.wifi = Some(false);
+        status.wifi_state = WifiRadioState::Disabled;
+        status.bluetooth = Some(true);
+        status.bluetooth_connected = true;
+        status.headphones_wired = true;
+
+        let geom = status_geometry(
+            &text,
+            720,
+            &status,
+            ClockVisibility::Shown,
+            BatteryPercentage::Hidden,
+        );
+        let headphones_x = geom.headphones_x.expect("jack slot must open");
+        let bluetooth_x = geom.bluetooth_x.expect("BT slot must be present");
+        assert!(
+            headphones_x < bluetooth_x,
+            "auriculares a la izquierda del icono BT en la pila de estado"
+        );
+        // Audio BT sin cable tambien abre el slot.
+        let mut bt_audio = status;
+        bt_audio.headphones_wired = false;
+        bt_audio.bluetooth_audio_connected = true;
+        assert!(
+            status_geometry(
+                &text,
+                720,
+                &bt_audio,
+                ClockVisibility::Shown,
+                BatteryPercentage::Hidden,
+            )
+            .headphones_x
+            .is_some(),
+            "audio BT abre el slot sin jack"
+        );
+        // Sin auriculares de ningun tipo no hay slot.
+        let mut no_jack = status;
+        no_jack.headphones_wired = false;
+        assert!(status_geometry(
+            &text,
+            720,
+            &no_jack,
+            ClockVisibility::Shown,
+            BatteryPercentage::Hidden,
+        )
+        .headphones_x
+        .is_none());
+
+        let draw_with = |status: &PlatformSnapshot| {
+            let mut fb = Framebuffer::new(720, 480);
+            fb.clear(Color::BLACK);
+            draw_status(
+                &mut fb,
+                &text,
+                status,
+                BatteryPercentage::Hidden,
+                ClockVisibility::Shown,
+                header_title_center_y(&text, TextStyle::Body, "0", HEADER_LINE_Y),
+            );
+            fb
+        };
+        let box_pixels = |fb: &Framebuffer, x: i32| -> Vec<u32> {
+            (0..44)
+                .flat_map(|y| (x - 2..x + 26).map(move |xx| fb.pixels()[(y * 720 + xx) as usize]))
+                .collect()
+        };
+        let connected_fb = draw_with(&status);
+        assert!(
+            box_pixels(&connected_fb, headphones_x).contains(&theme::SELECTED.0),
+            "icono de auriculares cableados pintado en su slot"
+        );
+        assert!(
+            box_pixels(&connected_fb, bluetooth_x).contains(&theme::SELECTED.0),
+            "icono BT pintado en su slot"
+        );
+
+        // Conectado vs solo radio: el dibujo de la caja BT difiere
+        // (bluetooth_conectado.png frente al generico bluetooth.png).
+        let mut radio_only = status;
+        radio_only.bluetooth_connected = false;
+        radio_only.headphones_wired = false;
+        let radio_fb = draw_with(&radio_only);
+        assert_ne!(
+            box_pixels(&connected_fb, bluetooth_x),
+            box_pixels(&radio_fb, bluetooth_x),
+            "connected usa bluetooth_conectado.png, no el generico"
+        );
     }
 
     #[test]

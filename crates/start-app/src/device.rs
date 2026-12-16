@@ -519,8 +519,12 @@ pub fn run(
         if now >= next_input_rescan {
             // Mandos BT en caliente: el kernel crea su nodo evdev al
             // conectar; reescaneo ligero a 1 Hz (sin cambios, coste nulo).
+            // Si la lista de entrada cambió (mando BT conectado o
+            // apagado), refrescar ya los contadores de cabecera.
             if let Some(input) = input.as_mut() {
-                input.rescan();
+                if input.rescan() {
+                    session.refresh_bt_counters();
+                }
             }
             next_input_rescan = now + Duration::from_secs(1);
         }
