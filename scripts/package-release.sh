@@ -175,9 +175,12 @@ Firmware base requerido: BaseOS 1.4.0. Es necesario flashear primero
 BaseOS 1.4.0 en la microSD y encender la consola una vez para expandir
 las particiones antes de copiar Start-UI.
 
-Esta es la v0.1.0, la primera versión pública (hecha en Rust): puede
-contener fallos menores que se irán corrigiendo con el feedback de la
-comunidad en GitHub Issues (adjunta /mnt/sdcard/logs/start-ui.log).
+Esta es la v0.2.0 (hecha en Rust): Bluetooth completo y endurecido
+(conexión rápida estilo NextUI, limpieza de dispositivos rotados RPA e
+iconos dinámicos de cabecera), persistencia RTC por juego, vibración con
+paridad NextUI y reloj de arranque corregido. Puede contener fallos
+menores que se irán corrigiendo con el feedback de la comunidad en
+GitHub Issues (adjunta /mnt/sdcard/logs/start-ui.log).
 
 Instalación inicial:
 1. Descomprime este paquete en la raíz de la microSD que ya contiene
