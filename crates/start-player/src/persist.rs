@@ -14,6 +14,8 @@ use crate::video::thumbnail_rgb;
 
 /// Extensión canónica de la SRAM: única definición en `start-core`.
 pub const SAVE_EXT: &str = SRAM_EXT;
+/// Extensión del RTC del core (`<juego>.rtc`), hermano del `.sav`.
+pub const RTC_EXT: &str = "rtc";
 /// Extensión histórica `.srm`, migrada automáticamente a `.sav`.
 pub const LEGACY_SRAM_EXT: &str = "srm";
 /// Doble extensión histórica (`Pokemon.gba.sav`), migrada a `Pokemon.sav`.
@@ -594,8 +596,28 @@ impl Store {
         self.state_path(slot).with_extension("thumb.png")
     }
 
+    /// Ruta del RTC (`<juego>.rtc`), junto a la SRAM.
+    pub fn rtc_path(&self) -> PathBuf {
+        self.save_dir()
+            .join(format!("{}.{}", self.sram_stem, RTC_EXT))
+    }
+
     pub fn load_sram(&self) -> Option<Vec<u8>> {
         read_file(&self.sram_path())
+    }
+
+    pub fn load_rtc(&self) -> Option<Vec<u8>> {
+        read_file(&self.rtc_path())
+    }
+
+    pub fn save_rtc(&self, data: &[u8]) -> io::Result<()> {
+        atomic_write_data(&self.rtc_path(), data)
+    }
+
+    /// Como [`Store::save_rtc`] pero difiriendo el `sync_dir` (ver
+    /// [`Store::save_sram_deferred_dir_sync`]).
+    pub(crate) fn save_rtc_deferred_dir_sync(&self, data: &[u8]) -> io::Result<()> {
+        atomic_write_data_deferred(&self.rtc_path(), data)
     }
 
     pub fn save_sram(&self, data: &[u8]) -> io::Result<()> {

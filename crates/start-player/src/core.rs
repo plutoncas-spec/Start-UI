@@ -133,4 +133,12 @@ pub trait RetroCore: Send {
     fn unserialize(&mut self, state: &[u8]) -> Result<(), CoreError>;
     fn save_ram(&mut self) -> Option<Vec<u8>>;
     fn load_save_ram(&mut self, data: &[u8]) -> Result<(), CoreError>;
+    /// Memoria RTC (`RETRO_MEMORY_RTC`): `None` si el core no expone RTC
+    /// (tamaño cero); el default deja todos los demás frontends/fakes igual.
+    fn save_rtc(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+    fn load_rtc(&mut self, _data: &[u8]) -> Result<(), CoreError> {
+        Ok(())
+    }
 }

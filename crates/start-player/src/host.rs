@@ -1708,6 +1708,42 @@ impl RetroCore for LibretroCore {
         }
         Ok(())
     }
+
+    /// Espejo exacto de [`Self::save_ram`] para `RETRO_MEMORY_RTC`
+    /// (reloj en tiempo real de Gen2/Gen3): `None` si el core no lo
+    /// expone (tamaño cero o puntero nulo).
+    fn save_rtc(&mut self) -> Option<Vec<u8>> {
+        let (data, size) = (self.host.api.get_memory_data, self.host.api.get_memory_size);
+        let (data, size) = (data?, size?);
+        let _active = unsafe { Active::new(&mut self.host as *mut Host) };
+        unsafe {
+            let ptr = data(ffi::MEMORY_RTC);
+            let len = size(ffi::MEMORY_RTC);
+            if ptr.is_null() || len == 0 {
+                None
+            } else {
+                Some(slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec())
+            }
+        }
+    }
+
+    fn load_rtc(&mut self, data: &[u8]) -> Result<(), CoreError> {
+        let (get_data, get_size) = (self.host.api.get_memory_data, self.host.api.get_memory_size);
+        let (Some(get_data), Some(get_size)) = (get_data, get_size) else {
+            return Ok(());
+        };
+        let _active = unsafe { Active::new(&mut self.host as *mut Host) };
+        unsafe {
+            let ptr = get_data(ffi::MEMORY_RTC);
+            let len = get_size(ffi::MEMORY_RTC);
+            if ptr.is_null() || len == 0 {
+                return Ok(());
+            }
+            let n = len.min(data.len());
+            ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), n);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for LibretroCore {

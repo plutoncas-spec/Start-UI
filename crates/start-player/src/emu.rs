@@ -159,6 +159,9 @@ pub(crate) fn save_resume_deferred_dir_sync(
 /// puede correr en un hilo trabajador tras devolver el control a la UI.
 pub(crate) struct CapturedResume {
     pub sram: Option<Vec<u8>>,
+    /// Memoria RTC del core (`None` si no expone RTC); se escribe y
+    /// recarga con la misma disciplina que la SRAM.
+    pub rtc: Option<Vec<u8>>,
     pub state: Result<Vec<u8>, String>,
     pub thumbnail: (Vec<u32>, u32, u32, f32),
 }
@@ -182,6 +185,7 @@ pub(crate) fn capture_resume(
     thumbnail_override: Option<(Vec<u32>, u32, u32, f32)>,
 ) -> CapturedResume {
     let sram = core.save_ram();
+    let rtc = core.save_rtc();
     let state = core.serialize().map_err(|error| error.to_string());
     if state.is_ok() {
         resume_log_mark(chord_at, "serialize completada");
@@ -199,6 +203,7 @@ pub(crate) fn capture_resume(
     };
     CapturedResume {
         sram,
+        rtc,
         state,
         thumbnail,
     }
@@ -251,6 +256,26 @@ pub(crate) fn write_captured_resume(
     }
     if sram_saved {
         resume_log_mark(chord_at, "sram guardada (.sav)");
+    }
+
+    // RTC junto a la SRAM: mismo patrón (independiente, errores a la
+    // lista sin abortar el resto del guardado).
+    if let Some(rtc) = captured.rtc.as_deref() {
+        let rtc_result = if defer_dir_sync {
+            store.save_rtc_deferred_dir_sync(rtc)
+        } else {
+            store.save_rtc(rtc)
+        };
+        match rtc_result {
+            Ok(()) => resume_log_mark(chord_at, "rtc saved (.rtc)"),
+            Err(e) => {
+                eprintln!(
+                    "start-player: auto-resume rtc save failed path={}: {e}",
+                    store.rtc_path().display()
+                );
+                failures.push(format!(".rtc: {e}"));
+            }
+        }
     }
 
     let state = match captured.state {
@@ -535,6 +560,8 @@ mod tests {
         frame_h: u32,
         serialize_calls: u32,
         save_ram_calls: u32,
+        /// Memoria RTC simulada; vacía = core sin RTC (tamaño cero).
+        rtc: Vec<u8>,
     }
 
     impl MockCore {
@@ -547,6 +574,7 @@ mod tests {
                 frame_h: 0,
                 serialize_calls: 0,
                 save_ram_calls: 0,
+                rtc: Vec::new(),
             }
         }
 
@@ -597,6 +625,17 @@ mod tests {
         fn load_save_ram(&mut self, _data: &[u8]) -> Result<(), crate::core::CoreError> {
             Ok(())
         }
+        fn save_rtc(&mut self) -> Option<Vec<u8>> {
+            if self.rtc.is_empty() {
+                None
+            } else {
+                Some(self.rtc.clone())
+            }
+        }
+        fn load_rtc(&mut self, data: &[u8]) -> Result<(), crate::core::CoreError> {
+            self.rtc = data.to_vec();
+            Ok(())
+        }
     }
 
     #[test]
@@ -625,6 +664,38 @@ mod tests {
         assert_eq!(store.load_sram(), Some(vec![7, 8]));
         assert_eq!(store.load_state(0), Some(vec![1, 2, 3]));
         assert!(!core.reset);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rtc_roundtrips_through_store_and_zero_size_is_a_clean_noop() {
+        let root = std::env::temp_dir().join(format!(
+            "start-player-emu-rtc-{}-{}",
+            std::process::id(),
+            crate::persist::MAX_SLOTS
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root, "GBA", "Pokemon Esmeralda");
+        // Ida: guardar resume con RTC poblado escribe el hermano `.rtc`.
+        let mut core = MockCore::new(vec![1, 2, 3]);
+        core.rtc = vec![0x47, 0x11, 0x59, 0x23, 0x12, 0x31];
+        save_resume(&mut core, &store).unwrap();
+        assert_eq!(
+            store.load_rtc(),
+            Some(vec![0x47, 0x11, 0x59, 0x23, 0x12, 0x31])
+        );
+        assert!(store.rtc_path().exists());
+        // Vuelta: sesión nueva carga los bytes exactos en el core.
+        let mut core2 = MockCore::new(vec![9]);
+        let rtc = store.load_rtc().unwrap();
+        core2.load_rtc(&rtc).unwrap();
+        assert_eq!(core2.rtc, vec![0x47, 0x11, 0x59, 0x23, 0x12, 0x31]);
+        // Sin RTC (tamaño cero): ninguno de los dos lados toca disco.
+        let store3 = Store::new(&root, "GBA", "Sin Reloj");
+        let mut core3 = MockCore::new(vec![5]);
+        save_resume(&mut core3, &store3).unwrap();
+        assert!(!store3.rtc_path().exists());
+        assert_eq!(store3.load_rtc(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

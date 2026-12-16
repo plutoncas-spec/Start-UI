@@ -1670,6 +1670,12 @@ pub fn run(
             Err(e) => eprintln!("start-player: auto-resume sram load failed: {e}"),
         }
     }
+    if let Some(rtc) = store.load_rtc() {
+        match RetroCore::load_rtc(&mut core, &rtc) {
+            Ok(()) => eprintln!("start-player: auto-resume rtc loaded ({} bytes)", rtc.len()),
+            Err(e) => eprintln!("start-player: auto-resume rtc load failed: {e}"),
+        }
+    }
     // Sin `run_frame` previo desperdiciado cuando hay save-state que
     // cargar: el `unserialize` directo tras `retro_load_game` restaura el
     // estado y el frame posterior genera la imagen real (en PS1 el frame
@@ -6312,6 +6318,7 @@ mod tests {
 
         let captured = crate::emu::CapturedResume {
             sram: Some(vec![7u8; 16]),
+            rtc: None,
             state: Ok(vec![9u8; 64]),
             thumbnail: (vec![0u32; 320 * 240], 320, 240, 4.0 / 3.0),
         };
