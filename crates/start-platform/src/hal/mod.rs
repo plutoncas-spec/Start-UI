@@ -63,6 +63,35 @@ pub fn bluetooth_radio_state() -> Option<bool> {
     }
 }
 
+/// Nº de dispositivos Bluetooth conectados, publicado por el worker en
+/// cada refresh de la lista (nunca por el snapshot/1 Hz de la UI).
+static BT_CONNECTED_DEVICES: AtomicU8 = AtomicU8::new(0);
+
+pub fn publish_bluetooth_connected(count: u8) {
+    BT_CONNECTED_DEVICES.store(count, Ordering::Release);
+}
+
+pub fn bluetooth_connected() -> bool {
+    BT_CONNECTED_DEVICES.load(Ordering::Acquire) > 0
+}
+
+/// Nº de dispositivos BT conectados según el último refresh publicado.
+pub fn bluetooth_connected_count() -> u16 {
+    u16::from(BT_CONNECTED_DEVICES.load(Ordering::Acquire))
+}
+
+/// Si hay auriculares Bluetooth (Audio) conectados, publicado por el
+/// worker BT en cada refresh de la lista (atomico, sin D-Bus en el snapshot).
+static BT_AUDIO_CONNECTED: AtomicU8 = AtomicU8::new(0);
+
+pub fn publish_bluetooth_audio_connected(connected: bool) {
+    BT_AUDIO_CONNECTED.store(if connected { 1 } else { 0 }, Ordering::Release);
+}
+
+pub fn bluetooth_audio_connected() -> bool {
+    BT_AUDIO_CONNECTED.load(Ordering::Acquire) != 0
+}
+
 /// Ruta PCM de audio BT (`bluealsa:DEV=…,PROFILE=a2dp`) del dispositivo de
 /// audio conectado ahora mismo, si lo hay. La fija el worker tras cada
 /// operación BT; el player la consume al lanzar.
@@ -81,10 +110,13 @@ pub fn bt_audio_pcm() -> Option<String> {
 /// Recalcula la ruta de audio BT desde la lista viva de dispositivos: el
 /// primer mando/audio conectado de tipo Audio manda su PCM bluealsa.
 pub fn refresh_bt_audio_pcm(devices: &[BtDevice]) {
+    let connected = devices.iter().filter(|d| d.connected).count();
+    publish_bluetooth_connected(connected.min(u8::MAX as usize) as u8);
     let pcm = devices
         .iter()
         .find(|d| d.connected && d.kind == BtDeviceKind::Audio)
         .map(|d| format!("bluealsa:DEV={},PROFILE=a2dp", d.address));
+    publish_bluetooth_audio_connected(pcm.is_some());
     publish_bt_audio_pcm(pcm);
 }
 

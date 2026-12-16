@@ -22,14 +22,22 @@ use super::netlink;
 use super::rfkill::{self, Radio};
 use super::wpa_ctrl;
 use super::{
-    bluetooth_radio_state, publish_bluetooth_radio, publish_bt_audio_pcm,
-    publish_network_synced_utc, publish_wifi_radio_state, refresh_bt_audio_pcm, wifi_radio_state,
-    BluetoothControl, Hal, HalError, WifiControl,
+    bluetooth_audio_connected, bluetooth_connected, bluetooth_connected_count,
+    bluetooth_radio_state, publish_bluetooth_audio_connected, publish_bluetooth_connected,
+    publish_bluetooth_radio, publish_bt_audio_pcm, publish_network_synced_utc,
+    publish_wifi_radio_state, refresh_bt_audio_pcm, wifi_radio_state, BluetoothControl, Hal,
+    HalError, WifiControl,
 };
 
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/axp2202-battery/capacity";
 const BATTERY_VOLTAGE: &str = "/sys/class/power_supply/axp2202-battery/voltage_now";
 const USB_ONLINE: &str = "/sys/class/power_supply/axp2202-usb/online";
+/// debugfs de GPIOs: la línea «Headphone detection» (GPIO 259 en la
+/// RG34XX/H700, `in hi` = jack insertado) es la única señal real del
+/// jack de 3.5 mm. El extcon del PMIC pertenece a la fuente USB y su
+/// bit HEADPHONE queda siempre a 0, conectado o no.
+const GPIO_DEBUGFS: &str = "/sys/kernel/debug/gpio";
+const HEADPHONE_GPIO_LABEL: &str = "Headphone detection";
 const BACKLIGHT_DIR: &str = "/sys/class/backlight";
 const DISP_DEVICE: &str = "/dev/disp";
 /// Nodo del LED de estado AXP2202 en la RG34XX/H700 (`1` = encendido).
@@ -402,20 +410,6 @@ fn bt_io_err(context: &str, error: io::Error) -> HalError {
     HalError::Device(format!("{context}: {error}"))
 }
 
-fn run_quiet(program: &str, args: &[&str]) {
-    match Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) if status.success() => {}
-        Ok(status) => log::debug!("bt: {program} {args:?} salió con {status}"),
-        Err(error) => log::debug!("bt: no se pudo ejecutar {program}: {error}"),
-    }
-}
-
 fn spawn_detached(program: &str, args: &[&str]) -> io::Result<Child> {
     Command::new(program)
         .args(args)
@@ -450,81 +444,167 @@ fn wait_for_hci0() -> bool {
     hci0.exists()
 }
 
+/// Decisión pura de arranque: con nodo `hci0` presente basta habilitar
+/// (EnableExisting); sin nodo hay que adjuntar de cero (AttachFresh).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HciPlan {
+    EnableExisting,
+    AttachFresh,
+}
+
+fn hci_start_plan(hci_exists: bool) -> HciPlan {
+    if hci_exists {
+        HciPlan::EnableExisting
+    } else {
+        HciPlan::AttachFresh
+    }
+}
+
+/// `hciconfig hci0 up` comprobado y acotado (5 s): un HCI wedged agota
+/// el timeout de kernel por comando (~2 s) y debe verse como error para
+/// disparar la recuperación, no tragarse en silencio como `run_quiet`.
+fn hciconfig_up_checked() -> io::Result<()> {
+    run_bounded("/bin/hciconfig", &["hci0", "up"], Duration::from_secs(5))
+}
+
+/// Mata un hijo rastreado (slot) con SIGTERM y espera acotada; SIGKILL
+/// si no sale. Vacío = no-op inmediato.
+fn kill_tracked_child(slot: &Mutex<Option<Child>>, grace: Duration) {
+    let owned = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    let Some(mut child) = owned else {
+        return;
+    };
+    // SAFETY: pid del hijo propio recién sacado del slot.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// SIGTERM a todos los procesos `name`, espera acotada y SIGKILL si
+/// sobreviven (patrón NextUI `killall` + sleep en su stop).
+fn stop_named_process(name: &str, grace: Duration) {
+    if !process_running(name) {
+        return;
+    }
+    kill_named_process(name, libc::SIGTERM);
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline && process_running(name) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if process_running(name) {
+        kill_named_process(name, libc::SIGKILL);
+    }
+}
+
+/// Teardown del attach Realtek en el orden seguro de NextUI: solo tras
+/// HCI down + bluetoothd parado (ver `stop_bt`), libera `ttyS1`.
+fn stop_rtk_attach() {
+    kill_tracked_child(bt_attach_slot(), Duration::from_secs(1));
+    stop_named_process("rtk_hciattach", Duration::from_secs(1));
+    // 1 s para que el driver UART suelte la línea antes del rfkill block.
+    std::thread::sleep(Duration::from_secs(1));
+}
+
+/// Teardown del audio BT: hijo rastreado + barrido por nombre.
+fn stop_bluealsa() {
+    kill_tracked_child(bt_bluealsa_slot(), Duration::from_secs(1));
+    stop_named_process("bluealsa", Duration::from_secs(1));
+}
+
 /// Asegura `hci0`, devolviendo `true` si el adaptador se adjuntó en
 /// esta operación (para reiniciar `bluetoothd` y que enumere el nuevo
 /// adaptador, igual que NextUI tras `setBluetooth.sh init`).
+///
+/// El `rfkill unblock` lo hace el llamante (`start_bt_once`) ANTES de
+/// cualquier attach. Si el nodo existe, se habilita y el `up` se
+/// comprueba: un HCI desincronizado devuelve error para que el
+/// llamante ejecute el ciclo completo stop+start de recuperación.
+/// Si falta el nodo: limpia un attach rancio (paridad con
+/// `attach_hci` de bt_init.sh), borra el lock del vendor y adjunta
+/// vía script vendor o respaldo directo único.
 fn ensure_hci0() -> Result<bool, HalError> {
     let hci0 = Path::new("/sys/class/bluetooth/hci0");
-    // Sin ciclo block->unblock: solo desbloquear el radio, como en NextUI.
-    if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, false) {
-        log::debug!("bt: rfkill unblock: {error}");
-    }
     let vendor = vendor_bt_script();
-    if hci0.exists() {
-        if let Some(script) = vendor {
-            if let Err(error) = run_bounded(script, &["enable"], Duration::from_secs(5)) {
-                log::debug!("bt: setBluetooth.sh enable: {error}");
-            }
-        }
-        run_quiet("/bin/hciconfig", &["hci0", "up"]);
-        return Ok(false);
-    }
-    if attach_process_running() {
-        // Attach ya en curso (otra sesión/arranque): jamás lanzar otro
-        // ni matarlo; solo esperar a que el adaptador aparezca.
-        if wait_for_hci0() {
+    let up_checked = |context: &str| -> Result<(), HalError> {
+        hciconfig_up_checked().map_err(|error| {
+            HalError::Device(format!(
+                "bt: hciconfig hci0 up failed ({context}); HCI possibly desynchronized: {error}"
+            ))
+        })
+    };
+    match hci_start_plan(hci0.exists()) {
+        HciPlan::EnableExisting => {
             if let Some(script) = vendor {
                 if let Err(error) = run_bounded(script, &["enable"], Duration::from_secs(5)) {
                     log::debug!("bt: setBluetooth.sh enable: {error}");
                 }
             }
-            run_quiet("/bin/hciconfig", &["hci0", "up"]);
-            return Ok(true);
+            up_checked("nodo existente")?;
+            Ok(false)
         }
-        return Err(HalError::Device(
-            "hci0 no apareció tras rtk_hciattach (ya en curso)".into(),
-        ));
-    }
-    if let Some(script) = vendor {
-        // Camino oficial de firmware: limpia el lock del vendor por si un
-        // init anterior quedó interrumpido y adjunta vía su script.
-        let _ = fs::remove_file(VENDOR_BT_LOCK);
-        if let Err(error) = run_bounded(script, &["init"], Duration::from_secs(10)) {
-            log::warn!("bt: setBluetooth.sh init: {error}");
-        }
-        if wait_for_hci0() {
-            if let Err(error) = run_bounded(script, &["enable"], Duration::from_secs(5)) {
-                log::debug!("bt: setBluetooth.sh enable: {error}");
+        HciPlan::AttachFresh => {
+            if attach_process_running() {
+                log::warn!("bt: rtk_hciattach alive without hci0; restarting attach");
+                stop_rtk_attach();
             }
-            run_quiet("/bin/hciconfig", &["hci0", "up"]);
-            return Ok(true);
+            let _ = fs::remove_file(VENDOR_BT_LOCK);
+            if let Some(script) = vendor {
+                if let Err(error) = run_bounded(script, &["init"], Duration::from_secs(10)) {
+                    log::warn!("bt: setBluetooth.sh init: {error}");
+                }
+                if wait_for_hci0() {
+                    if let Err(error) = run_bounded(script, &["enable"], Duration::from_secs(5)) {
+                        log::debug!("bt: setBluetooth.sh enable: {error}");
+                    }
+                    up_checked("tras init vendor")?;
+                    return Ok(true);
+                }
+                return Err(HalError::Device(
+                    "hci0 did not appear after setBluetooth.sh init".into(),
+                ));
+            }
+            // Respaldo directo (sin script vendor): attach único.
+            {
+                let mut slot = bt_attach_slot()
+                    .lock()
+                    .map_err(|_| HalError::Device("bt attach lock poisoned".into()))?;
+                let running = matches!(slot.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
+                if !running && !process_running("rtk_hciattach") {
+                    let child = spawn_detached(
+                        "/bin/rtk_hciattach",
+                        &["-n", "-s", "115200", "ttyS1", "rtk_h5"],
+                    )
+                    .map_err(|e| bt_io_err("rtk_hciattach", e))?;
+                    *slot = Some(child);
+                }
+            }
+            if wait_for_hci0() {
+                up_checked("tras attach directo")?;
+                Ok(true)
+            } else {
+                Err(HalError::Device(
+                    "hci0 did not appear after rtk_hciattach".into(),
+                ))
+            }
         }
-        return Err(HalError::Device(
-            "hci0 no apareció tras setBluetooth.sh init".into(),
-        ));
-    }
-    // Respaldo directo (sin script vendor): attach único, jamás dos.
-    {
-        let mut slot = bt_attach_slot()
-            .lock()
-            .map_err(|_| HalError::Device("bt attach lock poisoned".into()))?;
-        let running = matches!(slot.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
-        if !running && !process_running("rtk_hciattach") {
-            let child = spawn_detached(
-                "/bin/rtk_hciattach",
-                &["-n", "-s", "115200", "ttyS1", "rtk_h5"],
-            )
-            .map_err(|e| bt_io_err("rtk_hciattach", e))?;
-            *slot = Some(child);
-        }
-    }
-    if wait_for_hci0() {
-        run_quiet("/bin/hciconfig", &["hci0", "up"]);
-        Ok(true)
-    } else {
-        Err(HalError::Device(
-            "hci0 no apareció tras rtk_hciattach".into(),
-        ))
     }
 }
 
@@ -667,6 +747,12 @@ fn ensure_bt_daemons(just_attached: bool) {
             }
             return;
         }
+        if !should_restart_bluetoothd(true, bluetooth_connected_count()) {
+            // Hay dispositivos conectados sobre el demonio actual: jamás
+            // se reinicia bajo ellos (eso destruye sus enlaces vivos).
+            log::info!("bt: attach nuevo con dispositivos conectados; se conserva bluetoothd");
+            return;
+        }
         // Igual que NextUI (`systemctl restart bluetooth` tras un attach
         // nuevo): un bluetoothd arrancado antes de que existiera hci0
         // nunca enumera el adaptador recién adjuntado.
@@ -738,20 +824,71 @@ fn ensure_bluealsa() {
     }
 }
 
-fn managed_to_core(devices: Vec<bluez::ManagedDevice>) -> Vec<BtDevice> {
-    let mut out: Vec<BtDevice> = devices
-        .into_iter()
+/// Prioridad para quedarse con la entrada viva de un nombre: conectado
+/// manda; luego emparejado/confiado; luego RSSI válido mayor (0 = sin
+/// lectura, el peor). Tupla comparable para `max_by`.
+fn bt_dedupe_rank(d: &BtDevice) -> (bool, bool, bool, i16) {
+    let rssi_rank = if d.rssi < 0 { d.rssi } else { i16::MIN };
+    (d.connected, d.paired, d.trusted, rssi_rank)
+}
+
+/// Deduplica por nombre no vacío (rotación RPA de un mismo mando):
+/// BlueZ conserva el objeto de la MAC anterior desconectada junto a la
+/// actual, y la lista mostraría dos filas idénticas del mismo mando.
+/// Se queda la entrada de mayor prioridad (`bt_dedupe_rank`) y se
+/// conserva el orden relativo del superviviente. Los nombres vacíos
+/// (anónimos) no se fusionan nunca entre sí.
+fn dedupe_bt_devices_by_name(devices: Vec<BtDevice>) -> Vec<BtDevice> {
+    use std::collections::HashMap;
+    let mut keep: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<BtDevice> = Vec::with_capacity(devices.len());
+    for device in devices {
+        let key = device.name.trim();
+        if key.is_empty() {
+            out.push(device);
+            continue;
+        }
+        match keep.get(key) {
+            None => {
+                keep.insert(key.to_string(), out.len());
+                out.push(device);
+            }
+            Some(&idx) => {
+                if bt_dedupe_rank(&device) > bt_dedupe_rank(&out[idx]) {
+                    out[idx] = device;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn managed_to_bt_devices(devices: &[bluez::ManagedDevice]) -> Vec<BtDevice> {
+    devices
+        .iter()
         .map(|d| BtDevice {
             kind: bt_device_kind(&d.icon, d.class, &d.uuids),
-            address: d.address,
-            name: d.name,
+            address: d.address.clone(),
+            name: d.name.clone(),
             paired: d.paired,
             connected: d.connected,
             trusted: d.trusted,
             rssi: d.rssi,
         })
-        .collect();
+        .collect()
+}
+
+/// Publica ya los contadores de cabecera (conectados/audio) desde una
+/// lista parcial, sin esperar al final del escaneo: el icono BT de la
+/// cabecera se actualiza en ~1 s en vez de al cabo de los 10 s del scan.
+fn publish_managed_bt_counts(devices: &[bluez::ManagedDevice]) {
+    refresh_bt_audio_pcm(&managed_to_bt_devices(devices));
+}
+
+fn managed_to_core(devices: Vec<bluez::ManagedDevice>) -> Vec<BtDevice> {
+    let mut out = managed_to_bt_devices(&devices);
     sort_bt_devices(&mut out);
+    let out = dedupe_bt_devices_by_name(out);
     refresh_bt_audio_pcm(&out);
     out
 }
@@ -772,6 +909,8 @@ pub(crate) fn bt_scan() -> Result<Vec<BtDevice>, HalError> {
     for device in bt_managed().unwrap_or_default() {
         by_address.insert(device.address.clone(), device);
     }
+    // Contadores de cabecera al instante, sin esperar al final del scan.
+    publish_managed_bt_counts(&by_address.values().cloned().collect::<Vec<_>>());
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
@@ -780,6 +919,9 @@ pub(crate) fn bt_scan() -> Result<Vec<BtDevice>, HalError> {
                 by_address.insert(device.address.clone(), device);
             }
         }
+        // Publicación incremental: cada 500 ms la cabecera ya ve el
+        // estado conectado/audio real, no el de hace hasta 10 s.
+        publish_managed_bt_counts(&by_address.values().cloned().collect::<Vec<_>>());
     }
     let _ = bluez::stop_discovery(&adapter);
     let snapshot: Vec<bluez::ManagedDevice> = by_address.into_values().collect();
@@ -797,6 +939,24 @@ fn ensure_audio_for(address: &str) {
     }
 }
 
+/// Puerta de éxito del emparejado, paridad con NextUI: vale el bonding
+/// SMP completo (`paired`) **o** la conexión confiada HID por UHID
+/// (`trusted && connected`, el modo en que NextUI usa el 8BitDo 2C sin
+/// bonding). Sin ninguna de las dos, el mando se caería a los pocos
+/// segundos: se reporta honestamente en vez de un falso éxito.
+/// `paired`/`trusted`/`connected` en la lista refrescada son la verdad.
+fn require_bonded(list: &[BtDevice], address: &str) -> Result<(), HalError> {
+    match list
+        .iter()
+        .find(|d| d.address.eq_ignore_ascii_case(address))
+    {
+        Some(device) if device.paired || (device.trusted && device.connected) => Ok(()),
+        _ => Err(HalError::Device(
+            "pairing did not complete bonding or trusted connection".into(),
+        )),
+    }
+}
+
 pub(crate) fn bt_pair_connect(address: &str) -> Result<Vec<BtDevice>, HalError> {
     bluez::spawn_agent();
     ensure_audio_for(address);
@@ -807,18 +967,34 @@ pub(crate) fn bt_pair_connect(address: &str) -> Result<Vec<BtDevice>, HalError> 
         bluez::pair_device(address).map_err(|e| bt_io_err("Pair", e))?;
     }
     if let Err(error) = bluez::set_trusted_addr(address, true) {
-        log::debug!("bt: no se pudo marcar Trusted {address}: {error}");
+        log::warn!("bt: could not mark {address} Trusted after pair: {error}");
     }
     bluez::connect_device(address).map_err(|e| bt_io_err("Connect", e))?;
     std::thread::sleep(Duration::from_millis(400));
-    bt_list()
+    let list = bt_list()?;
+    require_bonded(&list, address)?;
+    remove_stale_namesakes(&list, address);
+    Ok(list)
+}
+
+/// Tras una conexión exitosa: borra de BlueZ los homónimos desconectados
+/// (restos RPA del mismo mando con otra MAC). Best-effort.
+fn remove_stale_namesakes(list: &[BtDevice], address: &str) {
+    if let Some(device) = list
+        .iter()
+        .find(|d| d.address.eq_ignore_ascii_case(address))
+    {
+        bluez::remove_disconnected_namesakes(address, &device.name);
+    }
 }
 
 pub(crate) fn bt_connect(address: &str) -> Result<Vec<BtDevice>, HalError> {
     ensure_audio_for(address);
     bluez::connect_device(address).map_err(|e| bt_io_err("Connect", e))?;
     std::thread::sleep(Duration::from_millis(300));
-    bt_list()
+    let list = bt_list()?;
+    remove_stale_namesakes(&list, address);
+    Ok(list)
 }
 
 pub(crate) fn bt_disconnect(address: &str) -> Result<Vec<BtDevice>, HalError> {
@@ -828,74 +1004,157 @@ pub(crate) fn bt_disconnect(address: &str) -> Result<Vec<BtDevice>, HalError> {
 }
 
 pub(crate) fn bt_forget(address: &str) -> Result<Vec<BtDevice>, HalError> {
+    // Nombre ANTES de borrar: tras el remove ya no se puede leer, y hace
+    // falta para limpiar también las demás entradas RPA del mismo mando
+    // (el olvido no debe dejar rastro fantasma en la lista).
+    let name = bt_list()
+        .ok()
+        .and_then(|list| {
+            list.into_iter()
+                .find(|d| d.address.eq_ignore_ascii_case(address))
+                .map(|d| d.name)
+        })
+        .unwrap_or_default();
     bluez::remove_by_address(address).map_err(|e| bt_io_err("RemoveDevice", e))?;
+    if !name.trim().is_empty() {
+        bluez::remove_all_namesakes(&name);
+    }
     bt_list()
+}
+
+/// Apagado completo de Bluetooth, con el orden probado de NextUI
+/// (`bt_init.sh stop` en BaseOS): el attach muere ANTES del rfkill
+/// block, jamás con la UART enganchada — esa inversión era la causa
+/// del wedge (HCI desincronizado tras cada power-cycle). Serializado
+/// por `BT_POWER_LOCK` en el llamante; todo acotado y best-effort.
+fn stop_bt() {
+    kill_hung_bluetoothctl();
+    if process_running("bluetoothd") {
+        let adapter = bluez::adapter_path().unwrap_or_else(|_| "/org/bluez/hci0".to_string());
+        if let Err(error) = bluez::stop_discovery(&adapter) {
+            log::debug!("bt: StopDiscovery: {error}");
+        }
+        let _ = bluez::set_powered(false);
+    }
+    kill_hung_bluetoothctl();
+    stop_bluealsa();
+    stop_named_process("bluetoothd", Duration::from_secs(1));
+    hci_down();
+    stop_rtk_attach();
+    let _ = fs::remove_file(VENDOR_BT_LOCK);
+    if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, true) {
+        log::debug!("bt: rfkill block bluetooth: {error}");
+    }
+    publish_bt_audio_pcm(None);
+    publish_bluetooth_audio_connected(false);
+    publish_bluetooth_connected(0);
+    publish_bluetooth_radio(false);
+}
+
+/// Un intento de encendido completo: unblock primero (chip alimentado
+/// antes de cualquier attach), attach si falta el nodo, enable con
+/// `up` comprobado, demonios, confirmación `Powered`, reconexión de
+/// Trusted conocidos y refresco de la lista (publica conectados/PCM).
+fn start_bt_once() -> Result<(), HalError> {
+    if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, false) {
+        log::debug!("bt: rfkill unblock: {error}");
+    }
+    let just_attached = ensure_hci0()?;
+    ensure_bt_daemons(just_attached);
+    bluez::spawn_agent();
+    // Powered=true por D-Bus directo (Properties.Set; el fallback a
+    // `bluetoothctl` dentro de `bluez::set_powered` ya va acotado a
+    // 3 s con stdin cerrado) y confirmación antes de dar el
+    // encendido por bueno. Sin confirmación se devuelve error en
+    // vez de publicar un ON falso que el siguiente snapshot
+    // revertiría a OFF (la segunda/third pulsación que veía el usuario).
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut powered = false;
+    while Instant::now() < deadline {
+        let _ = bluez::set_powered(true);
+        if bluez::powered().unwrap_or(false) {
+            powered = true;
+            break;
+        }
+        std::thread::sleep(BT_BLUEZ_POLL);
+    }
+    if !powered {
+        return Err(HalError::Device(
+            "bt: Powered=true not confirmed by BlueZ after registration".into(),
+        ));
+    }
+    publish_bluetooth_radio(true);
+    // Reconexión automática de Trusted (audífonos y mandos conocidos).
+    if let Ok(list) = bt_list() {
+        for device in list.iter().filter(|d| d.trusted && !d.connected) {
+            if device.kind == BtDeviceKind::Audio {
+                ensure_bluealsa();
+            }
+            let _ = bluez::connect_device(&device.address);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let _ = bt_list();
+    Ok(())
+}
+
+/// ¿`hci0` está operativo? Nodo presente y `hciconfig up` comprobado
+/// sin error (sobre un HCI ya encendido es inofensivo).
+fn hci0_operational() -> bool {
+    Path::new("/sys/class/bluetooth/hci0").exists() && hciconfig_up_checked().is_ok()
+}
+
+/// Decisión pura de recuperación: el ciclo destructivo stop+start solo
+/// es seguro si el HCI NO está operativo **y** no hay ningún dispositivo
+/// conectado (un enlace vivo en curso jamás se destruye por un fallo
+/// ajeno, p. ej. un timeout de pair en la UI).
+fn recovery_may_restart_stack(operational: bool, connected: u16) -> bool {
+    !operational && connected == 0
+}
+
+/// Decisión pura de reinicio del demonio tras attach nuevo: solo si no
+/// hay dispositivos conectados que perder.
+fn should_restart_bluetoothd(just_attached: bool, connected: u16) -> bool {
+    just_attached && connected == 0
+}
+
+/// Encendido con recuperación ante chip wedged: si el primer intento
+/// falla (p. ej. `hciconfig up` contra una UART desincronizada tras un
+/// ciclo anterior), se ejecuta UN ciclo completo stop+start —teardown
+/// ordenado y attach de cero— antes de devolver error. Peor caso
+/// acotado (~40 s) muy por debajo del watchdog de job BT (90 s). El
+/// ciclo destructivo solo procede si `recovery_may_restart_stack` lo
+/// autoriza (HCI no operativo y cero conectados).
+fn start_bt() -> Result<(), HalError> {
+    match start_bt_once() {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            let operational = hci0_operational();
+            let connected = super::bluetooth_connected_count();
+            if !recovery_may_restart_stack(operational, connected) {
+                log::warn!(
+                    "bt: first start attempt failed ({first}); stack left untouched (operational={operational}, connected={connected})"
+                );
+                return Err(first);
+            }
+            log::warn!("bt: first start attempt failed ({first}); full stop+start recovery cycle");
+            stop_bt();
+            start_bt_once().map_err(|second| {
+                HalError::Device(format!(
+                    "bt: start unrecovered after stop+start cycle (1st: {first}; 2nd: {second})"
+                ))
+            })
+        }
+    }
 }
 
 /// Secuencia completa de encendido/apagado (worker). Al encender reconecta
 /// los dispositivos Trusted conocidos, como pide el arranque sin tocar la UI.
 pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
     if on {
-        let just_attached = ensure_hci0()?;
-        ensure_bt_daemons(just_attached);
-        bluez::spawn_agent();
-        // Powered=true por D-Bus directo (Properties.Set; el fallback a
-        // `bluetoothctl` dentro de `bluez::set_powered` ya va acotado a
-        // 3 s con stdin cerrado) y confirmación antes de dar el
-        // encendido por bueno. Sin confirmación se devuelve error en
-        // vez de publicar un ON falso que el siguiente snapshot
-        // revertiría a OFF (la segunda/third pulsación que veía el usuario).
-        let deadline = Instant::now() + Duration::from_secs(6);
-        let mut powered = false;
-        while Instant::now() < deadline {
-            let _ = bluez::set_powered(true);
-            if bluez::powered().unwrap_or(false) {
-                powered = true;
-                break;
-            }
-            std::thread::sleep(BT_BLUEZ_POLL);
-        }
-        if !powered {
-            return Err(HalError::Device(
-                "bt: Powered=true no confirmado por BlueZ tras el registro".into(),
-            ));
-        }
-        publish_bluetooth_radio(true);
-        // Reconexión automática de Trusted (audífonos y mandos conocidos).
-        if let Ok(list) = bt_list() {
-            for device in list.iter().filter(|d| d.trusted && !d.connected) {
-                if device.kind == BtDeviceKind::Audio {
-                    ensure_bluealsa();
-                }
-                let _ = bluez::connect_device(&device.address);
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-        let _ = bt_list();
-        Ok(())
+        start_bt()
     } else {
-        // Apagado ordenado y completo: discovery off → Powered=false →
-        // hciconfig down → vendor disable → rfkill block. Jamás tocar
-        // `rtk_hciattach` (matarlo tras adjuntar puede colgar el UART);
-        // el siguiente encendido desbloquea rfkill en `ensure_hci0`.
-        kill_hung_bluetoothctl();
-        let adapter = bluez::adapter_path().unwrap_or_else(|_| "/org/bluez/hci0".to_string());
-        if let Err(error) = bluez::stop_discovery(&adapter) {
-            log::debug!("bt: StopDiscovery: {error}");
-        }
-        let _ = bluez::set_powered(false);
-        hci_down();
-        if let Some(script) = vendor_bt_script() {
-            if let Err(error) = run_bounded(script, &["disable"], Duration::from_secs(5)) {
-                log::debug!("bt: setBluetooth.sh disable: {error}");
-            }
-        }
-        if let Err(error) = rfkill::set_blocked(Radio::Bluetooth, true) {
-            log::debug!("bt: rfkill block bluetooth: {error}");
-        }
-        kill_hung_bluetoothctl();
-        publish_bt_audio_pcm(None);
-        publish_bluetooth_radio(false);
+        stop_bt();
         Ok(())
     }
 }
@@ -903,7 +1162,9 @@ pub(crate) fn bt_set_power(on: bool) -> Result<(), HalError> {
 impl Hal for LinuxHal {
     fn snapshot(&mut self) -> PlatformSnapshot {
         let time = clock::local_now_in(&self.timezone);
-        // Atomic read: no rfkill/netlink/supplicant I/O on the UI thread.
+        // Atomic read: no rfkill/netlink/supplicant/D-Bus I/O on the UI
+        // thread. La única lectura adicional es el debugfs de GPIOs del
+        // jack (1 Hz, fichero pequeño) vía `read_trim` más abajo.
         let wifi_state = wifi_radio_state();
         PlatformSnapshot {
             battery_percent: self.battery_percent(),
@@ -911,6 +1172,10 @@ impl Hal for LinuxHal {
             wifi: Some(wifi_state.is_on()),
             wifi_state,
             bluetooth: self.bluetooth(),
+            bluetooth_connected: bluetooth_connected(),
+            headphones_wired: read_trim(Path::new(GPIO_DEBUGFS))
+                .is_some_and(|text| headphone_gpio_inserted(&text)),
+            bluetooth_audio_connected: bluetooth_audio_connected(),
             brightness: self.brightness,
             volume: self.volume,
             color_temperature: start_core::settings::COLOR_TEMPERATURE_NEUTRAL,
@@ -1670,6 +1935,20 @@ fn read_u32(path: &Path) -> Option<u32> {
     read_trim(path)?.parse().ok()
 }
 
+/// ¿El jack de 3.5 mm está insertado según el debugfs de GPIOs? Solo
+/// cuenta la línea etiquetada «Headphone detection» en dirección de
+/// entrada a nivel alto (`in hi`); cualquier otra línea a `hi` (p. ej.
+/// `usb_id_det`) no vale, y `in lo` es «sin cable».
+fn headphone_gpio_inserted(gpio_debugfs: &str) -> bool {
+    gpio_debugfs.lines().any(|line| {
+        if !line.contains(HEADPHONE_GPIO_LABEL) {
+            return false;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        tokens.len() >= 2 && tokens[tokens.len() - 2] == "in" && tokens[tokens.len() - 1] == "hi"
+    })
+}
+
 fn read_trim(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
@@ -1679,6 +1958,59 @@ fn read_trim(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headphone_gpio_parser_reads_hi_only_on_the_labelled_line() {
+        // Formato real del debugfs en la RG34XX (cable puesto).
+        let plugged = " gpio-259 (                    |Headphone detection ) in  hi     \n\
+                       gpio-260 (                    |usb_id_det          ) in  lo     \n";
+        assert!(headphone_gpio_inserted(plugged), "in hi = cable puesto");
+        // Misma línea en `in lo` = sin cable.
+        let unplugged = plugged.replace("in  hi", "in  lo");
+        assert!(!headphone_gpio_inserted(&unplugged), "in lo = sin cable");
+        // Otra línea (usb_id_det) a `hi` no cuenta: manda la etiqueta.
+        let usb_hi = " gpio-260 (                    |usb_id_det          ) in  hi     \n";
+        assert!(!headphone_gpio_inserted(usb_hi));
+        // Dirección de salida tampoco cuenta, solo entradas reales.
+        let out_hi = " gpio-259 (                    |Headphone detection ) out  hi\n";
+        assert!(!headphone_gpio_inserted(out_hi));
+        // Línea ausente o texto vacío: sin auriculares, sin pánico.
+        assert!(!headphone_gpio_inserted(""));
+        assert!(!headphone_gpio_inserted(" gpio-0 ( |GPIO Key a ) in  hi\n"));
+    }
+
+    #[test]
+    fn partial_scan_publish_updates_bt_connected_counters() {
+        use crate::hal::bluez::ManagedDevice;
+        let pad = ManagedDevice {
+            address: "E4:17:D8:37:34:50".into(),
+            name: "8BitDo Ultimate 2C Wireless".into(),
+            icon: "input-gaming".into(),
+            connected: true,
+            ..Default::default()
+        };
+        // Publicación parcial (como en cada iteración del scan): el
+        // contador de conectados sube al instante, sin audio BT.
+        publish_managed_bt_counts(std::slice::from_ref(&pad));
+        assert!(
+            bluetooth_connected(),
+            "mando conectado en la publicación parcial"
+        );
+        assert!(!bluetooth_audio_connected(), "un gamepad no es audio");
+        let buds = ManagedDevice {
+            address: "08:EF:3B:D9:97:1E".into(),
+            name: "WH-1000XM5".into(),
+            icon: "audio-headphones".into(),
+            connected: true,
+            ..Default::default()
+        };
+        publish_managed_bt_counts(&[pad, buds]);
+        assert!(bluetooth_audio_connected(), "audio conectado en la parcial");
+        // Lista vacía: contadores a cero (apagado/desconexión total).
+        publish_managed_bt_counts(&[]);
+        assert!(!bluetooth_connected());
+        assert!(!bluetooth_audio_connected());
+    }
 
     #[test]
     fn timedatectl_delegation_only_when_shim_present() {
@@ -1747,6 +2079,159 @@ mod tests {
             start.elapsed()
         );
         run_bounded("/bin/true", &[], Duration::from_secs(3)).expect("true rápido debe salir bien");
+    }
+
+    #[test]
+    fn hci_start_plan_reattaches_only_when_the_node_is_missing() {
+        // Con nodo presente se habilita y se comprueba el `up`; sin nodo
+        // hay que adjuntar de cero (con limpieza de attach rancio).
+        assert_eq!(hci_start_plan(true), HciPlan::EnableExisting);
+        assert_eq!(hci_start_plan(false), HciPlan::AttachFresh);
+    }
+
+    #[test]
+    fn stop_named_process_on_absent_process_is_a_fast_noop() {
+        let start = Instant::now();
+        stop_named_process("start-ui-nonexistent-xyz", Duration::from_secs(1));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "sin proceso no debe esperar el grace: {:?}",
+            start.elapsed()
+        );
+        // Slot de hijo vacío: matar rastreado también es no-op rápido.
+        let slot = Mutex::new(None);
+        let start = Instant::now();
+        kill_tracked_child(&slot, Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn require_bonded_accepts_paired_or_trusted_connected() {
+        // Paridad NextUI: el 8BitDo 2C opera por UHID sin bonding
+        // (Trusted + Connected); el bonding SMP completo también vale.
+        let base = BtDevice {
+            address: "E4:17:D8:37:34:4E".into(),
+            ..Default::default()
+        };
+        let paired = BtDevice {
+            paired: true,
+            ..base.clone()
+        };
+        let trusted_connected = BtDevice {
+            trusted: true,
+            connected: true,
+            ..base.clone()
+        };
+        let trusted_only = BtDevice {
+            trusted: true,
+            ..base.clone()
+        };
+        let connected_only = BtDevice {
+            connected: true,
+            ..base.clone()
+        };
+        assert!(require_bonded(&[paired], "E4:17:D8:37:34:4E").is_ok());
+        assert!(require_bonded(
+            std::slice::from_ref(&trusted_connected),
+            "E4:17:D8:37:34:4E"
+        )
+        .is_ok());
+        // Dirección en minúsculas: la comparación es case-insensitive.
+        assert!(require_bonded(
+            std::slice::from_ref(&trusted_connected),
+            "e4:17:d8:37:34:4e"
+        )
+        .is_ok());
+        assert!(require_bonded(&[trusted_only], "E4:17:D8:37:34:4E").is_err());
+        assert!(require_bonded(&[connected_only], "E4:17:D8:37:34:4E").is_err());
+        assert!(require_bonded(&[base], "E4:17:D8:37:34:4E").is_err());
+        assert!(require_bonded(&[], "E4:17:D8:37:34:4E").is_err());
+    }
+
+    #[test]
+    fn dedupe_by_name_keeps_connected_rpa_instance_over_stale_disconnected() {
+        // El mando rota su MAC (RPA): BlueZ conserva el objeto viejo
+        // desconectado (sin RSSI, "-- dBm") junto al vivo conectado.
+        // La lista debe mostrar UNA sola fila: la conectada.
+        let dev =
+            |address: &str, connected: bool, trusted: bool, paired: bool, rssi: i16| BtDevice {
+                address: address.into(),
+                name: "8BitDo Ultimate 2C Wireless".into(),
+                kind: BtDeviceKind::Gamepad,
+                paired,
+                connected,
+                trusted,
+                rssi,
+            };
+        let stale = dev("E4:17:D8:37:34:46", false, true, false, 0);
+        let live = dev("E4:17:D8:37:34:4E", true, true, false, -52);
+        let out = dedupe_bt_devices_by_name(vec![stale, live]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].address, "E4:17:D8:37:34:4E");
+        assert!(out[0].connected);
+        // Orden inverso de llegada: también gana la conectada.
+        let stale2 = dev("E4:17:D8:37:34:46", false, true, false, 0);
+        let live2 = dev("E4:17:D8:37:34:4E", true, true, false, -52);
+        let out = dedupe_bt_devices_by_name(vec![live2, stale2]);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].connected);
+        // Sin conexión viva: gana emparejado, luego RSSI válido mayor.
+        let a = dev("AA:00", false, false, true, -80);
+        let b = dev("BB:00", false, false, false, -30);
+        let out = dedupe_bt_devices_by_name(vec![b, a]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].address, "AA:00", "paired gana a mejor RSSI");
+        // Nombres distintos no se fusionan; los anónimos tampoco entre sí.
+        let other = BtDevice {
+            name: "Teclado BT".into(),
+            address: "CC:00".into(),
+            ..dev("CC:00", false, false, false, -40)
+        };
+        let anon1 = BtDevice {
+            name: String::new(),
+            address: "DD:00".into(),
+            ..dev("DD:00", false, false, false, -40)
+        };
+        let anon2 = BtDevice {
+            name: String::new(),
+            address: "EE:00".into(),
+            ..dev("EE:00", false, false, false, -40)
+        };
+        let out = dedupe_bt_devices_by_name(vec![
+            dev("E4:17:D8:37:34:4E", true, true, false, -52),
+            other,
+            anon1,
+            anon2,
+        ]);
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn recovery_never_restarts_stack_when_operational_or_connected() {
+        // Un fallo/timeout ajeno (p. ej. de pair) jamás puede disparar el
+        // ciclo destructivo stop+start si el HCI ya opera o hay un
+        // dispositivo conectado: eso fue lo que tumbó un mando a los ~10 s.
+        assert!(!recovery_may_restart_stack(true, 0), "operativo: no tocar");
+        assert!(
+            !recovery_may_restart_stack(true, 1),
+            "operativo y conectado: no tocar"
+        );
+        assert!(
+            !recovery_may_restart_stack(false, 1),
+            "conectado: no destruir el enlace"
+        );
+        assert!(
+            recovery_may_restart_stack(false, 0),
+            "HCI muerto y sin nadie: sí recuperar"
+        );
+    }
+
+    #[test]
+    fn bluetoothd_restart_is_suppressed_while_devices_connected() {
+        assert!(should_restart_bluetoothd(true, 0));
+        assert!(!should_restart_bluetoothd(true, 1));
+        assert!(!should_restart_bluetoothd(false, 0));
+        assert!(!should_restart_bluetoothd(false, 2));
     }
 
     #[test]

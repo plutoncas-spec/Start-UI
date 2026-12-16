@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use start_core::{
-    timezone_by_offset, BtDevice, ClockSettings, PlatformSnapshot, Timezone, WifiRadioState,
+    timezone_by_offset, BtDevice, BtDeviceKind, ClockSettings, PlatformSnapshot, Timezone,
+    WifiRadioState,
 };
 
 use super::clock;
@@ -15,6 +16,12 @@ pub struct MockHal {
     /// Shared with the UI worker so an async toggle is visible to `snapshot`.
     pub wifi: Arc<Mutex<Option<bool>>>,
     pub bluetooth: Option<bool>,
+    /// Override para tests; `None` deriva de `bt_devices` (any connected).
+    pub bluetooth_connected: Option<bool>,
+    /// Override para tests; `None` = sin auriculares cableados.
+    pub headphones_wired: Option<bool>,
+    /// Override para tests; `None` deriva de `bt_devices` (audio conectado).
+    pub bluetooth_audio_connected: Option<bool>,
     /// Dispositivos BT del mock, compartidos con `BluetoothControl` para
     /// que los tests siembren y observen la lista tras boxing.
     pub bt_devices: Arc<Mutex<Vec<BtDevice>>>,
@@ -35,6 +42,9 @@ impl Default for MockHal {
             charging: false,
             wifi: Arc::new(Mutex::new(Some(true))),
             bluetooth: Some(false),
+            bluetooth_connected: None,
+            headphones_wired: None,
+            bluetooth_audio_connected: None,
             bt_devices: Arc::new(Mutex::new(Vec::new())),
             bt_powered: Arc::new(Mutex::new(None)),
             brightness: 7,
@@ -93,12 +103,29 @@ impl Hal for MockHal {
         } else {
             WifiRadioState::Disabled
         };
+        let (any_connected, any_audio_connected) = self
+            .bt_devices
+            .lock()
+            .map(|devices| {
+                (
+                    devices.iter().any(|d| d.connected),
+                    devices
+                        .iter()
+                        .any(|d| d.connected && d.kind == BtDeviceKind::Audio),
+                )
+            })
+            .unwrap_or((false, false));
         PlatformSnapshot {
             battery_percent: self.battery,
             charging: self.charging,
             wifi,
             wifi_state,
             bluetooth: self.bluetooth,
+            bluetooth_connected: self.bluetooth_connected.unwrap_or(any_connected),
+            headphones_wired: self.headphones_wired.unwrap_or(false),
+            bluetooth_audio_connected: self
+                .bluetooth_audio_connected
+                .unwrap_or(any_audio_connected),
             brightness: self.brightness,
             volume: self.volume,
             color_temperature: start_core::settings::COLOR_TEMPERATURE_NEUTRAL,
@@ -170,6 +197,48 @@ impl Hal for MockHal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_reports_bt_connected_and_headphones_overrides() {
+        let mut hal = MockHal::new();
+        assert!(!hal.snapshot().bluetooth_connected);
+        assert!(!hal.snapshot().headphones_wired);
+        assert!(!hal.snapshot().bluetooth_audio_connected);
+
+        // Derivados de la lista compartida de dispositivos.
+        hal.bt_devices.lock().unwrap().push(BtDevice {
+            address: "00:11:22:33:44:55".into(),
+            name: "Pad".into(),
+            connected: true,
+            kind: BtDeviceKind::Gamepad,
+            ..Default::default()
+        });
+        assert!(hal.snapshot().bluetooth_connected, "cualquier conectado");
+        assert!(
+            !hal.snapshot().bluetooth_audio_connected,
+            "un gamepad no es audio"
+        );
+        hal.bt_devices.lock().unwrap().push(BtDevice {
+            address: "00:11:22:33:44:66".into(),
+            name: "WH-1000XM5".into(),
+            connected: true,
+            kind: BtDeviceKind::Audio,
+            ..Default::default()
+        });
+        assert!(
+            hal.snapshot().bluetooth_audio_connected,
+            "audio conectado deriva a true"
+        );
+
+        // Overrides explícitos para tests de render.
+        hal.bluetooth_connected = Some(false);
+        hal.bluetooth_audio_connected = Some(false);
+        hal.headphones_wired = Some(true);
+        let snapshot = hal.snapshot();
+        assert!(!snapshot.bluetooth_connected);
+        assert!(!snapshot.bluetooth_audio_connected);
+        assert!(snapshot.headphones_wired);
+    }
 
     #[test]
     fn snapshot_reports_mock_values_and_real_clock() {

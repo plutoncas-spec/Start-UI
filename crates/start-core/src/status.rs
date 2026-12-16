@@ -31,6 +31,14 @@ pub struct PlatformSnapshot {
     /// Detailed, non-blocking Wi-Fi state. `wifi` is the derived on/off bit.
     pub wifi_state: WifiRadioState,
     pub bluetooth: Option<bool>,
+    /// Al menos un dispositivo Bluetooth conectado (publicado por el
+    /// worker BT; el snapshot solo lee el atómico, nunca abre D-Bus).
+    pub bluetooth_connected: bool,
+    /// Auriculares cableados insertados (jack 3.5 mm vía GPIO
+    /// «Headphone detection» en el debugfs de GPIOs).
+    pub headphones_wired: bool,
+    /// Auriculares Bluetooth conectados (audio A2DP/HFP conectado).
+    pub bluetooth_audio_connected: bool,
     pub brightness: u8,
     pub volume: u8,
     /// Current software colour grade; owned by settings, echoed here for the UI.
@@ -57,6 +65,9 @@ impl Default for PlatformSnapshot {
             wifi: None,
             wifi_state: WifiRadioState::Disabled,
             bluetooth: None,
+            bluetooth_connected: false,
+            headphones_wired: false,
+            bluetooth_audio_connected: false,
             brightness: 0,
             volume: 0,
             color_temperature: crate::settings::COLOR_TEMPERATURE_NEUTRAL,
@@ -82,6 +93,9 @@ impl PlatformSnapshot {
             wifi: Some(true),
             wifi_state: WifiRadioState::Configured,
             bluetooth: Some(false),
+            bluetooth_connected: false,
+            headphones_wired: false,
+            bluetooth_audio_connected: false,
             brightness: 7,
             volume: 12,
             color_temperature: crate::settings::COLOR_TEMPERATURE_NEUTRAL,

@@ -9,10 +9,16 @@ use start_core::BtDeviceKind;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const SYSTEM_BUS: &str = "/var/run/dbus/system_bus_socket";
 const BLUEZ_SERVICE: &str = "org.bluez";
+/// Object path del ObjectManager en BlueZ 5.66: vive en la raíz del
+/// servicio (`/`), no en `/org/bluez`. Llamarlo en `/org/bluez` devuelve
+/// `UnknownMethod` (verificado contra el daemon real con `dbus-send`).
+const MANAGED_OBJECTS_PATH: &str = "/";
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
@@ -20,6 +26,20 @@ const ADAPTER: &str = "org.bluez.Adapter1";
 const POWERED: &str = "Powered";
 const ADAPTER_PATHS: [&str; 2] = ["/org/bluez/hci0", "/org/bluez/hci1"];
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// Ventana de lectura por mensaje D-Bus: las llamadas largas (Pair 5-15 s
+/// con señales de por medio) no deben morir al timeout de socket de 2 s;
+/// cada mensaje tiene su propio deadline desde que empieza a llegar.
+const MESSAGE_READ_WINDOW: Duration = Duration::from_secs(15);
+/// Ventana para Pair/Connect por bluetoothctl (fallback): el bonding SSP
+/// de un mando tarda varios segundos, muy por encima de los 3 s rápidos.
+const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+/// Ventana del pair vigilado por estado D-Bus: un mando UHID sin
+/// bonding deja el `bluetoothctl pair` colgado mucho más allá de lo
+/// útil; en cuanto D-Bus reporta éxito se termina el proceso (10 s).
+const PAIR_WATCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout del intento rápido de Connect previo al Pair (flujo NextUI:
+/// Trust+Connect conecta un HID sin bonding en <1-2 s y sin Pair).
+const CONNECT_FAST_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 const METHOD_CALL: u8 = 1;
@@ -89,10 +109,20 @@ fn method_call(
     append_field(&mut message, 2, "s", |b| append_string(b, interface));
     append_field(&mut message, 3, "s", |b| append_string(b, member));
     append_field(&mut message, 6, "s", |b| append_string(b, destination));
-    append_field(&mut message, 7, "g", |b| {
-        append_signature(b, body_signature)
-    });
-    append_field(&mut message, 8, "u", |b| append_u32(b, serial));
+    // SIGNATURE is header field 8 (7 is SENDER, 9 is UNIX_FDS), and it
+    // is emitted only when non-empty: libdbus omits it for empty
+    // signatures, and dbus-daemon drops connections that carry it with
+    // an empty value (or with the wrong field code). Verified
+    // byte-for-byte against dbus-send's own Hello framing.
+    if !body_signature.is_empty() {
+        append_field(&mut message, 8, "g", |b| {
+            append_signature(b, body_signature)
+        });
+    }
+    // No UNIX_FDS header field: we never attach FDs to a message.
+    // Claiming `serial` FDs here made dbus-daemon drop connections
+    // mid-message on some calls (RegisterAgent); dbus-send proves
+    // BlueZ accepts the same calls with the field absent.
 
     let fields_len = (message.len() - 16) as u32;
     message[12..16].copy_from_slice(&fields_len.to_le_bytes());
@@ -215,7 +245,7 @@ fn parse_message(bytes: &[u8]) -> io::Result<ParsedMessage> {
         path: text(1),
         interface: text(2),
         member: text(3),
-        signature: text(7).unwrap_or_default(),
+        signature: text(8).unwrap_or_default(),
         body: bytes[body_start..body_start + body_len].to_vec(),
     })
 }
@@ -242,9 +272,45 @@ fn parse_bool_variant(body: &[u8]) -> io::Result<bool> {
     Ok(value != 0)
 }
 
+/// Lee exactamente `buf` con deadline global, reintentando los
+/// timeouts cortos de socket (WouldBlock) hasta vencer el plazo.
+/// Un EOF a mitad de buffer se traduce a un error limpio y legible en
+/// vez del `read_exact` genérico de std ("failed to fill whole buffer").
+fn read_exact_full(stream: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::other("D-Bus connection closed mid-message"));
+            }
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "D-Bus timeout waiting for message data",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn read_message(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+    // Timeout corto por lectura: el deadline de la ventana larga manda.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let deadline = Instant::now() + MESSAGE_READ_WINDOW;
     let mut prefix = [0_u8; 16];
-    stream.read_exact(&mut prefix)?;
+    read_exact_full(stream, &mut prefix, deadline)?;
     let body_len = u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as usize;
     let fields_len = u32::from_le_bytes(prefix[12..16].try_into().unwrap()) as usize;
     let fields_end = 16 + fields_len;
@@ -256,15 +322,16 @@ fn read_message(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     }
     let mut bytes = prefix.to_vec();
     bytes.resize(total, 0);
-    stream.read_exact(&mut bytes[16..])?;
+    read_exact_full(stream, &mut bytes[16..], deadline)?;
     Ok(bytes)
 }
 
 fn read_auth_line(stream: &mut UnixStream) -> io::Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut line = Vec::new();
     let mut byte = [0_u8; 1];
     loop {
-        stream.read_exact(&mut byte)?;
+        read_exact_full(stream, &mut byte, deadline)?;
         if byte[0] == b'\n' {
             break;
         }
@@ -314,10 +381,8 @@ impl DbusClient {
         if !authenticated {
             return Err(io::Error::other("D-Bus authentication rejected"));
         }
-        // FD passing es opcional pero el daemon lo espera tras el OK en
-        // las builds de dbus para H700; si lo rechaza se sigue a BEGIN.
-        let _ = stream.write_all(b"NEGOTIATE_UNIX_FD\r\n");
-        let _ = read_auth_line(&mut stream);
+        // No FD passing: we never send descriptors, and negotiating it
+        // made the daemon expect attachments matching our headers.
         stream.write_all(b"BEGIN\r\n")?;
         let mut client = Self { stream, serial: 1 };
         client.hello()?;
@@ -629,6 +694,18 @@ fn next_type_sig(sig: &str, start: usize) -> io::Result<(String, usize)> {
     }
 }
 
+/// Alineamiento wire de un tipo D-Bus completo (tabla de la spec:
+/// `y`/`g`/`v` = 1, `n`/`q` = 2, `b`/`i`/`u`/`h`/`s`/`o`/`a` = 4,
+/// `x`/`t`/`d`/`{`/`(` = 8).
+fn type_alignment(one: &str) -> usize {
+    match one.as_bytes().first() {
+        Some(b'y' | b'g' | b'v') => 1,
+        Some(b'n' | b'q') => 2,
+        Some(b'x' | b't' | b'd' | b'{' | b'(') => 8,
+        _ => 4,
+    }
+}
+
 fn parse_type(cur: &mut Cursor<'_>, sig: &str, at: &mut usize) -> io::Result<Value> {
     let (one, next) = next_type_sig(sig, *at)?;
     *at = next;
@@ -681,6 +758,13 @@ fn parse_type(cur: &mut Cursor<'_>, sig: &str, at: &mut usize) -> io::Result<Val
         b'a' => {
             cur.align(4)?;
             let len = cur.le32()? as usize;
+            let elem_sig = &one[1..];
+            // Padding hasta la alineación del elemento tras el campo de
+            // longitud: NO forma parte de `len` y existe incluso con el
+            // array vacío (la spec alinea siempre; libdbus también). Sin
+            // saltarlo, `end` queda desfasado y cada campo siguiente se
+            // lee desplazado ("D-Bus array length mismatch" en vivo).
+            cur.align(type_alignment(elem_sig))?;
             let end = cur
                 .pos
                 .checked_add(len)
@@ -688,7 +772,6 @@ fn parse_type(cur: &mut Cursor<'_>, sig: &str, at: &mut usize) -> io::Result<Val
             if end > cur.bytes.len() {
                 return Err(io::Error::other("truncated D-Bus array"));
             }
-            let elem_sig = &one[1..];
             let mut items = Vec::new();
             while cur.pos < end {
                 let mut elem_at = 0usize;
@@ -898,7 +981,7 @@ impl DbusClient {
 
     pub fn managed_objects(&mut self) -> io::Result<Vec<ManagedDevice>> {
         let reply = self.call(
-            "/org/bluez",
+            MANAGED_OBJECTS_PATH,
             "org.freedesktop.DBus.ObjectManager",
             "GetManagedObjects",
             BLUEZ_SERVICE,
@@ -989,6 +1072,9 @@ pub fn start_discovery(adapter: &str) -> io::Result<()> {
 }
 
 pub fn stop_discovery(adapter: &str) -> io::Result<()> {
+    // Si el descubrimiento arrancó por la vía bluetoothctl, su proceso
+    // rastreado muere aquí aunque la parada vaya por D-Bus.
+    kill_scan_child();
     let adapter = adapter.to_string();
     with_ctl_fallback(
         || DbusClient::connect()?.stop_discovery(&adapter),
@@ -1024,20 +1110,296 @@ fn dbus_device_path(address: &str) -> io::Result<String> {
         .into_iter()
         .find(|d| d.address.eq_ignore_ascii_case(address))
         .map(|d| d.path)
-        .ok_or_else(|| io::Error::other(format!("dispositivo BT {address} no encontrado")))
+        .ok_or_else(|| io::Error::other(format!("BT device {address} not found")))
 }
 
 /// Empareja por dirección: D-Bus `Device1.Pair` y, si el bus lo rechaza,
 /// `bluetoothctl pair <addr>` aceptando solo salidas sin `Failed`.
+/// `bluetoothctl` argv for pairing, muOS-style: its own
+/// NoInputNoOutput agent auto-confirms Just Works confirmation.
+fn pair_ctl_args(address: &str) -> [&str; 2] {
+    // Sin `--agent`: BlueZ 5.66 rechaza el flag en esta invocación y
+    // nuestro proceso ya registró su agente NoInputNoOutput como
+    // default al arrancar (`spawn_agent`), que es el que confirma.
+    ["pair", address]
+}
+
+/// Tras el intento de pair (haya completado bonding o no), ¿hay que
+/// intentar `connect`? Sí siempre que el dispositivo aún no figure
+/// conectado — en mandos HID sin bonding el `pair` puede salir con
+/// error y aun así el `connect` posterior deja el enlace UHID vivo
+/// (como hace NextUI: trust → pair sin abortar → connect).
+fn should_connect_after_pair(connected: bool) -> bool {
+    !connected
+}
+
+/// Makes sure BlueZ has a device object for `address` before pairing:
+/// objects from a finished scan can expire, and a Pair on a missing
+/// object fails with UnknownMethod. If absent, runs a short discovery
+/// window (6 s) until BlueZ registers it, then stops discovery.
+fn ensure_device_object(address: &str) -> io::Result<String> {
+    if let Ok(path) = dbus_device_path(address) {
+        return Ok(path);
+    }
+    let adapter = adapter_path().unwrap_or_else(|_| "/org/bluez/hci0".to_string());
+    let _ = start_discovery(&adapter);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Ok(path) = dbus_device_path(address) {
+            let _ = stop_discovery(&adapter);
+            return Ok(path);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let _ = stop_discovery(&adapter);
+    dbus_device_path(address)
+}
+
+/// Pairs by address via `bluetoothctl --agent NoInputNoOutput pair`
+/// (the muOS-proven path on this stack: its internal agent handles
+/// SMP confirmation and bonding persists in bluetoothd storage).
+/// The hand-rolled D-Bus Pair is gone: it depended on our own agent
+/// being the registered default, which proved too fragile.
+/// ¿El estado D-Bus del dispositivo ya es un éxito de conexión,
+/// estilo NextUI? Vale el bonding SMP (`paired`) **o** el enlace HID
+/// confiado sin bonding (`trusted && connected`, el modo del 8BitDo 2C
+/// por UHID). Pura y testeable.
+fn device_pair_succeeded(device: &ManagedDevice) -> bool {
+    device.paired || (device.trusted && device.connected)
+}
+
+/// Consulta el estado vivo de `address` en BlueZ (`None` si el demonio
+/// no responde o el objeto aún no existe).
+fn live_device_state(address: &str) -> Option<ManagedDevice> {
+    managed_devices()
+        .ok()?
+        .into_iter()
+        .find(|d| d.address.eq_ignore_ascii_case(address))
+}
+
+/// Vigila un `bluetoothctl pair` hasta que D-Bus reporte éxito
+/// (`device_pair_succeeded`) o venza PAIR_WATCH_TIMEOUT: al lograrlo se
+/// termina el proceso limpiamente en vez de esperar a que el comando
+/// agote su propio tiempo (un mando UHID sin bonding deja el `pair` de
+/// bluetoothctl colgado hasta el timeout aunque ya esté conectado y
+/// funcionando). Nunca toca el stack BT: solo mata su propio hijo.
+fn run_pair_watchdog(address: &str) -> io::Result<()> {
+    if !std::path::Path::new(BLUETOOTHCTL).exists() {
+        return Err(io::Error::other("bluetoothctl not available"));
+    }
+    let args = pair_ctl_args(address);
+    let (mut child, out_thread, err_thread) = spawn_drained(BLUETOOTHCTL, &args)?;
+    let deadline = std::time::Instant::now() + PAIR_WATCH_TIMEOUT;
+    let finish = |child: &mut std::process::Child,
+                  out_thread: Option<std::thread::JoinHandle<Vec<u8>>>,
+                  err_thread: Option<std::thread::JoinHandle<Vec<u8>>>|
+     -> io::Result<(bool, String)> {
+        let status = child.wait()?;
+        let stdout = out_thread
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        let stderr = err_thread
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        let mut text = String::from_utf8_lossy(&stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&stderr));
+        Ok((status.success(), text))
+    };
+    loop {
+        if let Some(state) = live_device_state(address) {
+            if device_pair_succeeded(&state) {
+                let _ = child.kill();
+                let _ = finish(&mut child, out_thread, err_thread)?;
+                return Ok(());
+            }
+        }
+        match child.try_wait()? {
+            Some(_) => {
+                let (success, out) = finish(&mut child, out_thread, err_thread)?;
+                if success && out.contains("Pairing successful") && !out.contains("Failed to") {
+                    return Ok(());
+                }
+                // El comando terminó sin éxito limpio: última palabra
+                // del estado vivo antes de rendirse.
+                if let Some(state) = live_device_state(address) {
+                    if device_pair_succeeded(&state) {
+                        return Ok(());
+                    }
+                }
+                return Err(io::Error::other(format!(
+                    "bluetoothctl {args:?}: {}",
+                    out.trim().lines().last().unwrap_or("no output")
+                )));
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = finish(&mut child, out_thread, err_thread)?;
+                    if let Some(state) = live_device_state(address) {
+                        if device_pair_succeeded(&state) {
+                            return Ok(());
+                        }
+                    }
+                    return Err(io::Error::other(format!(
+                        "bluetoothctl {args:?} exceeded timeout of {PAIR_WATCH_TIMEOUT:?}; process terminated"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// Siguiente paso del flujo de emparejado estilo NextUI (puro y
+/// testeable): ya conectado (o el connect rápido funcionó) → Done;
+/// en caso contrario → PairThenConnect (pair best-effort + connect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairStep {
+    Done,
+    PairThenConnect,
+}
+
+fn pair_step(connected: bool, fast_connect_ok: bool) -> PairStep {
+    if connected || fast_connect_ok {
+        PairStep::Done
+    } else {
+        PairStep::PairThenConnect
+    }
+}
+
+/// Flujo trust → connect rápido → pair vigilado por estado D-Bus →
+/// connect si aún no figura conectado, espejo de `generic_bt.c` de
+/// NextUI: ningún fallo de Connect/Pair se propaga a la UI desde aquí —
+/// se registra como aviso y manda la puerta final de `linux.rs`
+/// (`require_bonded`: Paired o Trusted+Connected sobre la lista viva).
+/// Así un timeout de D-Bus en Pair jamás llega a la pantalla como
+/// `device call failed: Pair: …`. Ningún fallo de este flujo toca el
+/// resto del stack BT (no hay stop/restart de demonios aquí).
 pub fn pair_device(address: &str) -> io::Result<()> {
     let address = address.to_string();
-    with_ctl_fallback(
-        || {
-            let path = dbus_device_path(&address)?;
-            DbusClient::connect()?.device_call(&path, "Pair")
-        },
-        || ctl_ok(&["pair", &address], Some("Pairing successful")),
-    )
+    if let Err(error) = ensure_device_object(&address) {
+        log::warn!("bt: device object not confirmed before pair ({address}): {error}");
+    }
+    // 1) Trust primero, como NextUI.
+    if let Err(error) = set_trusted_addr(&address, true) {
+        log::warn!("bt: could not mark {address} Trusted before pair: {error}");
+    }
+    // 2) Connect rápido primero (timeout corto): para HID sin bonding
+    //    basta Trust+Connect y conecta al instante, sin Pair ni esperas.
+    let connected_now = live_device_state(&address).is_some_and(|d| d.connected);
+    let fast_connect_ok = !connected_now
+        && ctl_ok_timeout(
+            &["connect", &address],
+            Some("Connected: yes"),
+            CONNECT_FAST_TIMEOUT,
+        )
+        .is_ok();
+    match pair_step(connected_now, fast_connect_ok) {
+        PairStep::Done => return Ok(()),
+        PairStep::PairThenConnect => {}
+    }
+    // 3) Pair best-effort: su fallo/timeout NO aborta (solo aviso).
+    if let Err(error) = run_pair_watchdog(&address) {
+        log::warn!("bt: pair attempt for {address} did not complete bonding ({error}); trying connect anyway");
+    }
+    // 4) Connect de nuevo si aún no figura conectado (best-effort: la
+    //    puerta final en linux.rs decide el éxito por la lista viva).
+    let connected = live_device_state(&address).is_some_and(|d| d.connected);
+    if should_connect_after_pair(connected) {
+        if let Err(error) = connect_device(&address) {
+            log::warn!("bt: connect attempt for {address} failed ({error}); final state decides");
+        }
+    }
+    Ok(())
+}
+
+/// Único borrado `RemoveDevice` por paths: adapter + cliente D-Bus y
+/// un aviso por objeto fallido. Best-effort: un fallo individual jamás
+/// debe romper la operación que llamó (conexión buena u olvido).
+fn remove_bluez_device_paths(paths: &[&str], name: &str) {
+    if paths.is_empty() {
+        return;
+    }
+    let Ok(adapter) = adapter_path() else {
+        return;
+    };
+    let Ok(mut client) = DbusClient::connect() else {
+        return;
+    };
+    for path in paths {
+        let mut body = Vec::new();
+        append_string(&mut body, path);
+        if let Err(error) =
+            client.call(&adapter, ADAPTER, "RemoveDevice", BLUEZ_SERVICE, "o", &body)
+        {
+            log::warn!("bt: could not remove device {path} ({name}): {error}");
+        }
+    }
+}
+
+/// Object paths de TODOS los objetos con este nombre exacto no vacío
+/// (todas las RPA del mismo mando). Pura y testeable; el orden de
+/// `devices` se conserva.
+fn namesake_paths<'a>(devices: &'a [ManagedDevice], name: &str) -> Vec<&'a str> {
+    if name.trim().is_empty() {
+        return Vec::new();
+    }
+    devices
+        .iter()
+        .filter(|d| d.name == name)
+        .map(|d| d.path.as_str())
+        .collect()
+}
+
+/// Object paths de los homónimos **desconectados** del recién conectado
+/// (restos RPA con otra MAC): el que se conserva, los conectados y los
+/// de otro nombre quedan fuera. Pura y testeable.
+fn stale_namesake_paths<'a>(
+    devices: &'a [ManagedDevice],
+    keep_address: &str,
+    keep_name: &str,
+) -> Vec<&'a str> {
+    if keep_name.trim().is_empty() {
+        return Vec::new();
+    }
+    devices
+        .iter()
+        .filter(|d| {
+            !d.address.eq_ignore_ascii_case(keep_address) && d.name == keep_name && !d.connected
+        })
+        .map(|d| d.path.as_str())
+        .collect()
+}
+
+/// Limpia de BlueZ los homónimos desconectados del recién conectado
+/// (restos de la rotación RPA). Best-effort, vía
+/// `remove_bluez_device_paths`.
+pub fn remove_disconnected_namesakes(keep_address: &str, keep_name: &str) {
+    if keep_name.trim().is_empty() {
+        return;
+    }
+    let Ok(devices) = managed_devices() else {
+        return;
+    };
+    let victims = stale_namesake_paths(&devices, keep_address, keep_name);
+    remove_bluez_device_paths(&victims, keep_name);
+}
+
+/// Borra de BlueZ TODOS los objetos con este nombre exacto (todas las
+/// rotaciones RPA del mando), conectado o no: el olvido no debe dejar
+/// rastro. Best-effort por objeto, vía `remove_bluez_device_paths`.
+pub fn remove_all_namesakes(name: &str) {
+    if name.trim().is_empty() {
+        return;
+    }
+    let Ok(devices) = managed_devices() else {
+        return;
+    };
+    let victims = namesake_paths(&devices, name);
+    remove_bluez_device_paths(&victims, name);
 }
 
 pub fn connect_device(address: &str) -> io::Result<()> {
@@ -1047,7 +1409,7 @@ pub fn connect_device(address: &str) -> io::Result<()> {
             let path = dbus_device_path(&address)?;
             DbusClient::connect()?.device_call(&path, "Connect")
         },
-        || ctl_ok(&["connect", &address], Some("Connected: yes")),
+        || ctl_ok_timeout(&["connect", &address], Some("Connected: yes"), PAIR_TIMEOUT),
     )
 }
 
@@ -1103,85 +1465,166 @@ fn run_bluetoothctl(args: &[&str]) -> io::Result<(bool, String)> {
 
 fn run_bluetoothctl_with_timeout(args: &[&str], timeout: Duration) -> io::Result<(bool, String)> {
     if !std::path::Path::new(BLUETOOTHCTL).exists() {
-        return Err(io::Error::other("bluetoothctl no disponible"));
+        return Err(io::Error::other("bluetoothctl not available"));
     }
     run_with_timeout(BLUETOOTHCTL, args, timeout)
 }
 
 /// Ejecuta `program` con polling `try_wait`: si excede `timeout`, mata
-/// al hijo (`kill` + `wait`) y devuelve error en vez de colgar.
-fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> io::Result<(bool, String)> {
+/// al hijo (`kill` + `wait`) y devuelve error en vez de colgar. stdout y
+/// stderr se drenan en hilos dedicados desde el primer instante: con
+/// pipes sin drenar, un hijo que escribiera más de la capacidad del
+/// pipe se autobloqueaba y moría por timeout siendo válido.
+type DrainedChild = (
+    std::process::Child,
+    Option<std::thread::JoinHandle<Vec<u8>>>,
+    Option<std::thread::JoinHandle<Vec<u8>>>,
+);
+
+/// Lanza `program` con stdout/stderr drenados en hilos dedicados desde
+/// el primer instante (sin drenar, un hijo voluminoso se autobloquea al
+/// llenar el pipe). Devuelve el hijo y los dos handles de drenaje.
+fn spawn_drained(program: &str, args: &[&str]) -> io::Result<DrainedChild> {
     let mut child = std::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
+    let drain =
+        |pipe: Option<std::process::ChildStdout>| -> Option<std::thread::JoinHandle<Vec<u8>>> {
+            pipe.and_then(|mut pipe| {
+                std::thread::Builder::new()
+                    .name("startui-bt-drain".into())
+                    .spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = pipe.read_to_end(&mut buf);
+                        buf
+                    })
+                    .ok()
+            })
+        };
+    // ChildStderr comparte tipo de lector con ChildStdout vía Read; se
+    // drena con el mismo patrón sobre el handle genérico de lectura.
+    let out_thread = drain(child.stdout.take());
+    let err_thread = child.stderr.take().and_then(|mut pipe| {
+        std::thread::Builder::new()
+            .name("startui-bt-drain".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+            .ok()
+    });
+    Ok((child, out_thread, err_thread))
+}
+
+fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> io::Result<(bool, String)> {
+    let (mut child, out_thread, err_thread) = spawn_drained(program, args)?;
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait()? {
-            Some(_) => break,
+            Some(status) => break status,
             None => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // Los hilos de drenaje quedan desacoplados: al morir
+                    // el hijo sus pipes llegan a EOF y terminan solos.
                     return Err(io::Error::other(format!(
-                        "{program} {args:?} excedió el timeout de {timeout:?}; proceso terminado"
+                        "{program} {args:?} exceeded timeout of {timeout:?}; process terminated"
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-    }
-    let output = child.wait_with_output()?;
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    Ok((output.status.success(), text))
+    };
+    // El hijo ya salió: los pipes están en EOF y los drenajes concluyen.
+    let stdout = out_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = err_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&stderr));
+    Ok((status.success(), text))
 }
 
 /// Ejecuta bluetoothctl y exige salida limpia: status ok y, si se pide,
 /// la marca de éxito en la salida (bluetoothctl devuelve 0 incluso al
 /// fallar `pair`/`connect` con un `Failed to …`).
 fn ctl_ok(args: &[&str], marker: Option<&str>) -> io::Result<()> {
-    let (success, out) = run_bluetoothctl(args)?;
+    ctl_ok_timeout(args, marker, BLUETOOTHCTL_TIMEOUT)
+}
+
+fn ctl_ok_timeout(args: &[&str], marker: Option<&str>, timeout: Duration) -> io::Result<()> {
+    let (success, out) = run_bluetoothctl_with_timeout(args, timeout)?;
     let marker_ok = marker.is_none_or(|m| out.contains(m));
     if success && marker_ok && !out.contains("Failed to") {
         Ok(())
     } else {
         Err(io::Error::other(format!(
             "bluetoothctl {args:?}: {}",
-            out.trim().lines().last().unwrap_or("sin salida")
+            out.trim().lines().last().unwrap_or("no output")
         )))
+    }
+}
+
+fn scan_child_slot() -> &'static Mutex<Option<std::process::Child>> {
+    static SLOT: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Mata y cosecha el hijo `bluetoothctl scan on` rastreado, si lo hay.
+/// Antes se lanzaba con `mem::forget`: si el `scan off` (otra invocación)
+/// fallaba, el escaneo quedaba huérfano para siempre.
+fn kill_scan_child() {
+    let owned = scan_child_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(mut child) = owned {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
 fn ctl_scan_on() -> io::Result<()> {
     if !std::path::Path::new(BLUETOOTHCTL).exists() {
-        return Err(io::Error::other("bluetoothctl no disponible"));
+        return Err(io::Error::other("bluetoothctl not available"));
     }
+    // Un segundo `scan on` jamás deja dos procesos: el anterior se mata.
+    kill_scan_child();
     // `scan on` imprime sin parar hasta que otro proceso lo apaga; se
-    // lanza desacoplado y `scan off` (otra invocación) lo detiene.
+    // lanza desacoplado PERO rastreado, y `stop_discovery`/un nuevo
+    // `scan on` lo terminan y cosechan.
     let child = std::process::Command::new(BLUETOOTHCTL)
         .args(["scan", "on"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()?;
-    std::mem::forget(child);
+    *scan_child_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(child);
     Ok(())
 }
 
 fn ctl_powered() -> io::Result<bool> {
     let (success, out) = run_bluetoothctl(&["show"])?;
     if !success {
-        return Err(io::Error::other("bluetoothctl show falló"));
+        return Err(io::Error::other("bluetoothctl show failed"));
     }
     for line in out.lines() {
         if let Some(value) = line.trim().strip_prefix("Powered:") {
             return Ok(value.trim() == "yes");
         }
     }
-    Err(io::Error::other("bluetoothctl show sin Powered"))
+    Err(io::Error::other(
+        "bluetoothctl show returned no Powered state",
+    ))
 }
 
 fn ctl_set_powered(on: bool) -> io::Result<()> {
@@ -1266,7 +1709,7 @@ pub fn parse_ctl_info(address: &str, out: &str) -> ManagedDevice {
 fn ctl_devices() -> io::Result<Vec<ManagedDevice>> {
     let (success, out) = run_bluetoothctl(&["devices"])?;
     if !success {
-        return Err(io::Error::other("bluetoothctl devices falló"));
+        return Err(io::Error::other("bluetoothctl devices failed"));
     }
     let mut devices = Vec::new();
     for (address, name) in parse_ctl_devices(&out) {
@@ -1301,7 +1744,7 @@ fn agent_reply_message(serial: u32, signature: &str, body: &[u8]) -> Vec<u8> {
     let mut message = vec![0_u8; 16];
     append_field(&mut message, 5, "u", |b| append_u32(b, serial));
     if !signature.is_empty() {
-        append_field(&mut message, 7, "g", |b| append_signature(b, signature));
+        append_field(&mut message, 8, "g", |b| append_signature(b, signature));
     }
     let fields_len = (message.len() - 16) as u32;
     message[12..16].copy_from_slice(&fields_len.to_le_bytes());
@@ -1335,17 +1778,35 @@ const AGENT_PATH: &str = "/org/startui/Agent";
 const AGENT_INTERFACE: &str = "org.bluez.Agent1";
 const AGENT_MANAGER: &str = "org.bluez.AgentManager1";
 
-static AGENT_ONCE: std::sync::Once = std::sync::Once::new();
+static AGENT_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Lanza (una sola vez por proceso) el hilo del agente `Just Works`:
 /// registra un agente `NoInputNoOutput` que auto-acepta confirmaciones,
 /// necesario para que `Device1.Pair` funcione con mandos y audífonos.
+/// Si el spawn falla se limpia la bandera para poder reintentar (con un
+/// `Once` consumido el agente no nacería jamás en ese proceso).
 pub fn spawn_agent() {
-    AGENT_ONCE.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("startui-bt-agent".to_string())
-            .spawn(agent_loop);
-    });
+    if AGENT_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(error) = std::thread::Builder::new()
+        .name("startui-bt-agent".to_string())
+        .spawn(agent_loop)
+    {
+        AGENT_STARTED.store(false, Ordering::Release);
+        log::warn!("bt agent: could not start thread: {error}");
+    }
+}
+
+/// Idle read timeouts are healthy (no SMP traffic): the session must
+/// re-claim the default agent on its OWN connection and keep serving,
+/// instead of dying and re-registering every window (which opened
+/// races where no agent existed at Pair time).
+fn agent_should_reclaim(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
 }
 
 fn agent_loop() {
@@ -1353,39 +1814,77 @@ fn agent_loop() {
         match agent_session() {
             Ok(()) => return, // Release: BlueZ nos desregistró, nada que hacer.
             Err(error) => {
-                log::debug!("bt agent: {error}, reintentando en 2 s");
+                log::warn!("bt agent: {error}, retrying in 2 s");
                 std::thread::sleep(Duration::from_secs(2));
             }
         }
     }
 }
 
+/// `RegisterAgent` body: `(agent_path, capability)`. BlueZ requires
+/// BOTH arguments (signature `os`); sending only the path made every
+/// registration fail with InvalidArguments and no agent ever existed,
+/// so SMP confirmation had nowhere to go and bonding never completed.
+fn agent_registration_body() -> Vec<u8> {
+    let mut body = Vec::new();
+    append_string(&mut body, AGENT_PATH);
+    append_string(&mut body, "NoInputNoOutput");
+    body
+}
+
 fn agent_session() -> io::Result<()> {
     use std::io::Write;
     let mut client = DbusClient::connect()?;
-    let mut body = Vec::new();
-    append_string(&mut body, AGENT_PATH);
     client.call(
         "/org/bluez",
         AGENT_MANAGER,
         "RegisterAgent",
         BLUEZ_SERVICE,
-        "o",
-        &body,
+        "os",
+        &agent_registration_body(),
     )?;
+    log::info!("bt agent: registered {AGENT_PATH} (NoInputNoOutput)");
     let mut body = Vec::new();
     append_string(&mut body, AGENT_PATH);
-    let _ = client.call(
+    match client.call(
         "/org/bluez",
         AGENT_MANAGER,
         "RequestDefaultAgent",
         BLUEZ_SERVICE,
         "o",
         &body,
-    );
+    ) {
+        Ok(_) => {
+            log::info!("bt agent: {AGENT_PATH} is now the BlueZ default agent");
+        }
+        Err(error) => {
+            // Keep serving: the idle reclaim above re-asserts default.
+            log::warn!("bt agent: RequestDefaultAgent failed at registration: {error}");
+        }
+    }
     let mut next_serial: u32 = 10_000;
     loop {
-        let raw = read_message(&mut client.stream)?;
+        let raw = match read_message(&mut client.stream) {
+            Ok(raw) => raw,
+            Err(error) if agent_should_reclaim(&error) => {
+                let mut body = Vec::new();
+                append_string(&mut body, AGENT_PATH);
+                if let Err(reclaim_error) = client.call(
+                    "/org/bluez",
+                    AGENT_MANAGER,
+                    "RequestDefaultAgent",
+                    BLUEZ_SERVICE,
+                    "o",
+                    &body,
+                ) {
+                    log::warn!(
+                        "bt agent: could not re-claim default agent on idle: {reclaim_error}"
+                    );
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let parsed = parse_message(&raw)?;
         if parsed.kind != METHOD_CALL
             || parsed.path.as_deref() != Some(AGENT_PATH)
@@ -1394,7 +1893,7 @@ fn agent_session() -> io::Result<()> {
             continue;
         }
         let member = parsed.member.clone().unwrap_or_default();
-        log::debug!("bt agent: {member} (Just Works: aceptando)");
+        log::debug!("bt agent: {member} (Just Works: accepting)");
         let (signature, reply_body): (&str, Vec<u8>) = match member.as_str() {
             "RequestPinCode" => {
                 let mut b = Vec::new();
@@ -1460,6 +1959,306 @@ mod tests {
     }
 
     #[test]
+    fn run_with_timeout_drains_output_larger_than_the_pipe() {
+        // >64 KiB de salida: con pipes sin drenar el hijo se autobloqueaba
+        // al llenar el buffer y moría por timeout siendo válido. Ahora el
+        // drenaje concurrente lo recoge entero.
+        let (success, out) =
+            run_with_timeout("/usr/bin/seq", &["1", "50000"], Duration::from_secs(10))
+                .expect("seq con salida grande debe terminar");
+        assert!(success);
+        assert!(out.contains("50000"), "salida completa, sin truncar");
+        assert!(out.starts_with("1\n"));
+    }
+
+    #[test]
+    fn read_exact_full_reports_clean_error_on_eof() {
+        // El par que anuncia el fallo original: el peer cierra a mitad de
+        // buffer. El error debe ser legible, nunca el genérico de std.
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(&[1, 2, 3]).unwrap();
+        drop(writer);
+        let mut buf = [0_u8; 16];
+        let error = read_exact_full(
+            &mut reader,
+            &mut buf,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect_err("EOF a mitad de buffer debe fallar");
+        let message = format!("{error}");
+        assert!(message.contains("closed"), "clean error: {message}");
+        assert!(
+            !message.contains("failed to fill whole buffer"),
+            "sin el mensaje crudo de read_exact: {message}"
+        );
+    }
+
+    #[test]
+    fn read_exact_full_retries_past_short_socket_timeouts() {
+        // Timeout de socket corto (50 ms) con el escritor tardando más:
+        // la lectura reintenta hasta el deadline en vez de rendirse.
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let payload = [7_u8; 32];
+        let delayed = payload;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            writer.write_all(&delayed).unwrap();
+        });
+        let mut buf = [0_u8; 32];
+        read_exact_full(
+            &mut reader,
+            &mut buf,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("debe completar tras los timeouts cortos");
+        assert_eq!(buf, payload);
+    }
+
+    #[test]
+    fn read_message_parses_a_chunked_message() {
+        // Mensaje mínimo (16 bytes, sin cuerpo) escrito por trozos.
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let mut msg = vec![b'l', METHOD_RETURN, 0, 1];
+        msg.extend(0_u32.to_le_bytes());
+        msg.extend(7_u32.to_le_bytes());
+        msg.extend(0_u32.to_le_bytes());
+        std::thread::spawn(move || {
+            for chunk in msg.chunks(5) {
+                writer.write_all(chunk).unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let raw = read_message(&mut reader).expect("mensaje por chunks válido");
+        assert_eq!(raw.len(), 16);
+        assert_eq!(raw[8..12], 7_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn register_agent_message_has_os_signature_and_capability_body() {
+        // BlueZ RegisterAgent(o, s): path AND capability. Sending only
+        // the path ("o") made every registration fail InvalidArguments,
+        // so no agent existed and SMP bonding could never complete.
+        let msg = method_call(
+            42,
+            "/org/bluez",
+            AGENT_MANAGER,
+            "RegisterAgent",
+            BLUEZ_SERVICE,
+            "os",
+            &agent_registration_body(),
+        );
+        let parsed = parse_message(&msg).unwrap();
+        assert_eq!(parsed.member.as_deref(), Some("RegisterAgent"));
+        assert_eq!(parsed.signature, "os");
+        let mut offset = 0;
+        assert_eq!(take_string(&parsed.body, &mut offset).unwrap(), AGENT_PATH);
+        assert_eq!(
+            take_string(&parsed.body, &mut offset).unwrap(),
+            "NoInputNoOutput"
+        );
+    }
+
+    #[test]
+    fn empty_signature_calls_omit_the_signature_header_field() {
+        // libdbus omits SIGNATURE when empty; emitting it made
+        // dbus-daemon close the connection on the very first Hello
+        // (proven byte-for-byte against dbus-send on a live daemon).
+        let msg = method_call(
+            1,
+            "/org/freedesktop/DBus",
+            DBUS_SERVICE,
+            "Hello",
+            DBUS_SERVICE,
+            "",
+            &[],
+        );
+        assert_eq!(msg.len(), 128, "same framing length as libdbus Hello");
+        let parsed = parse_message(&msg).unwrap();
+        assert_eq!(parsed.member.as_deref(), Some("Hello"));
+        assert!(parsed.signature.is_empty());
+    }
+
+    #[test]
+    fn pair_succeeded_paired_or_trusted_connected_only() {
+        // Paridad NextUI: bonding SMP completo o enlace confiado UHID.
+        let mk = |paired: bool, trusted: bool, connected: bool| ManagedDevice {
+            address: "E4:17:D8:37:34:4E".into(),
+            paired,
+            trusted,
+            connected,
+            ..Default::default()
+        };
+        assert!(device_pair_succeeded(&mk(true, false, false)));
+        assert!(device_pair_succeeded(&mk(false, true, true)));
+        assert!(device_pair_succeeded(&mk(true, true, true)));
+        assert!(!device_pair_succeeded(&mk(false, true, false)));
+        assert!(!device_pair_succeeded(&mk(false, false, true)));
+        assert!(!device_pair_succeeded(&mk(false, false, false)));
+    }
+
+    #[test]
+    fn forget_targets_every_rpa_namesake_of_the_same_pad() {
+        // Rotación RPA: dos objetos, mismo nombre, distinta MAC. Al
+        // olvidar deben caer AMBOS (el olvidado y su gemelo cacheado).
+        let dev = |address: &str, path: &str, name: &str, connected: bool| ManagedDevice {
+            path: path.into(),
+            address: address.into(),
+            name: name.into(),
+            connected,
+            ..Default::default()
+        };
+        let devices = vec![
+            dev(
+                "E4:17:D8:37:34:50",
+                "/org/bluez/hci0/dev_E4_17_D8_37_34_50",
+                "8BitDo Ultimate 2C Wireless",
+                true,
+            ),
+            dev(
+                "E4:17:D8:37:34:46",
+                "/org/bluez/hci0/dev_E4_17_D8_37_34_46",
+                "8BitDo Ultimate 2C Wireless",
+                false,
+            ),
+            dev(
+                "08:EF:3B:D9:97:1E",
+                "/org/bluez/hci0/dev_08_EF_3B_D9_97_1E",
+                "LG CM8450(1E)",
+                false,
+            ),
+        ];
+        assert_eq!(
+            namesake_paths(&devices, "8BitDo Ultimate 2C Wireless"),
+            vec![
+                "/org/bluez/hci0/dev_E4_17_D8_37_34_50",
+                "/org/bluez/hci0/dev_E4_17_D8_37_34_46",
+            ]
+        );
+        // Nombre vacío o inexistente: nada que borrar.
+        assert!(namesake_paths(&devices, "").is_empty());
+        assert!(namesake_paths(&devices, "  ").is_empty());
+        assert!(namesake_paths(&devices, "Otro mando").is_empty());
+        // El olvido borra también la entrada conectada (sin excepción).
+        assert_eq!(namesake_paths(&devices, "LG CM8450(1E)").len(), 1);
+    }
+
+    #[test]
+    fn stale_selector_targets_only_disconnected_namesakes() {
+        // Tras conectar la RPA viva, solo debe caer el gemelo viejo
+        // desconectado: ni la conservada, ni otro conectado, ni otro nombre.
+        let dev = |address: &str, path: &str, name: &str, connected: bool| ManagedDevice {
+            path: path.into(),
+            address: address.into(),
+            name: name.into(),
+            connected,
+            ..Default::default()
+        };
+        let devices = vec![
+            dev(
+                "E4:17:D8:37:34:50",
+                "/org/bluez/hci0/dev_E4_17_D8_37_34_50",
+                "8BitDo Ultimate 2C Wireless",
+                true,
+            ),
+            dev(
+                "E4:17:D8:37:34:46",
+                "/org/bluez/hci0/dev_E4_17_D8_37_34_46",
+                "8BitDo Ultimate 2C Wireless",
+                false,
+            ),
+            dev(
+                "E4:17:D8:37:34:4E",
+                "/org/bluez/hci0/dev_E4_17_D8_37_34_4E",
+                "8BitDo Ultimate 2C Wireless",
+                true,
+            ),
+            dev(
+                "08:EF:3B:D9:97:1E",
+                "/org/bluez/hci0/dev_08_EF_3B_D9_97_1E",
+                "LG CM8450(1E)",
+                false,
+            ),
+        ];
+        assert_eq!(
+            stale_namesake_paths(&devices, "e4:17:d8:37:34:50", "8BitDo Ultimate 2C Wireless"),
+            vec!["/org/bluez/hci0/dev_E4_17_D8_37_34_46"],
+            "solo el homónimo desconectado de otra MAC (conservado y conectado fuera)"
+        );
+        // Sin nombre no hay homónimo que perseguir.
+        assert!(stale_namesake_paths(&devices, "E4:17:D8:37:34:50", "").is_empty());
+        assert!(stale_namesake_paths(&devices, "E4:17:D8:37:34:50", "  ").is_empty());
+    }
+
+    #[test]
+    fn pair_ctl_args_match_the_muos_proven_invocation() {
+        // Sin `--agent`: BlueZ 5.66 lo rechaza en esta invocación; el
+        // agente default ya lo registró nuestro proceso al arrancar.
+        assert_eq!(
+            pair_ctl_args("E4:17:D8:37:34:4A"),
+            ["pair", "E4:17:D8:37:34:4A"]
+        );
+    }
+
+    #[test]
+    fn pair_failure_still_attempts_connect_and_trusted_connected_wins() {
+        // Mando HID sin bonding: el pair puede fallar, pero el connect
+        // posterior lo deja Trusted + Connected y eso ES el éxito
+        // (paridad NextUI). La decisión es pura y no depende del poll.
+        assert!(should_connect_after_pair(false), "sin conectar: intentar");
+        assert!(!should_connect_after_pair(true), "ya conectado: no repetir");
+        let after_connect = ManagedDevice {
+            address: "E4:17:D8:37:34:4E".into(),
+            trusted: true,
+            connected: true,
+            ..Default::default()
+        };
+        assert!(device_pair_succeeded(&after_connect));
+    }
+
+    #[test]
+    fn pair_step_connects_first_and_only_pairs_on_failure() {
+        // Ya conectado: nada que hacer.
+        assert_eq!(pair_step(true, false), PairStep::Done);
+        assert_eq!(pair_step(true, true), PairStep::Done);
+        // Connect rápido OK (Trusted+Connect sin bonding): listo sin Pair.
+        assert_eq!(pair_step(false, true), PairStep::Done);
+        // Connect rápido falló: toca pair best-effort + segundo connect.
+        assert_eq!(pair_step(false, false), PairStep::PairThenConnect);
+    }
+
+    #[test]
+    fn agent_idle_timeouts_reclaim_but_eof_ends_the_session() {
+        // Idle deadline expiry is healthy (no SMP traffic): reclaim and
+        // keep serving. A closed connection is a real session death.
+        assert!(agent_should_reclaim(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "idle"
+        )));
+        assert!(agent_should_reclaim(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "idle"
+        )));
+        assert!(!agent_should_reclaim(&io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "closed"
+        )));
+        assert!(!agent_should_reclaim(&io::Error::other(
+            "closed mid-message"
+        )));
+    }
+
+    #[test]
+    fn pair_and_connect_windows_cover_bonding_time() {
+        // Pair/Connect tardan varios segundos (SSP + bonding); su ventana
+        // no puede ser la de los comandos rápidos de 2-3 s.
+        assert!(PAIR_TIMEOUT >= Duration::from_secs(12));
+        assert!(MESSAGE_READ_WINDOW >= Duration::from_secs(12));
+    }
+
+    #[test]
     fn set_powered_call_has_ssv_body_and_boolean_variant() {
         let mut body = Vec::new();
         append_string(&mut body, ADAPTER);
@@ -1489,7 +2288,7 @@ mod tests {
         let mut body = Vec::new();
         append_variant(&mut body, "b", |b| append_u32(b, 0));
         let mut message = vec![0_u8; 16];
-        append_field(&mut message, 7, "g", |b| append_signature(b, "v"));
+        append_field(&mut message, 8, "g", |b| append_signature(b, "v"));
         let fields_len = (message.len() - 16) as u32;
         message[12..16].copy_from_slice(&fields_len.to_le_bytes());
         align(&mut message, 8);
@@ -1528,20 +2327,31 @@ mod tests {
     }
 
     #[test]
+    fn managed_objects_uses_the_root_object_path() {
+        // BlueZ 5.66 expone el ObjectManager en `/`; llamarlo en
+        // `/org/bluez` devuelve UnknownMethod (verificado en vivo).
+        assert_eq!(MANAGED_OBJECTS_PATH, "/");
+    }
+
+    #[test]
     fn managed_objects_fixture_parses_the_device_properties() {
         fn variant_sig(buf: &mut Vec<u8>, sig: &str) {
             buf.push(sig.len() as u8);
             buf.extend_from_slice(sig.as_bytes());
             buf.push(0);
         }
-        fn dict_array_start(buf: &mut Vec<u8>) -> usize {
+        fn dict_array_start(buf: &mut Vec<u8>) -> (usize, usize) {
             align(buf, 4);
             let len_pos = buf.len();
             append_u32(buf, 0);
-            len_pos
+            // Padding hasta la alineación 8 del DICT_ENTRY: existe en el
+            // wire pero NO cuenta en la longitud (spec D-Bus). Se emite
+            // también con el array vacío, como hace libdbus/BlueZ.
+            align(buf, 8);
+            (len_pos, buf.len())
         }
-        fn dict_array_end(buf: &mut [u8], len_pos: usize) {
-            let len = (buf.len() - (len_pos + 4)) as u32;
+        fn dict_array_end(buf: &mut [u8], len_pos: usize, content_start: usize) {
+            let len = (buf.len() - content_start) as u32;
             buf[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
         }
         fn prop(buf: &mut Vec<u8>, name: &str, sig: &str, fill: impl FnOnce(&mut Vec<u8>)) {
@@ -1568,24 +2378,39 @@ mod tests {
 
         let mut body = Vec::new();
         // a{oa{sa{sv}}}
-        let outer = dict_array_start(&mut body);
+        let (outer, outer_content) = dict_array_start(&mut body);
+        // Objeto raíz real de BlueZ 5.66 (`dbus-send` en vivo): interfaces
+        // con props VACÍOS (`a{sv}` len=0 con padding tras el u32). Es el
+        // caso que desincronizaba el parser ("D-Bus array length mismatch").
+        align(&mut body, 8);
+        append_string(&mut body, "/org/bluez");
+        let (root_ifaces, root_ifaces_content) = dict_array_start(&mut body);
+        align(&mut body, 8);
+        append_string(&mut body, "org.freedesktop.DBus.Introspectable");
+        let (root_props, root_props_content) = dict_array_start(&mut body);
+        dict_array_end(&mut body, root_props, root_props_content);
+        align(&mut body, 8);
+        append_string(&mut body, "org.bluez.AgentManager1");
+        let (root_props2, root_props2_content) = dict_array_start(&mut body);
+        dict_array_end(&mut body, root_props2, root_props2_content);
+        dict_array_end(&mut body, root_ifaces, root_ifaces_content);
         // Objeto adaptador (sin Device1: debe filtrarse).
         align(&mut body, 8);
         append_string(&mut body, "/org/bluez/hci0");
-        let ifaces = dict_array_start(&mut body);
+        let (ifaces, ifaces_content) = dict_array_start(&mut body);
         align(&mut body, 8);
         append_string(&mut body, "org.bluez.Adapter1");
-        let props = dict_array_start(&mut body);
+        let (props, props_content) = dict_array_start(&mut body);
         prop(&mut body, "Powered", "b", |b| append_u32(b, 1));
-        dict_array_end(&mut body, props);
-        dict_array_end(&mut body, ifaces);
+        dict_array_end(&mut body, props, props_content);
+        dict_array_end(&mut body, ifaces, ifaces_content);
         // Objeto dispositivo.
         align(&mut body, 8);
         append_string(&mut body, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
-        let ifaces = dict_array_start(&mut body);
+        let (ifaces, ifaces_content) = dict_array_start(&mut body);
         align(&mut body, 8);
         append_string(&mut body, "org.bluez.Device1");
-        let props = dict_array_start(&mut body);
+        let (props, props_content) = dict_array_start(&mut body);
         prop(&mut body, "Address", "s", |b| {
             append_string(b, "AA:BB:CC:DD:EE:FF")
         });
@@ -1601,15 +2426,15 @@ mod tests {
         prop(&mut body, "UUIDs", "as", |b| {
             str_array(b, &["00001812-0000-1000-8000-00805f9b34fb"])
         });
-        dict_array_end(&mut body, props);
-        dict_array_end(&mut body, ifaces);
+        dict_array_end(&mut body, props, props_content);
+        dict_array_end(&mut body, ifaces, ifaces_content);
         // Dispositivo de audio sin nombre (Name = su MAC): visible con etiqueta.
         align(&mut body, 8);
         append_string(&mut body, "/org/bluez/hci0/dev_11_22_33_44_55_66");
-        let ifaces = dict_array_start(&mut body);
+        let (ifaces, ifaces_content) = dict_array_start(&mut body);
         align(&mut body, 8);
         append_string(&mut body, "org.bluez.Device1");
-        let props = dict_array_start(&mut body);
+        let (props, props_content) = dict_array_start(&mut body);
         prop(&mut body, "Address", "s", |b| {
             append_string(b, "11:22:33:44:55:66")
         });
@@ -1621,15 +2446,15 @@ mod tests {
         });
         prop(&mut body, "Paired", "b", |b| append_u32(b, 0));
         prop(&mut body, "Connected", "b", |b| append_u32(b, 0));
-        dict_array_end(&mut body, props);
-        dict_array_end(&mut body, ifaces);
+        dict_array_end(&mut body, props, props_content);
+        dict_array_end(&mut body, ifaces, ifaces_content);
         // Anónimo pero emparejado: se muestra (con la MAC como nombre).
         align(&mut body, 8);
         append_string(&mut body, "/org/bluez/hci0/dev_22_33_44_55_66_77");
-        let ifaces = dict_array_start(&mut body);
+        let (ifaces, ifaces_content) = dict_array_start(&mut body);
         align(&mut body, 8);
         append_string(&mut body, "org.bluez.Device1");
-        let props = dict_array_start(&mut body);
+        let (props, props_content) = dict_array_start(&mut body);
         prop(&mut body, "Address", "s", |b| {
             append_string(b, "22:33:44:55:66:77")
         });
@@ -1637,16 +2462,16 @@ mod tests {
             append_string(b, "22:33:44:55:66:77")
         });
         prop(&mut body, "Paired", "b", |b| append_u32(b, 1));
-        dict_array_end(&mut body, props);
-        dict_array_end(&mut body, ifaces);
+        dict_array_end(&mut body, props, props_content);
+        dict_array_end(&mut body, ifaces, ifaces_content);
         // Gamepad Classic HID aún sin nombre resuelto (solo Class): visible
         // con etiqueta descriptiva, nunca filtrado como beacon BLE.
         align(&mut body, 8);
         append_string(&mut body, "/org/bluez/hci0/dev_33_44_55_66_77_88");
-        let ifaces = dict_array_start(&mut body);
+        let (ifaces, ifaces_content) = dict_array_start(&mut body);
         align(&mut body, 8);
         append_string(&mut body, "org.bluez.Device1");
-        let props = dict_array_start(&mut body);
+        let (props, props_content) = dict_array_start(&mut body);
         prop(&mut body, "Address", "s", |b| {
             append_string(b, "33:44:55:66:77:88")
         });
@@ -1655,24 +2480,24 @@ mod tests {
         });
         prop(&mut body, "Class", "u", |b| append_u32(b, 0x0005_2508));
         prop(&mut body, "Paired", "b", |b| append_u32(b, 0));
-        dict_array_end(&mut body, props);
-        dict_array_end(&mut body, ifaces);
+        dict_array_end(&mut body, props, props_content);
+        dict_array_end(&mut body, ifaces, ifaces_content);
         // Beacon BLE anónimo sin clase/icono/UUIDs: sigue filtrado.
         align(&mut body, 8);
         append_string(&mut body, "/org/bluez/hci0/dev_44_55_66_77_88_99");
-        let ifaces = dict_array_start(&mut body);
+        let (ifaces, ifaces_content) = dict_array_start(&mut body);
         align(&mut body, 8);
         append_string(&mut body, "org.bluez.Device1");
-        let props = dict_array_start(&mut body);
+        let (props, props_content) = dict_array_start(&mut body);
         prop(&mut body, "Address", "s", |b| {
             append_string(b, "44:55:66:77:88:99")
         });
         prop(&mut body, "Name", "s", |b| {
             append_string(b, "44:55:66:77:88:99")
         });
-        dict_array_end(&mut body, props);
-        dict_array_end(&mut body, ifaces);
-        dict_array_end(&mut body, outer);
+        dict_array_end(&mut body, props, props_content);
+        dict_array_end(&mut body, ifaces, ifaces_content);
+        dict_array_end(&mut body, outer, outer_content);
 
         let devices = parse_managed_objects(&body).expect("fixture parses");
         assert_eq!(
@@ -1702,6 +2527,33 @@ mod tests {
         assert!(dev.trusted);
         assert_eq!(dev.rssi, -63);
         assert_eq!(dev.uuids, vec!["00001812-0000-1000-8000-00805f9b34fb"]);
+    }
+
+    #[test]
+    fn empty_dict_array_skips_post_length_padding() {
+        // Wire `a{sv}s`: array vacío (len=0) seguido de un string. La spec
+        // exige padding a 8 tras el u32 incluso con len=0 y ese padding no
+        // cuenta en la longitud; el parser debe aterrizar en el string
+        // siguiente, no dentro del padding. Es el caso del objeto raíz
+        // `/org/bluez` en el payload real de BlueZ 5.66.
+        let mut body = Vec::new();
+        append_u32(&mut body, 0); // len = 0
+        align(&mut body, 8); // padding spec tras la longitud
+        append_string(&mut body, "next");
+
+        let mut cur = Cursor {
+            bytes: &body,
+            pos: 0,
+        };
+        let mut at = 0usize;
+        let first = parse_type(&mut cur, "a{sv}s", &mut at).expect("empty dict array parses");
+        assert!(
+            matches!(&first, Value::Array(items) if items.is_empty()),
+            "array vacío: {first:?}"
+        );
+        let second = parse_type(&mut cur, "a{sv}s", &mut at).expect("following field parses");
+        assert_eq!(second.as_str(), Some("next"));
+        assert_eq!(cur.pos, body.len());
     }
 
     #[test]
