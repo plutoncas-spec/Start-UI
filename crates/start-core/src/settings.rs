@@ -370,6 +370,15 @@ impl UserSettings {
         crate::persist::atomic_write_toml(&dir.join(Self::FILE), &text)
     }
 
+    /// Guarda los ajustes usando `atomic_write_data` (sync_data en vez de
+    /// sync_all): más ligero para guardados frecuentes, suficiente porque
+    /// `save_before_power` hace el volcado garantizado con sync_all.
+    pub fn save_data(&self, dir: &Path) -> io::Result<()> {
+        let text = toml::to_string(&self.clone().clamped())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        crate::persist::atomic_write_data(&dir.join(Self::FILE), text.as_bytes())
+    }
+
     pub fn clamped(mut self) -> Self {
         // Migración única: los archivos anteriores guardaban `tz_offset` en
         // HORAS y sin `timezone`. Un valor en -12..=14 sin zona no puede ser

@@ -699,10 +699,25 @@ impl Navigation {
     /// Written under the resolved userdata directory.
     pub const FILE: &'static str = "navigation.toml";
 
+    /// Serializa la navegación a bytes TOML para escritura atómica diferida.
+    pub fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
+        let text = toml::to_string(self)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        Ok(text.into_bytes())
+    }
+
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         let text = toml::to_string(self)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         crate::persist::atomic_write_toml(&dir.join(Self::FILE), &text)
+    }
+
+    /// Guarda la navegación usando `atomic_write_data` (sync_data en vez de
+    /// sync_all): más ligero para guardados frecuentes, suficiente porque
+    /// `save_before_power` hace el volcado garantizado con sync_all.
+    pub fn save_data(&self, dir: &Path) -> std::io::Result<()> {
+        let bytes = self.to_bytes()?;
+        crate::persist::atomic_write_data(&dir.join(Self::FILE), &bytes)
     }
 
     pub fn load(dir: &Path) -> Option<Self> {
