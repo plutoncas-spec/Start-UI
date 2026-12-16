@@ -80,6 +80,11 @@ pub const DEVICE_KEYBOARD: c_uint = 3;
 /// `RETRO_DEVICE_ANALOG` en `libretro.h` (el "ID 3" del enunciado corresponde
 /// al teclado en la ABI real). Los cores consultan ejes con este valor.
 pub const DEVICE_ANALOG: c_uint = 5;
+/// Subtipo DualShock que PCSX-ReARMed anuncia en `SET_CONTROLLER_INFO`
+/// (0x0205). Es el único tipo de puerto que habilita el motor de
+/// vibración en ese core (p. ej. Resident Evil 3): con el mando
+/// estándar el core nunca llama a `set_rumble_state`.
+pub const DEVICE_DUALSHOCK_PSX: c_uint = 517;
 pub const ANALOG_LEFT: c_uint = 0;
 pub const ANALOG_RIGHT: c_uint = 1;
 pub const ANALOG_X: c_uint = 0;

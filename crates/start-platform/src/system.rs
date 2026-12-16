@@ -47,6 +47,52 @@ impl PowerAction {
 
 /// Alarma RTC del kernel para despertar de Sleep (`/sys/class/rtc/rtc0/wakealarm`).
 pub const WAKEALARM_PATH: &str = "/sys/class/rtc/rtc0/wakealarm";
+/// Nodo sysfs del motor de vibración interno (AXP2202). Mismo path que
+/// `RUMBLE_PATH` de NextUI (`h700/platform/platform.c`).
+pub const RUMBLE_PATH: &str = "/sys/class/power_supply/axp2202-battery/moto";
+
+static RUMBLE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ¿Hay que escribir al nodo para pasar de `prev` a `next`? Solo si el
+/// estado cambia (deduplicación idéntica a `PLAT_setRumble` de NextUI
+/// consumido por su `VIB_thread`, que solo llama al cambiar la fuerza).
+fn rumble_should_write(prev: bool, next: bool) -> bool {
+    prev != next
+}
+
+/// Escribe `"1"`/`"0"` en el motor interno solo cuando cambia el estado
+/// (deduplicado). Espejo de `PLAT_setRumble(strength)` de NextUI con su
+/// umbral exacto `strength > 0` ya resuelto por el llamante. Best-effort:
+/// un fallo de escritura no marca el estado, así que la próxima llamada
+/// reintenta. Sin el feature `device` solo se mueve el testigo lógico.
+pub fn set_rumble_motor(on: bool) {
+    if !rumble_should_write(RUMBLE_ON.load(std::sync::atomic::Ordering::Relaxed), on) {
+        return;
+    }
+    #[cfg(feature = "device")]
+    {
+        let text = if on { "1" } else { "0" };
+        match fs::write(RUMBLE_PATH, text) {
+            Ok(()) => {}
+            Err(error) => {
+                log::warn!("rumble motor write to {RUMBLE_PATH} failed: {error}");
+                return;
+            }
+        }
+    }
+    RUMBLE_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Parada limpia del motor (`"0"` deduplicado): menú in-game, suspensión
+/// y salida de sesión.
+pub fn stop_rumble_motor() {
+    set_rumble_motor(false);
+}
+
+/// Estado lógico actual del motor (última escritura aceptada).
+pub fn rumble_motor_is_on() -> bool {
+    RUMBLE_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub const RTC_SINCE_EPOCH_PATH: &str = "/sys/class/rtc/rtc0/since_epoch";
 /// Margen al comparar el despertar contra la alarma programada: despertar
 /// dentro de los 3 s previos al plazo cuenta como vencimiento.
@@ -832,6 +878,28 @@ pub fn perform(action: PowerAction, sdcard_path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rumble_writer_only_writes_on_state_change() {
+        // Deduplicación tipo NextUI: mismo estado = sin escritura.
+        assert!(!rumble_should_write(false, false));
+        assert!(!rumble_should_write(true, true));
+        assert!(rumble_should_write(false, true));
+        assert!(rumble_should_write(true, false));
+    }
+
+    #[test]
+    fn rumble_stop_is_a_clean_deduplicated_off() {
+        // La parada deja el testigo en off en cualquier entorno: en el
+        // dispositivo escribe "0" y marca; en el PC de test, sin nodo
+        // sysfs, la escritura falla sin marcar y el testigo ya estaba en
+        // off. Repetir la parada es un no-op deduplicado seguro.
+        stop_rumble_motor();
+        assert!(!rumble_motor_is_on());
+        // Segunda parada: ya estaba a 0, deduplicada sin escritura.
+        stop_rumble_motor();
+        assert!(!rumble_motor_is_on());
+    }
 
     #[test]
     fn reset_uses_the_standard_init_entry_point_without_force() {

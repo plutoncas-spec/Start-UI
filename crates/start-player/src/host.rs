@@ -9,7 +9,8 @@ use std::ffi::{c_char, c_uint, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::time::Duration;
 
 use libloading::Library;
 
@@ -74,8 +75,95 @@ pub fn default_dirs(sdcard: &Path) -> (PathBuf, PathBuf) {
     (system, sdcard.join("Saves"))
 }
 
-unsafe extern "C" fn noop_rumble(_port: c_uint, _id: c_uint, _strength: u16) -> bool {
-    false
+/// Fuerza encolada por el core: la última llamada a `set_rumble_state`
+/// gana siempre, sin filtrar por puerto ni efecto (STRONG/WEAK), igual
+/// que `VIB_setStrength(strength)` de NextUI ignorando sus otros args.
+static QUEUED_STRENGTH: AtomicU16 = AtomicU16::new(0);
+
+/// `retro_rumble_interface.set_rumble_state` real: encola la fuerza y
+/// acepta (el hilo `RumbleSync` la aplica al motor físico como el
+/// `VIB_thread` de NextUI).
+unsafe extern "C" fn core_set_rumble_state(_port: c_uint, _effect: c_uint, strength: u16) -> bool {
+    QUEUED_STRENGTH.store(strength, Ordering::Relaxed);
+    true
+}
+
+/// Ticks que el paso a `0` se pospone antes de aplicar (anti-vacilación
+/// 0↔valor del motor, que no tolera ese parpadeo). Igual que
+/// `DEFER_FRAMES` en el `VIB_thread` de NextUI.
+const RUMBLE_DEFER_FRAMES: u16 = 3;
+
+/// Un tick del hilo de vibración, regla exacta de `VIB_thread` (NextUI):
+/// si `queued != applied`, aplicar el nuevo valor — salvo pasar a `0`,
+/// que se difiere hasta `RUMBLE_DEFER_FRAMES` ticks. Devuelve
+/// `(applied', defer', motor)`; `motor = Some(on)` solo cuando hay que
+/// escribir al nodo físico (umbral `strength > 0` de `PLAT_setRumble`).
+pub fn rumble_tick(applied: u16, queued: u16, defer: u16) -> (u16, u16, Option<bool>) {
+    if queued == applied {
+        return (applied, defer, None);
+    }
+    if queued == 0 && defer < RUMBLE_DEFER_FRAMES {
+        return (applied, defer + 1, None);
+    }
+    (queued, 0, Some(queued > 0))
+}
+
+/// Guardia del hilo de sincronización de vibración (equivalente al
+/// `VIB_thread` de NextUI): cada 17 ms aplica la fuerza encolada al
+/// motor interno vía `start_platform::system::set_rumble_motor`. Al
+/// caer (salida de sesión) para el hilo y apaga el motor al instante.
+pub struct RumbleSync {
+    stop: std::sync::Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RumbleSync {
+    pub fn new() -> Self {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("startui-rumble".into())
+            .spawn(move || {
+                let mut applied = 0u16;
+                let mut defer = 0u16;
+                while !thread_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(17));
+                    let queued = QUEUED_STRENGTH.load(Ordering::Relaxed);
+                    let (next, next_defer, motor) = rumble_tick(applied, queued, defer);
+                    applied = next;
+                    defer = next_defer;
+                    if let Some(on) = motor {
+                        start_platform::system::set_rumble_motor(on);
+                    }
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+
+    /// Apagado inmediato: motor a `0` sin esperar al hilo (menú in-game,
+    /// antes de suspender). La fuerza encolada también cae a `0`, así el
+    /// core no reenciende el motor hasta pedirlo de nuevo.
+    pub fn force_off(&self) {
+        QUEUED_STRENGTH.store(0, Ordering::Relaxed);
+        start_platform::system::stop_rumble_motor();
+    }
+}
+
+impl Default for RumbleSync {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for RumbleSync {
+    fn drop(&mut self) {
+        self.force_off();
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Logger real del core. La ABI libretro `retro_log_cb` es variádica C
@@ -98,7 +186,7 @@ unsafe extern "C" fn core_log(level: c_uint, text: *const c_char, _args: ...) {
 impl Default for RumbleInterface {
     fn default() -> Self {
         Self {
-            set_rumble_state: noop_rumble,
+            set_rumble_state: core_set_rumble_state,
         }
     }
 }
@@ -542,8 +630,20 @@ fn choose_controller_ids(
             || desc.eq_ignore_ascii_case("standard")
             || desc.eq_ignore_ascii_case("retropad")
     });
-    let analog_id = analog.map(|(_, id)| *id).unwrap_or(ffi::DEVICE_ANALOG);
     let joypad_id = standard.map(|(_, id)| *id).unwrap_or(ffi::DEVICE_JOYPAD);
+    // PCSX-ReARMed anuncia su DualShock como subtipo 517: es el único
+    // tipo que habilita el motor de vibración en ese core. Si está en la
+    // lista, el puerto 0 lo usa siempre (sin depender de los sticks que
+    // el host haya detectado: sin 517, RE3 jamás vibra). La máscara de
+    // clase (0xffff) nunca lo reconoce como ANALOG (517 & mask != 5),
+    // así que esta detección por id exacto va primero.
+    if let Some((_, dualshock_id)) = controllers
+        .iter()
+        .find(|(_, id)| *id == ffi::DEVICE_DUALSHOCK_PSX)
+    {
+        return (*dualshock_id, joypad_id);
+    }
+    let analog_id = analog.map(|(_, id)| *id).unwrap_or(ffi::DEVICE_ANALOG);
     if analog_available {
         (analog_id, joypad_id)
     } else {
@@ -1371,7 +1471,11 @@ impl LibretroCore {
         self.host.analog_available = available;
     }
 
-    /// Selecciona `DualShock` cuando el core lo declara y hay sticks reales.
+    /// Selecciona el tipo de mando de cada puerto tras `retro_load_game`:
+    /// el subtipo DualShock 517 de PCSX-ReARMed si el core lo anuncia
+    /// (único que habilita su vibración), o el analógico declarado solo
+    /// cuando el hardware tiene sticks reales; si no, RetroPad estándar.
+    /// Se aplica una vez por sesión y no se toca después.
     /// En consolas sin analógicos se queda en el RetroPad estándar.
     pub fn apply_controller_devices(&mut self) {
         let (port0, port1) =
@@ -1382,6 +1486,7 @@ impl LibretroCore {
             set_port(0, port0);
             set_port(1, port1);
         }
+        eprintln!("start-player: controller port 0 device: {port0} (port 1: {port1})");
     }
 
     /// El core exporta los símbolos opcionales de cheats (Fase F).
@@ -1487,9 +1592,14 @@ impl RetroCore for LibretroCore {
             height: 0,
         };
         self.host.geometry = geometry_from(av.geometry);
-        // libretro: `retro_set_controller_port_device` DESPUÉS de `retro_load_game`.
-        for port in 0..2 {
-            unsafe { (self.host.api.set_controller_port_device)(port, ffi::DEVICE_JOYPAD) };
+        // libretro: `retro_set_controller_port_device` DESPUÉS de
+        // `retro_load_game` (PCSX-ReARMed lo exige aquí para su
+        // DualShock 517 o el puerto queda como mando estándar sin
+        // vibración). La sesión lo reaplica con `apply_controller_devices`.
+        let (port0, port1) =
+            choose_controller_ids(&self.host.controllers, self.host.analog_available);
+        for (port, device) in [(0, port0), (1, port1)] {
+            unsafe { (self.host.api.set_controller_port_device)(port, device) };
         }
         Ok(())
     }
@@ -1633,6 +1743,64 @@ mod tests {
             assert!(!logs_full_option_table(key));
             assert!(!logs_effective_option(key));
         }
+    }
+
+    // libretro rumble effects: 0 = STRONG, 1 = WEAK (retro_rumble_effect).
+    const EFFECT_STRONG: c_uint = 0;
+    const EFFECT_WEAK: c_uint = 1;
+
+    #[test]
+    fn rumble_callback_last_writer_wins_like_nextui() {
+        // Mismo fotograma: STRONG(65535) y luego WEAK(0) => queda 0, como
+        // `VIB_setStrength` de NextUI (sin filtrar por efecto ni puerto).
+        let accepted = unsafe { core_set_rumble_state(0, EFFECT_STRONG, 65535) };
+        assert!(accepted, "el callback real acepta (NextUI devuelve true)");
+        assert_eq!(QUEUED_STRENGTH.load(Ordering::Relaxed), 65535);
+        let accepted = unsafe { core_set_rumble_state(0, EFFECT_WEAK, 0) };
+        assert!(accepted);
+        assert_eq!(
+            QUEUED_STRENGTH.load(Ordering::Relaxed),
+            0,
+            "la última llamada manda"
+        );
+        // Otro puerto también encola (port ignorado, como en NextUI).
+        let _ = unsafe { core_set_rumble_state(1, EFFECT_STRONG, 32768) };
+        assert_eq!(QUEUED_STRENGTH.load(Ordering::Relaxed), 32768);
+        QUEUED_STRENGTH.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn rumble_tick_applies_nextui_vib_thread_rule() {
+        // Sin cambio: nada que escribir.
+        assert_eq!(rumble_tick(0, 0, 0), (0, 0, None));
+        assert_eq!(rumble_tick(400, 400, 0), (400, 0, None));
+        // Subir a >0 aplica al instante (umbral strength > 0).
+        assert_eq!(rumble_tick(0, 400, 0), (400, 0, Some(true)));
+        // Bajar a 0 se pospone exactamente DEFER_FRAMES=3 ticks...
+        assert_eq!(rumble_tick(400, 0, 0), (400, 1, None));
+        assert_eq!(rumble_tick(400, 0, 1), (400, 2, None));
+        assert_eq!(rumble_tick(400, 0, 2), (400, 3, None));
+        // ...y al cuarto aplica el 0.
+        assert_eq!(rumble_tick(400, 0, 3), (0, 0, Some(false)));
+        // Si durante el defer la fuerza vuelve a subir, aplica al instante.
+        assert_eq!(rumble_tick(400, 800, 2), (800, 0, Some(true)));
+        // Cambio entre valores >0: aplica al instante, sin defer.
+        assert_eq!(rumble_tick(400, 800, 0), (800, 0, Some(true)));
+    }
+
+    #[test]
+    fn rumble_force_off_zeroes_queue_and_motor_immediately() {
+        QUEUED_STRENGTH.store(65535, Ordering::Relaxed);
+        let sync = RumbleSync::new();
+        sync.force_off();
+        assert_eq!(
+            QUEUED_STRENGTH.load(Ordering::Relaxed),
+            0,
+            "menú/suspender/salir: 0 al instante"
+        );
+        assert!(!start_platform::system::rumble_motor_is_on());
+        drop(sync);
+        assert!(!start_platform::system::rumble_motor_is_on());
     }
 
     #[test]

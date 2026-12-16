@@ -323,7 +323,7 @@ fn log_exit_mark(origin: Instant, label: &str) {
         label
     );
 }
-use crate::host::{default_dirs, LibretroCore};
+use crate::host::{default_dirs, LibretroCore, RumbleSync};
 use crate::input::{
     button_name, cycle_turbo_trigger, is_turbo_trigger_button, target_name, ControlValues, Pad,
     TurboKind, MAX_VOLUME,
@@ -1534,6 +1534,10 @@ pub fn run(
     // en cuanto se lee la config, desde antes de abrir el core. Esta
     // guardia solo restaura Auto al terminar la sesión.
     let _cpu = CpuGovernor::guard();
+    // Hilo de vibración (espejo del `VIB_thread` de NextUI): aplica la
+    // fuerza encolada por el core al motor interno cada 17 ms. Al caer
+    // (salida de sesión) para el hilo y apaga el motor al instante.
+    let rumble_sync = RumbleSync::new();
     // Afinidad de hilos portada de unslot `slot/src/cpus.rs`: emu→último CPU,
     // presentación→penúltimo, resto→restantes; RT SCHED_RR para `emu`.
     let _cpus_confined = crate::cpus::plan().map(|plan| {
@@ -2310,6 +2314,8 @@ pub fn run(
         if suspend_game {
             // Pausa limpia: sin run_frame ni pump_audio, y PCM cerrado antes de
             // suspender. Guardado síncrono antes de dormir; el estado se conserva.
+            // Motor a 0 antes de dormir: jamás sonando en suspensión.
+            rumble_sync.force_off();
             save_before_suspend(&mut core, &store, &sdcard_root, &system_tag, &launch.rom);
             core.set_input(0, ButtonMask::default());
             pad.clear();
@@ -2538,6 +2544,8 @@ pub fn run(
                 // Fase 1: sin autosave en apertura de menú; sólo suspensión síncrona.
                 // `gpu` prestado: NO se cierra; el menú in-game dibuja sobre game_frame CPU.
                 ui.menu = true;
+                // El motor nunca suena con el menú abierto: 0 al instante.
+                rumble_sync.force_off();
                 ui.settings_mode = false;
                 ui.options.leave();
                 ui.controls_mode = false;
