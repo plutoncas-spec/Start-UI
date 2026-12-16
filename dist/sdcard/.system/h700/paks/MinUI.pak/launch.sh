@@ -25,6 +25,7 @@ for system in \
     "Play Station (PS)" \
     "Sega Genesis (SG)"; do
     mkdir -p "$SD/Roms/$system"
+    mkdir -p "$SD/Roms/$system/Covers"
 done
 # Vestigios legacy: carpetas cortas vacías de instalaciones anteriores.
 # rmdir solo retira directorios completamente vacíos (nunca con ROMs).
