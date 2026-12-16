@@ -2288,15 +2288,6 @@ pub fn render_in_game(
 
     let x = HEADER_SIDE_MARGIN;
     let y = HEADER_LINE_Y;
-    let available = (status_left_x(
-        text,
-        layout.width,
-        &menu.status,
-        menu.clock,
-        menu.battery_percentage,
-    ) - x
-        - 8)
-    .max(0);
     let header = if menu.settings_mode {
         menu.options.map(|view| view.screen).unwrap_or("SETTINGS")
     } else if menu.controls_mode {
@@ -2304,7 +2295,21 @@ pub fn render_in_game(
     } else {
         menu.title
     };
-    text.draw_truncated(fb, TextStyle::Title, x, y, available, header, Color::WHITE);
+    // En el menú in-game principal la celda izquierda de la cabecera queda
+    // libre: solo se dibujan los iconos de estado a la derecha. El título
+    // del juego va en la segunda fila (abajo), no recorta las islas.
+    if menu.settings_mode || menu.controls_mode {
+        let available = (status_left_x(
+            text,
+            layout.width,
+            &menu.status,
+            menu.clock,
+            menu.battery_percentage,
+        ) - x
+            - 8)
+        .max(0);
+        text.draw_truncated(fb, TextStyle::Title, x, y, available, header, Color::WHITE);
+    }
     draw_status(
         fb,
         text,
@@ -2313,6 +2318,26 @@ pub fn render_in_game(
         menu.clock,
         header_title_center_y(text, TextStyle::Title, header, y),
     );
+
+    if !menu.settings_mode && !menu.controls_mode {
+        let title_x = layout.list.x;
+        let title_y = layout.header.h + 2;
+        let title_max_w = (layout.width - theme::PAD - title_x).max(0);
+        draw_list_text_with_shadow(
+            fb,
+            text,
+            TextStyle::Title,
+            title_x,
+            title_y,
+            title_max_w,
+            header,
+            Color::WHITE,
+            true,
+            Instant::now(),
+            None,
+            title_x,
+        );
+    }
 
     if menu.settings_mode {
         if let Some(view) = menu.options {
@@ -12777,11 +12802,27 @@ mod tests {
         let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
         let white = Color::WHITE.0;
 
-        let header_w = text.measure(TextStyle::Body, "Game");
-        assert_eq!(text.line_height(TextStyle::Body), 16);
+        // La celda izquierda de la cabecera in-game queda libre (solo
+        // iconos de estado a la derecha): sin tinta blanca de titulo a
+        // la altura de la cabecera.
         assert!(
-            (16..16 + header_w).any(|x| (8..24).any(|y| px(x, y) == Color::WHITE.0)),
-            "header must use white at badge-label size"
+            (HEADER_SIDE_MARGIN..HEADER_TITLE_CELL).all(|x| {
+                (HEADER_LINE_Y..HEADER_LINE_Y + text.line_height(TextStyle::Title))
+                    .all(|y| px(x, y) != Color::WHITE.0)
+            }),
+            "in-game header left cell must stay free for status icons only"
+        );
+        // El titulo va en la segunda fila debajo de la cabecera con el
+        // mismo estilo Title blanco.
+        let title_x = layout.list.x;
+        let title_y = layout.header.h + 2;
+        assert_eq!(text.line_height(TextStyle::Title), 24);
+        let title_w = text.measure(TextStyle::Title, "Game");
+        assert!(
+            (title_x..title_x + title_w)
+                .any(|x| (title_y..title_y + text.line_height(TextStyle::Title))
+                    .any(|y| px(x, y) == Color::WHITE.0)),
+            "game title must be white Title on the second row below the header"
         );
 
         let text_x = layout.list.x + theme::ROW_TEXT_PAD;
@@ -12797,6 +12838,72 @@ mod tests {
         assert!(
             (0..text_x).all(|x| (y0..y0 + 24).all(|y| px(x, y) != white)),
             "the list must start at the same X margin as Games"
+        );
+    }
+
+    #[test]
+    fn in_game_menu_title_is_below_the_header_with_full_width_marquee() {
+        let text = TextRenderer::embedded().unwrap();
+        let layout = Layout::new(720, 480);
+        let title_x = layout.list.x;
+        let title_y = layout.header.h + 2;
+        let title_h = text.line_height(TextStyle::Title);
+        let title_max_w = layout.width - theme::PAD - title_x;
+        assert_eq!(title_h, 24);
+        assert!(
+            title_max_w > HEADER_TITLE_CELL,
+            "second row uses full width"
+        );
+
+        // Titulo corto: segunda fila blanca, cabecera izquierda libre,
+        // sin solape con la lista ni con la caja del slot.
+        let menu = in_game_menu("Game", "GBA", 0);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        render_in_game(&mut fb, &text, &menu, &layout);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        assert!(
+            (HEADER_SIDE_MARGIN..HEADER_TITLE_CELL).all(|x| {
+                (HEADER_LINE_Y..HEADER_LINE_Y + title_h).all(|y| px(x, y) != Color::WHITE.0)
+            }),
+            "header left cell must stay free (only status icons on the right)"
+        );
+        assert!(
+            (title_x..title_x + text.measure(TextStyle::Title, "Game"))
+                .any(|x| (title_y..title_y + title_h).any(|y| px(x, y) == Color::WHITE.0)),
+            "short title must render white on the second row"
+        );
+        let metrics = ListLayout::for_font_size(text.line_height(TextStyle::List) as u32);
+        let list_top = metrics.block_strip_top(IN_GAME_ITEMS.len());
+        let viewer = state_view_rect(&layout, "GBA");
+        assert!(
+            title_y + title_h < list_top && title_y + title_h < viewer.y,
+            "second-row title must not overlap the list or the slot viewer"
+        );
+
+        // Titulo muy largo: marquee recortado al ancho util completo,
+        // sin tinta blanca fuera del margen derecho ni en la cabecera.
+        let long_title = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(4);
+        let menu = in_game_menu(&long_title, "GBA", 0);
+        let mut fb = Framebuffer::new(720, 480);
+        fb.clear(Color::BLACK);
+        render_in_game(&mut fb, &text, &menu, &layout);
+        let px = |x: i32, y: i32| fb.pixels()[(y * 720 + x) as usize];
+        assert!(
+            (HEADER_SIDE_MARGIN..HEADER_TITLE_CELL).all(|x| {
+                (HEADER_LINE_Y..HEADER_LINE_Y + title_h).all(|y| px(x, y) != Color::WHITE.0)
+            }),
+            "long title must not return to the header row"
+        );
+        assert!(
+            (title_x..title_x + title_max_w)
+                .any(|x| (title_y..title_y + title_h).any(|y| px(x, y) == Color::WHITE.0)),
+            "long title must fill the second row"
+        );
+        assert!(
+            (title_x + title_max_w + 2..layout.width)
+                .all(|x| (title_y..title_y + title_h).all(|y| px(x, y) != Color::WHITE.0)),
+            "marquee must be clipped before the right margin"
         );
     }
 
