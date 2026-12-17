@@ -3373,6 +3373,8 @@ impl Session {
                     if signal > net.signal {
                         net.signal = signal;
                         net.secured = secured;
+                        net.frequency = Some(scan.frequency);
+                        net.flags = scan.flags.clone();
                     }
                 } else {
                     nets.push(start_core::WifiNetwork {
@@ -3380,6 +3382,8 @@ impl Session {
                         signal,
                         secured,
                         connected: false,
+                        frequency: Some(scan.frequency),
+                        flags: scan.flags,
                     });
                 }
             }
@@ -3500,17 +3504,31 @@ impl Session {
         });
     }
 
+    /// Flags anunciados por el AP elegido en el último escaneo: deciden
+    /// WPA2 / transición WPA2+SAE / SAE-only al conectar.
+    fn wifi_flags_for(&self, ssid: &str) -> String {
+        self.state
+            .wifi
+            .networks
+            .iter()
+            .find(|n| n.ssid == ssid)
+            .map(|n| n.flags.clone())
+            .unwrap_or_default()
+    }
+
     fn wifi_connect_open(&mut self, ssid: &str) {
-        self.wifi_connect_async(ssid.to_string(), None);
+        let flags = self.wifi_flags_for(ssid);
+        self.wifi_connect_async(ssid.to_string(), None, flags);
     }
 
     fn wifi_connect_with_password(&mut self) {
         let ssid = self.state.wifi.ssid.clone();
+        let flags = self.wifi_flags_for(&ssid);
         let pass = self.state.wifi.password.clone();
-        self.wifi_connect_async(ssid, Some(pass));
+        self.wifi_connect_async(ssid, Some(pass), flags);
     }
 
-    fn wifi_connect_async(&mut self, ssid: String, password: Option<String>) {
+    fn wifi_connect_async(&mut self, ssid: String, password: Option<String>, flags: String) {
         if self.wifi_job.is_some() {
             return;
         }
@@ -3529,9 +3547,13 @@ impl Session {
                 // until the full deadline (events wake the slices early).
                 // The association budget is 15 s: after a re-added network
                 // the RTW scan alone takes ~4.2 s before auth/assoc/EAPOL.
-                let connected =
-                    wpa_ctrl::WpaCtrl::connect(&ssid, password.as_deref(), Duration::from_secs(15))
-                        .map_err(|error| error.to_string())?;
+                let connected = wpa_ctrl::WpaCtrl::connect(
+                    &ssid,
+                    password.as_deref(),
+                    &flags,
+                    Duration::from_secs(15),
+                )
+                .map_err(|error| error.to_string())?;
                 if !connected {
                     return Err(texts.could_not_associate.into());
                 }

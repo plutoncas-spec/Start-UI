@@ -6990,6 +6990,15 @@ fn draw_bluetooth_screen(
     }
 }
 
+/// Etiqueta de red en la lista: distintivo `5G` discreto en bandas 5 GHz.
+fn wifi_name_label(net: &start_core::WifiNetwork) -> String {
+    if net.frequency.is_some_and(|f| f >= 5000) {
+        format!("{} 5G", net.ssid)
+    } else {
+        net.ssid.clone()
+    }
+}
+
 fn draw_wifi_screen(
     fb: &mut Framebuffer,
     text: &TextRenderer,
@@ -7015,7 +7024,8 @@ fn draw_wifi_screen(
         } else {
             0
         };
-        needed = needed.max(text.measure(TextStyle::Body, &net.ssid) + lock_w + 20 + status_w);
+        needed = needed
+            .max(text.measure(TextStyle::Body, &wifi_name_label(net)) + lock_w + 20 + status_w);
     }
     let col = radio_column(layout, needed);
     let left_x = col.x;
@@ -7150,7 +7160,8 @@ fn draw_wifi_screen(
         };
 
         let name_w = (content_x - left_x - 12).max(40);
-        let name_y = centered_text_y(text, TextStyle::Body, &net.ssid, strip_rect);
+        let name_label = wifi_name_label(net);
+        let name_y = centered_text_y(text, TextStyle::Body, &name_label, strip_rect);
         draw_list_text(
             fb,
             text,
@@ -7158,7 +7169,7 @@ fn draw_wifi_screen(
             left_x,
             name_y,
             name_w,
-            &net.ssid,
+            &name_label,
             fg,
             selected,
             now,
@@ -10287,6 +10298,8 @@ mod tests {
             signal: 80,
             secured: true,
             connected: true,
+            frequency: Some(2412),
+            flags: "[WPA2-PSK-CCMP]".into(),
         }];
         state.wifi.sel = 0;
         let fb = render_state(&state);
@@ -14291,12 +14304,16 @@ mod tests {
                 signal: 80,
                 secured: true,
                 connected: true,
+                frequency: Some(2412),
+                flags: "[WPA2-PSK-CCMP]".into(),
             },
             start_core::WifiNetwork {
                 ssid: "Guest".into(),
                 signal: 50,
                 secured: false,
                 connected: false,
+                frequency: Some(5180),
+                flags: String::new(),
             },
         ];
         let grey = Color::rgb(0x9C, 0xA3, 0xAF);
@@ -14396,6 +14413,8 @@ mod tests {
             signal: 80,
             secured: true,
             connected: false,
+            frequency: Some(2412),
+            flags: "[WPA2-PSK-CCMP]".into(),
         }];
         state.wifi_intent = true;
         state.wifi.sel = 1;

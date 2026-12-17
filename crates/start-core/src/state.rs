@@ -263,6 +263,12 @@ pub struct WifiNetwork {
     pub signal: u8, // 0-100
     pub secured: bool,
     pub connected: bool,
+    /// Frecuencia del AP en MHz (2412 = 2,4 GHz, 5180 = 5 GHz); la UI la
+    /// usa para el distintivo de banda. `None` si no se conoce.
+    pub frequency: Option<u32>,
+    /// Flags WPA del `scan_results` (`[WPA2-PSK-CCMP]`, `[SAE-CCMP]`…):
+    /// deciden el `key_mgmt` al conectar (WPA2, transición o SAE-only).
+    pub flags: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -4813,12 +4819,16 @@ name = "Pokemon"
                 signal: 80,
                 secured: true,
                 connected: true,
+                frequency: Some(2412),
+                flags: "[WPA2-PSK-CCMP]".into(),
             },
             WifiNetwork {
                 ssid: "Guest".into(),
                 signal: 50,
                 secured: false,
                 connected: false,
+                frequency: Some(5180),
+                flags: String::new(),
             },
         ];
         assert_eq!(state.wifi.sel, 0, "la selección arranca en el interruptor");

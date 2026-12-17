@@ -358,6 +358,17 @@ impl WpaCtrl {
         Ok(parse_status(&self.request("STATUS")?))
     }
 
+    /// Forma de autenticación que el AP anunció en sus flags de escaneo.
+    fn psk_kind(flags: &str) -> PskKind {
+        if !flags.contains("SAE") {
+            PskKind::Classic
+        } else if flags.contains("WPA2-PSK") || flags.contains("WPA-PSK") {
+            PskKind::Transition
+        } else {
+            PskKind::SaeOnly
+        }
+    }
+
     /// Trigger a scan and collect results within `timeout`.
     ///
     /// NextUI parity: the `CTRL-EVENT-SCAN-RESULTS` event is only a wake-up
@@ -372,24 +383,41 @@ impl WpaCtrl {
     pub fn scan(&mut self, timeout: Duration) -> io::Result<Vec<ScanResult>> {
         self.attach()
             .map_err(|error| io::Error::new(error.kind(), format!("attach: {error}")))?;
+        // Snapshot of what the supplicant already knows *before* this scan:
+        // returning that stale set untouched is how 5 GHz APs (scanned late
+        // by the RTW, DFS channels last) used to vanish from the list.
+        let before: std::collections::BTreeSet<(String, u32)> = self
+            .request("SCAN_RESULTS")
+            .map(|text| {
+                parse_scan_results(&text)
+                    .into_iter()
+                    .map(|r| (r.bssid, r.frequency))
+                    .collect()
+            })
+            .unwrap_or_default();
         let reply = self
             .request("SCAN")
             .map_err(|error| io::Error::new(error.kind(), format!("scan: {error}")))?;
         let first = reply.lines().next().unwrap_or("").trim();
         // `FAIL-BUSY` means a scan is already running; polling below still
         // collects its results, so it must not abort the collection.
-        if first.starts_with("FAIL") && !first.contains("BUSY") {
+        let fail_busy = first.contains("BUSY");
+        if first.starts_with("FAIL") && !fail_busy {
             return Err(io::Error::other(format!("scan: SCAN failed: {first}")));
         }
         let deadline = Instant::now() + timeout;
+        let mut event_seen = false;
+        let mut last_set: Option<std::collections::BTreeSet<(String, u32)>> = None;
+        let mut last_results: Vec<ScanResult> = Vec::new();
+        let mut last_changed = false;
         loop {
             let remaining = deadline.checked_duration_since(Instant::now());
             let Some(remaining) = remaining.filter(|r| *r > Duration::ZERO) else {
                 break;
             };
-            // Wake-up hint only: a clean slice timeout is normal polling.
             match self.wait_event("CTRL-EVENT-SCAN-RESULTS", remaining.min(SCAN_POLL_INTERVAL)) {
-                Ok(_) => {}
+                Ok(true) => event_seen = true,
+                Ok(false) => {}
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -403,16 +431,45 @@ impl WpaCtrl {
                 .request("SCAN_RESULTS")
                 .map_err(|error| io::Error::new(error.kind(), format!("scan_results: {error}")))?;
             let results = parse_scan_results(&text);
-            if !results.is_empty() {
+            if results.is_empty() {
+                last_set = None;
+                last_changed = false;
+                last_results = results;
+                if Instant::now() >= deadline {
+                    break;
+                }
+                continue;
+            }
+            let set: std::collections::BTreeSet<(String, u32)> = results
+                .iter()
+                .map(|r| (r.bssid.clone(), r.frequency))
+                .collect();
+            let changed = set != before;
+            last_changed = changed;
+            // Fresh completion: the event fired for *this* scan and the
+            // visible set differs from the pre-scan snapshot.
+            if event_seen && (changed || fail_busy) {
                 return Ok(results);
             }
+            // No event (missed on cold RTW scans): accept once the changed
+            // set survives two consecutive polls, i.e. the driver finished
+            // sweeping the late 5 GHz / DFS channels and stopped mutating.
+            if changed && last_set.as_ref() == Some(&set) {
+                return Ok(results);
+            }
+            last_set = Some(set);
+            last_results = results;
             if Instant::now() >= deadline {
                 break;
             }
         }
+        // Deadline fallback: only fresh evidence counts, never the snapshot.
+        if !last_results.is_empty() && (event_seen || last_changed) {
+            return Ok(last_results);
+        }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "scan: no results after polling SCAN_RESULTS until the deadline \
+            "scan: no fresh results after polling SCAN_RESULTS until the deadline \
              (CTRL-EVENT-SCAN-RESULTS not required)",
         ))
     }
@@ -435,17 +492,31 @@ impl WpaCtrl {
     /// credentials on the SD card untouched. `timeout` is the full
     /// association budget: expiry is an `Err` naming the last `wpa_state`
     /// and any failure events seen (see `wait_for_completion`).
-    pub fn connect(ssid: &str, psk: Option<&str>, timeout: Duration) -> io::Result<bool> {
+    pub fn connect(
+        ssid: &str,
+        psk: Option<&str>,
+        flags: &str,
+        timeout: Duration,
+    ) -> io::Result<bool> {
         let mut ctrl = Self::open()?;
         ctrl.attach()?;
-        let outcome = ctrl.connect_inner(ssid, psk, timeout);
+        let outcome = ctrl.connect_inner(ssid, psk, flags, timeout);
         ctrl.detach();
         outcome
     }
 
     /// The `connect` sequence on an already attached client (testable
-    /// against a fake supplicant without a real control socket).
-    fn connect_inner(&self, ssid: &str, psk: Option<&str>, timeout: Duration) -> io::Result<bool> {
+    /// against a fake supplicant without a real control socket). `flags`
+    /// are the scan-result flags of the chosen AP (`[WPA2-PSK-CCMP]`,
+    /// `[WPA2-PSK-CCMP+SAE]`, `[SAE-CCMP]`…): they select WPA2, WPA2/WPA3
+    /// transition or SAE-only exactly as the AP advertised them.
+    fn connect_inner(
+        &self,
+        ssid: &str,
+        psk: Option<&str>,
+        flags: &str,
+        timeout: Duration,
+    ) -> io::Result<bool> {
         let networks = parse_networks(&self.request("LIST_NETWORKS")?);
         for network in networks.iter().filter(|n| n.ssid == ssid) {
             self.command(&format!("REMOVE_NETWORK {}", network.id))?;
@@ -453,9 +524,21 @@ impl WpaCtrl {
         let id = self.add_network()?;
         self.set_network(id, "ssid", &quote_wpa_value(ssid))?;
         match psk {
-            Some(password) => {
-                self.set_network(id, "psk", &quote_wpa_value(password))?;
-            }
+            Some(password) => match Self::psk_kind(flags) {
+                PskKind::SaeOnly => {
+                    self.set_network(id, "sae_password", &quote_wpa_value(password))?;
+                    self.set_network(id, "key_mgmt", "SAE")?;
+                    self.set_network(id, "ieee80211w", "2")?;
+                }
+                PskKind::Transition => {
+                    self.set_network(id, "psk", &quote_wpa_value(password))?;
+                    self.set_network(id, "key_mgmt", "WPA-PSK SAE")?;
+                    self.set_network(id, "ieee80211w", "1")?;
+                }
+                PskKind::Classic => {
+                    self.set_network(id, "psk", &quote_wpa_value(password))?;
+                }
+            },
             None => self.set_network(id, "key_mgmt", "NONE")?,
         }
         self.command(&format!("ENABLE_NETWORK {id}"))?;
@@ -548,6 +631,17 @@ pub fn parse_status(text: &str) -> Status {
         }
     }
     Status { fields }
+}
+
+/// Autenticación según los flags anunciados por el AP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PskKind {
+    /// WPA2-PSK / WPA-PSK clásico (o flags desconocidos): solo `psk`.
+    Classic,
+    /// WPA2+WPA3 transición: `psk` + `key_mgmt WPA-PSK SAE` + PMF opcional.
+    Transition,
+    /// WPA3-only:`sae_password` + `key_mgmt SAE` + PMF obligatorio.
+    SaeOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1292,6 +1386,31 @@ mod tests {
         assert_eq!(results[0].ssid, "Home");
     }
 
+    const SCAN_POPULATED_5G: &str = "66:77:88:99:aa:bb\t5180\t-60\t[WPA2-PSK-CCMP+SAE]\tHome5G\n";
+
+    #[test]
+    fn scan_does_not_return_stale_cache_before_fresh_results() {
+        // La foto previa ya trae el AP de 2,4 GHz: devolverla tal cual
+        // (comportamiento antiguo) escondería el AP de 5 GHz, que el RTW
+        // encuentra más tarde en el barrido. Respuestas: foto=2,4 GHz,
+        // primer sondeo=caché idéntica, después aparece el de 5 GHz.
+        let (mut ctrl, responder) = scan_fake_ctrl(
+            "OK",
+            vec![
+                SCAN_POPULATED,
+                SCAN_POPULATED,
+                SCAN_POPULATED_5G,
+                SCAN_POPULATED_5G,
+            ],
+        );
+        let results = ctrl.scan(Duration::from_secs(3)).unwrap();
+        drop(ctrl);
+        responder.join().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].ssid, "Home5G");
+        assert_eq!(results[0].frequency, 5180);
+    }
+
     #[test]
     fn scan_errors_explicitly_when_results_stay_empty() {
         let (mut ctrl, responder) = scan_fake_ctrl("OK", vec![SCAN_HEADER]);
@@ -1314,8 +1433,14 @@ mod tests {
         state_before_complete: &'static str,
         complete_from_poll: u32,
         fail_event: Option<&'static str>,
-    ) -> (WpaCtrl, std::thread::JoinHandle<()>) {
+    ) -> (
+        WpaCtrl,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         let (ctrl, server) = fake_ctrl();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_thread = sent.clone();
         let responder = std::thread::spawn(move || {
             let _ = server.set_read_timeout(Some(Duration::from_millis(200)));
             let mut polls: u32 = 0;
@@ -1335,6 +1460,10 @@ mod tests {
                     Err(_) => break,
                 };
                 let cmd = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+                sent_thread
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(cmd.clone());
                 let reply: String = if cmd == "STATUS" {
                     polls += 1;
                     if polls >= complete_from_poll {
@@ -1363,7 +1492,7 @@ mod tests {
                 }
             }
         });
-        (ctrl, responder)
+        (ctrl, responder, sent)
     }
 
     #[test]
@@ -1372,11 +1501,16 @@ mod tests {
         // final check) while the RTW scan alone takes ~4.2 s after the
         // network is re-added. At the 250 ms poll cadence, poll 25 lands
         // at ~6 s — inside the caller's 15 s budget, outside the old cap.
-        let (mut ctrl, responder) = connect_fake_ctrl("SCANNING", 25, None);
+        let (mut ctrl, responder, _sent) = connect_fake_ctrl("SCANNING", 25, None);
         ctrl.attach().unwrap();
         let started = Instant::now();
         let connected = ctrl
-            .connect_inner("Home", Some("secret"), Duration::from_secs(15))
+            .connect_inner(
+                "Home",
+                Some("secret"),
+                "[WPA2-PSK-CCMP]",
+                Duration::from_secs(15),
+            )
             .unwrap();
         drop(ctrl);
         responder.join().unwrap();
@@ -1389,14 +1523,19 @@ mod tests {
 
     #[test]
     fn connect_timeout_names_the_last_state_and_failure_events() {
-        let (mut ctrl, responder) = connect_fake_ctrl(
+        let (mut ctrl, responder, _sent) = connect_fake_ctrl(
             "ASSOCIATING",
             u32::MAX,
             Some("<3>CTRL-EVENT-SSID-TEMP-DISABLED ssid=Home reason=ASSOC-REJECT"),
         );
         ctrl.attach().unwrap();
         let error = ctrl
-            .connect_inner("Home", Some("secret"), Duration::from_millis(900))
+            .connect_inner(
+                "Home",
+                Some("secret"),
+                "[WPA2-PSK-CCMP]",
+                Duration::from_millis(900),
+            )
             .unwrap_err();
         drop(ctrl);
         responder.join().unwrap();
@@ -1406,6 +1545,57 @@ mod tests {
         assert!(text.contains("wpa_state=ASSOCIATING"), "error: {text}");
         assert!(text.contains("TEMP-DISABLED"), "error: {text}");
         assert!(!text.contains("secret"), "password must not leak: {text}");
+    }
+
+    /// Ejecuta `connect_inner` contra el fake registrador con
+    /// `complete_from_poll = 1` y devuelve los comandos enviados.
+    fn connect_and_record(flags: &str, password: Option<&str>) -> Vec<String> {
+        let (mut ctrl, responder, sent) = connect_fake_ctrl("SCANNING", 1, None);
+        ctrl.attach().unwrap();
+        let connected = ctrl
+            .connect_inner("Home", password, flags, Duration::from_secs(5))
+            .unwrap();
+        drop(ctrl);
+        responder.join().unwrap();
+        assert!(connected);
+        let recorded = sent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        recorded
+    }
+
+    #[test]
+    fn connect_classic_wpa2_only_sets_psk() {
+        let sent = connect_and_record("[WPA2-PSK-CCMP]", Some("secret"));
+        let joined = sent.join("\n");
+        assert!(joined.contains("SET_NETWORK 0 psk \"secret\""), "{joined}");
+        assert!(!joined.contains("sae_password"), "{joined}");
+        assert!(!joined.contains("key_mgmt"), "{joined}");
+        assert!(!joined.contains("ieee80211w"), "{joined}");
+    }
+
+    #[test]
+    fn connect_transition_sets_psk_sae_and_optional_pmf() {
+        let sent = connect_and_record("[WPA2-PSK-CCMP+SAE]", Some("secret"));
+        let joined = sent.join("\n");
+        assert!(joined.contains("SET_NETWORK 0 psk \"secret\""), "{joined}");
+        assert!(
+            joined.contains("SET_NETWORK 0 key_mgmt WPA-PSK SAE"),
+            "{joined}"
+        );
+        assert!(joined.contains("SET_NETWORK 0 ieee80211w 1"), "{joined}");
+        assert!(!joined.contains("sae_password"), "{joined}");
+    }
+
+    #[test]
+    fn connect_sae_only_sets_sae_password_and_mandatory_pmf() {
+        let sent = connect_and_record("[SAE-CCMP]", Some("secret"));
+        let joined = sent.join("\n");
+        assert!(
+            joined.contains("SET_NETWORK 0 sae_password \"secret\""),
+            "{joined}"
+        );
+        assert!(joined.contains("SET_NETWORK 0 key_mgmt SAE"), "{joined}");
+        assert!(joined.contains("SET_NETWORK 0 ieee80211w 2"), "{joined}");
+        assert!(!joined.contains("SET_NETWORK 0 psk "), "{joined}");
     }
 
     #[test]
