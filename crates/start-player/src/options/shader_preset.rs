@@ -15,6 +15,37 @@ pub const MAX_SHADER_PARAMS: usize = 32;
 /// Escalas ofrecidas por pase en la subpantalla `Shaders`.
 pub const SHADER_SCALES: [u32; 5] = [1, 2, 3, 4, 8];
 
+/// Shaders de sistema internos de NextUI (pase final y overlays). Llevan
+/// flip Y propio y solo son válidos como programas internos del host, nunca
+/// como pases de usuario: se excluyen del descubrimiento.
+pub const RESERVED_SYSTEM_SHADERS: [&str; 5] = [
+    "default.glsl",
+    "noshader.glsl",
+    "overlay.glsl",
+    "colorfix.glsl",
+    "pixellate.glsl",
+];
+
+/// `true` si la ruta apunta a un shader interno reservado. La reserva es
+/// por ruta (bajo `.system/h700/shaders/`), no por nombre: una copia de
+/// usuario en `Shaders/glsl/` (p. ej. `pixellate.glsl`) sí se descubre libremente.
+pub fn is_reserved_system_shader(path: &Path) -> bool {
+    let reserved_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|name| RESERVED_SYSTEM_SHADERS.contains(&name.as_str()));
+    if !reserved_name {
+        return false;
+    }
+    let parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts
+        .windows(3)
+        .any(|w| w[0] == ".system" && w[1] == "h700" && w[2] == "shaders")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ShaderFilter {
@@ -91,11 +122,17 @@ impl ShaderParam {
 }
 
 /// Un pase de shader. `scale == 0` equivale a `1x` en el backend histórico.
+/// `scale_type`: 0 = source (relativo a la entrada), 1 = absolute, 2 =
+/// viewport (relativo al rect destino), como `scaletype` en NextUI.
+/// `filter_explicit`: el `.cfg` declaró `filter_linearN`; ese filtro manda
+/// sobre el filtro global de la pantalla de opciones.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShaderPass {
     pub path: String,
     pub scale: u32,
+    pub scale_type: u32,
     pub filter: ShaderFilter,
+    pub filter_explicit: bool,
     pub params: Vec<ShaderParam>,
 }
 
@@ -190,7 +227,9 @@ impl ShaderPreset {
             passes: vec![ShaderPass {
                 path: path.to_string_lossy().into_owned(),
                 scale: 1,
+                scale_type: 0,
                 filter: ShaderFilter::Nearest,
+                filter_explicit: false,
                 params: Self::parse_params(source),
             }],
         }
@@ -200,7 +239,9 @@ impl ShaderPreset {
     pub fn apply_state(&mut self, state: &ShaderState) -> bool {
         let mut changed = false;
         for (index, pass) in self.passes.iter_mut().enumerate() {
-            if state.filter != pass.filter {
+            // Un `filter_linearN` explícito del `.cfg` se respeta; el filtro
+            // global solo aplica a pases sin filtro declarado (`.glsl` sueltos).
+            if !pass.filter_explicit && state.filter != pass.filter {
                 pass.filter = state.filter;
                 changed = true;
             }
@@ -366,6 +407,9 @@ impl ShaderEntry {
     }
 
     fn from_path(path: PathBuf) -> Option<Self> {
+        if is_reserved_system_shader(&path) {
+            return None;
+        }
         let extension = path.extension()?.to_string_lossy().to_ascii_lowercase();
         if extension != "glsl" && extension != "cfg" {
             return None;
@@ -378,15 +422,12 @@ impl ShaderEntry {
     }
 }
 
-/// Raíces de búsqueda, en orden de preferencia.
-pub fn shader_roots(sdcard: &Path, system_path: Option<&Path>) -> Vec<PathBuf> {
+/// Raíces de búsqueda de shaders de usuario, en orden de preferencia.
+/// El directorio de sistema (`.system/h700/shaders`) queda fuera a propósito:
+/// sus shaders son internos del host (ver [`RESERVED_SYSTEM_SHADERS`]).
+pub fn shader_roots(sdcard: &Path, _system_path: Option<&Path>) -> Vec<PathBuf> {
     let shaders = sdcard.join("Shaders");
-    let mut roots = vec![shaders.clone(), shaders.join("glsl")];
-    let system = system_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| sdcard.join(".system/h700"));
-    roots.push(system.join("shaders"));
-    roots
+    vec![shaders.clone(), shaders.join("glsl")]
 }
 
 /// Descubre presets `.cfg` y shaders `.glsl` en las raíces dadas, sin duplicar
@@ -450,7 +491,9 @@ pub fn load(entry: &ShaderEntry, roots: &[PathBuf]) -> ShaderPreset {
         vec![PassMeta {
             path: entry.path.to_string_lossy().into_owned(),
             filter: ShaderFilter::Nearest,
+            filter_explicit: false,
             scale: 1,
+            scale_type: 0,
         }]
     };
     let parent = entry.path.parent().unwrap_or_else(|| Path::new("."));
@@ -460,7 +503,9 @@ pub fn load(entry: &ShaderEntry, roots: &[PathBuf]) -> ShaderPreset {
         preset.passes.push(ShaderPass {
             path: path.to_string_lossy().into_owned(),
             scale: meta.scale,
+            scale_type: meta.scale_type,
             filter: meta.filter,
+            filter_explicit: meta.filter_explicit,
             params: ShaderPreset::parse_params(&source),
         });
     }
@@ -471,7 +516,9 @@ pub fn load(entry: &ShaderEntry, roots: &[PathBuf]) -> ShaderPreset {
 struct PassMeta {
     path: String,
     filter: ShaderFilter,
+    filter_explicit: bool,
     scale: u32,
+    scale_type: u32,
 }
 
 /// Parser de presets RetroArch: `shaders`, `shaderN`, `filter_linearN`,
@@ -509,11 +556,14 @@ fn parse_cfg(text: &str) -> Vec<PassMeta> {
         let pass = passes.entry(index).or_insert(PassMeta {
             path: String::new(),
             filter: ShaderFilter::Nearest,
+            filter_explicit: false,
             scale: 1,
+            scale_type: 0,
         });
         match prefix {
             "shader" => pass.path = value,
             "filter_linear" => {
+                pass.filter_explicit = true;
                 pass.filter =
                     if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("1") {
                         ShaderFilter::Linear
@@ -529,6 +579,15 @@ fn parse_cfg(text: &str) -> Vec<PassMeta> {
                         (scale as u32).clamp(1, 8)
                     };
                 }
+            }
+            "scale_type" => {
+                pass.scale_type = if value.eq_ignore_ascii_case("viewport") {
+                    2
+                } else if value.eq_ignore_ascii_case("absolute") {
+                    1
+                } else {
+                    0
+                };
             }
             _ => {}
         }
@@ -703,7 +762,7 @@ not a pragma
         let cfg = root.path().join("Shaders/crt.cfg");
         fs::write(
             &cfg,
-            "shaders = 2\nshader0 = \"glsl/crt.glsl\"\nfilter_linear0 = \"true\"\nscale_type0 = source\nscale0 = 2.0\nshader1 = glsl/crt.glsl\nfilter_linear1 = false\nscale1 = 3\n",
+            "shaders = 2\nshader0 = \"glsl/crt.glsl\"\nfilter_linear0 = \"true\"\nscale_type0 = viewport\nscale0 = 2.0\nshader1 = glsl/crt.glsl\nfilter_linear1 = false\nscale1 = 3\n",
         )
         .unwrap();
         let roots = shader_roots(root.path(), None);
@@ -716,9 +775,19 @@ not a pragma
         let preset = load(cfg_entry, &roots);
         assert_eq!(preset.passes.len(), 2);
         assert_eq!(preset.passes[0].filter, ShaderFilter::Linear);
+        assert!(preset.passes[0].filter_explicit);
+        assert!(preset.passes[1].filter_explicit);
         assert_eq!(preset.passes[0].scale, 2);
+        assert_eq!(preset.passes[0].scale_type, 2); // viewport
+        assert_eq!(preset.passes[1].scale_type, 0); // source por defecto
         assert_eq!(preset.passes[1].scale, 3);
         assert_eq!(preset.passes[0].params.len(), 1);
+
+        // El `filter_linearN` explícito manda sobre el filtro global.
+        let mut preset = preset;
+        assert!(!preset.apply_state(&ShaderState::default()));
+        assert_eq!(preset.passes[0].filter, ShaderFilter::Linear);
+        assert_eq!(preset.passes[1].filter, ShaderFilter::Nearest);
 
         let glsl_entry = entries.iter().find(|entry| !entry.is_cfg()).unwrap();
         let single = load(glsl_entry, &roots);
@@ -727,16 +796,44 @@ not a pragma
     }
 
     #[test]
-    fn falls_back_to_system_shader_directory() {
+    fn system_shader_directory_is_not_a_user_root() {
         let root = tempfile::tempdir().unwrap();
         let system = root.path().join("system");
         fs::create_dir_all(system.join("shaders")).unwrap();
         fs::write(system.join("shaders/system.glsl"), "void main(){}\n").unwrap();
         let roots = shader_roots(root.path(), Some(&system));
+        // El directorio de sistema ya no es raíz de usuario.
+        assert!(!roots.iter().any(|r| r == &system.join("shaders")));
+        assert!(discover(&roots).is_empty());
+    }
+
+    #[test]
+    fn reserved_system_shaders_are_not_discovered() {
+        let root = tempfile::tempdir().unwrap();
+        let glsl_dir = root.path().join("Shaders/glsl");
+        let system_dir = root.path().join(".system/h700/shaders");
+        fs::create_dir_all(&glsl_dir).unwrap();
+        fs::create_dir_all(&system_dir).unwrap();
+        for name in RESERVED_SYSTEM_SHADERS {
+            assert!(is_reserved_system_shader(&system_dir.join(name)));
+            assert!(!is_reserved_system_shader(&glsl_dir.join(name)));
+            fs::write(system_dir.join(name), "void main(){}\n").unwrap();
+        }
+        // La copia de usuario de un nombre reservado sí se descubre.
+        fs::write(glsl_dir.join("pixellate.glsl"), "void main(){}\n").unwrap();
+        fs::write(glsl_dir.join("user.glsl"), "void main(){}\n").unwrap();
+        let mut roots = shader_roots(root.path(), None);
         let entries = discover(&roots);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "system");
-        assert!(discover(&shader_roots(root.path(), None)).is_empty());
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e.name == "pixellate"));
+        assert!(entries.iter().any(|e| e.name == "user"));
+        // Ni siquiera escaneando el directorio de sistema aparece un reservado.
+        roots.push(system_dir);
+        let entries = discover(&roots);
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|e| e.name == "pixellate" || e.name == "user"));
     }
 
     #[test]
@@ -757,7 +854,9 @@ not a pragma
             passes: vec![ShaderPass {
                 path: "crt.glsl".into(),
                 scale: 1,
+                scale_type: 0,
                 filter: ShaderFilter::Nearest,
+                filter_explicit: false,
                 params: vec![ShaderParam {
                     name: "glow".into(),
                     label: "Glow".into(),

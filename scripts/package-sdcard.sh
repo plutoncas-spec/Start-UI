@@ -120,6 +120,11 @@ done
 # FAT32-safe copies: no symlinks from the NextUI build tree. lib/ is filled
 # below only with libraries that start-ui or the six cores actually link.
 cp -rL "$NEXTUI_SYSTEM/shaders/." "$DIST/.system/h700/shaders/"
+# Curated RG34XX shader pack: drop the heavy Mali-G31 shaders if a previous
+# tree left them in dist (they stay out of the shipped SD card).
+rm -f "$DIST/Shaders/glsl/aa-shader-4.0.glsl" \
+      "$DIST/Shaders/glsl/bicubic.glsl" \
+      "$DIST/Shaders/glsl/waterpaint.glsl"
 cp -rL "$NEXTUI_RES/." "$DIST/.system/res/"
 # Keep both the explicit font name and the legacy font1.ttf path used by
 # existing SD trees; the Rust UI itself renders with its embedded font.

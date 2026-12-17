@@ -133,6 +133,9 @@ struct ShaderProgram {
     output_size: GLint,
     texture_size: GLint,
     input_size: GLint,
+    orig_texture_size: GLint,
+    orig_input_size: GLint,
+    frame_direction: GLint,
     frame_count: GLint,
     frame_count_int: bool,
     bright: GLint,
@@ -144,16 +147,29 @@ struct ShaderProgram {
     a_pos: GLint,
     a_uv: GLint,
     scale: u32,
+    scale_type: u32,
 }
 
-/// Cadena aislada con FBOs propias (hasta 3 pases). El pase final pinta
-/// directamente en el framebuffer de la ventana.
+/// Vertex del pase final interno: replica el flip Y de `default.glsl` de
+/// NextUI en el vertex shader. Es la única inversión de todo el pipeline.
+const FINAL_PASS_VS: &[u8] = b"attribute vec2 aPosition;attribute vec2 aTexCoord;varying vec2 vTexCoord;void main(){vTexCoord=vec2(aTexCoord.x,1.0-aTexCoord.y);gl_Position=vec4(aPosition,0.0,1.0);}\0";
+const FINAL_PASS_FS: &[u8] = b"#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\nvarying vec2 vTexCoord;uniform sampler2D uTex;void main(){gl_FragColor=texture2D(uTex,vTexCoord);}\0";
+
+/// Cadena aislada con FBOs propias (hasta 3 pases de usuario). Invariante de
+/// dominios de NextUI: todo pase de usuario renderiza a su FBO sin flip y
+/// conserva el dominio (`v=0` = fila superior del juego, como en la textura
+/// subida); el pase final interno absorbe la única inversión al presentar.
 struct ShaderChain {
     passes: Vec<ShaderProgram>,
     fbos: Vec<GLuint>,
     textures: Vec<GLuint>,
     /// Tamaño ya asignado de cada FBO; evita reallocaciones por frame.
     sizes: Vec<(u32, u32)>,
+    /// Programa de presentación final (flip Y) + sus ubicaciones.
+    final_program: GLuint,
+    final_a_pos: GLint,
+    final_a_uv: GLint,
+    final_tex: GLint,
     frame_count: u32,
 }
 
@@ -308,6 +324,8 @@ pub struct Gpu {
     gl_disable: unsafe extern "C" fn(GLenum),
     gl_blend_func: unsafe extern "C" fn(GLenum, GLenum),
     gl_delete_program: Option<unsafe extern "C" fn(GLuint)>,
+    gl_get_shader_info_log: Option<unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut u8)>,
+    gl_get_program_info_log: Option<unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut u8)>,
     // FBO para cadenas de shaders (GLES2 los incluye en el core).
     gl_gen_framebuffers: Option<unsafe extern "C" fn(GLsizei, *mut GLuint)>,
     gl_bind_framebuffer: Option<unsafe extern "C" fn(GLenum, GLuint)>,
@@ -523,6 +541,12 @@ impl Gpu {
             let gl_blend_func: unsafe extern "C" fn(GLenum, GLenum) = gs!(b"glBlendFunc\0");
             let gl_delete_program: Option<unsafe extern "C" fn(GLuint)> =
                 sym(&gles, b"glDeleteProgram\0").ok();
+            let gl_get_shader_info_log: Option<
+                unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut u8),
+            > = sym(&gles, b"glGetShaderInfoLog\0").ok();
+            let gl_get_program_info_log: Option<
+                unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut u8),
+            > = sym(&gles, b"glGetProgramInfoLog\0").ok();
             let gl_gen_framebuffers: Option<unsafe extern "C" fn(GLsizei, *mut GLuint)> =
                 sym(&gles, b"glGenFramebuffers\0").ok();
             let gl_bind_framebuffer: Option<unsafe extern "C" fn(GLenum, GLuint)> =
@@ -667,10 +691,13 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 gl_shader_source,
                 gl_compile_shader,
                 gl_get_shaderiv,
+                gl_get_shader_info_log,
                 gl_create_program,
                 gl_attach_shader,
                 gl_link_program,
                 gl_get_programiv,
+                gl_get_program_info_log,
+                "base",
                 vs_src,
                 fs_src,
             )?;
@@ -846,6 +873,8 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 gl_disable,
                 gl_blend_func,
                 gl_delete_program,
+                gl_get_shader_info_log,
+                gl_get_program_info_log,
                 gl_gen_framebuffers,
                 gl_bind_framebuffer,
                 gl_framebuffer_texture_2d,
@@ -954,10 +983,43 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
             fbos: Vec::new(),
             textures: Vec::new(),
             sizes: Vec::new(),
+            final_program: 0,
+            final_a_pos: -1,
+            final_a_uv: -1,
+            final_tex: -1,
             frame_count: 0,
         };
         let result = unsafe {
             (|| -> Result<(), String> {
+                // Pase final interno (flip Y): se compila antes que los pases
+                // de usuario para que un fallo aquí no deje objetos a medias.
+                runtime.final_program = make_prog(
+                    self.gl_create_shader,
+                    self.gl_shader_source,
+                    self.gl_compile_shader,
+                    self.gl_get_shaderiv,
+                    self.gl_get_shader_info_log,
+                    self.gl_create_program,
+                    self.gl_attach_shader,
+                    self.gl_link_program,
+                    self.gl_get_programiv,
+                    self.gl_get_program_info_log,
+                    "final pass",
+                    FINAL_PASS_VS,
+                    FINAL_PASS_FS,
+                )?;
+                runtime.final_a_pos = attrib(
+                    self.gl_get_attrib_location,
+                    runtime.final_program,
+                    &["aPosition"],
+                );
+                runtime.final_a_uv = attrib(
+                    self.gl_get_attrib_location,
+                    runtime.final_program,
+                    &["aTexCoord"],
+                );
+                runtime.final_tex =
+                    uniform(self.gl_get_uniform_location, runtime.final_program, "uTex");
                 for (index, pass) in preset.passes.iter().enumerate() {
                     let source = fs::read_to_string(&pass.path)
                         .map_err(|error| format!("{}: {error}", pass.path))?;
@@ -971,10 +1033,13 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                         self.gl_shader_source,
                         self.gl_compile_shader,
                         self.gl_get_shaderiv,
+                        self.gl_get_shader_info_log,
                         self.gl_create_program,
                         self.gl_attach_shader,
                         self.gl_link_program,
                         self.gl_get_programiv,
+                        self.gl_get_program_info_log,
+                        &pass.path,
                         vs.as_bytes(),
                         fs.as_bytes(),
                     )?;
@@ -1020,6 +1085,21 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                         output_size: uniform(self.gl_get_uniform_location, program, "OutputSize"),
                         texture_size: uniform(self.gl_get_uniform_location, program, "TextureSize"),
                         input_size: uniform(self.gl_get_uniform_location, program, "InputSize"),
+                        orig_texture_size: uniform(
+                            self.gl_get_uniform_location,
+                            program,
+                            "OrigTextureSize",
+                        ),
+                        orig_input_size: uniform(
+                            self.gl_get_uniform_location,
+                            program,
+                            "OrigInputSize",
+                        ),
+                        frame_direction: uniform(
+                            self.gl_get_uniform_location,
+                            program,
+                            "FrameDirection",
+                        ),
                         frame_count: uniform(self.gl_get_uniform_location, program, "FrameCount"),
                         frame_count_int: is_int_uniform(&source, "FrameCount"),
                         bright: uniform(self.gl_get_uniform_location, program, "uBright"),
@@ -1030,12 +1110,16 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                         a_pos,
                         a_uv,
                         scale: pass.scale.max(1),
+                        scale_type: pass.scale_type,
                     });
-                    if index + 1 < preset.passes.len() {
+                    // Todo pase de usuario tiene FBO propio, incluido el
+                    // último: la presentación la hace el pase final interno.
+                    {
                         let mut texture = 0;
                         (self.gl_gen_textures)(1, &mut texture);
                         (self.gl_bind_texture)(GL_TEXTURE_2D, texture);
-                        let filter = match preset.passes[index + 1].filter {
+                        let sampled_by = preset.passes.get(index + 1).unwrap_or(pass);
+                        let filter = match sampled_by.filter {
                             crate::options::ShaderFilter::Nearest => GL_NEAREST,
                             crate::options::ShaderFilter::Linear => GL_LINEAR,
                         };
@@ -1132,6 +1216,9 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 for pass in &runtime.passes {
                     delete_program(pass.program);
                 }
+                if runtime.final_program != 0 {
+                    delete_program(runtime.final_program);
+                }
             }
             if let Some(delete_fb) = self.gl_delete_framebuffers {
                 if !runtime.fbos.is_empty() {
@@ -1224,7 +1311,11 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                 let last_index = chain.passes.len() - 1;
                 for index in 0..=last_index {
                     let last = index == last_index;
-                    let (target_w, target_h) = if last {
+                    // El último pase de usuario también renderiza a su FBO
+                    // (al tamaño del rect destino, como antes directo a
+                    // pantalla); `scale_type == 2` (viewport) fuerza ese
+                    // tamaño en cualquier pase. El final interno presenta.
+                    let (target_w, target_h) = if last || chain.passes[index].scale_type == 2 {
                         (out_w, out_h)
                     } else {
                         let scale = chain.passes[index].scale.max(1);
@@ -1233,7 +1324,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                             (input_h.saturating_mul(scale)).clamp(1, MAX_SHADER_TEXTURE),
                         )
                     };
-                    if !last {
+                    {
                         let texture = chain.textures[index];
                         if chain.sizes[index] != (target_w, target_h) {
                             (self.gl_bind_texture)(GL_TEXTURE_2D, texture);
@@ -1271,22 +1362,14 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                             return;
                         }
                         (self.gl_viewport)(0, 0, target_w as GLint, target_h as GLint);
-                    } else {
-                        bind_fb(GL_FRAMEBUFFER, 0);
-                        (self.gl_viewport)(
-                            dst_x as GLint,
-                            dst_y as GLint,
-                            dst_w as GLint,
-                            dst_h as GLint,
-                        );
                     }
                     let program = &chain.passes[index];
                     (self.gl_use_program)(program.program);
                     set_uniform2f(
                         self.gl_uniform2f,
                         program.output_size,
-                        out_w as f32,
-                        out_h as f32,
+                        target_w as f32,
+                        target_h as f32,
                     );
                     set_uniform2f(
                         self.gl_uniform2f,
@@ -1295,6 +1378,21 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                         input_h as f32,
                     );
                     set_uniform2f(self.gl_uniform2f, program.input_size, sw as f32, sh as f32);
+                    set_uniform2f(
+                        self.gl_uniform2f,
+                        program.orig_texture_size,
+                        sw as f32,
+                        sh as f32,
+                    );
+                    set_uniform2f(
+                        self.gl_uniform2f,
+                        program.orig_input_size,
+                        sw as f32,
+                        sh as f32,
+                    );
+                    if program.frame_direction >= 0 {
+                        (self.gl_uniform1i)(program.frame_direction, 1);
+                    }
                     if program.frame_count >= 0 {
                         if program.frame_count_int {
                             (self.gl_uniform1i)(program.frame_count, chain.frame_count as GLint);
@@ -1321,9 +1419,7 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                     }
                     (self.gl_active_texture)(GL_TEXTURE0);
                     (self.gl_bind_texture)(GL_TEXTURE_2D, input);
-                    let pass_verts: [f32; 16] = [
-                        -1., -1., 0., 1., 1., -1., 1., 1., -1., 1., 0., 0., 1., 1., 1., 0.,
-                    ];
+                    let pass_verts = shader_pass_verts();
                     ensure_quad_vbo(
                         &mut self.last_quad_vertices,
                         self.vbo,
@@ -1354,13 +1450,53 @@ float warm=max(-uTemp,0.0);float cool=max(uTemp,0.0);vec3 tint=vec3(1.0+0.18*war
                         );
                     }
                     (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-                    if !last {
-                        input = chain.textures[index];
-                        input_w = target_w;
-                        input_h = target_h;
-                    }
+                    input = chain.textures[index];
+                    input_w = target_w;
+                    input_h = target_h;
                 }
+                // Pase final interno: única inversión Y del pipeline. Lee el
+                // último FBO y lo presenta en el rect destino con viewport
+                // completo (geometría de `game_quad_verts`, sin el antiguo
+                // `glViewport(dst_x, dst_y, ...)` en origen GL invertido).
                 bind_fb(GL_FRAMEBUFFER, 0);
+                (self.gl_viewport)(0, 0, self.w as GLint, self.h as GLint);
+                (self.gl_use_program)(chain.final_program);
+                if chain.final_tex >= 0 {
+                    (self.gl_uniform1i)(chain.final_tex, 0);
+                }
+                (self.gl_active_texture)(GL_TEXTURE0);
+                (self.gl_bind_texture)(GL_TEXTURE_2D, input);
+                let final_verts = final_quad_verts(dst_x, dst_y, dst_w, dst_h, self.w, self.h);
+                ensure_quad_vbo(
+                    &mut self.last_quad_vertices,
+                    self.vbo,
+                    self.gl_bind_buffer,
+                    self.gl_buffer_data,
+                    &final_verts,
+                );
+                if chain.final_a_pos >= 0 {
+                    (self.gl_enable_vertex_attrib_array)(chain.final_a_pos as GLuint);
+                    (self.gl_vertex_attrib_pointer)(
+                        chain.final_a_pos as GLuint,
+                        2,
+                        GL_FLOAT,
+                        GL_FALSE,
+                        16,
+                        ptr::null(),
+                    );
+                }
+                if chain.final_a_uv >= 0 {
+                    (self.gl_enable_vertex_attrib_array)(chain.final_a_uv as GLuint);
+                    (self.gl_vertex_attrib_pointer)(
+                        chain.final_a_uv as GLuint,
+                        2,
+                        GL_FLOAT,
+                        GL_FALSE,
+                        16,
+                        UV_ATTRIB_OFFSET as *const c_void,
+                    );
+                }
+                (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
                 (self.gl_use_program)(self.prog);
                 (self.gl_uniform1f)(self.u_temp, self.temp);
                 (self.gl_uniform1f)(self.u_saturation, self.saturation);
@@ -2141,6 +2277,29 @@ fn game_quad_verts(
     [l, b, 0., 1., r, b, 1., 1., l, t, 0., 0., r, t, 1., 0.]
 }
 
+/// Quad a pantalla completa para los pases de usuario, con el dominio UV de
+/// NextUI (`generic_video.c`): `v=1` en el vértice superior, `v=0` abajo.
+/// Así cada pase conserva el dominio de su textura de entrada (en la
+/// subida, `v=0` es la fila superior del core; en un FBO, `v=0` es la
+/// inferior del framebuffer ya renderizado) sin flip alguno.
+fn shader_pass_verts() -> [f32; 16] {
+    [
+        -1., -1., 0., 0., 1., -1., 1., 0., -1., 1., 0., 1., 1., 1., 1., 1.,
+    ]
+}
+
+/// Quad del pase final interno: mismas posiciones que
+/// [`game_quad_verts`] para el rect destino, con la V invertida para que el
+/// flip del vertex shader del programa final componga una sola inversión
+/// neta sobre el dominio FBO.
+fn final_quad_verts(dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32, w: u32, h: u32) -> [f32; 16] {
+    let mut verts = game_quad_verts(dst_x, dst_y, dst_w, dst_h, w, h);
+    for i in [3usize, 7, 11, 15] {
+        verts[i] = 1.0 - verts[i];
+    }
+    verts
+}
+
 /// Rect destino tras un zoom `scale` centrado en el rect dado
 /// (`scale=1.0` es la identidad: el mismo rect que sin OSD ni zoom).
 fn zoomed_dst_rect(rect: (f32, f32, f32, f32), scale: f32) -> (f32, f32, f32, f32) {
@@ -2150,16 +2309,44 @@ fn zoomed_dst_rect(rect: (f32, f32, f32, f32), scale: f32) -> (f32, f32, f32, f3
     ((x + w * 0.5) - zw * 0.5, (y + h * 0.5) - zh * 0.5, zw, zh)
 }
 
+type GlInfoLogFn = unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut u8);
+
+/// Texto de un infoLog GL: hasta el primer NUL, sin espacios extremos.
+fn info_log_string(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+}
+
+fn fetch_info_log(get: Option<GlInfoLogFn>, id: GLuint) -> String {
+    let Some(get) = get else {
+        return String::new();
+    };
+    let mut buf = [0u8; 512];
+    let mut len: GLsizei = 0;
+    unsafe {
+        get(
+            id,
+            buf.len() as GLsizei,
+            ptr::addr_of_mut!(len),
+            buf.as_mut_ptr(),
+        );
+    }
+    info_log_string(&buf)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn make_prog(
     create_shader: unsafe extern "C" fn(GLenum) -> GLuint,
     shader_source: unsafe extern "C" fn(GLuint, GLsizei, *const *const c_char, *const GLint),
     compile_shader: unsafe extern "C" fn(GLuint),
     get_shaderiv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
+    get_shader_info_log: Option<GlInfoLogFn>,
     create_program: unsafe extern "C" fn() -> GLuint,
     attach_shader: unsafe extern "C" fn(GLuint, GLuint),
     link_program: unsafe extern "C" fn(GLuint),
     get_programiv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
+    get_program_info_log: Option<GlInfoLogFn>,
+    label: &str,
     vs: &[u8],
     fs: &[u8],
 ) -> Result<GLuint, String> {
@@ -2168,6 +2355,8 @@ unsafe fn make_prog(
         shader_source: unsafe extern "C" fn(GLuint, GLsizei, *const *const c_char, *const GLint),
         compile_shader: unsafe extern "C" fn(GLuint),
         get_shaderiv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
+        get_info_log: Option<GlInfoLogFn>,
+        label: &str,
         kind: GLenum,
         src: &[u8],
     ) -> Result<GLuint, String> {
@@ -2178,7 +2367,17 @@ unsafe fn make_prog(
         let mut ok = 0;
         get_shaderiv(s, GL_COMPILE_STATUS, &mut ok);
         if ok == 0 {
-            return Err("shader compile".into());
+            let stage = if kind == GL_VERTEX_SHADER {
+                "vertex"
+            } else {
+                "fragment"
+            };
+            let log = fetch_info_log(get_info_log, s);
+            return Err(if log.is_empty() {
+                format!("{label}: {stage} shader compile failed")
+            } else {
+                format!("{label}: {stage} shader compile failed: {log}")
+            });
         }
         Ok(s)
     }
@@ -2187,6 +2386,8 @@ unsafe fn make_prog(
         shader_source,
         compile_shader,
         get_shaderiv,
+        get_shader_info_log,
+        label,
         GL_VERTEX_SHADER,
         vs,
     )?;
@@ -2195,6 +2396,8 @@ unsafe fn make_prog(
         shader_source,
         compile_shader,
         get_shaderiv,
+        get_shader_info_log,
+        label,
         GL_FRAGMENT_SHADER,
         fs,
     )?;
@@ -2205,7 +2408,12 @@ unsafe fn make_prog(
     let mut ok = 0;
     get_programiv(p, GL_LINK_STATUS, &mut ok);
     if ok == 0 {
-        return Err("program link".into());
+        let log = fetch_info_log(get_program_info_log, p);
+        return Err(if log.is_empty() {
+            format!("{label}: program link failed")
+        } else {
+            format!("{label}: program link failed: {log}")
+        });
     }
     Ok(p)
 }
@@ -2318,6 +2526,13 @@ fn split_stages(source: &str) -> (String, String) {
         } else {
             fragment.push_str(line);
             fragment.push('\n');
+            // Los `#define` de la sección común (antes de cualquier guard de
+            // stage) también valen en el vertex (preludio estilo Cg, p. ej.
+            // los alias `float2`/`float4` de scale3x).
+            if stage.is_none() && line.trim_start().starts_with("#define") {
+                vertex.push_str(line);
+                vertex.push('\n');
+            }
         }
     }
     (vertex, fragment)
@@ -2348,6 +2563,9 @@ fn builtin_uniforms(source: &str, params: &[ShaderParam]) -> String {
         ("OutputSize", "vec2"),
         ("TextureSize", "vec2"),
         ("InputSize", "vec2"),
+        ("OrigTextureSize", "vec2"),
+        ("OrigInputSize", "vec2"),
+        ("FrameDirection", "int"),
         ("FrameCount", "float"),
         ("uBright", "float"),
         ("uTemp", "float"),
@@ -2394,10 +2612,20 @@ fn prepare_fragment(source: &str, params: &[ShaderParam]) -> (String, Vec<String
     }
     let body = source
         .replace("texture2D(", "startSample(")
-        .replace("COMPAT_TEXTURE(", "startSample(");
+        .replace("COMPAT_TEXTURE(", "startSample(")
+        .replace("round(", "startRound(");
     if body.contains("startSample(") {
         header.push_str(
             "vec4 startSample(sampler2D s,vec2 uv){vec4 c=texture2D(s,uv);return vec4(c.b,c.g,c.r,c.a);}",
+        );
+    }
+    if body.contains("startRound(") {
+        // `round()` es ES 3.00; en GLES2 se sustituye por floor(x + 0.5).
+        header.push_str(
+            "float startRound(float x){return floor(x+0.5);}\
+             vec2 startRound(vec2 x){return floor(x+0.5);}\
+             vec3 startRound(vec3 x){return floor(x+0.5);}\
+             vec4 startRound(vec4 x){return floor(x+0.5);}",
         );
     }
     (format!("{header}{body}\n"), samplers)
@@ -2831,5 +3059,120 @@ void main(){ gl_FragColor = COMPAT_TEXTURE(Texture, vTexCoord) * LEVEL; }
         assert_eq!(fragment.matches("uniform float LEVEL;").count(), 1);
         assert!(is_int_uniform(source, "FrameCount"));
         assert_eq!(samplers, vec!["Texture".to_owned()]);
+    }
+
+    #[test]
+    fn builtin_uniforms_include_nextui_contract() {
+        let header = builtin_uniforms("", &[]);
+        assert!(header.contains("uniform vec2 OrigTextureSize;"));
+        assert!(header.contains("uniform vec2 OrigInputSize;"));
+        assert!(header.contains("uniform int FrameDirection;"));
+        assert!(header.contains("uniform vec2 OutputSize;"));
+        assert!(header.contains("uniform vec2 TextureSize;"));
+        assert!(header.contains("uniform vec2 InputSize;"));
+    }
+
+    #[test]
+    fn final_pass_flips_y_in_its_vertex_shader() {
+        let vs = std::str::from_utf8(FINAL_PASS_VS).unwrap();
+        assert!(vs.contains("vec2(aTexCoord.x,1.0-aTexCoord.y)"));
+        let fs = std::str::from_utf8(FINAL_PASS_FS).unwrap();
+        assert!(fs.contains("uniform sampler2D uTex;"));
+    }
+
+    #[test]
+    fn shader_pass_quad_uses_nextui_uv_domain() {
+        // v=1 arriba, v=0 abajo: cada pase conserva el dominio de entrada.
+        assert_eq!(
+            shader_pass_verts(),
+            [-1., -1., 0., 0., 1., -1., 1., 0., -1., 1., 0., 1., 1., 1., 1., 1.]
+        );
+    }
+
+    #[test]
+    fn final_quad_matches_game_quad_positions_with_inverted_uv() {
+        let base = game_quad_verts(40.0, 0.0, 640.0, 480.0, 720, 480);
+        let fin = final_quad_verts(40.0, 0.0, 640.0, 480.0, 720, 480);
+        for i in [0usize, 1, 4, 5, 8, 9, 12, 13] {
+            assert_eq!(fin[i], base[i], "posicion {i}");
+        }
+        for i in [3usize, 7, 11, 15] {
+            assert_eq!(fin[i], 1.0 - base[i], "uv {i}");
+        }
+        // Panel completo: el vértice superior lleva v=1; tras el flip del
+        // vertex shader final muestrea v=0 del FBO (fila superior del juego).
+        let full = final_quad_verts(0.0, 0.0, 720.0, 480.0, 720, 480);
+        assert_eq!(full[11], 1.0);
+        assert_eq!(full[3], 0.0);
+    }
+
+    #[test]
+    fn shader_chain_presents_through_final_pass_not_raw_viewport() {
+        let source = include_str!("gpu.rs");
+        // Salida real de cada pase, no siempre la final.
+        assert!(source.contains("program.output_size,\n                        target_w as f32"));
+        // Sin el antiguo viewport del último pase en origen invertido.
+        assert!(!source.contains("(self.gl_viewport)(\n                            dst_x as GLint"));
+        assert!(source.contains("final_quad_verts(dst_x, dst_y, dst_w, dst_h"));
+        assert!(source.contains("OrigTextureSize"));
+        assert!(source.contains("FrameDirection"));
+    }
+
+    #[test]
+    fn round_calls_become_start_round_for_gles2() {
+        // edge1pixel.glsl usa round() (ES 3.00); en GLES2 debe reescribirse.
+        let source = r#"
+uniform sampler2D s0;
+varying vec2 vTexCoord;
+void main(){ vec2 c = round(vTexCoord); float r = round(vTexCoord.x); gl_FragColor = texture2D(s0, c) + r; }
+"#;
+        let (_vertex, fragment, _samplers) = build_sources(source, &[]);
+        assert!(fragment.contains("startRound(vTexCoord)"));
+        assert!(fragment.contains("startRound(vTexCoord.x)"));
+        assert!(fragment.contains("float startRound(float x){return floor(x+0.5);}"));
+        assert!(fragment.contains("vec2 startRound(vec2 x){return floor(x+0.5);}"));
+        assert!(fragment.contains("vec3 startRound(vec3 x){return floor(x+0.5);}"));
+        assert!(fragment.contains("vec4 startRound(vec4 x){return floor(x+0.5);}"));
+    }
+
+    #[test]
+    fn common_defines_reach_the_vertex_stage() {
+        // scale3x.glsl: alias Cg comunes antes del guard de vertex.
+        let source = r#"
+#define float2 vec2
+#define float4 vec4
+#if defined(VERTEX)
+attribute vec4 VertexCoord;
+varying vec2 vTexCoord;
+void main(){ float2 p = float2(VertexCoord.xy); vTexCoord = p; gl_Position = VertexCoord; }
+#elif defined(FRAGMENT)
+precision mediump float;
+uniform sampler2D Texture;
+varying vec2 vTexCoord;
+void main(){ gl_FragColor = texture2D(Texture, vTexCoord); }
+#endif
+"#;
+        let (vertex, fragment, _samplers) = build_sources(source, &[]);
+        assert!(vertex.contains("#define float2 vec2"));
+        assert!(vertex.contains("#define float4 vec4"));
+        assert!(fragment.contains("#define float2 vec2"));
+    }
+
+    #[test]
+    fn info_log_string_stops_at_nul_and_trims() {
+        assert_eq!(info_log_string(b"  error: syntax\0basura"), "error: syntax");
+        assert_eq!(info_log_string(b""), "");
+        assert_eq!(info_log_string(b"sin nul"), "sin nul");
+    }
+
+    #[test]
+    fn compile_errors_carry_path_and_info_log() {
+        let source = include_str!("gpu.rs");
+        assert!(source.contains("glGetShaderInfoLog"));
+        assert!(source.contains("glGetProgramInfoLog"));
+        assert!(source.contains("shader compile failed: {log}"));
+        assert!(source.contains("program link failed: {log}"));
+        // La ruta del pase de usuario es la etiqueta del error.
+        assert!(source.contains("&pass.path"));
     }
 }
