@@ -404,24 +404,47 @@ pub(crate) fn clock_believable(secs: i64, last: Option<i64>) -> bool {
     secs >= CLOCK_FLOOR && last.is_none_or(|m| secs.saturating_add(BEHIND_SLACK) >= m)
 }
 
+/// Lee el testigo rtc1 en este instante y lo empareja con el
+/// `last_known_utc` que se acaba de guardar: al arrancar, el avance de
+/// rtc1 entre ambas lecturas recupera el tiempo apagado que el PCF8563
+/// (rtc0) no contó. Solo debe llamarse justo tras asignar `last_known_utc`.
+fn capture_rtc1_witness(settings: &mut UserSettings) {
+    settings.last_rtc1_utc = start_platform::read_rtc1_utc().map(|v| v as i64);
+}
+
 /// Instante UTC a restaurar al arrancar, si procede (estilo Slot).
 ///
-/// Solo se toca el reloj cuando viene *borrado* (`clock_wiped`): si el
-/// kernel/RTC trajo una hora sana, manda esa aunque el testigo rtc1 (que
-/// deriva rápido en esta placa) vaya por delante. El parámetro rtc1 se
-/// conserva solo como telemetría del log de arranque. El valor devuelto
-/// es el epoch exacto de memoria, sin truncar al minuto.
+/// Dos vías, en este orden:
+/// 1. Reloj *borrado* (`clock_wiped`): se restaura el último instante
+///    conocido tal cual.
+/// 2. Tiempo apagado recuperado vía testigo rtc1: el PCF8563 (rtc0) se
+///    congela al apagar, así que la deriva se acumula apagado a apagado y
+///    ninguna comparación contra `last_known` la detecta (al arrancar,
+///    `now` siempre va por delante de lo guardado). Si rtc1 avanzó más
+///    que el reloj cargado, candidata = last + (rtc1_now − rtc1_al_guardar)
+///    estima el instante real; se restaura solo si supera a `now` más
+///    `BEHIND_SLACK` y es un epoch razonable. El valor devuelto es el
+///    epoch exacto, sin truncar al minuto.
 pub(crate) fn compute_restored_utc(
     now_utc: i64,
     last_known_utc: Option<i64>,
-    _rtc1_utc: Option<u64>,
+    rtc1_utc: Option<u64>,
+    last_rtc1_utc: Option<i64>,
 ) -> Option<u64> {
     let last = last_known_utc?;
     if clock_wiped(now_utc, last) {
-        Some(last as u64)
-    } else {
-        None
+        return Some(last as u64);
     }
+    if let (Some(rtc1_now), Some(rtc1_saved)) = (rtc1_utc, last_rtc1_utc) {
+        let rtc1_now = rtc1_now as i64;
+        if rtc1_now >= rtc1_saved {
+            let candidate = last.saturating_add(rtc1_now.saturating_sub(rtc1_saved));
+            if candidate >= CLOCK_FLOOR && candidate > now_utc.saturating_add(BEHIND_SLACK) {
+                return Some(candidate as u64);
+            }
+        }
+    }
+    None
 }
 
 /// Backoff de reintento SNTP mientras la red está configurada y aún no hay
@@ -500,9 +523,12 @@ impl Session {
                 log::info!(
                     "boot clock sources: now={now_utc}, rtc1_delta={rtc1_delta:?}, last_known_delta={last_delta:?}"
                 );
-                if let Some(target) =
-                    compute_restored_utc(now_utc, settings.last_known_utc, rtc1_utc)
-                {
+                if let Some(target) = compute_restored_utc(
+                    now_utc,
+                    settings.last_known_utc,
+                    rtc1_utc,
+                    settings.last_rtc1_utc,
+                ) {
                     match start_platform::apply_epoch_exact(target as i64) {
                         Ok(()) => {
                             clock_restored_uncertain = true;
@@ -549,6 +575,7 @@ impl Session {
                 network_time: false,
                 clock_set: false,
                 last_known_utc: None,
+                last_rtc1_utc: None,
             }
         };
         // En la interfaz el LED de estado va siempre encendido (la
@@ -1701,6 +1728,7 @@ impl Session {
             // abajo (sin el `max()` monótono de `save_before_power`), para
             // que un reloj adelantado no quede sellado entre reinicios.
             self.settings.last_known_utc = Some(synced);
+            capture_rtc1_witness(&mut self.settings);
             self.network_synced_at = Some(now);
             self.clock_uncertain = false;
             self.last_known_saved_at = Some(now);
@@ -1745,6 +1773,7 @@ impl Session {
                     && self.settings.last_known_utc != Some(candidate)
                 {
                     self.settings.last_known_utc = Some(candidate);
+                    capture_rtc1_witness(&mut self.settings);
                     self.save_settings();
                 }
             }
@@ -3226,6 +3255,7 @@ impl Session {
                 self.settings.timezone = Some(clock.zone.to_string());
                 self.settings.clock_set = true;
                 self.settings.last_known_utc = Some(clock.utc_secs());
+                capture_rtc1_witness(&mut self.settings);
                 self.save_settings();
                 // Snapshot inmediato: la cabecera refleja la nueva hora y
                 // zona en este mismo frame, sin esperar al tick de 1 s.
@@ -3262,6 +3292,7 @@ impl Session {
                 }
             }
             self.settings.last_known_utc = Some(adj.clock.utc_secs());
+            capture_rtc1_witness(&mut self.settings);
             self.save_settings();
             if let Err(error) = self.hal.set_network_time(true) {
                 log::warn!("cannot start network time sync: {error}");
@@ -3634,6 +3665,7 @@ impl Session {
         let sntp_fresh = synced > 0 && synced == self.synced_consumed;
         if sntp_fresh || best > self.settings.last_known_utc.unwrap_or(0) {
             self.settings.last_known_utc = Some(best);
+            capture_rtc1_witness(&mut self.settings);
         }
         // Refrescar el RTC hardware (PCF8563) con el mejor instante conocido antes de cortar: al reiniciar, `hwclock -u -s` de BaseOS cargará la hora correcta sin esperar a la sesión.
         if best > 0 {
@@ -3982,36 +4014,99 @@ mod tests {
         // Instante de memoria con segundos no alineados a minuto: la
         // restauración debe devolverlo exacto, sin truncar.
         let last = 1_700_000_123i64;
-        // Reloj sano del kernel: manda aunque rtc1 vaya muy por delante
-        // (deriva rápida del oscilador interno, medida hasta +962 s).
+        // Reloj sano del kernel sin testigo guardado: manda aunque rtc1
+        // vaya muy por delante (deriva rápida del oscilador interno).
         assert_eq!(
-            compute_restored_utc(last + 10, Some(last), Some((last + 7200) as u64)),
+            compute_restored_utc(last + 10, Some(last), Some((last + 7200) as u64), None),
             None
         );
         assert_eq!(
-            compute_restored_utc(last + 3600, Some(last), Some((last + 3600 + 962) as u64)),
+            compute_restored_utc(
+                last + 3600,
+                Some(last),
+                Some((last + 3600 + 962) as u64),
+                None
+            ),
             None
         );
         // Dentro de la tolerancia de 120 s por detrás: tampoco se toca.
-        assert_eq!(compute_restored_utc(last - 60, Some(last), None), None);
-        assert_eq!(compute_restored_utc(last - 120, Some(last), None), None);
+        assert_eq!(
+            compute_restored_utc(last - 60, Some(last), None, None),
+            None
+        );
+        assert_eq!(
+            compute_restored_utc(last - 120, Some(last), None, None),
+            None
+        );
         // Wiped (>120 s por detrás o época de fábrica): epoch exacto.
         assert_eq!(
-            compute_restored_utc(last - 121, Some(last), None),
+            compute_restored_utc(last - 121, Some(last), None, None),
             Some(last as u64)
         );
         assert_eq!(
-            compute_restored_utc(last - 3600, Some(last), Some((last + 7200) as u64)),
+            compute_restored_utc(last - 3600, Some(last), Some((last + 7200) as u64), None),
             Some(last as u64)
         );
         assert_eq!(
-            compute_restored_utc(1_000_000, Some(last), Some((last + 7200) as u64)),
+            compute_restored_utc(1_000_000, Some(last), Some((last + 7200) as u64), None),
             Some(last as u64)
         );
         assert_eq!(last % 60, 23, "el caso usa segundos no triviales");
         // Sin memoria no hay restauración posible, haya o no testigo.
-        assert_eq!(compute_restored_utc(last, None, Some(1_800_000_000)), None);
-        assert_eq!(compute_restored_utc(0, None, None), None);
+        assert_eq!(
+            compute_restored_utc(last, None, Some(1_800_000_000), Some(1_700_000_000)),
+            None
+        );
+        assert_eq!(compute_restored_utc(0, None, None, None), None);
+    }
+
+    #[test]
+    fn rtc1_elapsed_recovers_time_lost_while_off() {
+        let last = 1_700_000_123i64;
+        let rtc1_saved = 1_700_000_500i64;
+        // RTC0 congelado: al arrancar, `now` va por delante de `last`
+        // (contó solo el tiempo encendido) y la rama wiped no dispara.
+        // rtc1 avanzó 3600 s desde el guardado: se restaura last + 3600
+        // aunque now > last.
+        assert_eq!(
+            compute_restored_utc(
+                last + 600,
+                Some(last),
+                Some((rtc1_saved + 3600) as u64),
+                Some(rtc1_saved),
+            ),
+            Some((last + 3600) as u64)
+        );
+        // Sin testigo guardado: comportamiento anterior (nada).
+        assert_eq!(
+            compute_restored_utc(
+                last + 600,
+                Some(last),
+                Some((rtc1_saved + 3600) as u64),
+                None
+            ),
+            None
+        );
+        // rtc1 retrocedido respecto al guardado: no restaura por esta vía.
+        assert_eq!(
+            compute_restored_utc(
+                last + 600,
+                Some(last),
+                Some((rtc1_saved - 3600) as u64),
+                Some(rtc1_saved),
+            ),
+            None
+        );
+        // Avance de rtc1 dentro de la tolerancia: tampoco se toca.
+        assert_eq!(
+            compute_restored_utc(
+                last + 600,
+                Some(last),
+                Some((rtc1_saved + 600) as u64),
+                Some(rtc1_saved),
+            ),
+            None
+        );
     }
 
     #[test]

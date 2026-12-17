@@ -239,6 +239,11 @@ pub struct UserSettings {
     /// amanecer en 1970 en un H700 sin batería de RTC.
     #[serde(default)]
     pub last_known_utc: Option<i64>,
+    /// Lectura del testigo rtc1 (epoch s) en el mismo instante en que se
+    /// guardó `last_known_utc`: al arrancar, su avance durante el apagado
+    /// recupera el tiempo que el PCF8563 (rtc0) no contó apagado.
+    #[serde(default)]
+    pub last_rtc1_utc: Option<i64>,
 }
 
 /// Defecto de `clock_24h`: 24 horas, el formato histórico de la cabecera.
@@ -280,6 +285,7 @@ impl Default for UserSettings {
             network_time: false,
             clock_set: false,
             last_known_utc: None,
+            last_rtc1_utc: None,
         }
     }
 }
@@ -359,6 +365,7 @@ impl UserSettings {
                 network_time: false,
                 clock_set: false,
                 last_known_utc: None,
+                last_rtc1_utc: None,
             }
             .clamped(),
         )
@@ -656,6 +663,7 @@ mod tests {
             network_time: true,
             clock_set: true,
             last_known_utc: Some(1_700_000_000),
+            last_rtc1_utc: Some(1_700_000_500),
         }
         .clamped();
         settings.save(dir.path()).unwrap();
