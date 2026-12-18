@@ -437,8 +437,8 @@ fn userdata_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.system/h700/userdata"))
 }
 
-/// Apaga el Wi-Fi antes de suspender solo si la intención guardada lo tenía
-/// encendido (espejo de NextUI); `restore_radios` lo reactivará al despertar.
+/// Turns Wi-Fi off before suspending only when the saved intent had it
+/// on (NextUI mirror); `restore_radios` will re-enable it on wake.
 #[cfg(feature = "device")]
 fn stop_wifi_before_suspend() {
     let Some(settings) = UserSettings::load(&userdata_dir()) else {

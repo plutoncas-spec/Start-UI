@@ -27,8 +27,8 @@ for system in \
     mkdir -p "$SD/Roms/$system"
     mkdir -p "$SD/Roms/$system/Covers"
 done
-# Vestigios legacy: carpetas cortas vacías de instalaciones anteriores.
-# rmdir solo retira directorios completamente vacíos (nunca con ROMs).
+# Legacy leftovers: empty short folders from earlier installs.
+# rmdir only removes completely empty directories (never ROMs).
 for tag in GB GBC GBA NES SNES MD PS; do
     rmdir "$SD/Roms/$tag" 2>/dev/null || true
 done
@@ -37,8 +37,8 @@ export SYSTEM_PATH=$SYS
 export USERDATA_PATH=$SYS/userdata
 export LD_LIBRARY_PATH=$SYS/lib:/usr/lib:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH:-}
 
-# Instalación/actualización: si hay un paquete en la raíz, instálalo y
-# vuelve a ejecutar este mismo launch.sh ya sin zip (Start-UI --device).
+# Install/update: if a package sits at the root, install it and
+# re-exec this same launch.sh now without the zip (Start-UI --device).
 if [ -f "$SD/StartUI.zip" ]; then
     exec "$SYSTEM_PATH/bin/start-ui" --install "$SD/StartUI.zip"
 fi

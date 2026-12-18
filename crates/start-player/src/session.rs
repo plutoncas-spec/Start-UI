@@ -214,7 +214,7 @@ pub fn flush_pending_saves(timeout: Duration) -> bool {
         Ok(()) => true,
         Err(_) => {
             eprintln!(
-                "start-player: el guardado en segundo plano no terminó en {timeout:?}; sigue en curso"
+                "start-player: background save did not finish within {timeout:?}; still running"
             );
             false
         }
@@ -278,9 +278,9 @@ fn spawn_resume_save_worker(
                 )
             };
             match result {
-                Ok(()) => log_exit_mark(exit_origin, "opciones guardadas (segundo plano)"),
+                Ok(()) => log_exit_mark(exit_origin, "options saved (background)"),
                 Err(error) => {
-                    eprintln!("start-player: auto-guardado de opciones falló: {error}")
+                    eprintln!("start-player: options auto-save failed: {error}")
                 }
             }
         }
@@ -1342,22 +1342,22 @@ struct Ui {
     pub(crate) hw_tx: Option<std::sync::mpsc::Sender<HwLevelRequest>>,
     /// Preferencia `game_led` heredada del launcher para esta partida.
     game_led: bool,
-    /// Último estado efectivo ya escrito al LED (`None` = aún sin escribir
-    /// en esta partida); evita escrituras sysfs repetidas en cada sondeo.
+    /// Last effective state written to the LED (`None` = not written yet
+    /// in this session); avoids repeated sysfs writes on every poll.
     led_enabled: Option<bool>,
 }
 
-/// Petición de nivel de hardware encolada desde el hilo de emulación hacia
-/// el worker coalescente (volumen del sistema o brillo del panel).
+/// Hardware level request queued from the emulation thread to the
+/// coalescing worker (system volume or panel brightness).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HwLevelRequest {
     Volume(u8),
     Brightness(u8),
 }
 
-/// Último valor pedido de cada tipo en la ráfaga drenada (coalescencia):
-/// mantener Vol+/M+→ genera un paso cada 90–140 ms, pero al worker solo le
-/// llega el nivel más reciente de cada control. Pura y testeable.
+/// Last requested value of each kind in drained burst (coalescing):
+/// holding Vol+/M+Right produces a step every 90-140 ms, but the worker
+/// only receives the most recent level of each control. Pure, testable.
 pub(crate) fn coalesce_hw_requests<I: IntoIterator<Item = HwLevelRequest>>(
     requests: I,
 ) -> (Option<u8>, Option<u8>) {
@@ -1371,10 +1371,10 @@ pub(crate) fn coalesce_hw_requests<I: IntoIterator<Item = HwLevelRequest>>(
     (volume, brightness)
 }
 
-/// Hilo worker de niveles de hardware: bloquea esperando la primera
-/// petición, drena todo lo encolado sin bloquear y aplica solo el último
-/// nivel de volumen y de brillo. Muere en silencio al cerrarse el canal
-/// (al salir de la sesión). `None` si el SO rechaza spawnear el hilo.
+/// Hardware level worker thread: blocks waiting for the first request,
+/// drains everything queued without blocking and applies only the latest
+/// volume and brightness levels. Exits silently when the channel closes
+/// (session exit). `None` if the OS rejects spawning the thread.
 pub(crate) fn spawn_hw_level_worker() -> Option<std::sync::mpsc::Sender<HwLevelRequest>> {
     let (tx, rx) = std::sync::mpsc::channel::<HwLevelRequest>();
     let spawned = std::thread::Builder::new()
@@ -1925,13 +1925,13 @@ pub fn run(
     let mut startup_diag = StartupDiag::new(0, 0);
     let mut rewind = RewindState::new(ui.frontend.rewind == 1);
     let mut last_frame = Instant::now();
-    // Cache de `osd_overlay` por (kind, value): la píldora es estática
-    // (oscurecimiento tenue horneado), coste cero por frame visible. Los
-    // overlays nuevos los construye el único worker persistente
-    // `startui-osd-overlay` (coalescente, cachés calientes); este hilo solo
-    // encola/recoge y, en miss total, construye síncrono ese primer frame.
-    // La caché NO se limpia al expirar el OSD (una píldora residente): la
-    // siguiente pulsación dibuja la anterior desde el primer frame.
+    // `osd_overlay` cache by (kind, value): the pill is static (baked dim
+    // backdrop), zero cost per visible frame. New overlays are built by
+    // the single persistent `startui-osd-overlay` worker (coalescing, warm
+    // caches); this thread only enqueues/collects and, on a total miss,
+    // builds synchronously for that first frame. The cache is NOT cleared
+    // when the OSD expires (one resident pill): the next press draws the
+    // previous pill from its very first frame.
     let mut osd_overlay_cache: OsdOverlayCache = None;
     let osd_worker = spawn_osd_overlay_worker();
     let mut osd_requested_key: Option<(OsdKind, u8)> = None;
@@ -2417,7 +2417,7 @@ pub fn run(
                         Ok(()) => std::process::exit(0),
                         Err(error) => {
                             eprintln!(
-                                "start-player: auto power off falló: {error}; restaurando display"
+                                "start-player: auto power off failed: {error}; restoring display"
                             );
                             system::restore_after_suspend(ui.status.brightness);
                         }
@@ -2726,21 +2726,21 @@ pub fn run(
             match startup_boost.poll(startup_boost_frame, active_mode) {
                 Some(BoostAction::Apply) => match governor::apply_startup_boost_floor() {
                     Ok(true) => eprintln!(
-                        "start-player: startup boost aplicado (suelo mínimo temporal al máximo real)"
+                        "start-player: startup boost applied (temporary minimum floor raised to real maximum)"
                     ),
                     Ok(false) => eprintln!(
-                        "start-player: startup boost omitido (sin nodos cpufreq)"
+                        "start-player: startup boost skipped (no cpufreq nodes)"
                     ),
                     Err(error) => eprintln!(
-                        "start-player: cannot apply startup boost floor: {error} (sin reintento)"
+                        "start-player: cannot apply startup boost floor: {error} (no retry)"
                     ),
                 },
                 Some(BoostAction::Restore) => match governor::restore_scaling_min_freq() {
                     Ok(true) => eprintln!(
-                        "start-player: startup boost restaurado (suelo mínimo a la mínima real)"
+                        "start-player: startup boost restored (minimum floor back to real minimum)"
                     ),
                     Ok(false) => eprintln!(
-                        "start-player: startup boost restore omitido (sin nodos cpufreq)"
+                        "start-player: startup boost restore skipped (no cpufreq nodes)"
                     ),
                     Err(error) => eprintln!(
                         "start-player: cannot restore startup boost floor: {error} (sin reintento)"
@@ -3245,10 +3245,10 @@ pub fn run(
                 }
             }
             let osd = ui.osd.visible(now);
-            // Al expirar el OSD solo se cancela la petición en vuelo: la
-            // píldora cacheada se conserva para la siguiente pulsación
-            // (mismo kind dibuja instantáneo; otro kind cae al fallback
-            // síncrono de primer frame más abajo, nunca a un hueco).
+            // On OSD expiry only the in-flight request is cancelled: the
+            // cached pill is kept for the next press (same kind draws
+            // instantly; another kind falls to the synchronous first-frame
+            // fallback below, never to a blank frame).
             if osd.is_none() {
                 osd_requested_key = None;
             }
@@ -3265,11 +3265,11 @@ pub fn run(
                         // Misma ruta GPU con y sin OSD (sin escalado por CPU):
                         // la píldora estática cacheada se compone en GPU sobre
                         // el pipeline habitual; coste cero por frame visible.
-                        // Construir el overlay (doble pase recortado a la
-                        // píldora) es trabajo de un hilo de fondo: este hilo
-                        // solo lanza/recoge por canal y, mientras el job
-                        // está en vuelo, sigue dibujando la píldora anterior
-                        // del mismo kind (sin parpadeo entre pasos).
+                        // Building the overlay (double pass cropped to the
+                        // pill) is background-thread work: this thread only
+                        // enqueues/collects over the channel and, while a
+                        // job is in flight, keeps drawing the previous pill
+                        // of the same kind (no flicker between steps).
                         let key = (kind, value);
                         let ready = matches!(&osd_overlay_cache, Some((k, _)) if *k == key);
                         if !ready && osd_requested_key != Some(key) {
@@ -3287,10 +3287,10 @@ pub fn run(
                                 }
                             }
                         }
-                        // Cero frames vacíos: miss total (sin caché útil ni
-                        // siquiera retenida) → construir síncrono este
-                        // primer frame (recortado a píldora+margen); los
-                        // pasos siguientes ya tienen píldora que retener.
+                        // Zero blank frames: total miss (no usable cache,
+                        // not even a retained one) -> build synchronously
+                        // for this first frame (cropped to pill+margin);
+                        // later steps already have a pill to retain.
                         if osd_overlay_for_draw(
                             &osd_overlay_cache,
                             osd_requested_key == Some(key),
@@ -3603,7 +3603,7 @@ pub fn run(
     flush_settings_persist(&mut ui);
     // El audio ya se cerró tras la captura en RAM (solapado con los
     // fundidos); el guardado en disco sigue en el worker.
-    log_exit_mark(exit_origin, "sesión cerrada");
+    log_exit_mark(exit_origin, "session closed");
     Ok(())
 }
 
@@ -4121,10 +4121,10 @@ fn apply_menu_combo(
                 ui.status.brightness.saturating_sub(1)
             };
             let level = next.min(BRIGHTNESS_MAX);
-            // Hardware fuera del hilo de emulación (worker coalescente):
-            // el nivel en memoria cambia al instante para el OSD; el ioctl
-            // a /dev/disp lo aplica el worker sin robar el frame. Sin worker
-            // (tests), llamada directa histórica.
+            // Hardware off the emulation thread (coalescing worker): the
+            // in-memory level changes instantly for the OSD; the worker
+            // applies the /dev/disp ioctl without stealing the frame.
+            // Without a worker (tests), the historical direct call.
             let queued = ui
                 .hw_tx
                 .as_ref()
@@ -4289,7 +4289,7 @@ fn handle_menu_action(
                         ui.set_message(format!("Error: {e}"), now);
                     } else {
                         ui.invalidate_preview();
-                        ui.set_message(format!("Guardado en slot {}", ui.slot), now);
+                        ui.set_message(format!("Saved to slot {}", ui.slot), now);
                     }
                 }
                 1 => {
@@ -4301,10 +4301,10 @@ fn handle_menu_action(
                             // A de esta acción aún mantenido: suprimirlo.
                             pad.swallow_held_on_resume();
                         } else {
-                            ui.set_message("Slot incompatible", now);
+                            ui.set_message("Incompatible slot", now);
                         }
                     } else {
-                        ui.set_message("Slot vacío", now);
+                        ui.set_message("Empty slot", now);
                     }
                 }
                 2 => {
@@ -4329,7 +4329,7 @@ fn handle_menu_action(
                     ui.menu = false;
                     // Reiniciar vuelve a la partida con A mantenido: suprimirlo.
                     pad.swallow_held_on_resume();
-                    ui.set_message("Reiniciado", now);
+                    ui.set_message("Restarted", now);
                 }
                 _ => {}
             }
@@ -4819,9 +4819,9 @@ fn adjust_volume(button: Button, ui: &mut Ui, pad: &mut Pad) {
     } else {
         ui.status.volume.saturating_sub(1)
     };
-    // Hardware fuera del hilo de emulación: la cola coalescente aplica el
-    // último nivel pedido (sin dlopen/mixer por paso en este hilo). Sin
-    // worker (tests), llamada directa histórica.
+    // Hardware off the emulation thread: the coalescing queue applies the
+    // latest requested level (no dlopen/mixer per step on this thread).
+    // Without a worker (tests), the historical direct call.
     let queued = ui
         .hw_tx
         .as_ref()
@@ -4983,19 +4983,19 @@ type OsdOverlayJob = ((OsdKind, u8), Layout);
 /// Resultado del worker persistente: clave + overlay construido (si hubo).
 type OsdOverlayResult = ((OsdKind, u8), Option<OsdOverlayOwned>);
 
-/// Último job de la ráfaga drenada (coalescencia del worker OSD): pasos
-/// rápidos de volumen/brillo no encolan construcción por paso, solo el
-/// nivel más reciente. Pura y testeable.
+/// Last job of the drained burst (OSD worker coalescing): fast volume /
+/// brightness steps do not queue one build per step, only the most recent
+/// level. Pure and testable.
 pub(crate) fn latest_osd_job<I: IntoIterator<Item = OsdOverlayJob>>(
     jobs: I,
 ) -> Option<OsdOverlayJob> {
     jobs.into_iter().last()
 }
 
-/// Único hilo persistente `startui-osd-overlay`: renderiza siempre el
-/// último `(kind, value)` pedido, con las cachés thread-local de
-/// blur/anillo calientes entre jobs (sin spawn por paso ni abandonados).
-/// Muere en silencio al cerrarse el canal (salida de la sesión).
+/// Single persistent `startui-osd-overlay` thread: always renders the
+/// latest requested `(kind, value)`, with the blur/ring thread-local
+/// caches warm between jobs (no spawn per step, no abandoned threads).
+/// Exits silently when the channel closes (session exit).
 pub(crate) fn spawn_osd_overlay_worker() -> Option<(
     std::sync::mpsc::Sender<OsdOverlayJob>,
     std::sync::mpsc::Receiver<OsdOverlayResult>,
@@ -5044,13 +5044,13 @@ impl OsdOverlayOwned {
     }
 }
 
-/// Píldora a dibujar este frame para la clave `(kind, value)` pedida.
+/// Pill to draw this frame for the requested `(kind, value)` key.
 ///
-/// Sin parpadeo en cadena: si la clave cacheada coincide se usa tal cual;
-/// si hay un job de fondo en vuelo para la clave nueva y la caché es del
-/// **mismo kind** (el control sigue activo dentro de su temporizador), se
-/// sigue dibujando la píldora anterior hasta que la nueva la reemplace.
-/// La caché solo se descarta al expirar el OSD (lo hace el bucle, no esto).
+/// No flicker while stepping: if the cached key matches it is used as-is;
+/// if a background job for the new key is in flight and the cache belongs
+/// to the **same kind** (the control is still inside its OSD timer), the
+/// previous pill keeps being drawn until the new one replaces it. The
+/// cache itself is never discarded here (expiry handling lives in the loop).
 fn osd_overlay_for_draw(
     cache: &OsdOverlayCache,
     job_in_flight: bool,

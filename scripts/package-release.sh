@@ -1,23 +1,23 @@
 #!/bin/sh
-# Generador oficial de releases de Start-UI para Anbernic RG34XX (BaseOS 1.4.0).
+# Official Start-UI release generator for Anbernic RG34XX (BaseOS 1.4.0).
 #
-# Produce en dist/:
-#   StartUI.zip                     paquete de instalación/actualización con
+# Produces in dist/:
+#   StartUI.zip                     install/update package with
 #                                   .system/h700/{bin/start-ui, cores/, lib/,
 #                                   shaders/, res/, userdata/,
 #                                   paks/MinUI.pak/launch.sh}, bootlogo.bmp
-#                                   y version.txt. Lo consume el propio
-#                                   launcher: si existe StartUI.zip en la
-#                                   raíz de la SD, executa
+#                                   and version.txt. Consumed by the
+#                                   launcher itself: when StartUI.zip exists
+#                                   at the SD root, it executes
 #                                   `start-ui --install StartUI.zip`.
 #   StartUI-v<version>-base.zip
-#                                   instalación inicial para BaseOS 1.4.0:
-#                                   bootstrap mínimo (.system/h700/
+#                                   initial install for BaseOS 1.4.0:
+#                                   minimal bootstrap (.system/h700/
 #                                   paks/MinUI.pak/launch.sh +
 #                                   .system/h700/bin/start-ui), StartUI.zip,
-#                                   carpetas vacías de usuario y README.
-#                                   Solo hay que descomprimirlo en la raíz de
-#                                   la microSD con BaseOS 1.4.0 y encender.
+#                                   empty user folders and README.
+#                                   Just unzip it at the root of the
+#                                   BaseOS 1.4.0 microSD and power on.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -29,12 +29,12 @@ VERSION=${VERSION:-$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$ROOT/Cargo.toml"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
-# --- 1. Árbol de tarjeta (binario device + cores/librerías) -----------------
-# package-sdcard.sh compila con CC/linker zigcc; si no existe el wrapper
-# habitual en /tmp/opencode, se crea uno efímero con `zig cc`.
+# --- 1. SD card tree (device binary + cores/libraries) ----------------------
+# package-sdcard.sh builds with the zigcc CC/linker; when the usual
+# wrapper in /tmp/opencode is missing, an ephemeral one is created via `zig cc`.
 if [ ! -x /tmp/opencode/aarch64-linux-gnu-zigcc ] && command -v zig >/dev/null 2>&1; then
-    # zig cc no acepta --fix-cortex-a53-843419 (lo inyecta rustc para
-    # cortex-a53): el wrapper lo filtra antes de delegar.
+    # zig cc does not accept --fix-cortex-a53-843419 (injected by rustc for
+    # cortex-a53): the wrapper filters it out before delegating.
     cat > "$WORK/aarch64-linux-gnu-zigcc" <<'EOF_SHIM'
 #!/bin/sh
 _args=""
@@ -53,14 +53,14 @@ EOF_SHIM
     export CC_aarch64_unknown_linux_gnu="$WORK/aarch64-linux-gnu-zigcc"
     export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$WORK/aarch64-linux-gnu-zigcc"
 fi
-echo "==> ensamblando árbol de tarjeta (package-sdcard.sh)"
+echo "==> assembling SD card tree (package-sdcard.sh)"
 sh "$ROOT/scripts/package-sdcard.sh"
 CARD_TREE="$DIST/sdcard"
 BIN="$ROOT/target/$TARGET/device/start-ui"
-[ -x "$BIN" ] || { echo "error: no se generó el binario $BIN" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "error: binary was not generated: $BIN" >&2; exit 1; }
 
-# zip sin depender del comando `zip` del host: python3 (zipfile), con
-# entradas de directorio explícitas para preservar carpetas vacías.
+# zip without depending on the host `zip` command: python3 (zipfile),
+# with explicit directory entries to preserve empty folders.
 zip_entries() {
     _dest=$1; _base=$2; shift 2
     python3 - "$_dest" "$_base" "$@" <<'PYEOF'
@@ -84,14 +84,14 @@ with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
 PYEOF
 }
 
-# --- 2. StartUI.zip (paquete instalable en la raíz de la microSD) -----------
-echo "==> generando dist/StartUI.zip"
+# --- 2. StartUI.zip (installable package for the microSD root) --------------
+echo "==> generating dist/StartUI.zip"
 STAGE="$WORK/stage"
 mkdir -p "$STAGE"
 cp -rL "$CARD_TREE/.system" "$STAGE/.system"
-# Bezels por sistema (Roms/<Sistema>/Overlays/), sin ROMs de usuario.
-# Las entradas se acumulan en "$@" entrecomilladas: las rutas llevan
-# espacios (`Nintendo (NES)`) y el word-splitting las rompería.
+# Per-system bezels (Roms/<Sistema>/Overlays/), no user ROMs.
+# Entries accumulate in "$@" quoted: paths contain spaces
+# (`Nintendo (NES)`) and word-splitting would break them.
 set -- .system
 for d in \
     "Roms/Nintendo (NES)/Overlays" \
@@ -107,8 +107,8 @@ for d in \
         set -- "$@" "$d"
     fi
 done
-# Pack curado de shaders de usuario (Shaders/glsl, 16 optimizados RG34XX):
-# package-sdcard.sh lo preserva desde el árbol previo en dist/sdcard.
+# Curated user shader pack (Shaders/glsl, 16 optimized for RG34XX):
+# package-sdcard.sh preserves it from the previous tree in dist/sdcard.
 if [ -d "$CARD_TREE/Shaders" ]; then
     cp -rL "$CARD_TREE/Shaders" "$STAGE/Shaders"
     set -- "$@" Shaders
@@ -117,12 +117,12 @@ install -m 0644 "$ROOT/assets/Bootlogo/bootlogo.bmp" "$STAGE/bootlogo.bmp"
 printf '%s\n%s\n' "$VERSION" "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)" > "$STAGE/version.txt"
 zip_entries "$DIST/StartUI.zip" "$STAGE" "$@" bootlogo.bmp version.txt
 
-# --- 3. Release de instalación inicial para BaseOS 1.4.0 --------------------
-echo "==> generando dist/StartUI-v$VERSION-base.zip"
+# --- 3. Initial-install release for BaseOS 1.4.0 ----------------------------
+echo "==> generating dist/StartUI-v$VERSION-base.zip"
 REL="$WORK/release"
 mkdir -p "$REL/.system/h700/bin" "$REL/.system/h700/paks/MinUI.pak"
-# Bootstrap mínimo: el launcher de BaseOS ejecuta launch.sh, que detecta
-# StartUI.zip y se auto-instala con el binario ya presente.
+# Minimal bootstrap: the BaseOS launcher runs launch.sh, which detects
+# StartUI.zip and auto-installs itself with the bundled binary.
 install -m 0755 "$CARD_TREE/.system/h700/bin/start-ui" "$REL/.system/h700/bin/start-ui"
 install -m 0755 "$CARD_TREE/.system/h700/paks/MinUI.pak/launch.sh" "$REL/.system/h700/paks/MinUI.pak/launch.sh"
 install -m 0644 "$DIST/StartUI.zip" "$REL/StartUI.zip"
@@ -133,23 +133,23 @@ for folder in \
     "Saves" "States" "Bios" "Cheats" "Wallpapers" "logs"; do
     mkdir -p "$REL/$folder"
 done
-# Carpeta visible de portadas por sistema (la visible `Covers/` tiene
-# prioridad de lectura sobre la legacy `.media/`).
+# Visible per-system covers folder (the visible `Covers/` takes
+# read priority over the legacy `.media/`).
 for folder in \
     "Roms/Game Boy Advance (GBA)" "Roms/Game Boy Color (GBC)" "Roms/Game Boy (GB)" \
     "Roms/Nintendo (NES)" "Roms/Super Nintendo (SNES)" "Roms/Play Station (PS)" \
     "Roms/Sega Genesis (SG)"; do
     mkdir -p "$REL/$folder/Covers"
 done
-# Fondos extra del repo (p. ej. bg2.png) en la carpeta de fondos del
-# paquete. `bg.png` NO se copia: es el Default embebido en el binario
-# (slot 0 de la lista), copiarlo duplicaría el conteo en Customize.
+# Extra repo wallpapers (e.g. bg2.png) into the package wallpaper
+# folder. `bg.png` is NOT copied: it is the binary-embedded Default
+# (slot 0 of the list); copying it would duplicate the Customize count.
 for f in "$ROOT"/assets/images/bg/*.png "$ROOT"/assets/images/bg/*.jpg "$ROOT"/assets/images/bg/*.jpeg; do
     [ -f "$f" ] || continue
     [ "$(basename "$f")" = "bg.png" ] && continue
     install -m 0644 "$f" "$REL/Wallpapers/$(basename "$f")"
 done
-# Bezels del repo dentro de cada carpeta de sistema del paquete inicial.
+# Repo bezels inside each system folder of the initial package.
 for pair in \
     "NES|Nintendo (NES)" \
     "SNES|Super Nintendo (SNES)" \
@@ -170,58 +170,58 @@ for pair in \
     done
 done
 cat > "$REL/README.txt" <<'EOF_README'
-Start-UI para Anbernic RG34XX (BaseOS 1.4.0) — pantalla 720×480 (3:2)
+Start-UI for Anbernic RG34XX (BaseOS 1.4.0) — 720×480 screen (3:2)
 ======================================================================
 
-Dispositivo compatible actualmente: únicamente la Anbernic RG34XX
-(pantalla 720×480, aspecto 3:2). El soporte para consolas 4:3
-(640×480) llegará en una actualización futura.
+Currently supported device: the Anbernic RG34XX only
+(720×480 screen, 3:2 aspect). Support for 4:3 consoles
+(640×480) will arrive in a future update.
 
-Firmware base requerido: BaseOS 1.4.0. Es necesario flashear primero
-BaseOS 1.4.0 en la microSD y encender la consola una vez para expandir
-las particiones antes de copiar Start-UI.
+Base firmware required: BaseOS 1.4.0. First flash
+BaseOS 1.4.0 onto the microSD and power the console on once to expand
+the partitions before copying Start-UI.
 
-Esta es la v0.2.1 (hecha en Rust): Bluetooth completo y endurecido
-(conexión rápida estilo NextUI, limpieza de dispositivos rotados RPA e
-iconos dinámicos de cabecera), persistencia RTC por juego, vibración con
-paridad NextUI y reloj de arranque corregido. Puede contener fallos
-menores que se irán corrigiendo con el feedback de la comunidad en
+This is v0.2.1 (written in Rust): complete, hardened Bluetooth
+(fast NextUI-style connection, rotated RPA device cleanup and
+dynamic header icons), per-game RTC persistence, vibration with
+NextUI parity and a corrected boot clock. It may contain minor bugs
+that will be fixed with community feedback on
 GitHub Issues (adjunta /mnt/sdcard/logs/start-ui.log).
 
-Instalación inicial:
-1. Descomprime este paquete en la raíz de la microSD que ya contiene
-   BaseOS 1.4.0, dejando el `StartUI.zip` interior intacto en la raíz
-   (conserva las carpetas Roms/, Saves/… que ya tengas).
-2. Enciende la consola. Verás la pantalla de instalación con el logo
-   START-UI y la barra de progreso real; al terminar, el zip se borra
-   solo y Start-UI arranca directamente.
+Initial installation:
+1. Unzip this package at the root of the microSD that already contains
+   BaseOS 1.4.0, leaving the inner `StartUI.zip` intact at the root
+   (your existing Roms/, Saves/… folders are preserved).
+2. Power on the console. You will see the install screen with the
+   START-UI logo and real progress bar; when done, the zip deletes
+   itself and Start-UI boots directly.
 
-Actualización:
-1. Copia el nuevo `StartUI.zip` sin descomprimir en la raíz de la
-   microSD y reinicia. El launcher detecta el paquete, lo instala
-   conservando intactos tus juegos, partidas y ajustes, y arranca la
-   versión nueva.
+Updating:
+1. Copy the new `StartUI.zip` (still zipped) to the microSD root
+   and reboot. The launcher detects the package, installs it
+   keeping your games, saves and settings intact, and boots the
+   new version.
 
-Dónde va cada cosa:
-- ROMs: Roms/<Sistema (TAG)>/ (p. ej. Roms/Nintendo (NES)/)
-- Portadas: Roms/<Sistema (TAG)>/Covers/ (una imagen por ROM)
+Where everything goes:
+- ROMs: Roms/<Sistema (TAG)>/ (e.g. Roms/Nintendo (NES)/)
+- Covers: Roms/<Sistema (TAG)>/Covers/ (one image per ROM)
 - BIOS: Bios/
 - Partidas (SRAM): Saves/
 - Estados (save states): States/
 
-El bootlogo de arranque se instala automáticamente en la partición
-boot-resource (el original se respalda como bootlogo.baseos.bmp).
-Para usar tu propio logo, déjalo en Config/bootlogo.bmp en la raíz
-de la microSD.
+The boot logo is installed automatically into the boot-resource
+partition (the original is backed up as bootlogo.baseos.bmp).
+To use your own logo, place it at Config/bootlogo.bmp in the root
+of the microSD.
 
-Si algo falla:
-Reporta el fallo en GitHub (Issues) adjuntando el registro
-/mnt/sdcard/logs/start-ui.log (cópialo desde la microSD en un PC o
-extráelo con `adb pull /mnt/sdcard/logs/start-ui.log`). No adjuntes
-wpa_supplicant.conf ni contraseñas Wi-Fi.
+If something goes wrong:
+Report the issue on GitHub (Issues) attaching the log file
+/mnt/sdcard/logs/start-ui.log (copy it from the microSD on a PC or
+extract it with `adb pull /mnt/sdcard/logs/start-ui.log`). Do not attach
+wpa_supplicant.conf or Wi-Fi passwords.
 EOF_README
 zip_entries "$DIST/StartUI-v$VERSION-base.zip" "$REL" .
 
-echo "==> hecho:"
+echo "==> done:"
 ls -lh "$DIST/StartUI.zip" "$DIST/StartUI-v$VERSION-base.zip"
-echo "    descomprime StartUI-v$VERSION-base.zip en la raíz de la microSD con BaseOS 1.4.0 y enciende la consola"
+echo "    unzip StartUI-v$VERSION-base.zip at the root of the BaseOS 1.4.0 microSD and power on"

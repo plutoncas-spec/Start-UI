@@ -1,31 +1,62 @@
 # SYSTEM RULE (MANDATORY): STRICTLY RESPOND IN SPANISH (ESPAÑOL) ONLY. NEVER USE ENGLISH.
 
-# AGENTS.md — Reglas de Ingeniería Start-UI (RG34XX / Allwinner H700)
+# AGENTS.md — Start-UI Engineering Rules (RG34XX / Allwinner H700)
 
-## 1. Regla de Oro (Diagnóstico antes de editar)
-- Ante cualquier bug o solicitud de análisis, investigar primero en modo solo lectura (`Plan` / `rust-auditor`).
-- Prohibido adivinar o inventar APIs, rutas o comportamiento: cada afirmación debe citar `archivo:línea` y distinguir explícitamente entre `[PROBADO]` (verificado en código o logs) e `[INFERIDO]`.
-- Esperar aprobación explícita del usuario antes de modificar archivos tras un diagnóstico.
+## 0. Golden Rule (mandatory): the repository is 100% in English
 
-## 2. Filosofía de Producto (Start-UI)
-- "Encender y jugar, que todo funcione a la primera".
-- Ocultar complejidad técnica innecesaria; priorizar valores por defecto óptimos para pantalla `720×480` y controles digitales de la RG34XX.
-- Mantener compatibilidad total con archivos `.toml` guardados usando `#[serde(default)]`.
+- Every file inside this repository must be written strictly in English:
+  source code, comments, user-facing texts (UI strings, log and error
+  messages), `CHANGELOG.md`, `README`, scripts, commit messages and
+  release notes. No Spanish text is allowed in any project file.
+- This governs the repository only. Conversation with the user stays in
+  Spanish (see the system rule above); repository content does not.
+- New code, comments and messages must be authored directly in English
+  technical style. When touching existing Spanish text, translate it as
+  part of the same change.
 
-## 3. Estándares Estrictos de Código Rust
-- Prohibido `.unwrap()` y `.expect()` en código de producción (usar `?`, `unwrap_or_default()`, `saturating_*`, `and_then`, etc.). Solo permitidos dentro de `#[cfg(test)]`.
-- Prohibido silenciar errores críticos con `let _ =` en operaciones de audio, hardware o persistencia sin justificación explícita.
-- No introducir bloques `unsafe` nuevos salvo llamadas FFI indispensables de `libretro`/`ioctl`/`libc` documentadas.
-- Prohibido cambiar firmas públicas de `crates/start-player/src/lib.rs` o structs compartidos entre crates sin aprobación expresa.
+## 1. Diagnose before editing
 
-## 4. Restricciones de Tiempo Real y Hardware (H700)
-- Prohibido hacer I/O de disco (`fsync`, `read_to_string`, `save`) o renderizado CPU píxel a píxel sin caché dentro del bucle principal de 60 Hz (`session.rs`).
-- Todo cambio de ajustes del usuario (brillo, volumen, temperatura) debe marcar `settings_dirty = true` y persistirse de forma diferida al expirar el OSD y siempre al salir de la sesión.
+- Before any bug fix or analysis request, investigate first in read-only
+  mode (`Plan` / `rust-auditor`).
+- Never guess or invent APIs, paths or behaviour: every claim must cite
+  `file:line` and explicitly distinguish `[PROVEN]` (verified in code or
+  logs) from `[INFERRED]`.
+- Wait for the user's explicit approval before modifying files after a
+  diagnosis.
 
-## 5. Protocolo de Validación y Git
-- Antes de dar por terminada cualquier edición, ejecutar obligatoriamente:
+## 2. Product philosophy (Start-UI)
+
+- "Power on and play, everything works on the first try".
+- Hide unnecessary technical complexity; prioritize optimal defaults for
+  the `720×480` screen and the RG34XX digital controls.
+- Keep full compatibility with saved `.toml` files using `#[serde(default)]`.
+
+## 3. Strict Rust code standards
+
+- No `.unwrap()` or `.expect()` in production code (use `?`,
+  `unwrap_or_default()`, `saturating_*`, `and_then`, etc.). Only allowed
+  inside `#[cfg(test)]`.
+- Never silently swallow critical errors with `let _ =` in audio,
+  hardware or persistence operations without explicit justification.
+- No new `unsafe` blocks except for indispensable, documented FFI calls
+  from `libretro`/`ioctl`/`libc`.
+- Public signatures of `crates/start-player/src/lib.rs` or structs shared
+  between crates must not change without explicit approval.
+
+## 4. Real-time and hardware constraints (H700)
+
+- No disk I/O (`fsync`, `read_to_string`, `save`) or uncached CPU
+  per-pixel rendering inside the 60 Hz main loop (`session.rs`).
+- Every user setting change (brightness, volume, temperature) must mark
+  `settings_dirty = true` and be persisted deferred when the OSD expires
+  and always on session exit.
+
+## 5. Validation and git protocol
+
+- Before finishing any edit, always run:
   1. `cargo fmt --all --check`
-  2. `cargo test --workspace` (0 fallos)
+  2. `cargo test --workspace` (0 failures)
   3. `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings)
-- Compilación para dispositivo: `PATH="$HOME/.cargo/bin:$PATH" cargo zigbuild --profile device --target aarch64-unknown-linux-gnu -p start-app --no-default-features --features device`.
-- Hacer commits atómicos solo con los archivos modificados en la tarea actual, sin mezclar archivos sueltos o no rastreados.
+- Device build: `PATH="$HOME/.cargo/bin:$PATH" cargo zigbuild --profile device --target aarch64-unknown-linux-gnu -p start-app --no-default-features --features device`.
+- Make atomic commits containing only the files modified in the current
+  task, without mixing stray or untracked files.

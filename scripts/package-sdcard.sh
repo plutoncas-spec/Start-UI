@@ -14,7 +14,7 @@ MENU_FONT="$ROOT/assets/fonts/Press Start 2P.ttf"
 # the NextUI build tree or in a previous package is deliberately discarded.
 ALLOWED_CORES="gambatte_libretro.so fceumm_libretro.so mgba_libretro.so pcsx_rearmed_libretro.so picodrive_libretro.so snes9x_libretro.so"
 SYSTEM_FOLDERS="Game Boy Advance (GBA)|Game Boy Color (GBC)|Game Boy (GB)|Nintendo (NES)|Super Nintendo (SNES)|Play Station (PS)|Sega Genesis (SG)"
-# Sin carpetas cortas Roms/<TAG>: solo las largas NextUI de arriba.
+# No short Roms/<TAG> folders: only the long NextUI ones above.
 
 for required in "$NEXTUI_SYSTEM/lib" \
     "$NEXTUI_SYSTEM/shaders" "$NEXTUI_RES" "$MENU_FONT"; do
@@ -150,8 +150,8 @@ for pair in \
     fi
 done
 
-# BIOS del repo: copiar siempre sobre dist para que la SD tenga los archivos
-# requeridos por los cores (gba_bios.bin, psxonpsp660.bin, etc.).
+# Repo BIOS files: always copy over dist so the SD carries the files
+# required by the cores (gba_bios.bin, psxonpsp660.bin, etc.).
 if [ -d "$ROOT/assets/bios" ]; then
     for bios in "$ROOT"/assets/bios/*; do
         [ -f "$bios" ] || continue
@@ -230,9 +230,9 @@ for needed in $(cat "$NEEDED_LIST"); do
 done
 echo "==> readelf: $(wc -l < "$NEEDED_LIST" | tr -d ' ') dynamic dependencies resolved"
 
-# Limpieza de vestigios del árbol previo: carpetas cortas Roms/<TAG>
-# restauradas desde paquetes anteriores solo se retiran si no contienen
-# nada salvo una subcarpeta Overlays/ (nunca ROMs del usuario).
+# Cleanup of leftovers from the previous tree: short Roms/<TAG> folders
+# restored from earlier packages are only removed when they contain
+# nothing but an Overlays/ subfolder (never user ROMs).
 for tag in GB GBC GBA NES SNES MD PS; do
     d="$DIST/Roms/$tag"
     [ -d "$d" ] || continue
@@ -283,8 +283,8 @@ for system in \
     mkdir -p "$SD/Roms/$system"
     mkdir -p "$SD/Roms/$system/Covers"
 done
-# Vestigios legacy: carpetas cortas vacías de instalaciones anteriores.
-# rmdir solo retira directorios completamente vacíos (nunca con ROMs).
+# Legacy leftovers: empty short folders from earlier installs.
+# rmdir only removes completely empty directories (never ROMs).
 for tag in GB GBC GBA NES SNES MD PS; do
     rmdir "$SD/Roms/$tag" 2>/dev/null || true
 done
@@ -293,8 +293,8 @@ export SYSTEM_PATH=$SYS
 export USERDATA_PATH=$SYS/userdata
 export LD_LIBRARY_PATH=$SYS/lib:/usr/lib:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:${LD_LIBRARY_PATH:-}
 
-# Instalación/actualización: si hay un paquete en la raíz, instálalo y
-# vuelve a ejecutar este mismo launch.sh ya sin zip (Start-UI --device).
+# Install/update: if a package sits at the root, install it and
+# re-exec this same launch.sh now without the zip (Start-UI --device).
 if [ -f "$SD/StartUI.zip" ]; then
     exec "$SYSTEM_PATH/bin/start-ui" --install "$SD/StartUI.zip"
 fi

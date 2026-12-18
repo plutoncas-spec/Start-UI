@@ -1,35 +1,37 @@
-# Registro de cambios
+# Changelog
 
-## - 2026-12-17
+## v0.2.1 - 2026-12-17
 
-### Shaders & GLES2 Pipeline (arquitectura NextUI-H700)
+### Shaders & GLES2 Pipeline (NextUI-H700 architecture)
 
-- Corregida la inversión vertical (upside-down / Y-flip) al cambiar de shader o usar shaders multipase.
-- Reparada la compilación GLES 2.0 de `edge1pixel`, `scale3x` y `res-independent-scanlines`.
-- Corregido el orden subpíxel en `sharp-shimmerless-subpixel-vrgb`.
-- Habilitado `pixellate.glsl` en el menú de usuario y curado el pack de 16 shaders optimizados para Mali-G31 MP2 (portátil + TV HDMI).
+- Fixed vertical inversion (upside-down / Y-flip) when switching shaders or using multi-pass shaders.
+- Fixed GLES 2.0 compilation of `edge1pixel`, `scale3x`, and `res-independent-scanlines`.
+- Fixed sub-pixel ordering in `sharp-shimmerless-subpixel-vrgb`.
+- Enabled `pixellate.glsl` in the user menu and curated the 16-shader pack optimized for Mali-G31 MP2 (portable + HDMI TV).
 
 ### Wi-Fi 5 GHz & WPA3/SAE
 
-- Espera completa del barrido de canales 5 GHz/DFS en el chip Realtek 8821cs sin devolver caché rancia.
-- Soporte nativo para WPA3-Personal (SAE) y modo transición WPA2+WPA3 (PMF).
-- Distintivo 5G en la lista de redes.
-- Ruta compartida `.userdata/h700/wifi/wpa_supplicant.conf` con migración automática y apagado limpio del Wi-Fi antes de suspender.
+- Full 5 GHz/DFS channel sweep wait on the Realtek 8821cs without returning stale 2.4 GHz scan results.
+- Native WPA3-Personal (SAE) support and WPA2+WPA3 transition mode (PMF).
+- `5G` band badge in the Wi-Fi network list.
+- Shared `.userdata/h700/wifi/wpa_supplicant.conf` path with automatic migration and clean Wi-Fi shutdown before suspend.
 
 ### Offline Clock & RTC Calibration (sunxi rtc1)
 
-- Recuperación precisa del tiempo apagado sin Wi-Fi mediante testigo `last_rtc1_utc` realineado en arranque/apagado.
-- Slack de reinicio corto de 10 s: los reinicios breves ya no acumulan minutos perdidos.
-- Calibración automática de deriva (`rtc1_drift_ppm`, defecto 15 000 ppm en H700 con aprendizaje EMA por SNTP).
+- Accurate power-off time recovery without Wi-Fi via a `last_rtc1_utc` witness realigned at boot and shutdown.
+- 10-second short-reboot slack so brief restarts no longer accumulate lost minutes.
+- Automatic drift calibration (`rtc1_drift_ppm`, 15,000 ppm default on H700 with EMA learning via SNTP).
 
 ### In-Game Audio & OSD Performance
 
-- Eliminada la ralentización de audio («disco lento») al ajustar volumen, brillo o temperatura de color: worker OSD persistente con coalescencia y cachés de handles ALSA y `/dev/disp`.
-- Restauración del contorno/sombra completa de la píldora OSD, sin parpadeos al cambiar de nivel.
+- Eliminated audio slowdowns when adjusting volume, brightness, or color temperature via a persistent coalescing OSD worker and cached ALSA / `/dev/disp` handles.
+- Restored the full pill outline and shadow with zero flicker between steps.
 
 ### PAL 50 Hz Pacing & Launcher Polish
 
-- Eliminadas las ráfagas de aceleración en juegos PAL 50 Hz en modo Auto con mandos Bluetooth.
-- Título del juego en el menú in-game reubicado debajo de la cabecera a ancho completo.
-- Oculto el medallón X FAV en la segunda capa de Select cuando el juego ya está en favoritos.
-- Navegación fluida entre pestañas con persistencia asíncrona y caché de resume.
+- Eliminated acceleration bursts in PAL 50 Hz games in Auto mode with Bluetooth controllers.
+- Moved the in-game menu game title below the header at full width.
+- Hid the `X FAV` badge in the second `Select` layer when the game is already favorited.
+- Fluid tab navigation with asynchronous background persistence and resume-state cache.
+
+Thanks to the community for reporting these issues and helping polish Start-UI!

@@ -2628,10 +2628,10 @@ fn prepare_fragment(source: &str, params: &[ShaderParam]) -> (String, Vec<String
              vec4 startRound(vec4 x){return floor(x+0.5);}",
         );
     }
-    // La cabecera nunca debe terminar en la misma línea que un `#define`
-    // inicial del cuerpo (p. ej. lineas comunes Cg de scale3x): en GLES2
-    // toda directiva necesita su propia línea ("Typename expected, found
-    // '#'" en Mali al concatenar `;` + `#define`).
+    // The header must never end on the same line as a body's leading
+    // `#define` (e.g. scale3x's common Cg lines): in GLES2 every directive
+    // needs its own line ("Typename expected, found '#'" on Mali when
+    // concatenating `;` + `#define`).
     if !header.ends_with('\n') {
         header.push('\n');
     }
@@ -3185,7 +3185,7 @@ void main(){ gl_FragColor = texture2D(Texture, vTexCoord); }
             for (stage, text) in [("vertex", &vertex), ("fragment", &fragment)] {
                 assert!(
                     !text.contains(";#define") && !text.contains(";#pragma"),
-                    "{name}/{stage}: directiva pegada a la línea anterior"
+                    "{name}/{stage}: directive glued to the previous line"
                 );
                 assert!(
                     text.lines().all(|line| {

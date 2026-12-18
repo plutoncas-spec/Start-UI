@@ -417,7 +417,7 @@ fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> io::Result<()
                     Ok(())
                 } else {
                     Err(io::Error::other(format!(
-                        "{program} {args:?} salió con {status}"
+                        "{program} {args:?} exited with {status}"
                     )))
                 };
             }
@@ -426,7 +426,7 @@ fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> io::Result<()
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(io::Error::other(format!(
-                        "{program} {args:?} excedió el timeout de {timeout:?}; proceso terminado"
+                        "{program} {args:?} exceeded the {timeout:?} timeout; process killed"
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -775,7 +775,7 @@ fn ensure_bt_daemons(just_attached: bool) {
             // bus (hasta 14 s) antes de dar por bueno el adaptador.
             if !wait_bluez_responds(BT_BLUEZ_REGISTER_TIMEOUT) {
                 log::warn!(
-                    "bt: org.bluez no respondió en {BT_BLUEZ_REGISTER_TIMEOUT:?} (demonio ya en curso)"
+                    "bt: org.bluez did not respond within {BT_BLUEZ_REGISTER_TIMEOUT:?} (daemon already running)"
                 );
             }
             return;
@@ -813,7 +813,7 @@ fn ensure_bt_daemons(just_attached: bool) {
                     // Demonio de larga vida: se desacopla sin dejar un
                     // zombie cuando el proceso padre siga vivo.
                     std::mem::forget(child);
-                    log::info!("bt: bluetoothd arrancado desde {program}");
+                    log::info!("bt: bluetoothd started from {program}");
                     spawned = true;
                 }
                 Err(error) => log::warn!("bt: could not launch {program}: {error}"),
@@ -830,7 +830,7 @@ fn ensure_bt_daemons(just_attached: bool) {
     // directo cada 200 ms hasta 14 s (nunca `bluetoothctl` aquí, se cuelga).
     if !wait_bluez_responds(BT_BLUEZ_REGISTER_TIMEOUT) {
         log::warn!(
-            "bt: bluetoothd arrancado pero org.bluez no respondió en {BT_BLUEZ_REGISTER_TIMEOUT:?}"
+            "bt: bluetoothd started but org.bluez did not respond within {BT_BLUEZ_REGISTER_TIMEOUT:?}"
         );
     }
 }
@@ -1504,9 +1504,9 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
                     before,
                     None,
                     0,
-                    &format!("error: sin respuesta SNTP ({reason})"),
+                    &format!("error: no SNTP response ({reason})"),
                 );
-                log::warn!("SNTP sin respuesta ({reason}); fallback a timedatectl");
+                log::warn!("no SNTP response ({reason}); falling back to timedatectl");
             }
         }
         // Fallback solo si el SNTP propio no pudo aplicar ningún epoch: se
@@ -1522,7 +1522,7 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
             }
         }
         Err(HalError::Device(
-            "SNTP sin aplicar (sin respuesta o clock_settime falló)".into(),
+            "SNTP not applied (no response or clock_settime failed)".into(),
         ))
     } else if Path::new(TIMEDATECTL).is_file() {
         timedatectl_set_ntp(false).map_err(|error| {
@@ -1539,7 +1539,7 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
     }
 }
 
-/// ¿La tabla de rutas (`/proc/net/route`) tiene destino por defecto?
+/// Does the route table (`/proc/net/route`) have a default destination?
 fn route_table_has_default(route_content: &str) -> bool {
     route_content
         .lines()
@@ -1547,31 +1547,32 @@ fn route_table_has_default(route_content: &str) -> bool {
         .any(|line| line.split_whitespace().nth(1) == Some("00000000"))
 }
 
-/// ¿`resolv.conf` declara algún nameserver?
+/// Does `resolv.conf` declare any nameserver?
 fn resolv_has_nameserver(resolv_content: &str) -> bool {
     resolv_content
         .lines()
         .any(|line| line.trim_start().starts_with("nameserver"))
 }
 
-/// Motivo clasificado del último fallo SNTP para telemetría: primero la
-/// ruta por defecto (sin ella ni las literales salen), luego DNS (sin
-/// nameserver los hostnames no resuelven, aunque las literales sí
-/// intentarían), y por último timeout UDP 123 con red aparentemente sana.
+/// Classified reason for the last SNTP failure (telemetry): default
+/// route first (without it even literal IPs never leave), then DNS
+/// (without a nameserver hostnames do not resolve, although literals
+/// would still be attempted), and finally a UDP 123 timeout on an
+/// apparently healthy network.
 fn sntp_failure_reason() -> &'static str {
     let has_route = std::fs::read_to_string("/proc/net/route")
         .map(|content| route_table_has_default(&content))
         .unwrap_or(false);
     if !has_route {
-        return "sin ruta por defecto";
+        return "no default route";
     }
     let has_dns = std::fs::read_to_string("/etc/resolv.conf")
         .map(|content| resolv_has_nameserver(&content))
         .unwrap_or(false);
     if !has_dns {
-        return "sin DNS";
+        return "no DNS";
     }
-    "timeout UDP 123"
+    "UDP 123 timeout"
 }
 
 fn system_now_secs() -> i64 {

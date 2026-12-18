@@ -428,11 +428,11 @@ fn capture_rtc1_witness(settings: &mut UserSettings) {
     settings.last_rtc1_utc = start_platform::read_rtc1_utc().map(|v| v as i64);
 }
 
-/// Realinea el par guardado tras restaurar en el arranque: `apply_epoch_exact`
-/// ya escribió el instante restaurado en ambos RTC de hardware, pero el par
-/// en `settings` seguía siendo el del apagado anterior (desalineado en el
-/// siguiente arranque). Fija `last_known_utc = target` y recaptura el
-/// testigo rtc1 de hardware en este instante.
+/// Realigns the saved pair after a boot restore: `apply_epoch_exact`
+/// already wrote the restored instant to both hardware RTCs, but the pair
+/// in `settings` still held the previous power-off's values (misaligned
+/// at the next boot). Sets `last_known_utc = target` and recaptures the
+/// hardware rtc1 witness at this instant.
 fn realign_witness_after_boot_restore(settings: &mut UserSettings, target: i64) {
     settings.last_known_utc = Some(target);
     capture_rtc1_witness(settings);
@@ -461,24 +461,24 @@ pub(crate) fn compute_restored_utc(
     compute_restored_utc_with_drift(now_utc, last_known_utc, rtc1_utc, last_rtc1_utc, None)
 }
 
-/// Deriva máxima creíble del testigo rtc1 (ppm rápido): en dispositivo se
-/// miden ≈12 500–26 000 ppm en apagados largos; por encima sería sospechoso.
+/// Maximum credible rtc1 witness drift (fast ppm): on-device long
+/// power-offs measure ~12,500-26,000 ppm; above that is suspect.
 pub(crate) const RTC1_DRIFT_MAX_PPM: i64 = 50_000;
 
-/// Deriva por defecto del sunxi-rtc (H700) cuando aún no se ha aprendido
-/// ninguna (consola que nunca sincronizó por red): ~1,5 %, promedio de lo
-/// medido en dispositivo (1,2–2,6 % en apagados largos). El aprendizaje EMA
-/// por SNTP la sustituye en cuanto hay una sincronización real.
+/// Default sunxi-rtc drift (H700) when none has been learned yet (a
+/// console that never synced over the network): ~1.5%, the on-device
+/// average (1.2-2.6% over long power-offs). SNTP-driven EMA learning
+/// replaces it as soon as a real synchronization happens.
 pub(crate) const DEFAULT_H700_RTC1_DRIFT_PPM: i64 = 15_000;
 
-/// Slack reducido cuando hay testigo rtc1 guardado válido: los reinicios
-/// cortos (30 s) deben restaurar también sin Wi-Fi, sin acumular lag.
+/// Reduced slack when a valid saved rtc1 witness exists: short reboots
+/// (30 s) must also restore without Wi-Fi, without accumulating lag.
 const BEHIND_SLACK_WITH_WITNESS: i64 = 10;
 
-/// Como [`compute_restored_utc`], pero corrigiendo el avance de rtc1 con la
-/// deriva aprendida (`drift_ppm`, acotada a `0..=RTC1_DRIFT_MAX_PPM`):
-/// `candidate = last + delta_rtc1·(1 − ppm/10⁶)`. Sin deriva aprendida se
-/// aplica [`DEFAULT_H700_RTC1_DRIFT_PPM`] (calibración offline H700).
+/// Like [`compute_restored_utc`], but correcting the rtc1 advance with
+/// the learned drift (`drift_ppm`, clamped to `0..=RTC1_DRIFT_MAX_PPM`):
+/// `candidate = last + delta_rtc1·(1 − ppm/10⁶)`. With no learned drift,
+/// [`DEFAULT_H700_RTC1_DRIFT_PPM`] applies (offline H700 calibration).
 pub(crate) fn compute_restored_utc_with_drift(
     now_utc: i64,
     last_known_utc: Option<i64>,
@@ -501,8 +501,8 @@ pub(crate) fn compute_restored_utc_with_drift(
                 .saturating_mul(1_000_000i64.saturating_sub(ppm))
                 .saturating_div(1_000_000);
             let candidate = last.saturating_add(corrected);
-            // Con testigo válido basta superar el reloj cargado por el
-            // slack reducido: reinicios cortos sin red no acumulan lag.
+            // With a valid witness, beating the loaded clock by the
+            // reduced slack is enough: short offline reboots do not lag.
             let slack = BEHIND_SLACK_WITH_WITNESS;
             if candidate >= CLOCK_FLOOR && candidate > now_utc.saturating_add(slack) {
                 return Some(candidate as u64);
@@ -647,10 +647,10 @@ impl Session {
                         Ok(()) => {
                             clock_restored_uncertain = true;
                             let previous_last = settings.last_known_utc;
-                            // Realinear el par al instante restaurado (el hw
-                            // rtc1 ya vale target) y persistirlo ya: sin
-                            // esto el siguiente arranque delta contra un
-                            // testigo desalineado y no restaura.
+                            // Realign the pair to the restored instant (hw
+                            // rtc1 already holds target) and persist it now:
+                            // otherwise the next boot deltas against a
+                            // misaligned witness and does not restore.
                             realign_witness_after_boot_restore(&mut settings, target as i64);
                             if let Err(error) = settings.save(&paths.userdata) {
                                 log::warn!("cannot persist realigned boot clock: {error}");
@@ -3845,9 +3845,9 @@ impl Session {
         if sntp_fresh || best > self.settings.last_known_utc.unwrap_or(0) {
             self.settings.last_known_utc = Some(best);
         }
-        // Siempre recapturar el testigo al apagar: el par guardado debe
-        // quedar emparejado con este instante también si `best` no superó
-        // al último conocido (p. ej. truncamiento a minuto tras un restore).
+        // Always recapture the witness at shutdown: the saved pair must
+        // stay paired with this instant even when `best` did not exceed
+        // the last known time (e.g. minute truncation after a restore).
         capture_rtc1_witness(&mut self.settings);
         // Refrescar el RTC hardware (PCF8563) con el mejor instante conocido antes de cortar: al reiniciar, `hwclock -u -s` de BaseOS cargará la hora correcta sin esperar a la sesión.
         if best > 0 {
@@ -4305,7 +4305,7 @@ mod tests {
             Some(0),
         )
         .unwrap_or_default() as i64;
-        assert_eq!(raw, last + 72_900, "sin corrección (0 ppm): delta bruto");
+        assert_eq!(raw, last + 72_900, "no correction (0 ppm): raw delta");
         // Con 12 500 ppm el error frente a las 20 h reales queda <60 s.
         let corrected = compute_restored_utc_with_drift(
             last + 600,
@@ -4369,7 +4369,7 @@ mod tests {
         let candidate = with_default.unwrap_or_default() as i64;
         assert!(
             (candidate - (last + 72_000)).abs() < 60,
-            "el defecto debe dejar el error <60 s en 20 h: {}",
+            "the default must leave the 20 h error <60 s: {}",
             candidate - (last + 72_000)
         );
     }
@@ -4420,7 +4420,7 @@ mod tests {
         assert_ne!(
             settings.last_rtc1_utc,
             Some(2000),
-            "el testigo viejo no debe sobrevivir a la realineación"
+            "the old witness must not survive realignment"
         );
     }
 

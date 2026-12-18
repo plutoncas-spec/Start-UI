@@ -244,11 +244,11 @@ pub struct UserSettings {
     /// recupera el tiempo que el PCF8563 (rtc0) no contó apagado.
     #[serde(default)]
     pub last_rtc1_utc: Option<i64>,
-    /// Deriva aprendida del testigo rtc1 (ppm rápido, `0..=50_000`): el
-    /// oscilador interno sunxi adelanta ~1,2–2,6 % en apagados largos, así
-    /// que el delta rtc1 se corrige con este factor al restaurar al arrancar.
-    /// Se aprende con EMA al consumir un SNTP fresco tras un apagado largo.
-    /// `None` en archivos antiguos y hasta el primer aprendizaje.
+    /// Learned rtc1 witness drift (fast ppm, `0..=50_000`): the sunxi
+    /// internal oscillator gains ~1.2-2.6% over long power-offs, so the
+    /// rtc1 delta is corrected with this factor when restoring at boot.
+    /// Learned via EMA when a fresh SNTP is consumed after a long off
+    /// period. `None` in old files and until the first successful learn.
     #[serde(default)]
     pub rtc1_drift_ppm: Option<i64>,
 }
