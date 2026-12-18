@@ -54,6 +54,7 @@ copy_persisted() {
         "Bios:Bios" \
         "Saves:Saves" \
         "States:States" \
+        "Shaders:Shaders" \
         ".system/h700/userdata:userdata"; do
         src=${pair%%:*}
         name=${pair#*:}
@@ -140,6 +141,7 @@ for pair in \
     "Bios:Bios" \
     "Saves:Saves" \
     "States:States" \
+    "Shaders:Shaders" \
     "userdata:.system/h700/userdata"; do
     name=${pair%%:*}
     dst=${pair#*:}

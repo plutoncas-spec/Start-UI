@@ -107,6 +107,12 @@ for d in \
         set -- "$@" "$d"
     fi
 done
+# Pack curado de shaders de usuario (Shaders/glsl, 16 optimizados RG34XX):
+# package-sdcard.sh lo preserva desde el árbol previo en dist/sdcard.
+if [ -d "$CARD_TREE/Shaders" ]; then
+    cp -rL "$CARD_TREE/Shaders" "$STAGE/Shaders"
+    set -- "$@" Shaders
+fi
 install -m 0644 "$ROOT/assets/Bootlogo/bootlogo.bmp" "$STAGE/bootlogo.bmp"
 printf '%s\n%s\n' "$VERSION" "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)" > "$STAGE/version.txt"
 zip_entries "$DIST/StartUI.zip" "$STAGE" "$@" bootlogo.bmp version.txt
@@ -175,7 +181,7 @@ Firmware base requerido: BaseOS 1.4.0. Es necesario flashear primero
 BaseOS 1.4.0 en la microSD y encender la consola una vez para expandir
 las particiones antes de copiar Start-UI.
 
-Esta es la v0.2.0 (hecha en Rust): Bluetooth completo y endurecido
+Esta es la v0.2.1 (hecha en Rust): Bluetooth completo y endurecido
 (conexión rápida estilo NextUI, limpieza de dispositivos rotados RPA e
 iconos dinámicos de cabecera), persistencia RTC por juego, vibración con
 paridad NextUI y reloj de arranque corregido. Puede contener fallos
