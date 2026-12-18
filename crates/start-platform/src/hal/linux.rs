@@ -1499,8 +1499,14 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
             }
             None => {
                 let before = system_now_secs();
-                ntp_log(before, None, 0, "error: sin respuesta SNTP");
-                log::warn!("SNTP sin respuesta; fallback a timedatectl");
+                let reason = sntp_failure_reason();
+                ntp_log(
+                    before,
+                    None,
+                    0,
+                    &format!("error: sin respuesta SNTP ({reason})"),
+                );
+                log::warn!("SNTP sin respuesta ({reason}); fallback a timedatectl");
             }
         }
         // Fallback solo si el SNTP propio no pudo aplicar ningún epoch: se
@@ -1531,6 +1537,41 @@ fn apply_network_time(on: bool) -> Result<(), HalError> {
                 source,
             })
     }
+}
+
+/// ¿La tabla de rutas (`/proc/net/route`) tiene destino por defecto?
+fn route_table_has_default(route_content: &str) -> bool {
+    route_content
+        .lines()
+        .skip(1)
+        .any(|line| line.split_whitespace().nth(1) == Some("00000000"))
+}
+
+/// ¿`resolv.conf` declara algún nameserver?
+fn resolv_has_nameserver(resolv_content: &str) -> bool {
+    resolv_content
+        .lines()
+        .any(|line| line.trim_start().starts_with("nameserver"))
+}
+
+/// Motivo clasificado del último fallo SNTP para telemetría: primero la
+/// ruta por defecto (sin ella ni las literales salen), luego DNS (sin
+/// nameserver los hostnames no resuelven, aunque las literales sí
+/// intentarían), y por último timeout UDP 123 con red aparentemente sana.
+fn sntp_failure_reason() -> &'static str {
+    let has_route = std::fs::read_to_string("/proc/net/route")
+        .map(|content| route_table_has_default(&content))
+        .unwrap_or(false);
+    if !has_route {
+        return "sin ruta por defecto";
+    }
+    let has_dns = std::fs::read_to_string("/etc/resolv.conf")
+        .map(|content| resolv_has_nameserver(&content))
+        .unwrap_or(false);
+    if !has_dns {
+        return "sin DNS";
+    }
+    "timeout UDP 123"
 }
 
 fn system_now_secs() -> i64 {
@@ -2091,6 +2132,25 @@ mod tests {
         let missing = legacy_dir.path().join("shared/does-not-exist.conf");
         let chosen2 = wifi_config_path_from(sdcard2.path(), &missing);
         assert!(chosen2.ends_with(Path::new(".userdata/h700/wifi/wpa_supplicant.conf")));
+    }
+
+    #[test]
+    fn sntp_failure_classification_reads_route_and_resolv() {
+        // Sin ruta por defecto: no se sale aunque haya DNS configurado.
+        let no_route = "Iface\tDestination\tGateway\nwlan0\t0101A8C0\t00000000\n";
+        assert!(!route_table_has_default(no_route));
+        assert!(!route_table_has_default(""));
+        // Con destino 00000000 presente en cualquier interfaz.
+        let with_route =
+            "Iface\tDestination\tGateway\nwlan0\t00000000\t0101A8C0\neth0\t0101A8C0\t00000000\n";
+        assert!(route_table_has_default(with_route));
+        // resolv.conf: nameserver presente (con espacios iniciales vale).
+        assert!(resolv_has_nameserver("nameserver 192.168.0.1\n"));
+        assert!(resolv_has_nameserver(
+            "# comentario\n  nameserver 8.8.8.8\n"
+        ));
+        assert!(!resolv_has_nameserver(""));
+        assert!(!resolv_has_nameserver("# sin nameserver\nsearch lan\n"));
     }
 
     #[test]
