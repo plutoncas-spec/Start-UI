@@ -244,6 +244,13 @@ pub struct UserSettings {
     /// recupera el tiempo que el PCF8563 (rtc0) no contó apagado.
     #[serde(default)]
     pub last_rtc1_utc: Option<i64>,
+    /// Deriva aprendida del testigo rtc1 (ppm rápido, `0..=50_000`): el
+    /// oscilador interno sunxi adelanta ~1,2–2,6 % en apagados largos, así
+    /// que el delta rtc1 se corrige con este factor al restaurar al arrancar.
+    /// Se aprende con EMA al consumir un SNTP fresco tras un apagado largo.
+    /// `None` en archivos antiguos y hasta el primer aprendizaje.
+    #[serde(default)]
+    pub rtc1_drift_ppm: Option<i64>,
 }
 
 /// Defecto de `clock_24h`: 24 horas, el formato histórico de la cabecera.
@@ -286,6 +293,7 @@ impl Default for UserSettings {
             clock_set: false,
             last_known_utc: None,
             last_rtc1_utc: None,
+            rtc1_drift_ppm: None,
         }
     }
 }
@@ -366,6 +374,7 @@ impl UserSettings {
                 clock_set: false,
                 last_known_utc: None,
                 last_rtc1_utc: None,
+                rtc1_drift_ppm: None,
             }
             .clamped(),
         )
@@ -664,6 +673,7 @@ mod tests {
             clock_set: true,
             last_known_utc: Some(1_700_000_000),
             last_rtc1_utc: Some(1_700_000_500),
+            rtc1_drift_ppm: Some(12_500),
         }
         .clamped();
         settings.save(dir.path()).unwrap();
@@ -701,6 +711,11 @@ mod tests {
             loaded_clock.last_known_utc,
             Some(1_700_000_000),
             "last_known_utc must persist"
+        );
+        assert_eq!(
+            loaded_clock.rtc1_drift_ppm,
+            Some(12_500),
+            "rtc1_drift_ppm must persist"
         );
         assert_eq!(
             UserSettings::load(dir.path()).unwrap().battery_percentage,
@@ -755,6 +770,10 @@ mod tests {
             "archivos antiguos: formato 24 h por defecto"
         );
         assert!(!loaded.network_time && !loaded.clock_set && loaded.last_known_utc.is_none());
+        assert!(
+            loaded.last_rtc1_utc.is_none() && loaded.rtc1_drift_ppm.is_none(),
+            "archivos antiguos: sin testigo rtc1 ni deriva aprendida"
+        );
         assert_eq!(
             loaded.auto_power_off_mins, 0,
             "archivos antiguos: Auto Power Off en Off"

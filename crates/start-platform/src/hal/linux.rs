@@ -247,11 +247,24 @@ impl LinuxHal {
     }
 }
 
-/// NextUI keeps its supplicant config under `$USERDATA_PATH`; BaseOS on the
-/// RG34XX exposes that as `.../userdata/shared`. We own that file even when it
-/// does not exist yet so `ensure_supplicant` can write the four H700 directives
-/// while preserving saved networks.
+/// Canonical supplicant config shared with NextUI/BaseOS on the RG34XX:
+/// `<sdcard>/.userdata/h700/wifi/wpa_supplicant.conf` (the exact path in the
+/// live `wpa_supplicant` process under NextUI). Credentials migrated from the
+/// previous Start-UI `shared/` location are copied over on first use so saved
+/// networks survive the move; `ensure_supplicant` then owns the file and
+/// preserves its `network={}` blocks (`merge_supplicant_config`).
 fn wifi_config_path() -> PathBuf {
+    let sdcard = std::env::var_os("SDCARD_PATH")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard"));
+    wifi_config_path_from(&sdcard, &legacy_wifi_config_path())
+}
+
+/// Pre-canonical location: `$USERDATA_PATH/shared/…` (Start-UI's resolved
+/// userdata, `.system/h700/userdata` on device), then the system file, then
+/// the socket dir. Kept only as a migration source / last resort.
+fn legacy_wifi_config_path() -> PathBuf {
     if let Some(root) = std::env::var_os("USERDATA_PATH") {
         return PathBuf::from(root).join("shared/wpa_supplicant.conf");
     }
@@ -264,6 +277,26 @@ fn wifi_config_path() -> PathBuf {
         return system.to_path_buf();
     }
     Path::new(wpa_ctrl::SOCKET_DIR).join("wpa_supplicant.conf")
+}
+
+fn wifi_config_path_from(sdcard: &Path, legacy: &Path) -> PathBuf {
+    let canonical = sdcard.join(".userdata/h700/wifi/wpa_supplicant.conf");
+    if canonical.is_file() {
+        return canonical;
+    }
+    if legacy.is_file() {
+        if let Some(parent) = canonical.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        return match std::fs::copy(legacy, &canonical) {
+            Ok(_) => canonical,
+            Err(_) => legacy.to_path_buf(),
+        };
+    }
+    if sdcard.is_dir() {
+        return canonical;
+    }
+    legacy.to_path_buf()
 }
 
 /// Full Wi-Fi toggle, executed by the UI worker thread. All slow native calls
@@ -2026,6 +2059,35 @@ mod tests {
         let dirpath = dir.path().join("timedatectl-dir");
         std::fs::create_dir_all(&dirpath).unwrap();
         assert!(!timedatectl_present(&dirpath));
+    }
+
+    #[test]
+    fn wifi_config_path_prefers_canonical_nextui_route_and_migrates_legacy() {
+        let sdcard = tempfile::tempdir().unwrap();
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let legacy = legacy_dir.path().join("shared/wpa_supplicant.conf");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "network={\n\tssid=\"Home\"\n}\n").unwrap();
+        // Sin canónico: migra el legado y devuelve la ruta NextUI/BaseOS.
+        let chosen = wifi_config_path_from(sdcard.path(), &legacy);
+        assert!(
+            chosen.ends_with(Path::new(".userdata/h700/wifi/wpa_supplicant.conf")),
+            "debe apuntar a .userdata/h700/wifi/wpa_supplicant.conf: {chosen:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&chosen).unwrap(),
+            "network={\n\tssid=\"Home\"\n}\n",
+            "las credenciales legadas se migran intactas"
+        );
+        // Con canónico ya presente: manda el canónico, no se pisa.
+        std::fs::write(&chosen, "network={\n\tssid=\"Canonical\"\n}\n").unwrap();
+        std::fs::write(&legacy, "network={\n\tssid=\"Legacy\"\n}\n").unwrap();
+        assert_eq!(wifi_config_path_from(sdcard.path(), &legacy), chosen);
+        // Sin legado y sin canónico pero con SD presente: ruta canónica.
+        let sdcard2 = tempfile::tempdir().unwrap();
+        let missing = legacy_dir.path().join("shared/does-not-exist.conf");
+        let chosen2 = wifi_config_path_from(sdcard2.path(), &missing);
+        assert!(chosen2.ends_with(Path::new(".userdata/h700/wifi/wpa_supplicant.conf")));
     }
 
     #[test]

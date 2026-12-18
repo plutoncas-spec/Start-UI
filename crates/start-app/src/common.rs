@@ -164,6 +164,19 @@ fn nudge_amp_dy(prev: (usize, usize), curr: (usize, usize)) -> i32 {
     }
 }
 
+/// Ancla de arranque para aprender la deriva de rtc1: par guardado en el
+/// apagado anterior (`last_known_utc`/`last_rtc1_utc`), lectura rtc1 de este
+/// arranque y el instante monotónico del arranque. Al llegar el primer SNTP
+/// fresco se compara el avance rtc1 bruto con el avance real y se actualiza
+/// `UserSettings::rtc1_drift_ppm` con EMA; después se descarta.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BootClockAnchor {
+    instant: Instant,
+    rtc1_utc: Option<u64>,
+    last_known_utc: Option<i64>,
+    last_rtc1_utc: Option<i64>,
+}
+
 /// Backend-independent state and rendering.
 pub struct Session {
     pub config: Config,
@@ -279,6 +292,9 @@ pub struct Session {
     /// Último guardado periódico de `last_known_utc` (memoria estilo
     /// Slot: cada 10 min si el instante es creíble).
     last_known_saved_at: Option<Instant>,
+    /// Ancla del arranque en curso para calibrar `rtc1_drift_ppm` con el
+    /// primer SNTP fresco; `None` tras consumirla o sin par guardado.
+    boot_clock_anchor: Option<BootClockAnchor>,
     /// Canal hacia el hilo escritor de persistencia (navegación/ajustes).
     /// `None` en escritorio o si no se pudo crear; el hilo UI hace el
     /// guardado directo como fallback.
@@ -425,11 +441,30 @@ fn capture_rtc1_witness(settings: &mut UserSettings) {
 ///    estima el instante real; se restaura solo si supera a `now` más
 ///    `BEHIND_SLACK` y es un epoch razonable. El valor devuelto es el
 ///    epoch exacto, sin truncar al minuto.
+#[cfg(test)]
 pub(crate) fn compute_restored_utc(
     now_utc: i64,
     last_known_utc: Option<i64>,
     rtc1_utc: Option<u64>,
     last_rtc1_utc: Option<i64>,
+) -> Option<u64> {
+    compute_restored_utc_with_drift(now_utc, last_known_utc, rtc1_utc, last_rtc1_utc, None)
+}
+
+/// Deriva máxima creíble del testigo rtc1 (ppm rápido): en dispositivo se
+/// miden ≈12 500–26 000 ppm en apagados largos; por encima sería sospechoso.
+pub(crate) const RTC1_DRIFT_MAX_PPM: i64 = 50_000;
+
+/// Como [`compute_restored_utc`], pero corrigiendo el avance de rtc1 con la
+/// deriva aprendida (`drift_ppm`, acotada a `0..=RTC1_DRIFT_MAX_PPM`):
+/// `candidate = last + delta_rtc1·(1 − ppm/10⁶)`. Sin deriva conocida se
+/// conserva el comportamiento bruto anterior.
+pub(crate) fn compute_restored_utc_with_drift(
+    now_utc: i64,
+    last_known_utc: Option<i64>,
+    rtc1_utc: Option<u64>,
+    last_rtc1_utc: Option<i64>,
+    drift_ppm: Option<i64>,
 ) -> Option<u64> {
     let last = last_known_utc?;
     if clock_wiped(now_utc, last) {
@@ -438,13 +473,57 @@ pub(crate) fn compute_restored_utc(
     if let (Some(rtc1_now), Some(rtc1_saved)) = (rtc1_utc, last_rtc1_utc) {
         let rtc1_now = rtc1_now as i64;
         if rtc1_now >= rtc1_saved {
-            let candidate = last.saturating_add(rtc1_now.saturating_sub(rtc1_saved));
+            let ppm = drift_ppm.unwrap_or(0).clamp(0, RTC1_DRIFT_MAX_PPM);
+            let delta = rtc1_now.saturating_sub(rtc1_saved);
+            let corrected = delta
+                .saturating_mul(1_000_000i64.saturating_sub(ppm))
+                .saturating_div(1_000_000);
+            let candidate = last.saturating_add(corrected);
             if candidate >= CLOCK_FLOOR && candidate > now_utc.saturating_add(BEHIND_SLACK) {
                 return Some(candidate as u64);
             }
         }
     }
     None
+}
+
+/// Deriva observada (ppm) de un ciclo apagado completo: compara el avance
+/// bruto de rtc1 entre el par guardado al apagar y este arranque con el
+/// avance real `(true_boot − last_known)`. Exige ≥3600 s de avance rtc1 para
+/// que el truncamiento a minuto de `last_known` no domine la medida.
+pub(crate) fn observed_rtc1_drift_ppm(
+    last_known_utc: i64,
+    rtc1_boot_utc: u64,
+    last_rtc1_utc: i64,
+    true_boot_epoch: i64,
+) -> Option<i64> {
+    let delta_rtc1 = (rtc1_boot_utc as i64).saturating_sub(last_rtc1_utc);
+    if delta_rtc1 < 3600 {
+        return None;
+    }
+    let true_elapsed = true_boot_epoch.saturating_sub(last_known_utc);
+    if true_elapsed <= 0 {
+        return None;
+    }
+    Some(
+        delta_rtc1
+            .saturating_sub(true_elapsed)
+            .saturating_mul(1_000_000)
+            .saturating_div(delta_rtc1),
+    )
+}
+
+/// EMA entera de la deriva: `ppm += (obs − ppm)/2` con ambos valores
+/// acotados a `0..=RTC1_DRIFT_MAX_PPM`; sin memoria, la observación manda.
+pub(crate) fn rtc1_drift_ema_update(old_ppm: Option<i64>, observed_ppm: i64) -> i64 {
+    let observed = observed_ppm.clamp(0, RTC1_DRIFT_MAX_PPM);
+    match old_ppm {
+        None => observed,
+        Some(old) => {
+            let old = old.clamp(0, RTC1_DRIFT_MAX_PPM);
+            old.saturating_add(observed.saturating_sub(old).saturating_div(2))
+        }
+    }
 }
 
 /// Backoff de reintento SNTP mientras la red está configurada y aún no hay
@@ -478,6 +557,7 @@ impl Session {
         let restored = UserSettings::load(&paths.userdata)
             .or_else(|| UserSettings::from_nextui(&paths.userdata));
         let mut clock_restored_uncertain = false;
+        let mut boot_clock_anchor: Option<BootClockAnchor> = None;
         let settings = if let Some(settings) = restored {
             if let Err(error) = hal.set_timezone(*settings.timezone()) {
                 log::warn!("cannot restore timezone: {error}");
@@ -516,6 +596,14 @@ impl Session {
                     state.status.tz_offset,
                 ) * 60;
                 let rtc1_utc = start_platform::read_rtc1_utc();
+                // Ancla para calibrar la deriva de rtc1 con el primer SNTP
+                // fresco de esta sesión (ver `refresh_status`).
+                boot_clock_anchor = Some(BootClockAnchor {
+                    instant: Instant::now(),
+                    rtc1_utc,
+                    last_known_utc: settings.last_known_utc,
+                    last_rtc1_utc: settings.last_rtc1_utc,
+                });
                 // Telemetría de deriva en cada arranque: deltas del testigo
                 // y del último instante conocido frente al reloj cargado.
                 let rtc1_delta = rtc1_utc.map(|rtc1| rtc1 as i64 - now_utc);
@@ -523,11 +611,12 @@ impl Session {
                 log::info!(
                     "boot clock sources: now={now_utc}, rtc1_delta={rtc1_delta:?}, last_known_delta={last_delta:?}"
                 );
-                if let Some(target) = compute_restored_utc(
+                if let Some(target) = compute_restored_utc_with_drift(
                     now_utc,
                     settings.last_known_utc,
                     rtc1_utc,
                     settings.last_rtc1_utc,
+                    settings.rtc1_drift_ppm,
                 ) {
                     match start_platform::apply_epoch_exact(target as i64) {
                         Ok(()) => {
@@ -576,6 +665,7 @@ impl Session {
                 clock_set: false,
                 last_known_utc: None,
                 last_rtc1_utc: None,
+                rtc1_drift_ppm: None,
             }
         };
         // En la interfaz el LED de estado va siempre encendido (la
@@ -772,6 +862,7 @@ impl Session {
             sntp_backoff_step: 0,
             clock_uncertain: clock_restored_uncertain,
             last_known_saved_at: Some(Instant::now()),
+            boot_clock_anchor,
             persist_tx: {
                 let (tx, rx) = mpsc::sync_channel::<PersistJob>(8);
                 let _ = std::thread::Builder::new()
@@ -1724,6 +1815,27 @@ impl Session {
         let synced = start_platform::network_synced_utc();
         if synced != 0 && synced != self.synced_consumed {
             self.synced_consumed = synced;
+            // Calibración de deriva rtc1: solo el primer SNTP fresco de la
+            // sesión (ancla de arranque) revela el avance real del apagado.
+            // Se aprende antes de sobrescribir el par guardado, y el
+            // `save_settings()` de este bloque persiste el nuevo ppm.
+            if let Some(anchor) = self.boot_clock_anchor.take() {
+                if let (Some(rtc1_boot), Some(last), Some(rtc1_saved)) =
+                    (anchor.rtc1_utc, anchor.last_known_utc, anchor.last_rtc1_utc)
+                {
+                    let true_boot =
+                        synced.saturating_sub(anchor.instant.elapsed().as_secs() as i64);
+                    if let Some(observed) =
+                        observed_rtc1_drift_ppm(last, rtc1_boot, rtc1_saved, true_boot)
+                    {
+                        let updated = rtc1_drift_ema_update(self.settings.rtc1_drift_ppm, observed);
+                        self.settings.rtc1_drift_ppm = Some(updated);
+                        log::info!(
+                            "rtc1 drift learned: observed {observed} ppm, stored {updated} ppm"
+                        );
+                    }
+                }
+            }
             // Epoch SNTP fresco: sobrescribe `last_known_utc` también hacia
             // abajo (sin el `max()` monótono de `save_before_power`), para
             // que un reloj adelantado no quede sellado entre reinicios.
@@ -1796,18 +1908,30 @@ impl Session {
             // instante en que el SNTP puede funcionar; reinicia el backoff
             // y el bucle de reintento de abajo dispara al momento.
             let configured = snap.wifi_state == WifiRadioState::Configured;
+            let sync_stale = self
+                .network_synced_at
+                .is_none_or(|at| now.duration_since(at) > Duration::from_secs(600));
             if configured && !self.wifi_was_configured {
-                self.sntp_backoff_step = 0;
-                self.sntp_retry_at = None;
+                // Disparo inmediato de SNTP al obtener IP (Configured):
+                // sincroniza y calibra rtc1 en este mismo tick, sin esperar
+                // al backoff. El reintento programado queda a +30 s para no
+                // duplicar el intento en el bucle de abajo.
+                if self.settings.network_time && sync_stale {
+                    if let Err(error) = self.hal.set_network_time(true) {
+                        log::warn!("cannot start network time sync on Wi-Fi configured: {error}");
+                    }
+                    self.sntp_retry_at = Some(now + sntp_backoff(0));
+                    self.sntp_backoff_step = 1;
+                } else {
+                    self.sntp_backoff_step = 0;
+                    self.sntp_retry_at = None;
+                }
             }
             self.wifi_was_configured = configured;
             // Reintento SNTP con backoff progresivo (30 s → 5 min) mientras
             // haya hora de red, Wi-Fi configurada y ninguna sincronización
             // válida reciente en esta sesión. Sin esto, un primer intento
             // pre-DHCP condenaba el reloj hasta el siguiente reconectar.
-            let sync_stale = self
-                .network_synced_at
-                .is_none_or(|at| now.duration_since(at) > Duration::from_secs(600));
             if self.settings.network_time
                 && configured
                 && sync_stale
@@ -4129,6 +4253,85 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn rtc1_drift_ppm_corrects_twenty_hours_fast_rtc1() {
+        let last = 1_700_000_000i64;
+        let rtc1_saved = last + 500;
+        // Apagado real de 20 h: rtc1 rápido a 12 500 ppm avanza 72 900 s.
+        let raw = compute_restored_utc_with_drift(
+            last + 600,
+            Some(last),
+            Some((rtc1_saved + 72_900) as u64),
+            Some(rtc1_saved),
+            None,
+        )
+        .unwrap_or_default() as i64;
+        assert_eq!(raw, last + 72_900, "sin deriva aprendida: delta bruto");
+        // Con 12 500 ppm el error frente a las 20 h reales queda <60 s.
+        let corrected = compute_restored_utc_with_drift(
+            last + 600,
+            Some(last),
+            Some((rtc1_saved + 72_900) as u64),
+            Some(rtc1_saved),
+            Some(12_500),
+        )
+        .unwrap_or_default() as i64;
+        assert!((corrected - (last + 72_000)).abs() < 60);
+        // Y también con 20 000 ppm (rtc1 a +2 %: avanza 73 440 s en 20 h).
+        let corrected20k = compute_restored_utc_with_drift(
+            last + 600,
+            Some(last),
+            Some((rtc1_saved + 73_440) as u64),
+            Some(rtc1_saved),
+            Some(20_000),
+        )
+        .unwrap_or_default() as i64;
+        assert!((corrected20k - (last + 72_000)).abs() < 60);
+        // Un ppm absurdo se acota a RTC1_DRIFT_MAX_PPM.
+        let clamped = compute_restored_utc_with_drift(
+            last + 600,
+            Some(last),
+            Some((rtc1_saved + 72_900) as u64),
+            Some(rtc1_saved),
+            Some(999_999),
+        );
+        let maxed = compute_restored_utc_with_drift(
+            last + 600,
+            Some(last),
+            Some((rtc1_saved + 72_900) as u64),
+            Some(rtc1_saved),
+            Some(RTC1_DRIFT_MAX_PPM),
+        );
+        assert_eq!(clamped, maxed);
+    }
+
+    #[test]
+    fn rtc1_drift_learning_ema_and_observed() {
+        let last = 1_700_000_000i64;
+        let rtc1_saved = last + 500;
+        // 20 h reales, rtc1 avanzó 72 900 s: (72900−72000)·10⁶/72900 = 12345.
+        assert_eq!(
+            observed_rtc1_drift_ppm(
+                last,
+                (rtc1_saved + 72_900) as u64,
+                rtc1_saved,
+                last + 72_000
+            ),
+            Some(12_345)
+        );
+        // Avance corto (<3600 s): el truncamiento a minuto dominaría la medida.
+        assert_eq!(
+            observed_rtc1_drift_ppm(last, (rtc1_saved + 1800) as u64, rtc1_saved, last + 1800),
+            None
+        );
+        // EMA entera con clamp 0..=50_000 en ambos lados.
+        assert_eq!(rtc1_drift_ema_update(None, 20_000), 20_000);
+        assert_eq!(rtc1_drift_ema_update(Some(10_000), 20_000), 15_000);
+        assert_eq!(rtc1_drift_ema_update(Some(10_000), 999_999), 30_000);
+        assert_eq!(rtc1_drift_ema_update(Some(999_999), 10_000), 30_000);
+        assert_eq!(rtc1_drift_ema_update(Some(10_000), -5_000), 5_000);
     }
 
     #[test]

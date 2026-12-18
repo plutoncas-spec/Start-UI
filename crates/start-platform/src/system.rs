@@ -285,6 +285,10 @@ pub fn suspend(brightness: u8, wake_at_epoch: Option<i64>) -> io::Result<Suspend
     write_optional(FB_BLANK_PATH, "1");
     write_optional(WORK_LED_PATH, "0");
     write_optional(MCU_PWR_PATH, "0");
+    // NextUI stops Wi-Fi before suspending (skeleton bin/suspend: antes de
+    // `mem`) so the RTW driver never sleeps mid-association; the guard's
+    // `restore_radios` re-applies the saved intent on wake.
+    stop_wifi_before_suspend();
     // Super Standby. Non-SP kernels do not expose the attribute and already
     // suspend the USB controller fully, so this write is best-effort.
     write_optional(OS_SLEEP_PATH, "16");
@@ -431,6 +435,22 @@ fn userdata_dir() -> PathBuf {
     std::env::var_os("USERDATA_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.system/h700/userdata"))
+}
+
+/// Apaga el Wi-Fi antes de suspender solo si la intención guardada lo tenía
+/// encendido (espejo de NextUI); `restore_radios` lo reactivará al despertar.
+#[cfg(feature = "device")]
+fn stop_wifi_before_suspend() {
+    let Some(settings) = UserSettings::load(&userdata_dir()) else {
+        return;
+    };
+    if !settings.wifi {
+        return;
+    }
+    let mut hal = LinuxHal::new();
+    if let Err(error) = hal.set_wifi(false) {
+        log::warn!("cannot stop Wi-Fi before suspend: {error}");
+    }
 }
 
 #[cfg(feature = "device")]
