@@ -148,7 +148,7 @@ use start_gfx::{Color, Framebuffer, Rect};
 use start_platform::device::{EvdevInput, FbdevPresenter, HardwareCaps};
 use start_platform::governor::{self, CpuMode};
 use start_platform::system::{self, PowerAction};
-use start_platform::{set_system_volume, Hal, LinuxHal};
+use start_platform::{apply_brightness_now, set_system_volume, Hal, LinuxHal};
 use start_ui::{
     decode_scaled_png, render_in_game, render_power_screen, CoverImage, InGameMenu, Layout,
     CHEATS_EMPTY_LABEL, IN_GAME_ITEMS, POWER_ITEMS, SETTINGS_ITEMS, SHADERS_EMPTY_LABEL, VALUE_OFF,
@@ -1335,11 +1335,70 @@ struct Ui {
     /// audio; el bucle solo encola y el hilo guarda en segundo plano.
     pub(crate) settings_persist_tx: Option<std::sync::mpsc::Sender<SettingsPersistPatch>>,
     pub(crate) settings_worker: Option<std::thread::JoinHandle<()>>,
+    /// Cola hacia el worker coalescente de volumen/brillo: los ajustes de
+    /// hardware (mixer ALSA, `/dev/disp`) nunca se ejecutan en el hilo de
+    /// emulación; el worker aplica siempre el último nivel pedido por tipo.
+    /// `None` en tests: los handlers caen a la llamada directa histórica.
+    pub(crate) hw_tx: Option<std::sync::mpsc::Sender<HwLevelRequest>>,
     /// Preferencia `game_led` heredada del launcher para esta partida.
     game_led: bool,
     /// Último estado efectivo ya escrito al LED (`None` = aún sin escribir
     /// en esta partida); evita escrituras sysfs repetidas en cada sondeo.
     led_enabled: Option<bool>,
+}
+
+/// Petición de nivel de hardware encolada desde el hilo de emulación hacia
+/// el worker coalescente (volumen del sistema o brillo del panel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HwLevelRequest {
+    Volume(u8),
+    Brightness(u8),
+}
+
+/// Último valor pedido de cada tipo en la ráfaga drenada (coalescencia):
+/// mantener Vol+/M+→ genera un paso cada 90–140 ms, pero al worker solo le
+/// llega el nivel más reciente de cada control. Pura y testeable.
+pub(crate) fn coalesce_hw_requests<I: IntoIterator<Item = HwLevelRequest>>(
+    requests: I,
+) -> (Option<u8>, Option<u8>) {
+    let (mut volume, mut brightness) = (None, None);
+    for request in requests {
+        match request {
+            HwLevelRequest::Volume(level) => volume = Some(level),
+            HwLevelRequest::Brightness(level) => brightness = Some(level),
+        }
+    }
+    (volume, brightness)
+}
+
+/// Hilo worker de niveles de hardware: bloquea esperando la primera
+/// petición, drena todo lo encolado sin bloquear y aplica solo el último
+/// nivel de volumen y de brillo. Muere en silencio al cerrarse el canal
+/// (al salir de la sesión). `None` si el SO rechaza spawnear el hilo.
+pub(crate) fn spawn_hw_level_worker() -> Option<std::sync::mpsc::Sender<HwLevelRequest>> {
+    let (tx, rx) = std::sync::mpsc::channel::<HwLevelRequest>();
+    let spawned = std::thread::Builder::new()
+        .name("startui-hw-levels".into())
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut pending = vec![first];
+                while let Ok(request) = rx.try_recv() {
+                    pending.push(request);
+                }
+                let (volume, brightness) = coalesce_hw_requests(pending);
+                if let Some(level) = volume {
+                    if let Err(error) = set_system_volume(level) {
+                        eprintln!("start-player: hw worker volume {level}: {error}");
+                    }
+                }
+                if let Some(level) = brightness {
+                    if let Err(error) = apply_brightness_now(level) {
+                        eprintln!("start-player: hw worker brightness {level}: {error}");
+                    }
+                }
+            }
+        });
+    spawned.ok().map(|_| tx)
 }
 
 impl Ui {
@@ -1396,6 +1455,7 @@ impl Ui {
             settings_dirty: false,
             settings_persist_tx: None,
             settings_worker: None,
+            hw_tx: spawn_hw_level_worker(),
             shader_preset: ShaderPreset::default(),
             game_led: true,
             led_enabled: None,
@@ -1866,8 +1926,15 @@ pub fn run(
     let mut rewind = RewindState::new(ui.frontend.rewind == 1);
     let mut last_frame = Instant::now();
     // Cache de `osd_overlay` por (kind, value): la píldora es estática
-    // (oscurecimiento tenue horneado), coste cero por frame visible.
-    let mut osd_overlay_cache: Option<((OsdKind, u8), OsdOverlayOwned)> = None;
+    // (oscurecimiento tenue horneado), coste cero por frame visible. Los
+    // overlays nuevos los construye el único worker persistente
+    // `startui-osd-overlay` (coalescente, cachés calientes); este hilo solo
+    // encola/recoge y, en miss total, construye síncrono ese primer frame.
+    // La caché NO se limpia al expirar el OSD (una píldora residente): la
+    // siguiente pulsación dibuja la anterior desde el primer frame.
+    let mut osd_overlay_cache: OsdOverlayCache = None;
+    let osd_worker = spawn_osd_overlay_worker();
+    let mut osd_requested_key: Option<(OsdKind, u8)> = None;
     #[allow(unused_assignments)]
     let mut fps = 0.0_f64;
     #[allow(unused_assignments)]
@@ -3178,6 +3245,13 @@ pub fn run(
                 }
             }
             let osd = ui.osd.visible(now);
+            // Al expirar el OSD solo se cancela la petición en vuelo: la
+            // píldora cacheada se conserva para la siguiente pulsación
+            // (mismo kind dibuja instantáneo; otro kind cae al fallback
+            // síncrono de primer frame más abajo, nunca a un hueco).
+            if osd.is_none() {
+                osd_requested_key = None;
+            }
             // Frameskip adaptativo: core (arriba) y audio (pump_audio
             // arriba) ya han corrido en este ciclo pase lo que pase;
             // como mucho se omite esta presentación. Con FF activo no
@@ -3191,24 +3265,56 @@ pub fn run(
                         // Misma ruta GPU con y sin OSD (sin escalado por CPU):
                         // la píldora estática cacheada se compone en GPU sobre
                         // el pipeline habitual; coste cero por frame visible.
+                        // Construir el overlay (doble pase recortado a la
+                        // píldora) es trabajo de un hilo de fondo: este hilo
+                        // solo lanza/recoge por canal y, mientras el job
+                        // está en vuelo, sigue dibujando la píldora anterior
+                        // del mismo kind (sin parpadeo entre pasos).
                         let key = (kind, value);
-                        let need = !matches!(&osd_overlay_cache, Some((k, _)) if *k == key);
-                        if need {
-                            osd_overlay_cache = crate::session::osd_overlay(kind, value, &layout)
-                                .map(|ov| (key, ov));
-                        }
-                        match osd_overlay_cache.as_ref() {
-                            Some((_, ov)) => g.present_with_active_shader_and_osd(
-                                pixels,
-                                fw,
-                                fh,
-                                aspect,
-                                Some(&ov.as_overlay()),
-                            ),
-                            None => {
-                                g.present_with_active_shader_and_osd(pixels, fw, fh, aspect, None)
+                        let ready = matches!(&osd_overlay_cache, Some((k, _)) if *k == key);
+                        if !ready && osd_requested_key != Some(key) {
+                            if let Some((job_tx, _res_rx)) = &osd_worker {
+                                if job_tx.send((key, layout)).is_ok() {
+                                    osd_requested_key = Some(key);
+                                }
                             }
                         }
+                        if let Some((_job_tx, res_rx)) = &osd_worker {
+                            if let Ok((ready_key, overlay)) = res_rx.try_recv() {
+                                osd_overlay_cache = overlay.map(|ov| (ready_key, ov));
+                                if osd_requested_key == Some(ready_key) {
+                                    osd_requested_key = None;
+                                }
+                            }
+                        }
+                        // Cero frames vacíos: miss total (sin caché útil ni
+                        // siquiera retenida) → construir síncrono este
+                        // primer frame (recortado a píldora+margen); los
+                        // pasos siguientes ya tienen píldora que retener.
+                        if osd_overlay_for_draw(
+                            &osd_overlay_cache,
+                            osd_requested_key == Some(key),
+                            key,
+                        )
+                        .is_none()
+                        {
+                            osd_overlay_cache = crate::session::osd_overlay(kind, value, &layout)
+                                .map(|ov| (key, ov));
+                            osd_requested_key = None;
+                        }
+                        let overlay = osd_overlay_for_draw(
+                            &osd_overlay_cache,
+                            osd_requested_key == Some(key),
+                            key,
+                        )
+                        .map(|ov| ov.as_overlay());
+                        g.present_with_active_shader_and_osd(
+                            pixels,
+                            fw,
+                            fh,
+                            aspect,
+                            overlay.as_ref(),
+                        );
                     } else if ui.frontend.debug_hud == 1 {
                         // Debug HUD conectado (no se borra): FPS + frametime, sin OSD.
                         crate::video::blit_frontend(
@@ -4015,8 +4121,16 @@ fn apply_menu_combo(
                 ui.status.brightness.saturating_sub(1)
             };
             let level = next.min(BRIGHTNESS_MAX);
-            // Hardware inmediato, sin bloqueo de disco.
-            if ui.hal.set_brightness(level).is_ok() {
+            // Hardware fuera del hilo de emulación (worker coalescente):
+            // el nivel en memoria cambia al instante para el OSD; el ioctl
+            // a /dev/disp lo aplica el worker sin robar el frame. Sin worker
+            // (tests), llamada directa histórica.
+            let queued = ui
+                .hw_tx
+                .as_ref()
+                .map(|tx| tx.send(HwLevelRequest::Brightness(level)).is_ok())
+                .unwrap_or(false);
+            if queued || ui.hal.set_brightness(level).is_ok() {
                 ui.status.brightness = level;
             }
             // NO `UserSettings::load`/`from_nextui`/`save` por evento.
@@ -4705,7 +4819,17 @@ fn adjust_volume(button: Button, ui: &mut Ui, pad: &mut Pad) {
     } else {
         ui.status.volume.saturating_sub(1)
     };
-    let _ = set_system_volume(next);
+    // Hardware fuera del hilo de emulación: la cola coalescente aplica el
+    // último nivel pedido (sin dlopen/mixer por paso en este hilo). Sin
+    // worker (tests), llamada directa histórica.
+    let queued = ui
+        .hw_tx
+        .as_ref()
+        .map(|tx| tx.send(HwLevelRequest::Volume(next)).is_ok())
+        .unwrap_or(false);
+    if !queued {
+        let _ = set_system_volume(next);
+    }
     pad.set_volume(next);
     ui.status.volume = next;
     ui.settings_dirty = true;
@@ -4850,6 +4974,53 @@ fn handle_controls_action(
     Ok(false)
 }
 
+/// Caché de píldora ya construida, con su clave `(kind, value)`.
+type OsdOverlayCache = Option<((OsdKind, u8), OsdOverlayOwned)>;
+
+/// Petición al worker persistente de overlays: clave + layout (Copy).
+type OsdOverlayJob = ((OsdKind, u8), Layout);
+
+/// Resultado del worker persistente: clave + overlay construido (si hubo).
+type OsdOverlayResult = ((OsdKind, u8), Option<OsdOverlayOwned>);
+
+/// Último job de la ráfaga drenada (coalescencia del worker OSD): pasos
+/// rápidos de volumen/brillo no encolan construcción por paso, solo el
+/// nivel más reciente. Pura y testeable.
+pub(crate) fn latest_osd_job<I: IntoIterator<Item = OsdOverlayJob>>(
+    jobs: I,
+) -> Option<OsdOverlayJob> {
+    jobs.into_iter().last()
+}
+
+/// Único hilo persistente `startui-osd-overlay`: renderiza siempre el
+/// último `(kind, value)` pedido, con las cachés thread-local de
+/// blur/anillo calientes entre jobs (sin spawn por paso ni abandonados).
+/// Muere en silencio al cerrarse el canal (salida de la sesión).
+pub(crate) fn spawn_osd_overlay_worker() -> Option<(
+    std::sync::mpsc::Sender<OsdOverlayJob>,
+    std::sync::mpsc::Receiver<OsdOverlayResult>,
+)> {
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<OsdOverlayJob>();
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<OsdOverlayResult>();
+    let spawned = std::thread::Builder::new()
+        .name("startui-osd-overlay".into())
+        .spawn(move || {
+            while let Ok(first) = job_rx.recv() {
+                let mut pending = vec![first];
+                while let Ok(job) = job_rx.try_recv() {
+                    pending.push(job);
+                }
+                if let Some(((kind, value), layout)) = latest_osd_job(pending) {
+                    let overlay = osd_overlay(kind, value, &layout);
+                    if res_tx.send(((kind, value), overlay)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    spawned.ok().map(|_| (job_tx, res_rx))
+}
+
 /// Overlay del OSD con propiedad: RGBA extraído por doble pase negro/blanco.
 pub struct OsdOverlayOwned {
     pub x: u32,
@@ -4873,19 +5044,40 @@ impl OsdOverlayOwned {
     }
 }
 
+/// Píldora a dibujar este frame para la clave `(kind, value)` pedida.
+///
+/// Sin parpadeo en cadena: si la clave cacheada coincide se usa tal cual;
+/// si hay un job de fondo en vuelo para la clave nueva y la caché es del
+/// **mismo kind** (el control sigue activo dentro de su temporizador), se
+/// sigue dibujando la píldora anterior hasta que la nueva la reemplace.
+/// La caché solo se descarta al expirar el OSD (lo hace el bucle, no esto).
+fn osd_overlay_for_draw(
+    cache: &OsdOverlayCache,
+    job_in_flight: bool,
+    key: (OsdKind, u8),
+) -> Option<&OsdOverlayOwned> {
+    match cache {
+        Some((cached_key, overlay)) if *cached_key == key => Some(overlay),
+        Some((cached_key, overlay)) if job_in_flight && cached_key.0 == key.0 => Some(overlay),
+        _ => None,
+    }
+}
+
 fn extract_pill_overlay(
     layout: &Layout,
     rect: Rect,
-    draw: &dyn Fn(&mut Framebuffer),
+    allow_crop: bool,
+    draw: &dyn Fn(&mut Framebuffer, &Layout),
 ) -> Option<OsdOverlayOwned> {
-    // El overlay incluye el anillo exterior traslúcido de la píldora
-    // (3 px, el mismo grosor que la portada y las tarjetas de juegos):
-    // sin este margen el anillo quedaría recortado en el overlay GPU.
-    const RING_MARGIN_PX: i32 = 3;
-    let x = (rect.x - RING_MARGIN_PX).clamp(0, layout.width);
-    let y = (rect.y - RING_MARGIN_PX).clamp(0, layout.height);
-    let right = (rect.right() + RING_MARGIN_PX).clamp(0, layout.width);
-    let bottom = (rect.bottom() + RING_MARGIN_PX).clamp(0, layout.height);
+    // El overlay incluye anillo (3 px) y sombra exterior de tarjeta
+    // (`CARD_SHADOW_MARGIN_PX` = 8 px + offset Y 2 = hasta 10 px bajo la
+    // píldora): el margen de extracción cubre el contorno completo; sin
+    // él quedaría recortado en el overlay GPU.
+    const PILL_EXTRACTION_MARGIN_PX: i32 = 10;
+    let x = (rect.x - PILL_EXTRACTION_MARGIN_PX).clamp(0, layout.width);
+    let y = (rect.y - PILL_EXTRACTION_MARGIN_PX).clamp(0, layout.height);
+    let right = (rect.right() + PILL_EXTRACTION_MARGIN_PX).clamp(0, layout.width);
+    let bottom = (rect.bottom() + PILL_EXTRACTION_MARGIN_PX).clamp(0, layout.height);
     let (x, y, w, h) = (
         x as u32,
         y as u32,
@@ -4897,27 +5089,55 @@ fn extract_pill_overlay(
     }
 
     // Técnica de doble pase (negro/blanco) para extraer alpha del OSD.
-    // Los pases se dibujan a tamaño de panel completo (`draw_osd` usa
-    // coordenadas del layout) y solo se suben los píxeles del
-    // sub-rectángulo `osd_rect` ampliado con el margen del anillo;
-    // dibujar en un framebuffer recortado
-    // dejaba la píldora fuera del buffer y la extracción salía negra.
+    // Con `allow_crop` y el rect sin recortes de borde (margen íntegro en
+    // los cuatro lados), los pases se dibujan sobre framebuffers del
+    // tamaño de la píldora desplazando el layout por (−x, −y): el dibujo
+    // produce exactamente los mismos píxeles que a panel completo sin
+    // asignar ni limpiar 720×480 dos veces. Si cualquier margen tocó el
+    // borde, se mantiene la ruta histórica a panel completo.
+    let cropped = allow_crop
+        && rect.x - x as i32 == PILL_EXTRACTION_MARGIN_PX
+        && rect.y - y as i32 == PILL_EXTRACTION_MARGIN_PX
+        && right - rect.right() == PILL_EXTRACTION_MARGIN_PX
+        && bottom - rect.bottom() == PILL_EXTRACTION_MARGIN_PX;
+    let draw_layout = if cropped {
+        let shift = |r: Rect| Rect::new(r.x - x as i32, r.y - y as i32, r.w, r.h);
+        let mut shifted = *layout;
+        shifted.width = w as i32;
+        shifted.height = h as i32;
+        shifted.header = shift(layout.header);
+        shifted.footer = shift(layout.footer);
+        shifted.left = shift(layout.left);
+        shifted.right = shift(layout.right);
+        shifted.list = shift(layout.list);
+        shifted.left_list = shift(layout.left_list);
+        shifted.right_list = shift(layout.right_list);
+        shifted.menu_list = shift(layout.menu_list);
+        shifted
+    } else {
+        *layout
+    };
+    let (draw_w, draw_h, src_x, src_y) = if cropped {
+        (w, h, 0u32, 0u32)
+    } else {
+        (layout.width as u32, layout.height as u32, x, y)
+    };
     let count = (w * h) as usize;
     let mut rgba = Vec::with_capacity(count * 4);
     // Variante in-game: fondo oscurecido sin sombra exterior (alfa 0
     // fuera del anillo); icono/barra y sus sombras internas intactos.
-    let mut fb_black = Framebuffer::new(layout.width as u32, layout.height as u32);
+    let mut fb_black = Framebuffer::new(draw_w, draw_h);
     fb_black.clear(Color::BLACK);
-    draw(&mut fb_black);
-    let mut fb_white = Framebuffer::new(layout.width as u32, layout.height as u32);
+    draw(&mut fb_black, &draw_layout);
+    let mut fb_white = Framebuffer::new(draw_w, draw_h);
     fb_white.clear(Color(0xFFFFFF));
-    draw(&mut fb_white);
+    draw(&mut fb_white, &draw_layout);
     let black_full = fb_black.pixels();
     let white_full = fb_white.pixels();
-    let stride = layout.width as usize;
+    let stride = draw_w as usize;
     for row in 0..h {
         for col in 0..w {
-            let idx = ((y + row) as usize * stride) + (x + col) as usize;
+            let idx = ((src_y + row) as usize * stride) + (src_x + col) as usize;
             let b = black_full[idx];
             let wpx = white_full[idx];
             // Extraer componentes RGB de 24-bit (0xRRGGBB)
@@ -4962,9 +5182,12 @@ fn extract_pill_overlay(
 }
 
 pub fn osd_overlay(kind: OsdKind, value: u8, layout: &Layout) -> Option<OsdOverlayOwned> {
-    extract_pill_overlay(layout, start_ui::osd::osd_rect(layout), &|fb| {
-        start_ui::osd::draw_osd_in_game(fb, layout, kind, value)
-    })
+    extract_pill_overlay(
+        layout,
+        start_ui::osd::osd_rect(layout),
+        true,
+        &|fb, layout| start_ui::osd::draw_osd_in_game(fb, layout, kind, value),
+    )
 }
 
 /// Píldora inferior de notificación (captura de pantalla): misma
@@ -4975,7 +5198,9 @@ pub fn screenshot_pill_overlay(
     layout: &Layout,
 ) -> Option<OsdOverlayOwned> {
     let rect = start_ui::osd::screenshot_pill_rect(layout, text, msg);
-    extract_pill_overlay(layout, rect, &|fb| {
+    // La píldora inferior deriva su Y de `layout.height`/`top.y`: el
+    // desplazamiento recortado no la reproduce; ruta a panel completo.
+    extract_pill_overlay(layout, rect, false, &|fb, layout| {
         start_ui::osd::draw_screenshot_pill_in_game(fb, layout, text, msg)
     })
 }
@@ -5063,6 +5288,84 @@ mod tests {
     }
 
     #[test]
+    fn pending_osd_job_keeps_previous_pill_of_same_kind() {
+        // Con un job en vuelo para el valor nuevo, la píldora anterior del
+        // mismo kind se sigue devolviendo para dibujo (sin parpadeo).
+        let previous = OsdOverlayOwned {
+            x: 10,
+            y: 20,
+            w: 30,
+            h: 40,
+            rgba: vec![7u8; 30 * 40 * 4],
+        };
+        let cache = Some(((OsdKind::Volume, 10), previous));
+        // Job en vuelo para el valor nuevo: se devuelve la píldora anterior.
+        let drawn = osd_overlay_for_draw(&cache, true, (OsdKind::Volume, 11))
+            .expect("la píldora anterior debe seguir dibujándose con job en vuelo");
+        assert_eq!((drawn.x, drawn.y, drawn.w, drawn.h), (10, 20, 30, 40));
+        // La clave exacta también se devuelve (resultado ya aplicado).
+        assert!(osd_overlay_for_draw(&cache, true, (OsdKind::Volume, 10)).is_some());
+        // Retención tras expirar el OSD: la caché no se limpia, así que la
+        // siguiente pulsación del mismo valor dibuja desde el primer frame.
+        assert!(osd_overlay_for_draw(&cache, false, (OsdKind::Volume, 10)).is_some());
+        // Otro kind con job en vuelo: no se dibuja la píldora equivocada
+        // (el bucle cae al fallback síncrono de primer frame en ese caso).
+        assert!(osd_overlay_for_draw(&cache, true, (OsdKind::Brightness, 5)).is_none());
+        // Sin job en vuelo, un valor distinto no reutiliza la caché.
+        assert!(osd_overlay_for_draw(&cache, false, (OsdKind::Volume, 11)).is_none());
+    }
+
+    #[test]
+    fn osd_worker_coalesces_and_persistent_worker_replies() {
+        let layout = Layout::new(720, 480);
+        // Coalescencia pura: solo el último job de la ráfaga se construye.
+        let jobs: Vec<OsdOverlayJob> = vec![
+            ((OsdKind::Volume, 10), layout),
+            ((OsdKind::Volume, 11), layout),
+            ((OsdKind::Brightness, 6), layout),
+        ];
+        match latest_osd_job(jobs) {
+            Some(((kind, value), _)) => {
+                assert_eq!((kind, value), (OsdKind::Brightness, 6));
+            }
+            None => panic!("la coalescencia debe conservar el último job"),
+        }
+        assert!(latest_osd_job([]).is_none());
+        // Worker persistente real: un job aislado devuelve su overlay.
+        let (tx, rx) = spawn_osd_overlay_worker().expect("worker OSD debe spawnear");
+        tx.send(((OsdKind::Volume, 12), layout)).unwrap();
+        let (key, overlay) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("el worker persistente debe responder");
+        assert_eq!(key, (OsdKind::Volume, 12));
+        assert!(overlay.is_some(), "el worker debe construir el overlay");
+    }
+
+    #[test]
+    fn cropped_osd_overlay_matches_full_panel_extraction() {
+        // El render recortado a la píldora (layout desplazado) debe producir
+        // píxeles idénticos a la ruta histórica a panel completo.
+        let layout = Layout::new(720, 480);
+        let rect = start_ui::osd::osd_rect(&layout);
+        for (kind, value) in [
+            (OsdKind::Volume, 12),
+            (OsdKind::Brightness, 7),
+            (OsdKind::ColorTemperature, 65),
+        ] {
+            let draw = |fb: &mut Framebuffer, layout: &Layout| {
+                start_ui::osd::draw_osd_in_game(fb, layout, kind, value)
+            };
+            let cropped = extract_pill_overlay(&layout, rect, true, &draw).expect("cropped");
+            let full = extract_pill_overlay(&layout, rect, false, &draw).expect("full");
+            assert_eq!(
+                (cropped.x, cropped.y, cropped.w, cropped.h, &cropped.rgba),
+                (full.x, full.y, full.w, full.h, &full.rgba),
+                "{kind:?}={value}: recortado y completo deben coincidir"
+            );
+        }
+    }
+
+    #[test]
     fn osd_overlay_extracts_pill_with_real_alpha() {
         let layout = Layout::new(720, 480);
         let ov = osd_overlay(OsdKind::Volume, 12, &layout).expect("overlay");
@@ -5077,9 +5380,10 @@ mod tests {
             center.0 > 0 || center.1 > 0 || center.2 > 0,
             "pill center must have visible color: {center:?}"
         );
-        // El anillo exterior traslúcido de la portada (3 px) entra en el
-        // overlay: la fila superior del margen es blanca translúcida.
-        let ring = px(ov.w / 2, 1);
+        // El anillo exterior traslúcido de la portada (3 px sobre el rect)
+        // entra en el overlay: con margen de extracción de 10 px la banda
+        // del anillo ocupa las filas 7..9; la fila 8 es blanca translúcida.
+        let ring = px(ov.w / 2, 8);
         assert!(
             ring.3 > 0 && ring.0 > 100 && ring.1 > 100 && ring.2 > 100,
             "cover ring must be present in the overlay: {ring:?}"
@@ -5102,12 +5406,14 @@ mod tests {
                 && (24..=34).contains(&inside.2),
             "in-game interior color must be the softened veil gray (~29): {inside:?}"
         );
-        // Sin sombra exterior: esquinas del overlay con alfa exactamente 0.
+        // Esquinas del overlay con alfa exactamente 0: el margen de
+        // extracción (10 px) supera el alcance de la sombra (8 px + offset),
+        // así que el marco exterior del overlay queda transparente.
         for (cx, cy) in [(0, 0), (ov.w - 1, 0), (0, ov.h - 1), (ov.w - 1, ov.h - 1)] {
             assert_eq!(
                 px(cx, cy).3,
                 0,
-                "corner ({cx},{cy}) must be fully transparent (no exterior shadow): {:?}",
+                "corner ({cx},{cy}) must be fully transparent (outside shadow reach): {:?}",
                 px(cx, cy)
             );
         }
@@ -6288,10 +6594,22 @@ mod tests {
             settings_dirty: false,
             settings_persist_tx: None,
             settings_worker: None,
+            hw_tx: None,
             shader_preset: ShaderPreset::default(),
             game_led: true,
             led_enabled: None,
         }
+    }
+
+    #[test]
+    fn hw_level_requests_coalesce_to_last_per_kind() {
+        use super::HwLevelRequest::{Brightness, Volume};
+        assert_eq!(coalesce_hw_requests([]), (None, None));
+        assert_eq!(
+            coalesce_hw_requests([Volume(5), Brightness(7), Volume(9), Brightness(3)]),
+            (Some(9), Some(3))
+        );
+        assert_eq!(coalesce_hw_requests([Brightness(10)]), (None, Some(10)));
     }
 
     #[test]

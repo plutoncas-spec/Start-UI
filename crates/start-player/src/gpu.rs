@@ -2573,12 +2573,12 @@ fn builtin_uniforms(source: &str, params: &[ShaderParam]) -> String {
         ("uContrast", "float"),
     ] {
         if !has_word(source, name) {
-            header.push_str(&format!("uniform {kind} {name};"));
+            header.push_str(&format!("uniform {kind} {name};\n"));
         }
     }
     for param in params {
         if is_name(&param.name) && !has_word(source, &param.name) {
-            header.push_str(&format!("uniform float {};", param.name));
+            header.push_str(&format!("uniform float {};\n", param.name));
         }
     }
     header
@@ -2627,6 +2627,13 @@ fn prepare_fragment(source: &str, params: &[ShaderParam]) -> (String, Vec<String
              vec3 startRound(vec3 x){return floor(x+0.5);}\
              vec4 startRound(vec4 x){return floor(x+0.5);}",
         );
+    }
+    // La cabecera nunca debe terminar en la misma línea que un `#define`
+    // inicial del cuerpo (p. ej. lineas comunes Cg de scale3x): en GLES2
+    // toda directiva necesita su propia línea ("Typename expected, found
+    // '#'" en Mali al concatenar `;` + `#define`).
+    if !header.ends_with('\n') {
+        header.push('\n');
     }
     (format!("{header}{body}\n"), samplers)
 }
@@ -3156,6 +3163,49 @@ void main(){ gl_FragColor = texture2D(Texture, vTexCoord); }
         assert!(vertex.contains("#define float2 vec2"));
         assert!(vertex.contains("#define float4 vec4"));
         assert!(fragment.contains("#define float2 vec2"));
+    }
+
+    #[test]
+    fn shader_sources_keep_directives_on_their_own_lines() {
+        // Regresión real (start-ui.log): scale3x y res-independent-scanlines
+        // fallaban en el vertex con "Typename expected, found '#'" porque la
+        // cabecera de uniforms sin '\n' final pegaba el primer `#define`
+        // común a la última declaración en la misma línea.
+        for (name, source) in [
+            (
+                "scale3x",
+                include_str!("../../../dist/sdcard/Shaders/glsl/scale3x.glsl"),
+            ),
+            (
+                "res-independent-scanlines",
+                include_str!("../../../dist/sdcard/Shaders/glsl/res-independent-scanlines.glsl"),
+            ),
+        ] {
+            let (vertex, fragment, _samplers) = build_sources(source, &[]);
+            for (stage, text) in [("vertex", &vertex), ("fragment", &fragment)] {
+                assert!(
+                    !text.contains(";#define") && !text.contains(";#pragma"),
+                    "{name}/{stage}: directiva pegada a la línea anterior"
+                );
+                assert!(
+                    text.lines().all(|line| {
+                        let trimmed = line.trim_start();
+                        trimmed.is_empty() || !trimmed.starts_with('#') || line.starts_with('#')
+                    }),
+                    "{name}/{stage}: '#' solo como directiva al inicio de línea"
+                );
+            }
+        }
+        let (vertex, _fragment, _samplers) = build_sources(
+            include_str!("../../../dist/sdcard/Shaders/glsl/scale3x.glsl"),
+            &[],
+        );
+        assert!(
+            vertex
+                .lines()
+                .any(|line| line.trim_start().starts_with("#define float2 ")),
+            "los alias Cg comunes siguen llegando al vertex en su propia línea"
+        );
     }
 
     #[test]

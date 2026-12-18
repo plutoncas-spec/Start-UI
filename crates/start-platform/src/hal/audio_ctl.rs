@@ -111,6 +111,7 @@ pub fn system_volume() -> Option<u8> {
 mod alsa {
     use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CString};
     use std::ptr;
+    use std::sync::{Mutex, OnceLock};
 
     use libloading::Library;
 
@@ -189,6 +190,14 @@ mod alsa {
         alsa: &'a Alsa,
         ptr: *mut c_void,
     }
+
+    // SAFETY: el handle solo se usa a través de la caché `Mutex` del mixer
+    // (toda llamada pasa por `lock_mixer`), así que nunca hay accesos
+    // concurrentes al mismo handle entre hilos.
+    unsafe impl Send for MixerGuard<'_> {}
+    // SAFETY: ídem — el `Sync` solo permite compartir el `&MixerGuard` para
+    // volver a bloquear el mismo mutex; el puntero no se toca sin el lock.
+    unsafe impl Sync for MixerGuard<'_> {}
 
     impl Drop for MixerGuard<'_> {
         fn drop(&mut self) {
@@ -290,16 +299,48 @@ mod alsa {
         }
     }
 
+    /// Libasound cargada una sola vez por proceso: el `dlopen` + 14 `dlsym`
+    /// por llamada de volumen costaban varios ms en el hilo de emulación al
+    /// mantener pulsado Vol+/Vol− (pasos cada 90 ms). Un fallo queda cacheado
+    /// como `None` (la presencia de libasound no cambia en caliente).
+    fn cached_alsa() -> Option<&'static Alsa> {
+        static CACHE: OnceLock<Option<&'static Alsa>> = OnceLock::new();
+        *CACHE.get_or_init(|| {
+            Alsa::load()
+                .ok()
+                .map(|alsa| Box::leak(Box::new(alsa)) as &'static Alsa)
+        })
+    }
+
+    /// Mixer abierto una sola vez por proceso y serializado con `Mutex`:
+    /// cambiar de volumen solo fija controles sobre el mixer ya abierto,
+    /// sin reaperturas. Nunca se cierra (fuga intencional de proceso).
+    fn cached_mixer() -> Option<&'static Mutex<MixerGuard<'static>>> {
+        static CACHE: OnceLock<Option<Mutex<MixerGuard<'static>>>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let alsa = cached_alsa()?;
+                open_mixer(alsa).ok().map(Mutex::new)
+            })
+            .as_ref()
+    }
+
+    fn lock_mixer() -> Option<std::sync::MutexGuard<'static, MixerGuard<'static>>> {
+        Some(
+            cached_mixer()?
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     pub(super) fn enable_output_switches() {
-        let Ok(alsa) = Alsa::load() else {
+        let Some(mixer) = lock_mixer() else {
             return;
         };
-        let Ok(mixer) = open_mixer(&alsa) else {
-            return;
-        };
+        let alsa = mixer.alsa;
         for control in OUTPUT_SWITCHES {
-            if let Some(element) = find_element(&alsa, mixer.ptr, control) {
-                if !set_switch(&alsa, element, true) {
+            if let Some(element) = find_element(alsa, mixer.ptr, control) {
+                if !set_switch(alsa, element, true) {
                     log::debug!("audio_ctl: cannot enable output switch {control}");
                 }
             } else {
@@ -312,31 +353,28 @@ mod alsa {
         let levels = levels_for(level);
         // Un mezclador fallido no debe bloquear la UI: el anterior `amixer`
         // también ignoraba su código de salida.
-        let Ok(alsa) = Alsa::load() else {
-            log::debug!("audio_ctl: libasound unavailable, volume {level} skipped");
-            return Ok(());
-        };
-        let Ok(mixer) = open_mixer(&alsa) else {
+        let Some(mixer) = lock_mixer() else {
             log::debug!("audio_ctl: ALSA mixer unavailable, volume {level} skipped");
             return Ok(());
         };
+        let alsa = mixer.alsa;
 
         for control in ["SPK", "LINEOUT"] {
-            if let Some(element) = find_element(&alsa, mixer.ptr, control) {
-                if !set_switch(&alsa, element, levels.switch_on) {
+            if let Some(element) = find_element(alsa, mixer.ptr, control) {
+                if !set_switch(alsa, element, levels.switch_on) {
                     log::debug!("audio_ctl: cannot set switch {control}");
                 }
             } else {
                 log::debug!("audio_ctl: switch {control} is absent");
             }
         }
-        if let Some(element) = find_element(&alsa, mixer.ptr, "digital volume") {
-            if !set_volume_percent(&alsa, element, levels.digital) {
+        if let Some(element) = find_element(alsa, mixer.ptr, "digital volume") {
+            if !set_volume_percent(alsa, element, levels.digital) {
                 log::debug!("audio_ctl: cannot set digital volume");
             }
         }
-        if let Some(element) = find_element(&alsa, mixer.ptr, "lineout volume") {
-            if !set_volume_percent(&alsa, element, levels.percent) {
+        if let Some(element) = find_element(alsa, mixer.ptr, "lineout volume") {
+            if !set_volume_percent(alsa, element, levels.percent) {
                 log::debug!("audio_ctl: cannot set lineout volume");
             }
         }
@@ -344,10 +382,10 @@ mod alsa {
     }
 
     pub(super) fn system_volume() -> Option<u8> {
-        let alsa = Alsa::load().ok()?;
-        let mixer = open_mixer(&alsa).ok()?;
-        let element = find_element(&alsa, mixer.ptr, "lineout volume")?;
-        let percent = read_volume_percent(&alsa, element)?;
+        let mixer = lock_mixer()?;
+        let alsa = mixer.alsa;
+        let element = find_element(alsa, mixer.ptr, "lineout volume")?;
+        let percent = read_volume_percent(alsa, element)?;
         Some(level_for_percent(percent))
     }
 }

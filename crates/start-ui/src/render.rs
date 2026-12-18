@@ -4663,12 +4663,15 @@ pub(crate) fn draw_frosted_card_bg(fb: &mut Framebuffer, rect: Rect) {
     );
 }
 
-/// Fondo de la píldora del OSD in-game: mismo blur/anillo que las
-/// tarjetas, pero **sin sombra exterior** y con el tinte oscuro mucho
-/// más denso (alfa 170 frente a 98) y el velo claro suavizado (20
-/// frente a 38), para que icono/barra resalten sobre juegos claros.
-/// Solo lo usa la extracción cacheada de `start-player`; el launcher
-/// y el fallback CPU conservan `draw_frosted_card_bg` intacto.
+/// Fondo de la píldora del OSD in-game: mismo blur/anillo **y sombra
+/// exterior** que las tarjetas del launcher (contorno completo incluso
+/// sobre escenas claras), con el tinte oscuro mucho más denso (alfa 170
+/// frente a 98) y el velo claro suavizado (20 frente a 38), para que
+/// icono/barra resalten sobre juegos claros. Solo lo usa la extracción
+/// cacheada de `start-player`; el launcher y el fallback CPU conservan
+/// `draw_frosted_card_bg` intacto. La extracción en `start-player` debe
+/// reservar margen ≥ la sombra (`CARD_SHADOW_MARGIN_PX` + offset) para
+/// no recortar el contorno.
 pub(crate) fn draw_frosted_card_bg_in_game(fb: &mut Framebuffer, rect: Rect) {
     draw_blurred_card_bg_inner(
         fb,
@@ -4678,7 +4681,7 @@ pub(crate) fn draw_frosted_card_bg_in_game(fb: &mut Framebuffer, rect: Rect) {
         GAME_CARD_RING_WIDTH_PX,
         GAME_CARD_RING_MAX_ALPHA,
         20,
-        false,
+        true,
     );
 }
 

@@ -1859,29 +1859,32 @@ fn write_sysfs_brightness(path: &Path, level: u8) -> Result<(), HalError> {
 }
 
 /// Escribe `level` (0..10) vía el ioctl `DISP_LCD_SET_BRIGHTNESS` de
-/// `/dev/disp` (ruta H700 sin sysfs).
+/// `/dev/disp` (ruta H700 sin sysfs). El fd se abre una sola vez por proceso
+/// y se reutiliza: abrir/cerrar `/dev/disp` en cada paso de brillo (cada
+/// 140 ms con la tecla mantenida) competía con el present de la GPU.
 fn write_disp_brightness(level: u8) -> Result<(), HalError> {
     let raw = brightness_table(level);
-    let path = CString::new(DISP_DEVICE).unwrap();
-    // SAFETY: `path` is a valid NUL-terminated string and the fd is closed
-    // before returning.
-    unsafe {
-        let fd = libc::open(path.as_ptr(), libc::O_RDWR);
-        if fd < 0 {
-            return Err(HalError::Io {
-                path: PathBuf::from(DISP_DEVICE),
-                source: std::io::Error::last_os_error(),
-            });
-        }
-        let mut param: [libc::c_ulong; 4] = [0, raw as libc::c_ulong, 0, 0];
-        let result = libc::ioctl(fd, DISP_LCD_SET_BRIGHTNESS, param.as_mut_ptr());
-        libc::close(fd);
-        if result < 0 {
-            return Err(HalError::Device(format!(
-                "DISP_LCD_SET_BRIGHTNESS failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+    static DISP_FD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let fd = *DISP_FD.get_or_init(|| {
+        let path = CString::new(DISP_DEVICE).unwrap_or_default();
+        // SAFETY: `path` is a valid NUL-terminated string for the open call.
+        unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) }
+    });
+    if fd < 0 {
+        return Err(HalError::Io {
+            path: PathBuf::from(DISP_DEVICE),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    let mut param: [libc::c_ulong; 4] = [0, raw as libc::c_ulong, 0, 0];
+    // SAFETY: `fd` is the cached `/dev/disp` descriptor opened above; `param`
+    // is a valid 4-element array for the ioctl.
+    let result = unsafe { libc::ioctl(fd, DISP_LCD_SET_BRIGHTNESS, param.as_mut_ptr()) };
+    if result < 0 {
+        return Err(HalError::Device(format!(
+            "DISP_LCD_SET_BRIGHTNESS failed: {}",
+            std::io::Error::last_os_error()
+        )));
     }
     Ok(())
 }
